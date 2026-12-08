@@ -76,9 +76,20 @@ Parent timeouts:
 | --- | --- | --- |
 | `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
 | `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte. The most specific level wins. |
+| `parent_request_idle_connection_timeout_ms` | burrow.toml (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
 
-When either passes, the request is canceled, its connection dropped, and
-the next parent is tried (up to `retry_num` retries). If every parent
+Before a pooled connection is reused, burrow checks that the parent has
+not closed it meanwhile (a non-blocking peek at the socket, on Linux), so
+a parent with a short keep-alive does not cost a failed request. A parent
+that closes a connection at the very moment it is reused (or any closed
+connection, on other systems) still fails the request: GET and HEAD are
+sent again, but a POST gets 502, since it is never sent twice. Expired idle connections are closed within
+about a second of the next request finishing.
+`parent_request_max_idle_connections` (default 100) caps idle connections
+across all parents.
+
+When a connect or request timeout passes, the request is canceled, its
+connection dropped, and the next parent is tried (up to `retry_num` retries). If every parent
 timed out the client gets 504 (502 when they refused or failed), or a stale
 cached copy where RFC 9111 allows serving stale.
 

@@ -92,6 +92,8 @@ pub fn main(init: std.process.Init) !void {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     client.connection_pool.free_size = cfg.parent_request_max_idle_connections;
     defer client.deinit();
+    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms };
+    defer pool.deinit();
 
     const throttlers = try arena.alloc(burrow.thread.Throttler, rules.rules.len);
     for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
@@ -103,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
         .caches = caches.items,
         .getter = .init(gpa, io),
         .throttlers = throttlers,
-        .client = &client,
+        .pool = &pool,
         .request_cache_control = cfg.request_cache_control,
         .heuristic = .{
             .lm_factor = cfg.heuristic_lm_factor,

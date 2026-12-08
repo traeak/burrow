@@ -84,7 +84,8 @@ pub const Handler = struct {
     getter: thread.Getter,
     /// One per rule, in rule order.
     throttlers: []thread.Throttler,
-    client: *std.http.Client,
+    /// Connections to the parents.
+    pool: *parent.Pool,
     /// Honour request Cache-Control directives (`request_cache_control`).
     request_cache_control: bool = true,
     heuristic: rfc.Heuristic = .{},
@@ -515,7 +516,7 @@ const Request = struct {
             const uri = rule.parentUri(r.arena, to, r.from_uri) catch return last;
             var opts = h.parent_options;
             opts.timeout_ms = to.timeout_ms;
-            const resp = parent.request(h.client, r.arena, method, uri, fields, r.body, opts) catch |err| {
+            const resp = parent.request(h.pool, r.arena, method, uri, fields, r.body, opts) catch |err| {
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
                 if (last.failed) {

@@ -20,6 +20,137 @@ pub const Response = struct {
     resp_time: i64,
 };
 
+/// The connections to parents: `std.http.Client`'s pool, plus how long
+/// each idle one has been unused. A connection idle longer than
+/// `idle_timeout_ms`, or one the parent has closed meanwhile, is not used
+/// again; it is closed when met. The parent usually closes an idle
+/// connection itself after its own keep-alive time, and a request sent on
+/// it then fails: for GET and HEAD that costs a retry, for POST a 502.
+pub const Pool = struct {
+    client: *std.http.Client,
+    gpa: std.mem.Allocator,
+    /// 0 for no limit.
+    idle_timeout_ms: u32 = 30_000,
+    mutex: Io.Mutex = .init,
+    /// When each pooled connection was last released. A connection found
+    /// in the pool without an entry counts as expired.
+    released: std.AutoHashMapUnmanaged(*Connection, i64) = .empty,
+    last_sweep: i64 = 0,
+
+    const Connection = std.http.Client.Connection;
+
+    pub fn deinit(p: *Pool) void {
+        p.released.deinit(p.gpa);
+    }
+
+    /// A pooled connection that is neither expired nor closed by the
+    /// parent, else a new one.
+    fn connect(p: *Pool, host: Io.net.HostName, port: u16, protocol: std.http.Client.Protocol) !*Connection {
+        const io = p.client.io;
+        const pool = &p.client.connection_pool;
+        while (try pool.findConnection(io, .{ .host = host, .port = port, .protocol = protocol })) |conn| {
+            if (p.usable(conn)) return conn;
+            p.forget(conn);
+            conn.closing = true;
+            pool.release(conn, io); // closes it
+        }
+        return p.client.connect(host, port, protocol);
+    }
+
+    /// Returns a connection: to the pool if `reusable`, else closed.
+    fn release(p: *Pool, conn: *Connection, reusable: bool) void {
+        const io = p.client.io;
+        conn.closing = conn.closing or !reusable;
+        if (conn.closing) {
+            p.forget(conn);
+        } else {
+            p.mutex.lockUncancelable(io);
+            p.released.put(p.gpa, conn, nowMs(io)) catch {
+                conn.closing = true; // untracked would count as expired anyway
+            };
+            p.mutex.unlock(io);
+        }
+        p.client.connection_pool.release(conn, io);
+        p.sweep();
+    }
+
+    fn usable(p: *Pool, conn: *Connection) bool {
+        const io = p.client.io;
+        p.mutex.lockUncancelable(io);
+        const since = p.released.get(conn);
+        p.mutex.unlock(io);
+        const t = since orelse return false;
+        if (p.idle_timeout_ms != 0 and nowMs(io) - t > p.idle_timeout_ms) return false;
+        return parentKeptOpen(conn);
+    }
+
+    fn forget(p: *Pool, conn: *Connection) void {
+        const io = p.client.io;
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        _ = p.released.remove(conn);
+    }
+
+    /// Closes expired idle connections, so their sockets are not held, at
+    /// most once a second; and drops entries for connections the pool
+    /// closed on its own (to stay within its size).
+    fn sweep(p: *Pool) void {
+        const io = p.client.io;
+        const now_ms = nowMs(io);
+        const pool = &p.client.connection_pool;
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        if (now_ms - p.last_sweep < 1000) return;
+        p.last_sweep = now_ms;
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        var live: std.AutoHashMapUnmanaged(*Connection, void) = .empty;
+        defer live.deinit(p.gpa);
+        var it = pool.free.first;
+        while (it) |node| {
+            it = node.next;
+            const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            const t = p.released.get(conn);
+            const expired = t == null or (p.idle_timeout_ms != 0 and now_ms - t.? > p.idle_timeout_ms);
+            if (expired) {
+                pool.free.remove(node);
+                pool.free_len -= 1;
+                _ = p.released.remove(conn);
+                conn.destroy(io);
+            } else live.put(p.gpa, conn, {}) catch return;
+        }
+        // Entries for connections in use stay; the rest are gone.
+        var used = pool.used.first;
+        while (used) |node| : (used = node.next) {
+            live.put(p.gpa, @alignCast(@fieldParentPtr("pool_node", node)), {}) catch return;
+        }
+        var keys = p.released.keyIterator();
+        var stale: std.ArrayList(*Connection) = .empty;
+        defer stale.deinit(p.gpa);
+        while (keys.next()) |k| if (!live.contains(k.*)) stale.append(p.gpa, k.*) catch return;
+        for (stale.items) |k| _ = p.released.remove(k);
+    }
+};
+
+/// Whether the parent has left an idle connection open: a non-blocking
+/// peek finds neither its close nor stray bytes. (Linux; elsewhere the
+/// idle timeout alone decides.)
+fn parentKeptOpen(conn: *std.http.Client.Connection) bool {
+    if (conn.stream_reader.interface.bufferedLen() != 0) return false;
+    if (@import("builtin").os.tag != .linux) return true;
+    const linux = std.os.linux;
+    var byte: [1]u8 = undefined;
+    const rc = linux.recvfrom(conn.stream_reader.stream.socket.handle, &byte, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+    return switch (linux.errno(rc)) {
+        .AGAIN => true, // nothing to read: still open
+        else => false, // closed (0 bytes), data, or an error
+    };
+}
+
+fn nowMs(io: Io) i64 {
+    return Io.Clock.awake.now(io).toMilliseconds();
+}
+
 pub const Options = struct {
     /// Largest body accepted; a larger one fails the request.
     max_body: usize = 1024 * 1024 * 1024,
@@ -54,16 +185,17 @@ pub const Error = error{
 /// With timeouts, the request runs as a task of its own beside a watcher;
 /// when a limit passes, the request is canceled (its blocking connect,
 /// read or write returns) and its connection is discarded.
-pub fn request(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options) Error!Response {
-    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0) return requestUntimed(client, arena, method, uri, fields, body, opts, null);
+pub fn request(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options) Error!Response {
+    const client = pool.client;
+    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0) return requestUntimed(pool, arena, method, uri, fields, body, opts, null);
     const io = client.io;
     var progress: Progress = .{};
     var buf: [2]Race = undefined;
     var sel: Io.Select(Race) = .init(io, &buf);
     // Without a unit of concurrency to spare, the request runs without
     // its limits rather than not at all.
-    sel.concurrent(.done, requestUntimed, .{ client, arena, method, uri, fields, body, opts, &progress }) catch
-        return requestUntimed(client, arena, method, uri, fields, body, opts, null);
+    sel.concurrent(.done, requestUntimed, .{ pool, arena, method, uri, fields, body, opts, &progress }) catch
+        return requestUntimed(pool, arena, method, uri, fields, body, opts, null);
     sel.concurrent(.limit, watch, .{ io, &progress, opts }) catch {};
     const first = sel.await() catch {
         sel.cancelDiscard();
@@ -116,22 +248,22 @@ fn watch(io: Io, progress: *Progress, opts: Options) Limit {
 /// A pooled connection the parent has meanwhile closed fails before any
 /// response arrives; GET and HEAD are then sent again on another
 /// connection.
-fn requestUntimed(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, progress: ?*Progress) Error!Response {
+fn requestUntimed(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, progress: ?*Progress) Error!Response {
     const idempotent = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
     var attempts: usize = if (idempotent) 3 else 1;
     while (true) {
         attempts -= 1;
         // A cancelation is delivered once: retrying after one would block
         // with nothing left to stop it.
-        return exchange(client, arena, method, uri, fields, body, opts, progress) catch |err| switch (err) {
+        return exchange(pool, arena, method, uri, fields, body, opts, progress) catch |err| switch (err) {
             error.NoResponse => if (attempts > 0) continue else error.ParentFailed,
             else => |e| e,
         };
     }
 }
 
-fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress) (Error || error{NoResponse})!Response {
-    const io = client.io;
+fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress) (Error || error{NoResponse})!Response {
+    const io = pool.client.io;
     const target = splitUri(uri) orelse return error.BadUri;
     const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(target.scheme, "http"))
         .plain
@@ -143,16 +275,13 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
     const host = Io.net.HostName.init(target.host) catch return error.BadUri;
 
     const req_time = now(io);
-    const conn = client.connect(host, port, protocol) catch |err| return switch (err) {
+    const conn = pool.connect(host, port, protocol) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         else => error.ConnectFailed,
     };
     if (progress) |p| p.connected.store(true, .release);
     var reusable = false;
-    defer {
-        conn.closing = conn.closing or !reusable;
-        client.connection_pool.release(conn, io);
-    }
+    defer pool.release(conn, reusable);
 
     // The request head.
     const w = conn.writer();
@@ -354,13 +483,15 @@ test "a parent that never answers times out" {
     defer listener.deinit(io);
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
     defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
 
     var buf: [64]u8 = undefined;
     const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
     const t0 = Io.Clock.awake.now(io);
-    try std.testing.expectError(error.Timeout, request(&client, arena.allocator(), "GET", uri, &.{}, null, .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.Timeout, request(&pool, arena.allocator(), "GET", uri, &.{}, null, .{ .timeout_ms = 200 }));
     const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(ms >= 200 and ms < 2000);
 }

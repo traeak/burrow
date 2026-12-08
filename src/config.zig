@@ -49,6 +49,10 @@ pub const Config = struct {
     parent_request_timeout_ms: u32 = 30 * 1000,
     /// Idle parent connections kept for reuse, across all parents.
     parent_request_max_idle_connections: u32 = 100,
+    /// How long an idle parent connection is kept for reuse (0 for no
+    /// limit). Best below the parents' own keep-alive time; a connection
+    /// a parent has already closed is noticed and not reused anyway.
+    parent_request_idle_connection_timeout_ms: u32 = 30_000,
     /// Client timeouts (0 for none). Idle: waiting for the next request on
     /// a kept-alive connection. Header: receiving a request head, from its
     /// first byte (from the accept for a connection's first request).
