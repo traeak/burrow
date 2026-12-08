@@ -516,11 +516,12 @@ const Request = struct {
             const uri = rule.parentUri(r.arena, to, r.from_uri) catch return last;
             var opts = h.parent_options;
             opts.timeout_ms = to.timeout_ms;
+            if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
             const resp = parent.request(h.pool, r.arena, method, uri, fields, r.body, opts) catch |err| {
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
                 if (last.failed) {
-                    const timed_out = err == error.Timeout or err == error.ConnectTimeout;
+                    const timed_out = err == error.Timeout or err == error.ConnectTimeout or err == error.HeaderTimeout;
                     last.status = if (timed_out) code_gateway_timeout else code_connect_failure;
                     last.body = if (timed_out) "Gateway Timeout" else "Bad Gateway";
                 }

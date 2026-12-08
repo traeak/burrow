@@ -114,7 +114,10 @@ pub fn main(init: std.process.Init) !void {
         },
         .connection_close = cfg.connection_close,
         .access_log = access_log,
-        .parent_options = .{ .connect_timeout_ms = cfg.parent_request_timeout_ms },
+        .parent_options = .{
+            .connect_timeout_ms = cfg.parent_request_timeout_ms,
+            .header_timeout_ms = cfg.parent_response_header_timeout_ms,
+        },
         .client_timeouts = .{
             .idle_ms = cfg.client_idle_timeout_ms,
             .header_ms = cfg.client_header_timeout_ms,

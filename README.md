@@ -76,6 +76,8 @@ Parent timeouts:
 | --- | --- | --- |
 | `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
 | `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte. The most specific level wins. |
+| `parent_response_header_timeout_ms` | burrow.toml (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
+| `header_timeout_ms` | remap.toml: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
 | `parent_request_idle_connection_timeout_ms` | burrow.toml (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
 
 Before a pooled connection is reused, burrow checks that the parent has
@@ -88,7 +90,12 @@ about a second of the next request finishing.
 `parent_request_max_idle_connections` (default 100) caps idle connections
 across all parents.
 
-When a connect or request timeout passes, the request is canceled, its
+The header clock stops only at the final response head: 1xx interim
+responses do not stop it. If a GET or HEAD is re-sent because a pooled
+connection turned out dead, the clock keeps running from the first
+connection.
+
+When a connect, header or request timeout passes, the request is canceled, its
 connection dropped, and the next parent is tried (up to `retry_num` retries). If every parent
 timed out the client gets 504 (502 when they refused or failed), or a stale
 cached copy where RFC 9111 allows serving stale.

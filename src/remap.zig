@@ -22,6 +22,9 @@ pub const To = struct {
     weight: f64 = 1.0,
     proxy_url: ?[]const u8 = null,
     timeout_ms: u32,
+    /// Time from having a connection to the whole response head; null:
+    /// `parent_response_header_timeout_ms` from the config.
+    header_timeout_ms: ?u32 = null,
     retry_num: u32,
     retry_codes: []const u16,
 };
@@ -197,6 +200,7 @@ const ToFile = struct {
     retry_num: ?u32 = null,
     proxy_url: ?[]const u8 = null,
     timeout_ms: ?u32 = null,
+    header_timeout_ms: ?u32 = null,
     retry_codes: ?[]const u16 = null,
 };
 
@@ -211,6 +215,7 @@ const RuleFile = struct {
     retry_num: ?u32 = null,
     dscp: u8 = 0,
     timeout_ms: ?u32 = null,
+    header_timeout_ms: ?u32 = null,
     parent_selection: ?[]const u8 = null,
     to: []const ToFile = &.{},
     allow: []const []const u8 = &.{},
@@ -229,6 +234,7 @@ const RulesFile = struct {
     rules: []const RuleFile = &.{},
     retry_codes: ?[]const u16 = null,
     timeout_ms: ?u32 = null,
+    header_timeout_ms: ?u32 = null,
     parent_selection: ?[]const u8 = null,
     stats: StatsFile = .{},
 };
@@ -286,6 +292,7 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
             global_ps orelse return fail(diag, arena, "rule {s}: no parent_selection - must be set at rules or rule level", .{jr.name});
         if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
         const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
+        const rule_header_timeout = jr.header_timeout_ms orelse j.header_timeout_ms;
         const rule_retry_num = jr.retry_num orelse j.retry_num;
 
         const tos = try arena.alloc(To, jr.to.len);
@@ -297,7 +304,7 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
             const codes = jt.retry_codes orelse retry_codes orelse
                 return fail(diag, arena, "to {s}: no retry_codes - must be set at rules, rule, or to level", .{jt.url});
             if (jt.retry_codes) |cs| for (cs) |c| if (!validCode(c)) return fail(diag, arena, "to {s}: retry code invalid: {d}", .{ jt.url, c });
-            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = jt.proxy_url, .timeout_ms = timeout, .retry_num = retry_num, .retry_codes = codes };
+            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = jt.proxy_url, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
         }
 
         r.* = .{
@@ -472,4 +479,34 @@ test "cidr" {
     try testing.expect(!n.contains(try Ip.parse("192.168.2.5")));
     try testing.expect((try Cidr.parse("0.0.0.0/0")).contains(try Ip.parse("8.8.8.8")));
     try testing.expectError(error.InvalidCidr, Cidr.parse("1.2.3.4/33"));
+}
+
+test "header_timeout_ms: the most specific level wins" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rules = try parse(std.testing.allocator, a.allocator(),
+        \\retry_num = 0
+        \\timeout_ms = 5000
+        \\header_timeout_ms = 100
+        \\retry_codes = []
+        \\parent_selection = "consistent-hash"
+        \\[[rules]]
+        \\from = "http://a"
+        \\header_timeout_ms = 200
+        \\to = [ { url = "http://p1" }, { url = "http://p2", header_timeout_ms = 300 } ]
+        \\[[rules]]
+        \\from = "http://b"
+        \\to = [ { url = "http://p3" } ]
+        \\[[rules]]
+        \\from = "http://c"
+        \\header_timeout_ms = 0
+        \\to = [ { url = "http://p4" } ]
+    , &diag);
+    defer rules.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 200), rules.rules[0].to[0].header_timeout_ms);
+    try std.testing.expectEqual(@as(?u32, 300), rules.rules[0].to[1].header_timeout_ms);
+    try std.testing.expectEqual(@as(?u32, 100), rules.rules[1].to[0].header_timeout_ms);
+    // 0 turns the limit off for a rule, whatever the global one.
+    try std.testing.expectEqual(@as(?u32, 0), rules.rules[2].to[0].header_timeout_ms);
 }

@@ -53,6 +53,11 @@ pub const Config = struct {
     /// limit). Best below the parents' own keep-alive time; a connection
     /// a parent has already closed is noticed and not reused anyway.
     parent_request_idle_connection_timeout_ms: u32 = 30_000,
+    /// Time from having a parent connection (new or pooled) to the whole
+    /// response head, sending the request included; 0 for no limit beyond
+    /// `timeout_ms`. remap.toml's `header_timeout_ms` (top level, rule or
+    /// to) overrides it.
+    parent_response_header_timeout_ms: u32 = 0,
     /// Client timeouts (0 for none). Idle: waiting for the next request on
     /// a kept-alive connection. Header: receiving a request head, from its
     /// first byte (from the accept for a connection's first request).

@@ -160,6 +160,10 @@ pub const Options = struct {
     /// Time for the whole request, from connecting to the last body byte;
     /// 0 for no limit.
     timeout_ms: u32 = 0,
+    /// Time from having a connection (new, or taken from the pool) to the
+    /// whole response head, sending the request included; 0 for no
+    /// limit.
+    header_timeout_ms: u32 = 0,
 };
 
 pub const Error = error{
@@ -174,6 +178,8 @@ pub const Error = error{
     ConnectTimeout,
     /// No complete response within `timeout_ms`.
     Timeout,
+    /// No response head within `header_timeout_ms` of connecting.
+    HeaderTimeout,
     /// The request's task was canceled (by the watcher, on a timeout).
     Canceled,
 } || std.mem.Allocator.Error;
@@ -187,7 +193,7 @@ pub const Error = error{
 /// read or write returns) and its connection is discarded.
 pub fn request(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options) Error!Response {
     const client = pool.client;
-    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0) return requestUntimed(pool, arena, method, uri, fields, body, opts, null);
+    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0 and opts.header_timeout_ms == 0) return requestUntimed(pool, arena, method, uri, fields, body, opts, null);
     const io = client.io;
     var progress: Progress = .{};
     var buf: [2]Race = undefined;
@@ -208,7 +214,9 @@ pub fn request(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: [
         .done => |r| r,
         .limit => |l| switch (l) {
             .connect => error.ConnectTimeout,
+            .header => error.HeaderTimeout,
             .total => error.Timeout,
+            .phase => unreachable,
             // Only after the request finished, which then came first.
             .canceled => error.ParentFailed,
         },
@@ -220,29 +228,73 @@ const Race = union(enum) {
     limit: Limit,
 };
 
-const Limit = enum { connect, total, canceled };
+/// `phase` is internal to `watch`: the current phase's own limit passed.
+const Limit = enum { connect, header, total, phase, canceled };
 
 /// What the request has got to, for the watcher.
 const Progress = struct {
-    connected: std.atomic.Value(bool) = .init(false),
+    connected: Io.Event = .unset,
+    /// When `connected` was set (awake clock, ns).
+    connected_at: std.atomic.Value(i64) = .init(0),
+    head: Io.Event = .unset,
+
+    fn setConnected(p: *Progress, io: Io) void {
+        if (p.connected.isSet()) return; // a retry's new connection
+        p.connected_at.store(nowNs(io), .release);
+        p.connected.set(io);
+    }
 };
 
-/// Waits out the connect limit, then the rest of the total limit; returns
-/// which passed, or `canceled` once the request finished first.
+const ns_per_ms = std.time.ns_per_ms;
+
+/// Waits for the request to connect, then for its response head, then for
+/// the rest, each within its limit and all within the total; returns the
+/// limit that passed first, or `canceled` once the request finished.
+/// (In nanoseconds: whole milliseconds could end a wait up to 1 ms early.)
 fn watch(io: Io, progress: *Progress, opts: Options) Limit {
-    const start = Io.Clock.awake.now(io);
-    const total = opts.timeout_ms;
-    if (opts.connect_timeout_ms != 0 and (total == 0 or opts.connect_timeout_ms < total)) {
-        io.sleep(.fromMilliseconds(opts.connect_timeout_ms), .awake) catch return .canceled;
-        if (!progress.connected.load(.acquire)) return .connect;
-    }
-    if (total == 0) {
+    const start = nowNs(io);
+    const total_end: ?i64 = if (opts.timeout_ms != 0) start + @as(i64, opts.timeout_ms) * ns_per_ms else null;
+
+    // Connecting.
+    const connect_end: ?i64 = if (opts.connect_timeout_ms != 0) start + @as(i64, opts.connect_timeout_ms) * ns_per_ms else null;
+    if (waitUntil(io, &progress.connected, connect_end, total_end)) |l| return if (l == .phase) .connect else l;
+
+    // The response head.
+    const header_end: ?i64 = if (opts.header_timeout_ms != 0)
+        progress.connected_at.load(.acquire) + @as(i64, opts.header_timeout_ms) * ns_per_ms
+    else
+        null;
+    if (waitUntil(io, &progress.head, header_end, total_end)) |l| return if (l == .phase) .header else l;
+
+    // The rest.
+    const end = total_end orelse {
         while (true) io.sleep(.fromSeconds(3600), .awake) catch return .canceled;
-    }
-    const spent: i64 = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
-    const left = @as(i64, total) - spent;
-    if (left > 0) io.sleep(.fromMilliseconds(left), .awake) catch return .canceled;
+    };
+    const left = end - nowNs(io);
+    if (left > 0) io.sleep(.fromNanoseconds(left), .awake) catch return .canceled;
     return .total;
+}
+
+/// Waits for `event` until the earlier of `phase_end` and `total_end`.
+/// Null once it is set; else `.phase` if `phase_end` passed first (the
+/// caller names the phase), `.total` if `total_end` did, `.canceled` if
+/// canceled.
+fn waitUntil(io: Io, event: *Io.Event, phase_end: ?i64, total_end: ?i64) ?Limit {
+    const end: ?i64 = if (phase_end) |p| (if (total_end) |t| @min(p, t) else p) else total_end;
+    const e = end orelse {
+        event.wait(io) catch return .canceled;
+        return null;
+    };
+    const left = @max(0, e - nowNs(io));
+    event.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(left), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return if (phase_end != null and phase_end.? == e) .phase else .total,
+        error.Canceled => return .canceled,
+    };
+    return null;
+}
+
+fn nowNs(io: Io) i64 {
+    return @intCast(Io.Clock.awake.now(io).toNanoseconds());
 }
 
 /// A pooled connection the parent has meanwhile closed fails before any
@@ -279,7 +331,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
         error.Canceled => error.Canceled,
         else => error.ConnectFailed,
     };
-    if (progress) |p| p.connected.store(true, .release);
+    if (progress) |p| p.setConnected(io);
     var reusable = false;
     defer pool.release(conn, reusable);
 
@@ -306,6 +358,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
         if (head.status >= 200 or head.status == 101) break;
         reader.state = .ready;
     }
+    if (progress) |p| p.head.set(io);
     const resp_time = now(io);
 
     // The body: none for HEAD, 204 and 304 (RFC 9112 §6.3).
@@ -492,6 +545,30 @@ test "a parent that never answers times out" {
     const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
     const t0 = Io.Clock.awake.now(io);
     try std.testing.expectError(error.Timeout, request(&pool, arena.allocator(), "GET", uri, &.{}, null, .{ .timeout_ms = 200 }));
+    const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(ms >= 200 and ms < 2000);
+}
+
+test "a parent that sends no response head hits the header timeout first" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    const t0 = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.HeaderTimeout, request(&pool, arena.allocator(), "GET", uri, &.{}, null, .{
+        .connect_timeout_ms = 5000,
+        .header_timeout_ms = 200,
+        .timeout_ms = 5000,
+    }));
     const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(ms >= 200 and ms < 2000);
 }
