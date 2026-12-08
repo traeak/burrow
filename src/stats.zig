@@ -11,6 +11,9 @@ const Counter = std.atomic.Value(u64);
 /// How a request was answered, as in the access log.
 pub const Result = enum { none, mem_hit, mem_revalidated, mem_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response, stats };
 
+/// A response to a Range request (RFC 9110 §14).
+pub const RangeResult = enum { single, multipart, not_satisfiable };
+
 /// How a parent request failed.
 pub const ParentError = enum {
     connect_failed,
@@ -50,6 +53,7 @@ pub const Counters = struct {
     results: [n_results]Counter = @splat(.init(0)),
     /// 1xx to 5xx, sent to clients.
     status_classes: [5]Counter = @splat(.init(0)),
+    ranges: [3]Counter = @splat(.init(0)),
     /// Per parent, by rule (name and `from`) and URL, kept across config
     /// reloads so
     /// they count since start. Never freed before `deinit`: a parent
@@ -87,6 +91,11 @@ pub const Counters = struct {
             }
         }
         return out;
+    }
+
+    /// Counts a 206 or 416.
+    pub fn range(c: *Counters, result: RangeResult) void {
+        _ = c.ranges[@backingInt(result)].fetchAdd(1, .monotonic);
     }
 
     /// Counts a finished request (but not the stats endpoint's own).
@@ -131,6 +140,11 @@ pub const Counters = struct {
             .uptime_s = @intCast(c.started.untilNow(io).raw.toSeconds()),
             .requests = requests,
             .status = statuses,
+            .ranges = .{
+                .single = c.ranges[@backingInt(RangeResult.single)].load(.monotonic),
+                .multipart = c.ranges[@backingInt(RangeResult.multipart)].load(.monotonic),
+                .not_satisfiable = c.ranges[@backingInt(RangeResult.not_satisfiable)].load(.monotonic),
+            },
             .hit_ratio = if (lookups == 0) null else @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(lookups)),
             .parent_errors = totals,
             .parents = parents.items,
@@ -151,6 +165,9 @@ pub const ResultCounts = struct {
     not_cached: u64,
     error_response: u64,
 };
+
+/// Range responses: 206 with one part or multipart/byteranges, and 416.
+pub const RangeCounts = struct { single: u64, multipart: u64, not_satisfiable: u64 };
 
 pub const StatusCounts = struct { @"1xx": u64, @"2xx": u64, @"3xx": u64, @"4xx": u64, @"5xx": u64 };
 
@@ -176,6 +193,7 @@ pub const Report = struct {
     uptime_s: u64,
     requests: ResultCounts,
     status: StatusCounts,
+    ranges: RangeCounts,
     /// Of requests answered by a cache lookup, the share answered from a
     /// stored response (fresh, revalidated, or stale); null before any.
     hit_ratio: ?f64,

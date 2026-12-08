@@ -219,6 +219,43 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   fields (the body too, up to `promote_max_bytes`), so they are not
   validated again on every request.
 
+### Range requests
+
+burrow answers Range requests (RFC 9110 §14) from the whole
+representation it has: from memory, from the cyclone tier, or from a
+parent's response it fetched whole. Range is never sent to a parent; a
+miss fetches the whole object (filling the cache as usual) and the
+client gets its ranges of it. A tier object is read from the fragment
+holding the range's first byte, so a range near the end of a large
+object does not read what comes before it.
+
+- **When (§14.2):** GET only (HEAD ignores Range), and only of a 200.
+  The client's `If-None-Match` and `If-Modified-Since` are evaluated
+  first, so a 304 takes precedence. Empty content is sent whole.
+- **If-Range (§13.1.5):** an entity tag must match the stored ETag by
+  strong comparison; a date must equal Last-Modified exactly, and
+  Last-Modified must be strong (§8.8.2.2: the stored Date at least a
+  second later). Otherwise the whole representation is sent, as a 200.
+- **Ignored, with a 200 (§14.2):** another unit, an invalid
+  ranges-specifier, more than 16 ranges, or more than two overlapping
+  ranges.
+- **206 (§15.3.7):** one range gets `Content-Range`; several get
+  `multipart/byteranges`, each part with the representation's
+  `Content-Type` and its own `Content-Range`, in the order asked for.
+  Overlapping ranges, and those less than 80 bytes apart, are sent as
+  one.
+- **416 (§15.5.17):** when no range starts inside the representation,
+  with `Content-Range: bytes */length`.
+- Every 200 to a GET or HEAD carries `Accept-Ranges: bytes` (§14.3),
+  whatever the parent sent. Responses to other methods are passed on
+  with the parent's own range fields.
+- A 206 answering an If-Range request carries all the stored fields;
+  §15.3.7 says it SHOULD NOT carry representation fields beyond those
+  required, since the client has them already.
+
+206 responses from a parent are never stored (RFC 9111 §3.3 allows it;
+burrow does not).
+
 ### Memory admission
 
 With `ram_admission_slots` set, a memory cache keeps a new response only
@@ -273,6 +310,7 @@ allow = ["127.0.0.1/32", "10.0.0.0/8"]
     "miss": 6, "write_through": 1, "not_cached": 1, "error_response": 1
   },
   "status": { "1xx": 0, "2xx": 7, "3xx": 0, "4xx": 1, "5xx": 3 },
+  "ranges": { "single": 0, "multipart": 0, "not_satisfiable": 0 },
   "hit_ratio": 0.25,
   "parent_errors": {
     "connect_failed": 1, "connect_timeout": 0, "header_timeout": 1,
@@ -307,6 +345,8 @@ requests are not counted.
   revalidations, stale, `tier_refreshed` and misses), the share answered
   from a stored response; null before any.
 - **`status`**: responses sent to clients, by status class.
+- **`ranges`**: 206 responses with one part or `multipart/byteranges`,
+  and 416s.
 - **`parent_errors`**: failed parent attempts, by kind, all parents
   together; a retry that then succeeds still counts its failure.
   `failed` is a connection lost after the request was sent, or any other
@@ -343,7 +383,8 @@ The response is `no-store`; other methods get 405.
 HTTPS serving, HTTP/2, plugins (so no event log, and no `/_astats`:
 burrow has its own smaller [stats endpoint](#stats)),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
-WebSocket and other
-`Upgrade` pass-through, Range requests (burrow sends
-the whole representation). `grovetccfg` (Go) does not apply to burrow.
+WebSocket and other `Upgrade` pass-through, and forwarding Range to a
+parent on a miss (burrow fetches the whole representation; see
+[Range requests](#range-requests)). `grovetccfg` (Go) does not apply to
+burrow.
 

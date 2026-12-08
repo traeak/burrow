@@ -384,7 +384,7 @@ const Request = struct {
             r.result = .tier_hit;
             const obj = try r.keepTier(cache, key, hit, stored, hit.resp_fields, hit.req_time, hit.resp_time);
             defer obj.release();
-            return r.sendKept(hit, obj, rfc.currentAge(obj.stored(), r.now));
+            return r.sendKept(cache.tier.?, hit, obj, rfc.currentAge(obj.stored(), r.now));
         }
         if (only_if_cached) return r.sendError(504);
 
@@ -395,14 +395,14 @@ const Request = struct {
                 const obj = try r.keepTier(cache, key, hit, stored, fields, got.req_time, got.resp_time);
                 defer obj.release();
                 r.dropSuperseded(rule, cache, key, obj);
-                return r.sendKept(hit, obj, null);
+                return r.sendKept(cache.tier.?, hit, obj, null);
             }
             // §4.3.4: a 304 for another representation updates nothing.
             got = r.fetchFromParents(rule, null);
         }
         if (reuse == .must_revalidate_can_stale and (got.failed or got.status >= 500)) {
             r.result = .tier_stale;
-            return r.sendTier(hit, stored, rfc.currentAge(stored, r.now));
+            return r.sendTier(cache.tier.?, hit, stored, rfc.currentAge(stored, r.now));
         }
         const obj = try r.store(cache, key, got, true, .{ .tier = rule });
         defer obj.release();
@@ -462,8 +462,8 @@ const Request = struct {
 
     /// Sends what `keepTier` made: from memory when it read the body,
     /// else streamed from the tier.
-    fn sendKept(r: *Request, hit: Tier.Hit, obj: *CacheObj, age: ?i64) !void {
-        if (obj.tier_body) return r.sendTier(hit, obj.stored(), age);
+    fn sendKept(r: *Request, tier: *Tier, hit: Tier.Hit, obj: *CacheObj, age: ?i64) !void {
+        if (obj.tier_body) return r.sendTier(tier, hit, obj.stored(), age);
         return r.sendObj(obj, age);
     }
 
@@ -677,8 +677,13 @@ const Request = struct {
     /// Age field when given (RFC 9111 §4: replacing any stored one).
     fn responseHeaders(r: *Request, fields: []const Field, age: ?i64) ![]std.http.Header {
         var out: std.ArrayList(std.http.Header) = try .initCapacity(r.arena, fields.len + 1);
+        const ranges_own = cacheableMethod(r.method);
         for (fields) |f| {
             if (http.isHopByHop(f.name) or std.ascii.eqlIgnoreCase(f.name, "Content-Length")) continue;
+            // For GET and HEAD, ranges are burrow's own: it serves them
+            // from the whole representation, whatever the parent supports.
+            // Other methods' responses are passed on as they are.
+            if (ranges_own and (std.ascii.eqlIgnoreCase(f.name, "Accept-Ranges") or std.ascii.eqlIgnoreCase(f.name, "Content-Range"))) continue;
             if (age != null and std.ascii.eqlIgnoreCase(f.name, "Age")) continue;
             if (std.mem.indexOfAny(u8, f.name, "\r\n") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
             out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
@@ -703,7 +708,7 @@ const Request = struct {
         };
         // The same ATS object the fields were kept for.
         if (hit.resp_time != obj.tier_stamp) return false;
-        try r.sendTier(hit, obj.stored(), age);
+        try r.sendTier(tier, hit, obj.stored(), age);
         return true;
     }
 
@@ -733,66 +738,153 @@ const Request = struct {
     }
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
-        if (try r.sendNotModified(obj.stored(), age)) return;
-        const headers = try r.responseHeaders(obj.resp_fields, age);
-        r.responded = true;
-        r.status_sent = obj.code;
-        if (obj.code == 304 or obj.code == 204 or (obj.code >= 100 and obj.code < 200))
-            return respondWithoutBody(r.request, obj.code, headers, r.keepAlive());
-        var bw = try r.request.respondStreaming(r.body_buffer, .{
-            .content_length = obj.body.len,
-            .respond_options = .{
-                .status = @fromBackingInt(@intCast(obj.code)),
-                .keep_alive = r.keepAlive(),
-                .extra_headers = headers,
-            },
-        });
-        // In chunks, each within the write timeout: a slow client that
-        // keeps reading is not cut off.
-        var rest = obj.body;
-        while (rest.len > 0) {
-            const n = @min(rest.len, 64 * 1024);
-            r.armWrite();
-            try bw.writer.writeAll(rest[0..n]);
-            rest = rest[n..];
-        }
-        r.armWrite();
-        try bw.end();
+        return r.sendContent(obj.stored(), "", .{ .memory = obj.body }, age);
     }
 
     /// Streams a tier hit's body from the spans, with the fields of `s`.
-    fn sendTier(r: *Request, hit: Tier.Hit, s: rfc.Stored, age: ?i64) !void {
-        if (try r.sendNotModified(s, age)) return;
-        const headers = try r.responseHeaders(s.fields, age);
-        r.responded = true;
-        r.status_sent = hit.status;
-        if (hit.status == 304 or hit.status == 204)
-            return respondWithoutBody(r.request, hit.status, headers, r.keepAlive());
-        var bw = try r.request.respondStreaming(r.body_buffer, .{
-            .content_length = hit.size,
-            .respond_options = .{
-                .status = @fromBackingInt(@intCast(hit.status)),
-                .reason = if (hit.reason.len != 0) hit.reason else null,
-                .keep_alive = r.keepAlive(),
-                .extra_headers = headers,
-            },
-        });
-        if (bw.isEliding()) {
-            try bw.writer.splatByteAll(0, @intCast(hit.size));
-        } else {
-            var sent: u64 = 0;
-            while (true) {
-                r.armWrite();
-                const dest = try bw.writer.writableSliceGreedy(1);
-                const n = try hit.body.read(dest);
-                if (n == 0) break;
-                bw.writer.advance(n);
-                sent += n;
-            }
-            if (sent != hit.size) return error.Truncated;
+    fn sendTier(r: *Request, tier: *Tier, hit: Tier.Hit, s: rfc.Stored, age: ?i64) !void {
+        return r.sendContent(s, hit.reason, .{ .tier = .{ .tier = tier, .hit = hit } }, age);
+    }
+
+    /// Where a response's content comes from.
+    const Content = union(enum) {
+        memory: []const u8,
+        tier: struct { tier: *Tier, hit: Tier.Hit },
+
+        fn size(c: Content) u64 {
+            return switch (c) {
+                .memory => |b| b.len,
+                .tier => |t| t.hit.size,
+            };
         }
-        r.armWrite();
-        try bw.end();
+    };
+
+    /// Sends the response `s` with `content`: a 304 if the client's
+    /// conditionals allow, else the whole of it, or the ranges the client
+    /// asked for (RFC 9110 §14), or a 416. `reason` is the stored reason
+    /// phrase, if any.
+    fn sendContent(r: *Request, s: rfc.Stored, reason: []const u8, content: Content, age: ?i64) !void {
+        if (try r.sendNotModified(s, age)) return;
+        var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeaders(s.fields, age));
+        r.responded = true;
+        r.status_sent = s.code;
+        if (s.code == 304 or s.code == 204 or (s.code >= 100 and s.code < 200))
+            return respondWithoutBody(r.request, s.code, headers.items, r.keepAlive());
+        const size = content.size();
+        const plan = try rfc.rangePlan(r.arena, r.method, r.fields, s, size);
+        // §14.3: a 200 to a GET or HEAD says ranges of it can be asked for.
+        if (s.code == 200 and cacheableMethod(r.method)) try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
+        switch (plan) {
+            .full => {
+                var bw = try r.request.respondStreaming(r.body_buffer, .{
+                    .content_length = size,
+                    .respond_options = .{
+                        .status = @fromBackingInt(@intCast(s.code)),
+                        .reason = if (reason.len != 0) reason else null,
+                        .keep_alive = r.keepAlive(),
+                        .extra_headers = headers.items,
+                    },
+                });
+                try r.writeContent(&bw, content, .{ .start = 0, .end = size });
+                r.armWrite();
+                try bw.end();
+            },
+            .unsatisfiable => {
+                r.h.counters.range(.not_satisfiable);
+                r.status_sent = 416;
+                try r.request.respond("Range Not Satisfiable", .{
+                    .status = .range_not_satisfiable,
+                    .keep_alive = r.keepAlive(),
+                    .extra_headers = &.{
+                        .{ .name = "Content-Range", .value = try rfc.contentRange(r.arena, null, size) },
+                        .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                    },
+                });
+            },
+            .partial => |ranges| {
+                r.h.counters.range(if (ranges.len == 1) .single else .multipart);
+                r.status_sent = 206;
+                if (ranges.len == 1) {
+                    // §15.3.7.1: one part, described by Content-Range.
+                    try headers.append(r.arena, .{ .name = "Content-Range", .value = try rfc.contentRange(r.arena, ranges[0], size) });
+                    var bw = try r.request.respondStreaming(r.body_buffer, .{
+                        .content_length = ranges[0].len(),
+                        .respond_options = .{ .status = .partial_content, .keep_alive = r.keepAlive(), .extra_headers = headers.items },
+                    });
+                    try r.writeContent(&bw, content, ranges[0]);
+                    r.armWrite();
+                    return bw.end();
+                }
+                // §15.3.7.2, §14.6: multipart/byteranges, each part with the
+                // representation's Content-Type and its own Content-Range.
+                var boundary_bytes: [12]u8 = undefined;
+                r.h.io.random(&boundary_bytes);
+                const boundary = try std.fmt.allocPrint(r.arena, "{x}", .{&boundary_bytes});
+                const ctype = http.get(s.fields, "Content-Type");
+                const part_heads = try r.arena.alloc([]const u8, ranges.len);
+                var total: u64 = 0;
+                for (ranges, part_heads, 0..) |range, *ph, i| {
+                    ph.* = try std.fmt.allocPrint(r.arena, "{s}--{s}\r\n{s}{s}{s}Content-Range: {s}\r\n\r\n", .{
+                        if (i == 0) "" else "\r\n",
+                        boundary,
+                        if (ctype != null) "Content-Type: " else "",
+                        ctype orelse "",
+                        if (ctype != null) "\r\n" else "",
+                        try rfc.contentRange(r.arena, range, size),
+                    });
+                    total += ph.len + range.len();
+                }
+                const tail = try std.fmt.allocPrint(r.arena, "\r\n--{s}--\r\n", .{boundary});
+                total += tail.len;
+                var out: std.ArrayList(std.http.Header) = .empty;
+                for (headers.items) |hd| if (!std.ascii.eqlIgnoreCase(hd.name, "Content-Type")) try out.append(r.arena, hd);
+                try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
+                var bw = try r.request.respondStreaming(r.body_buffer, .{
+                    .content_length = total,
+                    .respond_options = .{ .status = .partial_content, .keep_alive = r.keepAlive(), .extra_headers = out.items },
+                });
+                for (ranges, part_heads) |range, ph| {
+                    r.armWrite();
+                    try bw.writer.writeAll(ph);
+                    try r.writeContent(&bw, content, range);
+                }
+                r.armWrite();
+                try bw.writer.writeAll(tail);
+                try bw.end();
+            },
+        }
+    }
+
+    /// Writes bytes `range` of `content`, in chunks, each within the write
+    /// timeout: a slow client that keeps reading is not cut off. Tier
+    /// content is read from the fragment that holds the range's start.
+    fn writeContent(r: *Request, bw: *std.http.BodyWriter, content: Content, range: rfc.ByteRange) !void {
+        if (bw.isEliding()) return bw.writer.splatByteAll(0, @intCast(range.len()));
+        switch (content) {
+            .memory => |body| {
+                var rest = body[@intCast(range.start)..@intCast(range.end)];
+                while (rest.len > 0) {
+                    const n = @min(rest.len, 64 * 1024);
+                    r.armWrite();
+                    try bw.writer.writeAll(rest[0..n]);
+                    rest = rest[n..];
+                }
+            },
+            .tier => |t| {
+                const whole = range.start == 0 and range.end == t.hit.size;
+                const reader = if (whole) t.hit.body else try t.tier.rangeReader(r.arena, t.hit, range.start, range.end);
+                var sent: u64 = 0;
+                while (true) {
+                    r.armWrite();
+                    const dest = try bw.writer.writableSliceGreedy(1);
+                    const n = try reader.read(dest);
+                    if (n == 0) break;
+                    bw.writer.advance(n);
+                    sent += n;
+                }
+                if (sent != range.len()) return error.Truncated;
+            },
+        }
     }
 
     /// The status and its text.
@@ -848,6 +940,7 @@ const Stats = struct {
     uptime_s: u64,
     requests: stats.ResultCounts,
     status: stats.StatusCounts,
+    ranges: stats.RangeCounts,
     hit_ratio: ?f64,
     parent_errors: stats.ErrorCounts,
     parents: []const stats.ParentReport,
@@ -875,6 +968,7 @@ const Stats = struct {
             .uptime_s = rep.uptime_s,
             .requests = rep.requests,
             .status = rep.status,
+            .ranges = rep.ranges,
             .hit_ratio = rep.hit_ratio,
             .parent_errors = rep.parent_errors,
             .parents = rep.parents,

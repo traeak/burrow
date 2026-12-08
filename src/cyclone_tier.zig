@@ -90,8 +90,9 @@ pub const Tier = struct {
         resp_time: i64,
         size: u64,
         body: *cyclone.object.BodyReader,
-        /// Which alternate, for logs.
+        /// Which alternate, for logs and `rangeReader`.
         alternate: usize,
+        head: *const cyclone.object.Head,
     };
 
     pub const Lookup = union(enum) {
@@ -135,6 +136,20 @@ pub const Tier = struct {
             .size = reader.remaining(),
             .body = reader,
             .alternate = alt_index,
+            .head = head,
         } };
+    }
+
+    /// A reader for bytes `start` to `end` (exclusive) of `hit`'s body,
+    /// starting at the fragment that holds `start` rather than reading
+    /// what comes before it. Allocated in `arena`, as for `lookup`.
+    pub fn rangeReader(t: *Tier, arena: std.mem.Allocator, hit: Hit, start: u64, end: u64) !*cyclone.object.BodyReader {
+        std.debug.assert(start < end and end <= hit.size);
+        const c = try cyclone.object.chain(arena, &t.cache, hit.head, hit.alternate, .{ .span = .{ .first = start, .last = end - 1 } });
+        if (!c.complete) return error.Incomplete;
+        const reader = try arena.create(cyclone.object.BodyReader);
+        reader.* = .init(&t.cache, hit.head, c);
+        std.debug.assert(reader.remaining() == end - start);
+        return reader;
     }
 };

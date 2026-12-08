@@ -509,6 +509,198 @@ pub fn safeMethod(method: []const u8) bool {
     return false;
 }
 
+// Range requests (RFC 9110 §14), answered from a whole stored
+// representation.
+
+/// Bytes `start` to `end` (exclusive) of a representation.
+pub const ByteRange = struct {
+    start: u64,
+    end: u64,
+
+    pub fn len(r: ByteRange) u64 {
+        return r.end - r.start;
+    }
+};
+
+/// How to answer a request that may carry Range.
+pub const RangePlan = union(enum) {
+    /// The whole representation, as a 200: no Range, or one that is
+    /// ignored.
+    full,
+    /// A 206 with these ranges, in the order to send them: one is a
+    /// single part, more are multipart/byteranges.
+    partial: []const ByteRange,
+    /// A 416: no range overlaps the representation.
+    unsatisfiable,
+};
+
+/// More range-specs than this and Range is ignored (§14.2: many small
+/// ranges suggest a broken client or a denial-of-service attempt).
+pub const max_ranges = 16;
+
+/// Ranges closer than this are sent as one part: about the overhead of a
+/// part's own header (§15.3.7.2).
+pub const coalesce_gap = 80;
+
+/// What to send for `method` with request fields `req`, when the stored
+/// response `s` (whose content is `size` bytes) is what a 200 would carry.
+/// Call it only once a 304 has been ruled out (§14.2: Range is evaluated
+/// after the preconditions).
+pub fn rangePlan(arena: std.mem.Allocator, method: []const u8, req: []const Field, s: Stored, size: u64) !RangePlan {
+    // §14.2: GET is the only method with range handling; and only a 200
+    // has ranges taken of it.
+    if (!std.mem.eql(u8, method, "GET") or s.code != 200) return .full;
+    var lines = http.values(req, "Range");
+    const text = lines.next() orelse return .full;
+    // Range is a single field value, not a list of field lines.
+    if (lines.next() != null) return .full;
+    // §13.1.5: when If-Range does not hold, the whole representation.
+    if (!ifRangeHolds(req, s)) return .full;
+    // §14.2: a server MAY ignore Range for empty content.
+    if (size == 0) return .full;
+    const specs = parseRange(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // §14.2: an unknown unit or an invalid specifier is ignored.
+        error.BadRange => return .full,
+    };
+
+    // §14.1.2: each range against the representation's length; the
+    // unsatisfiable ones drop out.
+    const Indexed = struct { r: ByteRange, first: usize };
+    var got: std.ArrayList(Indexed) = .empty;
+    for (specs, 0..) |spec, i| if (spec.resolve(size)) |r| try got.append(arena, .{ .r = r, .first = i });
+    if (got.items.len == 0) return .unsatisfiable;
+
+    // Sorted by start, to count overlaps and to coalesce.
+    std.mem.sort(Indexed, got.items, {}, struct {
+        fn lt(_: void, a: Indexed, b: Indexed) bool {
+            return a.r.start < b.r.start;
+        }
+    }.lt);
+    // §14.2: more than two overlapping ranges are ignored.
+    var overlapping: usize = 0;
+    var reach: u64 = 0;
+    for (got.items, 0..) |g, i| {
+        if (i != 0 and g.r.start < reach) overlapping += 1;
+        reach = @max(reach, g.r.end);
+    }
+    if (overlapping > 1) return .full;
+
+    // §15.3.7.2: overlapping ranges, and those separated by less than a
+    // part's overhead, become one.
+    var merged: std.ArrayList(Indexed) = .empty;
+    for (got.items) |g| {
+        if (merged.items.len != 0) {
+            const last = &merged.items[merged.items.len - 1];
+            if (g.r.start <= last.r.end + coalesce_gap) {
+                last.r.end = @max(last.r.end, g.r.end);
+                last.first = @min(last.first, g.first);
+                continue;
+            }
+        }
+        try merged.append(arena, g);
+    }
+    // §15.3.7.2: the parts in the order they were asked for.
+    std.mem.sort(Indexed, merged.items, {}, struct {
+        fn lt(_: void, a: Indexed, b: Indexed) bool {
+            return a.first < b.first;
+        }
+    }.lt);
+    const out = try arena.alloc(ByteRange, merged.items.len);
+    for (merged.items, out) |m, *o| o.* = m.r;
+    return .{ .partial = out };
+}
+
+/// One range-spec (§14.1.1), before the length is known.
+const RangeSpec = union(enum) {
+    /// `first-last` (last inclusive) or `first-`.
+    span: struct { first: u64, last: ?u64 },
+    /// `-n`: the last n bytes.
+    suffix: u64,
+
+    /// §14.1.2: the bytes it selects of a representation of `size`; null
+    /// when unsatisfiable.
+    fn resolve(spec: RangeSpec, size: u64) ?ByteRange {
+        switch (spec) {
+            .span => |r| {
+                if (r.first >= size) return null;
+                const last = if (r.last) |l| @min(l, size - 1) else size - 1;
+                return .{ .start = r.first, .end = last + 1 };
+            },
+            .suffix => |n| {
+                if (n == 0) return null;
+                return .{ .start = size - @min(n, size), .end = size };
+            },
+        }
+    }
+};
+
+/// Parses `bytes=spec, spec, ...` (§14.1.1). Error.BadRange for another
+/// unit, an invalid spec, or more than `max_ranges`.
+fn parseRange(arena: std.mem.Allocator, text: []const u8) ![]const RangeSpec {
+    const t = std.mem.trim(u8, text, " \t");
+    const eq = std.mem.indexOfScalar(u8, t, '=') orelse return error.BadRange;
+    if (!std.ascii.eqlIgnoreCase(t[0..eq], "bytes")) return error.BadRange;
+    var out: std.ArrayList(RangeSpec) = .empty;
+    var it = std.mem.splitScalar(u8, t[eq + 1 ..], ',');
+    while (it.next()) |raw| {
+        const spec = std.mem.trim(u8, raw, " \t");
+        // §5.6.1: empty list elements are allowed, and do not count.
+        if (spec.len == 0) continue;
+        if (out.items.len == max_ranges) return error.BadRange;
+        const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return error.BadRange;
+        const a = spec[0..dash];
+        const b = spec[dash + 1 ..];
+        if (a.len == 0) {
+            try out.append(arena, .{ .suffix = try digits(b) });
+            continue;
+        }
+        const first = try digits(a);
+        if (b.len == 0) {
+            try out.append(arena, .{ .span = .{ .first = first, .last = null } });
+            continue;
+        }
+        const last = try digits(b);
+        // §14.1.1: an int-range with last < first is invalid.
+        if (last < first) return error.BadRange;
+        try out.append(arena, .{ .span = .{ .first = first, .last = last } });
+    }
+    if (out.items.len == 0) return error.BadRange;
+    return out.items;
+}
+
+fn digits(s: []const u8) error{BadRange}!u64 {
+    if (s.len == 0) return error.BadRange;
+    for (s) |c| if (!std.ascii.isDigit(c)) return error.BadRange;
+    // A position past what u64 holds is past any representation.
+    return std.fmt.parseInt(u64, s, 10) catch std.math.maxInt(u64);
+}
+
+/// §13.1.5: whether If-Range, if any, lets Range apply. An entity tag must
+/// match the stored one by strong comparison; a date must exactly match
+/// Last-Modified, and that must be a strong validator (§8.8.2.2: the
+/// stored Date at least a second later).
+fn ifRangeHolds(req: []const Field, s: Stored) bool {
+    var lines = http.values(req, "If-Range");
+    const text = std.mem.trim(u8, lines.next() orelse return true, " \t");
+    if (lines.next() != null) return false;
+    // "examining the first three characters for a DQUOTE"
+    if (std.mem.indexOfScalar(u8, text[0..@min(text.len, 3)], '"') != null) {
+        const want = ETag.parse(text) orelse return false;
+        const have = ETag.parse(http.get(s.fields, "ETag") orelse return false) orelse return false;
+        return want.strongEql(have);
+    }
+    const d = http.parseDate(text) orelse return false;
+    const lm = http.getDate(s.fields, "Last-Modified") orelse return false;
+    return lm == d and s.date() - lm >= 1;
+}
+
+/// `bytes first-last/size` (§14.4), or `bytes */size` for a 416.
+pub fn contentRange(arena: std.mem.Allocator, r: ?ByteRange, size: u64) ![]const u8 {
+    if (r) |b| return std.fmt.allocPrint(arena, "bytes {d}-{d}/{d}", .{ b.start, b.end - 1, size });
+    return std.fmt.allocPrint(arena, "bytes */{d}", .{size});
+}
+
 // Tests. Each cites the rule it checks.
 
 const testing = std.testing;
@@ -784,4 +976,109 @@ test "§4.3.2, RFC 9110 §13.2.2: client conditionals" {
     });
     try testing.expect(http.has(f, "ETag") and http.has(f, "Cache-Control"));
     try testing.expect(!http.has(f, "Last-Modified") and !http.has(f, "Content-Type"));
+}
+
+test "RFC 9110 §14.1, §14.2: range parsing and resolution" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const s = try storedAt(ar, &.{.{ .name = "Date", .value = try date(ar, t0) }});
+    const R = struct {
+        fn plan(arena: std.mem.Allocator, st: Stored, method: []const u8, range: []const u8) !RangePlan {
+            return rangePlan(arena, method, &.{.{ .name = "Range", .value = range }}, st, 1000);
+        }
+    };
+    // §14.1.2's examples, for a 10000-byte representation.
+    const p1 = try rangePlan(ar, "GET", &.{.{ .name = "Range", .value = "bytes=0-499" }}, s, 10000);
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 0, .end = 500 }}), p1.partial);
+    const p2 = try rangePlan(ar, "GET", &.{.{ .name = "Range", .value = "bytes=-500" }}, s, 10000);
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 9500, .end = 10000 }}), p2.partial);
+    const p3 = try rangePlan(ar, "GET", &.{.{ .name = "Range", .value = "bytes=9500-" }}, s, 10000);
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 9500, .end = 10000 }}), p3.partial);
+    // A last position past the end is clamped; a suffix longer than the
+    // representation is all of it.
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 900, .end = 1000 }}), (try R.plan(ar, s, "GET", "bytes=900-5000")).partial);
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 0, .end = 1000 }}), (try R.plan(ar, s, "GET", "bytes=-5000")).partial);
+    // The unit is case-insensitive; whitespace and empty elements are allowed.
+    try testing.expectEqual(@as(usize, 2), (try R.plan(ar, s, "GET", "Bytes=0-0, ,  500-500")).partial.len);
+    // §14.2: only GET; invalid specifiers and other units are ignored.
+    try testing.expect(try R.plan(ar, s, "HEAD", "bytes=0-1") == .full);
+    try testing.expect(try R.plan(ar, s, "GET", "bytes=5-1") == .full);
+    try testing.expect(try R.plan(ar, s, "GET", "bytes=x-1") == .full);
+    try testing.expect(try R.plan(ar, s, "GET", "items=0-1") == .full);
+    try testing.expect(try R.plan(ar, s, "GET", "bytes=") == .full);
+    // §14.1.1: unsatisfiable when no range starts inside, or only a zero
+    // suffix; unsatisfiable ones among others drop out.
+    try testing.expect(try R.plan(ar, s, "GET", "bytes=1000-") == .unsatisfiable);
+    try testing.expect(try R.plan(ar, s, "GET", "bytes=-0") == .unsatisfiable);
+    try testing.expectEqual(@as(usize, 1), (try R.plan(ar, s, "GET", "bytes=2000-3000, 0-9")).partial.len);
+    // A position too large for u64 is past the end.
+    try testing.expect(try R.plan(ar, s, "GET", "bytes=99999999999999999999999-") == .unsatisfiable);
+    // Only a 200 has ranges taken of it; empty content is sent whole.
+    var s404 = s;
+    s404.code = 404;
+    try testing.expect(try R.plan(ar, s404, "GET", "bytes=0-1") == .full);
+    try testing.expect(try rangePlan(ar, "GET", &.{.{ .name = "Range", .value = "bytes=0-1" }}, s, 0) == .full);
+}
+
+test "RFC 9110 §14.2, §15.3.7.2: abuse limits, coalescing and order" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const s = try storedAt(ar, &.{.{ .name = "Date", .value = try date(ar, t0) }});
+    const plan = struct {
+        fn f(arena: std.mem.Allocator, st: Stored, range: []const u8) !RangePlan {
+            return rangePlan(arena, "GET", &.{.{ .name = "Range", .value = range }}, st, 100_000);
+        }
+    }.f;
+    // More than max_ranges specs, or more than two overlapping: ignored.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(ar, "bytes=0-0");
+    for (1..max_ranges + 1) |i| try many.print(ar, ",{d}-{d}", .{ i * 1000, i * 1000 });
+    try testing.expect(try plan(ar, s, many.items) == .full);
+    try testing.expect(try plan(ar, s, "bytes=0-500,100-600,200-700") == .full);
+    // Two overlapping become one part.
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 0, .end = 601 }}), (try plan(ar, s, "bytes=0-500,100-600")).partial);
+    // A gap smaller than a part's overhead is filled.
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 0, .end = 151 }}), (try plan(ar, s, "bytes=0-49,100-150")).partial);
+    // Separate parts keep the order asked for.
+    try testing.expectEqualDeep(@as([]const ByteRange, &.{ .{ .start = 5000, .end = 5001 }, .{ .start = 0, .end = 1 } }), (try plan(ar, s, "bytes=5000-5000,0-0")).partial);
+}
+
+test "RFC 9110 §13.1.5, §8.8.2.2: If-Range" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const lm = try date(ar, t0 - 100);
+    const s = try storedAt(ar, &.{
+        .{ .name = "Date", .value = try date(ar, t0) },
+        .{ .name = "ETag", .value = "\"v1\"" },
+        .{ .name = "Last-Modified", .value = lm },
+    });
+    const plan = struct {
+        fn f(arena: std.mem.Allocator, st: Stored, if_range: []const u8) !RangePlan {
+            return rangePlan(arena, "GET", &.{ .{ .name = "Range", .value = "bytes=0-9" }, .{ .name = "If-Range", .value = if_range } }, st, 100);
+        }
+    }.f;
+    try testing.expect(try plan(ar, s, "\"v1\"") == .partial);
+    try testing.expect(try plan(ar, s, "\"v2\"") == .full);
+    // Strong comparison: a weak tag never matches.
+    try testing.expect(try plan(ar, s, "W/\"v1\"") == .full);
+    // A date must equal Last-Modified exactly, not just be later.
+    try testing.expect(try plan(ar, s, lm) == .partial);
+    try testing.expect(try plan(ar, s, try date(ar, t0)) == .full);
+    try testing.expect(try plan(ar, s, "garbage") == .full);
+    // Last-Modified is weak when the Date is within a second of it.
+    const weak = try storedAt(ar, &.{
+        .{ .name = "Date", .value = lm },
+        .{ .name = "Last-Modified", .value = lm },
+    });
+    try testing.expect(try plan(ar, weak, lm) == .full);
+}
+
+test "RFC 9110 §14.4: Content-Range" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqualStrings("bytes 0-499/1234", try contentRange(a.allocator(), .{ .start = 0, .end = 500 }, 1234));
+    try testing.expectEqualStrings("bytes */1234", try contentRange(a.allocator(), null, 1234));
 }
