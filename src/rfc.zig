@@ -1,307 +1,787 @@
-//! RFC 7234 storing and reuse, ported from trafficcontrol `lib/go-rfc`
-//! (caching.go), which Go grove uses to decide what to cache and serve.
+//! HTTP caching for a shared cache per RFC 9111 (with RFC 9110 for
+//! conditional requests): what may be stored, whether a stored response
+//! may be reused, its age, and how a 304 freshens it. Section numbers
+//! below are RFC 9111's unless they say otherwise.
 //!
-//! The port keeps go-rfc's behaviour, quirks included, so the Zig grove
-//! caches what the Go one does; each quirk is marked "go-rfc quirk". Times
-//! are seconds since the epoch (go-rfc uses nanoseconds; HTTP dates are
-//! whole seconds anyway).
+//! Times are whole seconds since the epoch; HTTP dates have no finer
+//! resolution.
 
 const std = @import("std");
 const http = @import("http.zig");
 const Field = http.Field;
 
+/// The value a delta-seconds is taken to be when it is too large, or a
+/// calculation with it overflows (§1.2.2).
+pub const max_delta: i64 = 1 << 31;
+
+/// How a stored response may be used for a request.
 pub const Reuse = enum {
-    /// The cached response may be served.
+    /// Serve it as it is.
     can,
-    /// The cached response must not be served.
-    cannot,
-    /// It must be revalidated, and not served stale if that fails.
+    /// Validate it with the parent first; if that fails, the client gets
+    /// an error, never the stored response.
     must_revalidate,
-    /// It must be revalidated, but may be served stale if the parent
-    /// cannot be reached (RFC 7234 §4.2.4).
+    /// Validate it with the parent first; if the parent cannot be reached
+    /// or answers 5xx, the stored response may be served stale (§4.2.4,
+    /// §4.3.3).
     must_revalidate_can_stale,
 };
 
-/// Response codes cacheable by default.
-pub fn defaultCacheable(code: u16) bool {
+/// Status codes defined as heuristically cacheable (RFC 9110 §15.1).
+pub fn heuristicallyCacheable(code: u16) bool {
     return switch (code) {
-        200, 203, 204, 206, 300, 301, 404, 405, 410, 414, 501 => true,
+        200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501 => true,
         else => false,
     };
 }
 
-/// The directives of the Cache-Control fields, in the order seen. A later
-/// duplicate replaces an earlier value, as go-rfc's map does.
+/// Whether grove implements the caching rules of a status code (§3,
+/// "understood"). 206 is not: grove never combines or serves ranges. 304
+/// only ever freshens a stored response (§4.3.4).
+pub fn understood(code: u16) bool {
+    if (code == 206 or code == 304 or code < 200 or code > 599) return false;
+    const st: std.http.Status = @fromBackingInt(@intCast(code));
+    return st.phrase() != null;
+}
+
+// Cache-Control (§5.2).
+
+/// The directives of every Cache-Control field line, in order. Names are
+/// stored lower-case (they compare case-insensitively); quoted-string
+/// arguments are unquoted.
 pub const CacheControl = struct {
     entries: []const Entry = &.{},
 
-    pub const Entry = struct { key: []const u8, value: []const u8 };
+    pub const Entry = struct { name: []const u8, value: ?[]const u8 };
 
-    pub fn has(cc: CacheControl, key: []const u8) bool {
-        return cc.get(key) != null;
+    /// Whether the directive is present, with or without an argument. A
+    /// qualified `no-cache="..."` or `private="..."` counts as the
+    /// unqualified form, as §5.2.2.4 and §5.2.2.7 allow.
+    pub fn has(cc: CacheControl, name: []const u8) bool {
+        return cc.find(name) != null;
     }
 
-    pub fn get(cc: CacheControl, key: []const u8) ?[]const u8 {
-        var i = cc.entries.len;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, cc.entries[i].key, key)) return cc.entries[i].value;
-        }
+    /// The first occurrence's argument (§4.2.1: "the first occurrence
+    /// should be used").
+    pub fn get(cc: CacheControl, name: []const u8) ?[]const u8 {
+        const e = cc.find(name) orelse return null;
+        return e.value orelse "";
+    }
+
+    fn find(cc: CacheControl, name: []const u8) ?Entry {
+        for (cc.entries) |e| if (std.ascii.eqlIgnoreCase(e.name, name)) return e;
         return null;
     }
 
-    /// A delta-seconds directive, if present and a valid unsigned integer.
-    pub fn deltaSeconds(cc: CacheControl, key: []const u8) ?i64 {
-        const v = cc.get(key) orelse return null;
-        const n = std.fmt.parseInt(u63, v, 10) catch return null;
-        return n;
+    pub const Delta = union(enum) {
+        absent,
+        /// Present without a valid delta-seconds argument.
+        invalid,
+        value: i64,
+    };
+
+    /// A delta-seconds directive (§1.2.2).
+    pub fn delta(cc: CacheControl, name: []const u8) Delta {
+        const e = cc.find(name) orelse return .absent;
+        return if (parseDelta(e.value orelse "")) |v| .{ .value = v } else .invalid;
     }
 };
 
-/// Parses every Cache-Control field (go-rfc `ParseCacheControl`).
-///
-/// go-rfc quirk: parsing stops at the end of the first field whose last
-/// directive has no value or an unterminated value, so directives in later
-/// Cache-Control fields are then ignored. Keys are matched as written
-/// (case-sensitive), and values are not trimmed.
+/// `1*DIGIT`, saturating at `max_delta` (§1.2.2).
+pub fn parseDelta(s: []const u8) ?i64 {
+    if (s.len == 0) return null;
+    var v: i64 = 0;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        v = @min(max_delta, v * 10 + (c - '0'));
+    }
+    return v;
+}
+
+/// Parses every Cache-Control field line (`#cache-directive`,
+/// `cache-directive = token [ "=" ( token / quoted-string ) ]`). A
+/// malformed member is skipped up to the next comma; the rest still count.
 pub fn parseCacheControl(arena: std.mem.Allocator, fields: []const Field) !CacheControl {
     var list: std.ArrayList(CacheControl.Entry) = .empty;
     var it = http.values(fields, "Cache-Control");
-    while (it.next()) |field_value| {
-        var s = field_value;
-        while (s.len > 0) {
-            const pos = std.mem.indexOfAny(u8, s, "=,") orelse {
-                try list.append(arena, .{ .key = trim(s), .value = "" });
-                return .{ .entries = list.items };
-            };
-            const key = trim(s[0..pos]);
-            if (s[pos] == ',') {
-                s = s[pos + 1 ..];
-                try list.append(arena, .{ .key = key, .value = "" });
+    while (it.next()) |line| {
+        var i: usize = 0;
+        while (i < line.len) {
+            // Empty members and whitespace (RFC 9110 §5.6.1).
+            while (i < line.len and (line[i] == ',' or isOws(line[i]))) i += 1;
+            const start = i;
+            while (i < line.len and isTchar(line[i])) i += 1;
+            if (i == start) {
+                skipMember(line, &i);
                 continue;
             }
-            if (s.len < pos + 2) {
-                try list.append(arena, .{ .key = key, .value = "" });
-                return .{ .entries = list.items };
+            const name = try std.ascii.allocLowerString(arena, line[start..i]);
+            while (i < line.len and isOws(line[i])) i += 1;
+            var value: ?[]const u8 = null;
+            if (i < line.len and line[i] == '=') {
+                i += 1;
+                while (i < line.len and isOws(line[i])) i += 1;
+                if (i < line.len and line[i] == '"') {
+                    value = (try quotedString(arena, line, &i)) orelse {
+                        skipMember(line, &i);
+                        continue;
+                    };
+                } else {
+                    const vs = i;
+                    while (i < line.len and isTchar(line[i])) i += 1;
+                    value = line[vs..i];
+                }
+                while (i < line.len and isOws(line[i])) i += 1;
             }
-            s = s[pos + 1 ..];
-            const quoted = s[0] == '"';
-            const end = valueEndPos(s) orelse {
-                try list.append(arena, .{ .key = key, .value = s });
-                return .{ .entries = list.items };
-            };
-            if (s.len < end) {
-                var value = s;
-                if (quoted and value.len > 1) value = try stripEscapes(arena, value[1 .. value.len - 1]);
-                try list.append(arena, .{ .key = key, .value = value });
-                return .{ .entries = list.items };
+            if (i < line.len and line[i] != ',') {
+                skipMember(line, &i);
+                continue;
             }
-            var value = s[0..end];
-            if (quoted and value.len > 1) value = try stripEscapes(arena, value[1 .. value.len - 1]);
-            try list.append(arena, .{ .key = key, .value = value });
-            if (s.len < end + 2) return .{ .entries = list.items };
-            s = s[end + 2 ..];
+            try list.append(arena, .{ .name = name, .value = value });
         }
     }
     return .{ .entries = list.items };
 }
 
-fn trim(s: []const u8) []const u8 {
-    return std.mem.trim(u8, s, " \t\r\n\x0b\x0c");
-}
-
-/// go-rfc `getValueEndPos`.
-fn valueEndPos(s: []const u8) ?usize {
-    if (s.len == 0) return null;
-    if (s[0] != '"') return std.mem.indexOfScalar(u8, s, ',');
-    return quotedValueEndPos(s);
-}
-
-/// go-rfc `getQuotedValueEndPos`, including its index arithmetic.
-fn quotedValueEndPos(full: []const u8) ?usize {
-    if (full.len == 0 or full[0] != '"') return null;
-    const s = full[1..];
-    var skip: isize = 0;
-    while (true) {
-        const found: isize = if (std.mem.indexOfScalar(u8, s[@intCast(skip)..], '"')) |i| @intCast(i) else -1;
-        const next = found + skip;
-        if (next == 0 or next == skip - 1) return @intCast(skip + 2);
-        if (s[@intCast(next - 1)] == '\\') {
-            skip = next + 1;
-            if (skip > s.len) return @intCast(skip + 2);
-            continue;
+fn skipMember(line: []const u8, i: *usize) void {
+    var quoted = false;
+    while (i.* < line.len) : (i.* += 1) {
+        const c = line[i.*];
+        if (quoted and c == '\\') {
+            i.* += 1;
+        } else if (c == '"') {
+            quoted = !quoted;
+        } else if (c == ',' and !quoted) {
+            return;
         }
-        return @intCast(next + 2);
     }
 }
 
-/// go-rfc `stripEscapes`: `\x` becomes `x`, `\\` becomes `\`.
-fn stripEscapes(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, s, '\\') == null) return s;
+/// A quoted-string starting at `line[i.*]`, unescaped; null if it is not
+/// closed.
+fn quotedString(arena: std.mem.Allocator, line: []const u8, i: *usize) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    var after = s;
-    while (true) {
-        var i = std.mem.indexOfScalar(u8, after, '\\') orelse break;
-        if (after.len <= i + 1) break;
-        if (after[i + 1] == '\\') i += 1;
-        try out.appendSlice(arena, after[0..i]);
-        after = after[i + 1 ..];
+    var j = i.* + 1;
+    while (j < line.len) : (j += 1) {
+        switch (line[j]) {
+            '"' => {
+                i.* = j + 1;
+                return out.items;
+            },
+            '\\' => {
+                j += 1;
+                if (j >= line.len) return null;
+                try out.append(arena, line[j]);
+            },
+            else => |c| try out.append(arena, c),
+        }
     }
-    try out.appendSlice(arena, after);
-    return out.items;
+    return null;
 }
 
-fn cacheControlAllows(code: u16, resp: []const Field, resp_cc: CacheControl) bool {
-    if (http.has(resp, "Expires")) return true;
-    if (resp_cc.has("max-age") or resp_cc.has("s-maxage")) return true;
-    return defaultCacheable(code);
+fn isOws(c: u8) bool {
+    return c == ' ' or c == '\t';
 }
 
-fn canStoreResponse(code: u16, resp: []const Field, req_cc: CacheControl, resp_cc: CacheControl, strict: bool) bool {
-    if (strict and req_cc.has("no-store")) return false;
-    for ([_][]const u8{ "no-store", "no-cache", "private", "authorization" }) |d| {
-        if (resp_cc.has(d)) return false;
-    }
-    return cacheControlAllows(code, resp, resp_cc);
+/// RFC 9110 §5.6.2.
+fn isTchar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
 }
 
-/// RFC 7234 §3.2. go-rfc quirk: it looks for an `authorization` directive
-/// in the request's Cache-Control, not an Authorization field.
-fn canStoreAuthenticated(req_cc: CacheControl, resp_cc: CacheControl) bool {
-    if (!req_cc.has("authorization")) return true;
-    return resp_cc.has("must-revalidate") or resp_cc.has("public") or resp_cc.has("s-maxage");
-}
+// Storing (§3).
 
-/// Whether a response may be stored (go-rfc `CanCache`). Only GET and HEAD
-/// are cacheable. Unless `strict`, request directives that would deny
-/// storing (no-store) are ignored, to protect origins.
-pub fn canCache(arena: std.mem.Allocator, method: []const u8, req: []const Field, code: u16, resp: []const Field, strict: bool) !bool {
+/// Whether a response may be stored by grove, a shared cache (§3, §3.5,
+/// §5.2.1.5). `req_cc` is null when request directives are not honoured
+/// (they are advisory, §5.2.1).
+pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, code: u16, resp: []const Field, resp_cc: CacheControl) bool {
     if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) return false;
-    const req_cc = try parseCacheControl(arena, req);
-    const resp_cc = try parseCacheControl(arena, resp);
-    return canStoreResponse(code, resp, req_cc, resp_cc, strict) and canStoreAuthenticated(req_cc, resp_cc);
+    if (req_cc) |cc| if (cc.has("no-store")) return false;
+    // A final status the cache implements (§3; 206 and 304 are not, see
+    // `understood`).
+    if (!understood(code)) return false;
+    // no-store, unless must-understand overrides it for an understood
+    // status (§5.2.2.3, §5.2.2.5).
+    if (resp_cc.has("no-store") and !resp_cc.has("must-understand")) return false;
+    if (resp_cc.has("private")) return false;
+    // §3.5: a request with Authorization only with an explicit allowance.
+    if (http.has(req, "Authorization") and
+        !(resp_cc.has("must-revalidate") or resp_cc.has("public") or resp_cc.has("s-maxage"))) return false;
+    return resp_cc.has("public") or http.has(resp, "Expires") or resp_cc.has("max-age") or
+        resp_cc.has("s-maxage") or heuristicallyCacheable(code);
 }
 
-const day: i64 = 24 * 60 * 60;
-
-/// RFC 7234 §4.2.2: the smaller of a day and Date − Last-Modified; a day
-/// when either is missing. go-rfc quirk: not 10% of the difference, as its
-/// comment says, but all of it.
-fn heuristicFreshness(resp: []const Field) i64 {
-    const lm = http.getDate(resp, "Last-Modified") orelse return day;
-    const date = http.getDate(resp, "Date") orelse return day;
-    return @min(day, date - lm);
-}
-
-/// RFC 7234 §4.2.1.
-pub fn freshnessLifetime(resp: []const Field, resp_cc: CacheControl) i64 {
-    if (resp_cc.deltaSeconds("s-maxage")) |s| return s;
-    if (resp_cc.deltaSeconds("max-age")) |s| return s;
-    if (http.getDate(resp, "Expires")) |expires| {
-        if (http.getDate(resp, "Date")) |date| return expires - date;
+/// Response fields never stored (§3.1): those specific to the proxy used.
+pub fn storedField(name: []const u8) bool {
+    for ([_][]const u8{ "Proxy-Authenticate", "Proxy-Authentication-Info", "Proxy-Authorization" }) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) return false;
     }
-    return heuristicFreshness(resp);
+    return !http.isHopByHop(name);
 }
 
-/// RFC 7234 §4.2.3. go-rfc quirk: the Age field is never read (it looks up
-/// "date" as a delta-seconds), so only the apparent age counts.
-pub fn currentAge(resp: []const Field, resp_time: i64, now: i64) i64 {
-    var apparent: i64 = 0;
-    if (http.getDate(resp, "Date")) |date| apparent = @max(0, resp_time - date);
-    return apparent + (now - resp_time);
+// Freshness (§4.2).
+
+/// How to guess a freshness lifetime when the response gives none
+/// (§4.2.2, which leaves the algorithm to the cache).
+pub const Heuristic = struct {
+    /// The fraction of the time since Last-Modified ("a typical setting
+    /// of this fraction might be 10%").
+    lm_factor: f64 = 0.1,
+    /// The most a heuristic lifetime may be, in seconds.
+    max: i64 = 24 * 60 * 60,
+    /// The lifetime of a response without Last-Modified.
+    no_last_modified: i64 = 0,
+};
+
+/// A stored response and when it was fetched.
+pub const Stored = struct {
+    code: u16,
+    fields: []const Field,
+    cc: CacheControl,
+    /// When the request that fetched it was sent.
+    request_time: i64,
+    /// When the response was received.
+    response_time: i64,
+
+    /// The Date field, or the time the response was received without a
+    /// valid one (RFC 9110 §6.6.1).
+    fn date(s: Stored) i64 {
+        return http.getDate(s.fields, "Date") orelse s.response_time;
+    }
+};
+
+/// §4.2.1, for a shared cache. An invalid max-age or s-maxage, or an
+/// invalid Expires (§5.3), makes the response already stale.
+pub fn freshnessLifetime(s: Stored, h: Heuristic) i64 {
+    switch (s.cc.delta("s-maxage")) {
+        .value => |v| return v,
+        .invalid => return 0,
+        .absent => {},
+    }
+    switch (s.cc.delta("max-age")) {
+        .value => |v| return v,
+        .invalid => return 0,
+        .absent => {},
+    }
+    if (http.get(s.fields, "Expires")) |e| {
+        const expires = http.parseDate(e) orelse return 0;
+        return std.math.clamp(expires - s.date(), 0, max_delta);
+    }
+    // §4.2.2: only for heuristically cacheable statuses, or ones marked
+    // cacheable with public.
+    if (!heuristicallyCacheable(s.code) and !s.cc.has("public")) return 0;
+    const lm = http.getDate(s.fields, "Last-Modified") orelse return h.no_last_modified;
+    const since: f64 = @floatFromInt(@max(0, s.date() - lm));
+    return @min(h.max, @as(i64, @intFromFloat(since * h.lm_factor)));
 }
 
-/// RFC 7234 §4.2.4, as go-rfc decides it.
-fn allowedStale(req_cc: CacheControl, resp_cc: CacheControl, strict: bool, freshness: i64, age: i64) Reuse {
-    if (resp_cc.has("must-revalidate") or resp_cc.has("proxy-revalidate")) return .must_revalidate;
-    if (strict and req_cc.has("max-age") and !req_cc.has("max-stale")) return .must_revalidate_can_stale;
-    if (resp_cc.has("no-cache") or resp_cc.has("no-store")) return .cannot;
-    // go-rfc quirk: max-stale is a request directive, but it is read from
-    // the response.
-    const max_stale = resp_cc.deltaSeconds("max-stale") orelse return .must_revalidate_can_stale;
-    if (max_stale <= age - freshness) return .must_revalidate;
+/// §4.2.3: corrected_initial_age + resident_time.
+pub fn currentAge(s: Stored, now: i64) i64 {
+    // §5.1: the first member, ignored when invalid.
+    const age_value: i64 = if (http.get(s.fields, "Age")) |a|
+        parseDelta(std.mem.trim(u8, a[0 .. std.mem.indexOfScalar(u8, a, ',') orelse a.len], " \t")) orelse 0
+    else
+        0;
+    const apparent_age = @max(0, s.response_time - s.date());
+    const response_delay = @max(0, s.response_time - s.request_time);
+    const corrected_age_value = age_value + response_delay;
+    const corrected_initial_age = @max(apparent_age, corrected_age_value);
+    const resident_time = @max(0, now - s.response_time);
+    return @min(max_delta, corrected_initial_age + resident_time);
+}
+
+/// Whether a stored response may be served for a request, and if not,
+/// whether it may still be served stale when validation fails (§4,
+/// §4.2.4, §5.2). `req_cc` is null when request directives are not
+/// honoured. Vary is checked separately (`varyMatches`).
+pub fn reuse(req_cc: ?CacheControl, s: Stored, now: i64, h: Heuristic) Reuse {
+    const lifetime = freshnessLifetime(s, h);
+    const age = currentAge(s, now);
+    // §5.2.2.4: never without validation, and never stale.
+    if (s.cc.has("no-cache")) return .must_revalidate;
+    if (req_cc) |rc| {
+        // §5.2.1.4.
+        if (rc.has("no-cache")) return .must_revalidate;
+        // §5.2.1.1: the client prefers an age of at most max-age.
+        switch (rc.delta("max-age")) {
+            .value => |v| if (age > v) return .must_revalidate,
+            .invalid, .absent => {},
+        }
+        // §5.2.1.3: still fresh for at least min-fresh.
+        switch (rc.delta("min-fresh")) {
+            .value => |v| if (lifetime - age < v) return .must_revalidate,
+            .invalid, .absent => {},
+        }
+    }
+    if (lifetime > age) return .can;
+
+    // Stale. These forbid serving it unvalidated in any case (§4.2.4,
+    // §5.2.2.2, §5.2.2.8, §5.2.2.10).
+    if (s.cc.has("must-revalidate") or s.cc.has("proxy-revalidate") or s.cc.has("s-maxage"))
+        return .must_revalidate;
+    if (req_cc) |rc| {
+        // §5.2.1.2: the client accepts a stale response, of any staleness
+        // without an argument.
+        if (rc.find("max-stale")) |e| {
+            if (e.value == null) return .can;
+            if (parseDelta(e.value.?)) |v| if (age - lifetime <= v) return .can;
+        }
+        // §5.2.1.1: "Unless the max-stale request directive is also
+        // present, the client does not wish to receive a stale response."
+        if (rc.has("max-age")) return .must_revalidate;
+    }
     return .must_revalidate_can_stale;
 }
 
-/// Whether a stored response can be reused for a request (go-rfc
-/// `CanReuseStored`, RFC 7234 §4). `resp_time` is when the response was
-/// received; `now` the current time.
-///
-/// go-rfc quirks kept: the Vary check (§4.1) never rejects, because it
-/// looks the field up by a lower-case key Go never stores, and likewise the
-/// `Pragma: no-cache` check never fires. Vary on cyclone objects is
-/// handled by cyclone's alternate selection instead.
-pub fn canReuseStored(req: []const Field, resp: []const Field, req_cc: CacheControl, resp_cc: CacheControl, resp_time: i64, now: i64, strict: bool) Reuse {
-    const freshness = freshnessLifetime(resp, resp_cc);
-    const age = currentAge(resp, resp_time, now);
-    if (freshness <= age) return allowedStale(req_cc, resp_cc, strict, freshness, age);
-    if (strict and req_cc.has("no-cache")) return .cannot;
-    if (resp_cc.has("no-cache")) return .cannot;
-    if (!strict) return .can;
-    _ = req;
-    const min_fresh = req_cc.deltaSeconds("min-fresh") orelse return .can;
-    if (min_fresh >= freshness - age) return .must_revalidate;
-    return .can;
-}
+// Vary (§4.1).
 
-/// Whether a stored response may answer this request as far as Vary goes
-/// (RFC 9111 §4.1): every field it names must match the request that
-/// stored it, and `Vary: *` never matches. Not in go-rfc, whose check
-/// never rejects (see `canReuseStored`); without it, a gzip body stored
-/// for one client is served to the next client whatever it accepts.
+/// Whether a stored response may answer this request as far as Vary
+/// goes: each field it names must match the request that stored it, after
+/// combining field lines and ignoring whitespace around list members.
+/// `Vary: *` never matches.
 pub fn varyMatches(req: []const Field, stored_req: []const Field, stored_resp: []const Field) bool {
     var vary = http.values(stored_resp, "Vary");
     while (vary.next()) |v| {
         var names = std.mem.tokenizeAny(u8, v, ", \t");
         while (names.next()) |name| {
             if (std.mem.eql(u8, name, "*")) return false;
-            const a = http.get(req, name);
-            const b = http.get(stored_req, name);
-            if (a == null and b == null) continue;
-            if (a == null or b == null or !std.mem.eql(u8, a.?, b.?)) return false;
+            if (!sameMembers(req, stored_req, name)) return false;
         }
     }
     return true;
 }
 
+/// The members of every `name` line in `a` and `b`, compared in order.
+fn sameMembers(a: []const Field, b: []const Field, name: []const u8) bool {
+    var ia: Members = .{ .lines = http.values(a, name) };
+    var ib: Members = .{ .lines = http.values(b, name) };
+    while (true) {
+        const ma = ia.next();
+        const mb = ib.next();
+        if (ma == null or mb == null) return ma == null and mb == null;
+        if (!std.mem.eql(u8, ma.?, mb.?)) return false;
+    }
+}
+
+const Members = struct {
+    lines: http.ValueIterator,
+    rest: ?std.mem.SplitIterator(u8, .scalar) = null,
+
+    fn next(m: *Members) ?[]const u8 {
+        while (true) {
+            if (m.rest) |*r| while (r.next()) |part| {
+                const t = std.mem.trim(u8, part, " \t");
+                if (t.len != 0) return t;
+            };
+            const line = m.lines.next() orelse return null;
+            m.rest = std.mem.splitScalar(u8, line, ',');
+        }
+    }
+};
+
+// Validation (§4.3).
+
+/// Entity tags (RFC 9110 §8.8.3).
+pub const ETag = struct {
+    weak: bool,
+    /// With its quotes.
+    opaque_tag: []const u8,
+
+    pub fn parse(s: []const u8) ?ETag {
+        const t = std.mem.trim(u8, s, " \t");
+        const weak = std.mem.startsWith(u8, t, "W/");
+        const o = if (weak) t[2..] else t;
+        if (o.len < 2 or o[0] != '"' or o[o.len - 1] != '"') return null;
+        return .{ .weak = weak, .opaque_tag = o };
+    }
+
+    pub fn strongEql(a: ETag, b: ETag) bool {
+        return !a.weak and !b.weak and std.mem.eql(u8, a.opaque_tag, b.opaque_tag);
+    }
+
+    pub fn weakEql(a: ETag, b: ETag) bool {
+        return std.mem.eql(u8, a.opaque_tag, b.opaque_tag);
+    }
+};
+
+/// The preconditions for validating a stored response (§4.3.1): its
+/// entity tag in If-None-Match (a MUST), and its Last-Modified in
+/// If-Modified-Since, or its Date without one (RFC 9110 §13.1.3).
+pub fn validators(arena: std.mem.Allocator, s: Stored) ![]const Field {
+    var out: std.ArrayList(Field) = .empty;
+    if (http.get(s.fields, "ETag")) |etag| try out.append(arena, .{ .name = "If-None-Match", .value = etag });
+    const lm = http.getDate(s.fields, "Last-Modified") orelse s.date();
+    const buf = try arena.create([29]u8);
+    try out.append(arena, .{ .name = "If-Modified-Since", .value = http.formatDate(buf, lm) });
+    return out.items;
+}
+
+/// The stored fields freshened by a 304 (§3.2, §4.3.4), or null if the
+/// 304 is for another representation: its entity tag must match the
+/// stored one (strongly if it is strong, weakly otherwise). Date and Age
+/// describe the response they came with, so the stored ones are dropped
+/// either way; the new request and response times go with the result.
+pub fn freshen(arena: std.mem.Allocator, stored: []const Field, not_modified: []const Field, received: i64) !?[]const Field {
+    if (http.get(not_modified, "ETag")) |t| {
+        const new = ETag.parse(t) orelse return null;
+        const old = ETag.parse(http.get(stored, "ETag") orelse return null) orelse return null;
+        if (if (new.weak) !new.weakEql(old) else !new.strongEql(old)) return null;
+    }
+    var out: std.ArrayList(Field) = .empty;
+    for (stored) |f| {
+        if (std.ascii.eqlIgnoreCase(f.name, "Date") or std.ascii.eqlIgnoreCase(f.name, "Age")) continue;
+        if (updated(f.name) and http.has(not_modified, f.name)) continue;
+        try out.append(arena, f);
+    }
+    for (not_modified) |f| if (updated(f.name)) try out.append(arena, f);
+    return try withDate(arena, out.items, received);
+}
+
+/// `fields`, with a Date of `received` appended if they have none (RFC
+/// 9110 §6.6.1: a recipient with a clock MUST, when caching or
+/// forwarding).
+pub fn withDate(arena: std.mem.Allocator, fields: []const Field, received: i64) ![]const Field {
+    if (http.has(fields, "Date")) return fields;
+    const buf = try arena.create([29]u8);
+    const out = try arena.alloc(Field, fields.len + 1);
+    @memcpy(out[0..fields.len], fields);
+    out[fields.len] = .{ .name = "Date", .value = http.formatDate(buf, received) };
+    return out;
+}
+
+/// Whether a method is idempotent (RFC 9110 §9.2.2), so may be retried
+/// automatically.
+pub fn idempotentMethod(method: []const u8) bool {
+    return safeMethod(method) or std.mem.eql(u8, method, "PUT") or std.mem.eql(u8, method, "DELETE");
+}
+
+/// Fields a 304 replaces (§3.2): all but those never stored and
+/// Content-Length.
+fn updated(name: []const u8) bool {
+    return storedField(name) and !std.ascii.eqlIgnoreCase(name, "Content-Length");
+}
+
+/// Whether a client's conditional GET or HEAD is answered by a stored 200
+/// with a 304 (§4.3.2, RFC 9110 §13.2.2): If-None-Match by weak
+/// comparison, else If-Modified-Since against Last-Modified (or Date, or
+/// the time received). If-Match and If-Unmodified-Since are for the
+/// origin and not evaluated.
+pub fn notModified(method: []const u8, req: []const Field, s: Stored) bool {
+    if (s.code != 200) return false;
+    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) return false;
+    var inm = http.values(req, "If-None-Match");
+    if (inm.next() != null) {
+        const etag = ETag.parse(http.get(s.fields, "ETag") orelse return false) orelse return false;
+        var members: Members = .{ .lines = http.values(req, "If-None-Match") };
+        while (members.next()) |m| {
+            if (std.mem.eql(u8, m, "*")) return true;
+            if (ETag.parse(m)) |t| if (t.weakEql(etag)) return true;
+        }
+        return false;
+    }
+    // RFC 9110 §13.1.3: ignored unless a single valid HTTP-date.
+    var ims_lines = http.values(req, "If-Modified-Since");
+    const ims_text = ims_lines.next() orelse return false;
+    if (ims_lines.next() != null) return false;
+    const ims = http.parseDate(ims_text) orelse return false;
+    const lm = http.getDate(s.fields, "Last-Modified") orelse s.date();
+    return lm <= ims;
+}
+
+/// The fields of a 304 made from a stored response (RFC 9110 §15.4.5),
+/// plus Last-Modified when there is no ETag.
+pub fn notModifiedFields(arena: std.mem.Allocator, stored: []const Field) ![]const Field {
+    var out: std.ArrayList(Field) = .empty;
+    const has_etag = http.has(stored, "ETag");
+    for (stored) |f| {
+        for ([_][]const u8{ "Content-Location", "Date", "ETag", "Vary", "Cache-Control", "Expires", "Last-Modified" }) |n| {
+            if (!std.ascii.eqlIgnoreCase(f.name, n)) continue;
+            if (has_etag and std.ascii.eqlIgnoreCase(n, "Last-Modified")) continue;
+            try out.append(arena, f);
+        }
+    }
+    return out.items;
+}
+
+/// Whether a method is safe (RFC 9110 §9.2.1); a non-error response to
+/// any other invalidates the target URI (§4.4).
+pub fn safeMethod(method: []const u8) bool {
+    for ([_][]const u8{ "GET", "HEAD", "OPTIONS", "TRACE" }) |m| if (std.mem.eql(u8, method, m)) return true;
+    return false;
+}
+
+// Tests. Each cites the rule it checks.
+
 const testing = std.testing;
+const day = 24 * 60 * 60;
+const t0: i64 = 1_700_000_000;
 
 fn ccOf(arena: std.mem.Allocator, value: []const u8) !CacheControl {
     return parseCacheControl(arena, &.{.{ .name = "Cache-Control", .value = value }});
 }
 
-test "parse cache-control" {
-    var a: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer a.deinit();
-    const cc = try ccOf(a.allocator(), "max-age=60, no-cache, private=\"a\\\"b\", s-maxage=5");
-    try testing.expectEqualStrings("60", cc.get("max-age").?);
-    try testing.expect(cc.has("no-cache"));
-    try testing.expectEqualStrings("a\"b", cc.get("private").?);
-    try testing.expectEqual(@as(?i64, 5), cc.deltaSeconds("s-maxage"));
-    try testing.expectEqual(@as(?i64, null), cc.deltaSeconds("private"));
+fn date(arena: std.mem.Allocator, secs: i64) ![]const u8 {
+    const buf = try arena.create([29]u8);
+    return http.formatDate(buf, secs);
 }
 
-test "can cache" {
+/// A 200 received at `t0` for a request sent at `t0`.
+fn storedAt(arena: std.mem.Allocator, fields: []const Field) !Stored {
+    return .{ .code = 200, .fields = fields, .cc = try parseCacheControl(arena, fields), .request_time = t0, .response_time = t0 };
+}
+
+test "§5.2: cache-control syntax" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
-    try testing.expect(try canCache(ar, "GET", &.{}, 200, &.{}, true));
-    try testing.expect(!try canCache(ar, "POST", &.{}, 200, &.{}, true));
-    try testing.expect(!try canCache(ar, "GET", &.{}, 500, &.{}, true));
-    try testing.expect(try canCache(ar, "GET", &.{}, 500, &.{.{ .name = "Cache-Control", .value = "max-age=5" }}, true));
-    try testing.expect(!try canCache(ar, "GET", &.{}, 200, &.{.{ .name = "Cache-Control", .value = "private" }}, true));
-    const no_store: []const Field = &.{.{ .name = "Cache-Control", .value = "no-store" }};
-    try testing.expect(!try canCache(ar, "GET", no_store, 200, &.{}, true));
-    try testing.expect(try canCache(ar, "GET", no_store, 200, &.{}, false));
+    const cc = try ccOf(ar, "Max-Age=60 , no-cache, private=\"a\\\"b, c\", s-maxage=5,,");
+    try testing.expectEqual(CacheControl.Delta{ .value = 60 }, cc.delta("max-age"));
+    try testing.expect(cc.has("NO-CACHE"));
+    try testing.expectEqualStrings("a\"b, c", cc.get("private").?);
+    try testing.expectEqual(CacheControl.Delta{ .value = 5 }, cc.delta("s-maxage"));
+    try testing.expectEqual(CacheControl.Delta.invalid, cc.delta("private"));
+    try testing.expectEqual(CacheControl.Delta.absent, cc.delta("min-fresh"));
+
+    // Every field line counts; a malformed member is skipped alone.
+    const two = try parseCacheControl(ar, &.{
+        .{ .name = "Cache-Control", .value = "public, =bad, max-age" },
+        .{ .name = "cache-control", .value = "no-store" },
+    });
+    try testing.expect(two.has("public") and two.has("no-store"));
+    try testing.expectEqual(CacheControl.Delta.invalid, two.delta("max-age"));
+
+    // §4.2.1: the first occurrence is used.
+    try testing.expectEqual(CacheControl.Delta{ .value = 1 }, (try ccOf(ar, "max-age=1, max-age=99")).delta("max-age"));
+    // §1.2.2: overflow saturates at 2^31.
+    try testing.expectEqual(CacheControl.Delta{ .value = max_delta }, (try ccOf(ar, "max-age=99999999999999999999999")).delta("max-age"));
 }
 
-test "vary" {
+test "§3: what may be stored" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const none: CacheControl = .{};
+    const store = struct {
+        fn f(ar_: std.mem.Allocator, req: []const Field, code: u16, cc: []const u8) !bool {
+            const resp: []const Field = if (cc.len == 0) &.{} else &.{.{ .name = "Cache-Control", .value = cc }};
+            return canStore("GET", req, try parseCacheControl(ar_, req), code, resp, try parseCacheControl(ar_, resp));
+        }
+    }.f;
+    try testing.expect(try store(ar, &.{}, 200, ""));
+    try testing.expect(!canStore("POST", &.{}, none, 200, &.{}, none));
+    // Heuristically cacheable statuses (RFC 9110 §15.1), 308 included.
+    try testing.expect(try store(ar, &.{}, 308, ""));
+    try testing.expect(!try store(ar, &.{}, 302, ""));
+    try testing.expect(!try store(ar, &.{}, 500, ""));
+    try testing.expect(try store(ar, &.{}, 500, "max-age=5"));
+    try testing.expect(try store(ar, &.{}, 302, "public"));
+    try testing.expect(canStore("GET", &.{}, none, 500, &.{.{ .name = "Expires", .value = "0" }}, none));
+    // Not understood: partial content, 304s, 1xx, unknown codes.
+    try testing.expect(!try store(ar, &.{}, 206, "max-age=5"));
+    try testing.expect(!try store(ar, &.{}, 304, "max-age=5"));
+    try testing.expect(!try store(ar, &.{}, 299, "max-age=5"));
+    // no-store, private (qualified too), and must-understand (§5.2.2.3).
+    try testing.expect(!try store(ar, &.{}, 200, "no-store"));
+    try testing.expect(!try store(ar, &.{}, 200, "private"));
+    try testing.expect(!try store(ar, &.{}, 200, "private=\"Set-Cookie\""));
+    try testing.expect(try store(ar, &.{}, 200, "must-understand, no-store"));
+    try testing.expect(!try store(ar, &.{}, 299, "must-understand, no-store, max-age=5"));
+    // no-cache may be stored; it is validated before every use.
+    try testing.expect(try store(ar, &.{}, 200, "no-cache"));
+    // §3.5: Authorization.
+    const auth: []const Field = &.{.{ .name = "Authorization", .value = "Basic x" }};
+    try testing.expect(!try store(ar, auth, 200, "max-age=60"));
+    try testing.expect(try store(ar, auth, 200, "public"));
+    try testing.expect(try store(ar, auth, 200, "s-maxage=60"));
+    try testing.expect(try store(ar, auth, 200, "must-revalidate, max-age=60"));
+    // §5.2.1.5: request no-store, when request directives are honoured.
+    const no_store: []const Field = &.{.{ .name = "Cache-Control", .value = "no-store" }};
+    try testing.expect(!try store(ar, no_store, 200, ""));
+    try testing.expect(canStore("GET", no_store, null, 200, &.{}, none));
+}
+
+test "§4.2.1, §4.2.2: freshness lifetime" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const h: Heuristic = .{};
+    const d = try date(ar, t0);
+    try testing.expectEqual(@as(i64, 7), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Cache-Control", .value = "max-age=9, s-maxage=7" }}), h));
+    // max-age overrides Expires (§5.3).
+    try testing.expectEqual(@as(i64, 9), freshnessLifetime(try storedAt(ar, &.{
+        .{ .name = "Cache-Control", .value = "max-age=9" },
+        .{ .name = "Expires", .value = try date(ar, t0 + 100) },
+    }), h));
+    try testing.expectEqual(@as(i64, 100), freshnessLifetime(try storedAt(ar, &.{
+        .{ .name = "Date", .value = d },
+        .{ .name = "Expires", .value = try date(ar, t0 + 100) },
+    }), h));
+    // Expires without Date: against the time received.
+    try testing.expectEqual(@as(i64, 50), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Expires", .value = try date(ar, t0 + 50) }}), h));
+    // Invalid Expires, and invalid max-age: already stale.
+    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Expires", .value = "0" }}), h));
+    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &.{
+        .{ .name = "Cache-Control", .value = "max-age=\"x\"" },
+        .{ .name = "Expires", .value = try date(ar, t0 + 50) },
+    }), h));
+    // Heuristic: 10% of the time since Last-Modified, at most a day.
+    try testing.expectEqual(@as(i64, 1000), freshnessLifetime(try storedAt(ar, &.{
+        .{ .name = "Date", .value = d },
+        .{ .name = "Last-Modified", .value = try date(ar, t0 - 10_000) },
+    }), h));
+    try testing.expectEqual(@as(i64, day), freshnessLifetime(try storedAt(ar, &.{
+        .{ .name = "Date", .value = d },
+        .{ .name = "Last-Modified", .value = try date(ar, t0 - 365 * day) },
+    }), h));
+    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Date", .value = d }}), h));
+    // Not for a status that is not heuristically cacheable.
+    var s = try storedAt(ar, &.{ .{ .name = "Date", .value = d }, .{ .name = "Last-Modified", .value = try date(ar, t0 - 10_000) } });
+    s.code = 302;
+    try testing.expectEqual(@as(i64, 0), freshnessLifetime(s, h));
+}
+
+test "§4.2.3: age" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    // Age counts, plus the response delay.
+    var s = try storedAt(ar, &.{ .{ .name = "Date", .value = try date(ar, t0) }, .{ .name = "Age", .value = "30" } });
+    s.request_time = t0 - 2;
+    try testing.expectEqual(@as(i64, 32 + 10), currentAge(s, t0 + 10));
+    // The apparent age, when larger.
+    s = try storedAt(ar, &.{ .{ .name = "Date", .value = try date(ar, t0 - 100) }, .{ .name = "Age", .value = "5" } });
+    try testing.expectEqual(@as(i64, 100), currentAge(s, t0));
+    // §5.1: the first member of a list; an invalid value is ignored.
+    s = try storedAt(ar, &.{.{ .name = "Age", .value = "7, 9" }});
+    try testing.expectEqual(@as(i64, 7), currentAge(s, t0));
+    s = try storedAt(ar, &.{.{ .name = "Age", .value = "-3" }});
+    try testing.expectEqual(@as(i64, 0), currentAge(s, t0));
+}
+
+test "§4, §4.2.4, §5.2: reuse" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const h: Heuristic = .{};
+    const r = struct {
+        fn f(ar_: std.mem.Allocator, req_cc: []const u8, resp_cc: []const u8, age: i64) !Reuse {
+            const s = try storedAt(ar_, &.{ .{ .name = "Date", .value = try date(ar_, t0) }, .{ .name = "Cache-Control", .value = resp_cc } });
+            return reuse(try ccOf(ar_, req_cc), s, t0 + age, .{});
+        }
+    }.f;
+    try testing.expectEqual(Reuse.can, try r(ar, "", "max-age=60", 10));
+    try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "", "max-age=60", 60));
+    // no-cache: validate even when fresh; never stale.
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "max-age=60, no-cache", 1));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "no-cache=\"Set-Cookie\"", 1));
+    // Stale and forbidden from being served stale.
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "max-age=60, must-revalidate", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "max-age=60, proxy-revalidate", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "s-maxage=60", 61));
+    try testing.expectEqual(Reuse.can, try r(ar, "", "s-maxage=60", 59));
+    // Request directives.
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "no-cache", "max-age=60", 1));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "max-age=5", "max-age=60", 10));
+    try testing.expectEqual(Reuse.can, try r(ar, "max-age=15", "max-age=60", 10));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "min-fresh=55", "max-age=60", 10));
+    try testing.expectEqual(Reuse.can, try r(ar, "min-fresh=40", "max-age=60", 10));
+    try testing.expectEqual(Reuse.can, try r(ar, "max-stale", "max-age=60", 1000));
+    try testing.expectEqual(Reuse.can, try r(ar, "max-stale=10", "max-age=60", 70));
+    try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "max-stale=10", "max-age=60", 71));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "max-stale", "max-age=60, must-revalidate", 1000));
+    // max-age without max-stale: no stale response.
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "max-age=1000", "max-age=60", 70));
+    // Pragma is deprecated (§5.4) and has no effect.
+    const s = try storedAt(ar, &.{.{ .name = "Cache-Control", .value = "max-age=60" }});
+    try testing.expectEqual(Reuse.can, reuse(try parseCacheControl(ar, &.{.{ .name = "Pragma", .value = "no-cache" }}), s, t0, h));
+    // Request directives not honoured.
+    try testing.expectEqual(Reuse.can, reuse(null, s, t0, h));
+}
+
+test "§4.1: vary" {
     const resp: []const Field = &.{.{ .name = "Vary", .value = "Accept-Encoding, Accept-Language" }};
-    const gz: []const Field = &.{.{ .name = "Accept-Encoding", .value = "gzip" }};
-    const id: []const Field = &.{.{ .name = "accept-encoding", .value = "identity" }};
+    const gz: []const Field = &.{.{ .name = "Accept-Encoding", .value = "gzip, br" }};
     try testing.expect(varyMatches(gz, gz, resp));
-    try testing.expect(!varyMatches(id, gz, resp));
+    // Whitespace and line splits are not differences.
+    try testing.expect(varyMatches(&.{
+        .{ .name = "accept-encoding", .value = "gzip" },
+        .{ .name = "Accept-Encoding", .value = " br" },
+    }, gz, resp));
+    try testing.expect(!varyMatches(&.{.{ .name = "Accept-Encoding", .value = "identity" }}, gz, resp));
     try testing.expect(!varyMatches(&.{}, gz, resp));
-    try testing.expect(varyMatches(id, gz, &.{}));
+    try testing.expect(varyMatches(&.{}, &.{}, resp));
     try testing.expect(!varyMatches(gz, gz, &.{.{ .name = "Vary", .value = "*" }}));
+}
+
+test "§4.3.1: validators" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const lm = try date(ar, t0 - 50);
+    const v = try validators(ar, try storedAt(ar, &.{ .{ .name = "ETag", .value = "\"x\"" }, .{ .name = "Last-Modified", .value = lm } }));
+    try testing.expectEqualStrings("\"x\"", http.get(v, "If-None-Match").?);
+    try testing.expectEqualStrings(lm, http.get(v, "If-Modified-Since").?);
+    const no_lm = try validators(ar, try storedAt(ar, &.{}));
+    try testing.expect(!http.has(no_lm, "If-None-Match"));
+    try testing.expectEqualStrings(try date(ar, t0), http.get(no_lm, "If-Modified-Since").?);
+}
+
+test "§3.2, §4.3.4: freshening" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const old: []const Field = &.{
+        .{ .name = "ETag", .value = "\"v1\"" },
+        .{ .name = "Cache-Control", .value = "max-age=1" },
+        .{ .name = "Content-Length", .value = "10" },
+        .{ .name = "Date", .value = "old" },
+        .{ .name = "Age", .value = "500" },
+        .{ .name = "X-Kept", .value = "k" },
+    };
+    const f = (try freshen(ar, old, &.{
+        .{ .name = "ETag", .value = "\"v1\"" },
+        .{ .name = "Cache-Control", .value = "max-age=60" },
+        .{ .name = "Content-Length", .value = "0" },
+        .{ .name = "Connection", .value = "close" },
+    }, t0)).?;
+    try testing.expectEqualStrings("max-age=60", http.get(f, "Cache-Control").?);
+    try testing.expectEqualStrings("10", http.get(f, "Content-Length").?);
+    try testing.expectEqualStrings("k", http.get(f, "X-Kept").?);
+    // The old Date and Age go; a 304 without Date gets its receive time.
+    try testing.expectEqualStrings(try date(ar, t0), http.get(f, "Date").?);
+    try testing.expect(!http.has(f, "Age") and !http.has(f, "Connection"));
+    // Another representation's 304 updates nothing.
+    try testing.expect(try freshen(ar, old, &.{.{ .name = "ETag", .value = "\"v2\"" }}, t0) == null);
+    try testing.expect(try freshen(ar, old, &.{.{ .name = "ETag", .value = "W/\"v1\"" }}, t0) != null);
+    try testing.expect(try freshen(ar, &.{.{ .name = "ETag", .value = "W/\"v1\"" }}, &.{.{ .name = "ETag", .value = "\"v1\"" }}, t0) == null);
+}
+
+test "§4.3.2, RFC 9110 §13.2.2: client conditionals" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const s = try storedAt(ar, &.{ .{ .name = "ETag", .value = "W/\"v1\"" }, .{ .name = "Last-Modified", .value = try date(ar, t0 - 100) } });
+    try testing.expect(notModified("GET", &.{.{ .name = "If-None-Match", .value = "\"a\", \"v1\"" }}, s));
+    try testing.expect(notModified("HEAD", &.{.{ .name = "If-None-Match", .value = "*" }}, s));
+    try testing.expect(!notModified("GET", &.{.{ .name = "If-None-Match", .value = "\"v2\"" }}, s));
+    try testing.expect(!notModified("POST", &.{.{ .name = "If-None-Match", .value = "*" }}, s));
+    try testing.expect(notModified("GET", &.{.{ .name = "If-Modified-Since", .value = try date(ar, t0 - 100) }}, s));
+    try testing.expect(!notModified("GET", &.{.{ .name = "If-Modified-Since", .value = try date(ar, t0 - 101) }}, s));
+    try testing.expect(!notModified("GET", &.{.{ .name = "If-Modified-Since", .value = "garbage" }}, s));
+    // If-None-Match takes precedence over If-Modified-Since.
+    try testing.expect(!notModified("GET", &.{
+        .{ .name = "If-None-Match", .value = "\"v2\"" },
+        .{ .name = "If-Modified-Since", .value = try date(ar, t0) },
+    }, s));
+    var s404 = s;
+    s404.code = 404;
+    try testing.expect(!notModified("GET", &.{.{ .name = "If-None-Match", .value = "*" }}, s404));
+
+    const f = try notModifiedFields(ar, &.{
+        .{ .name = "ETag", .value = "\"v1\"" },
+        .{ .name = "Last-Modified", .value = "x" },
+        .{ .name = "Content-Type", .value = "text/plain" },
+        .{ .name = "Cache-Control", .value = "max-age=5" },
+    });
+    try testing.expect(http.has(f, "ETag") and http.has(f, "Cache-Control"));
+    try testing.expect(!http.has(f, "Last-Modified") and !http.has(f, "Content-Type"));
 }

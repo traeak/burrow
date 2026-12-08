@@ -1,4 +1,4 @@
-//! grove: an HTTP caching proxy (RFC 7234), ported from Go, with an ATS
+//! grove: an HTTP caching proxy (RFC 9111), ported from Go, with an ATS
 //! disk cache, read through cyclone, as a tier behind the memory cache.
 
 pub const http = @import("http.zig");

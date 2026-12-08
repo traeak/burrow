@@ -75,10 +75,23 @@ pub const Ring = struct {
 
     /// The parent for `name` after `failures` earlier parents failed: each
     /// failure moves one point along the ring (Go grove `NextWrap`).
+    /// The parent for `name` after `failures` failed tries: the
+    /// `failures`-th distinct node met walking the ring from `name`'s
+    /// point, cycling when every node has failed. Each retry so goes to
+    /// another parent (the next point is usually the same node again).
     pub fn parent(r: Ring, name: []const u8, failures: usize) ?u32 {
-        var i = r.lookup(name) orelse return null;
-        i = (i + failures) % r.points.len;
-        return r.points[i].node;
+        const start = r.lookup(name) orelse return null;
+        var seen: [64]u32 = undefined;
+        var n: usize = 0;
+        for (0..r.points.len) |j| {
+            const node = r.points[(start + j) % r.points.len].node;
+            if (std.mem.indexOfScalar(u32, seen[0..n], node) != null) continue;
+            if (n == failures) return node;
+            seen[n] = node;
+            n += 1;
+            if (n == seen.len) break;
+        }
+        return seen[failures % n];
     }
 };
 
@@ -97,6 +110,19 @@ test "siphash matches the reference vector" {
     var out: [8]u8 = undefined;
     SipHash.create(&out, &msg, &key);
     try std.testing.expectEqual(@as(u64, 0xa129ca6149be45e5), std.mem.readInt(u64, &out, .little));
+}
+
+test "each retry goes to another parent" {
+    const gpa = std.testing.allocator;
+    var ring: Ring = try .init(gpa, &.{ .{ .name = "http://a" }, .{ .name = "http://b" }, .{ .name = "http://c" } }, default_replicas);
+    defer ring.deinit(gpa);
+    for ([_][]const u8{ "/", "/x", "/dp1", "/a/b?c" }) |name| {
+        const p0 = ring.parent(name, 0).?;
+        const p1 = ring.parent(name, 1).?;
+        const p2 = ring.parent(name, 2).?;
+        try std.testing.expect(p0 != p1 and p1 != p2 and p0 != p2);
+        try std.testing.expectEqual(p0, ring.parent(name, 3).?);
+    }
 }
 
 test "lookups are consistent and land on a node" {

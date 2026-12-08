@@ -1,6 +1,6 @@
-# grove configuration (Zig grove). Keys are those of Go grove's grove.cfg;
-# see README.md.
-rfc_compliant = false
+# grove configuration (Zig grove); see README.md.
+# Honour clients' Cache-Control request directives (RFC 9111 §5.2.1).
+request_cache_control = false
 port = 8080
 cache_size_bytes = 50000
 remap_rules_file = "./remap.toml"

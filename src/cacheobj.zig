@@ -1,4 +1,4 @@
-//! A response held in memory: Go grove's `cacheobj.CacheObj`.
+//! A response held in memory.
 //!
 //! Each object owns an arena holding everything it points to, and a
 //! reference count: the memory cache holds one reference, and every
@@ -15,7 +15,7 @@ pub const CacheObj = struct {
     refs: std.atomic.Value(u32) = .init(1),
 
     body: []const u8,
-    /// The request that fetched it (for Vary, and `canReuseStored`).
+    /// The request that fetched it (for Vary).
     req_fields: []const Field,
     resp_fields: []const Field,
     resp_cc: rfc.CacheControl,
@@ -25,16 +25,22 @@ pub const CacheObj = struct {
     origin_code: u16,
     /// The parent's proxy host, for the event log.
     proxy: []const u8,
-    /// When grove sent the request to the parent (seconds).
-    req_time: i64,
-    /// When grove received the parent's response.
-    req_resp_time: i64,
-    /// The parent's Date, or `req_resp_time` without one.
-    resp_resp_time: i64,
-    /// Last-Modified, or the Date without one.
-    last_modified: i64,
-    /// Bytes counted against the cache: the body (as in Go grove, headers
-    /// are not counted).
+    /// When grove sent the request to the parent, or last validated the
+    /// response (seconds; RFC 9111 §4.2.3 request_time).
+    request_time: i64,
+    /// When grove received that response (response_time).
+    response_time: i64,
+    /// Whether the response may be stored (RFC 9111 §3), so shared with
+    /// other requests: concurrent ones collapsed onto its fetch included.
+    storable: bool,
+    /// The body is not held here but in the cyclone tier (an ATS object
+    /// too large to promote, kept here only with its freshened fields).
+    tier_body: bool,
+    /// For `tier_body`: the tier object's response time, to know it is
+    /// still the same object.
+    tier_stamp: i64,
+    /// Bytes counted against the cache: the body and the response fields
+    /// (all there is of a `tier_body` object).
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
 
@@ -45,10 +51,11 @@ pub const CacheObj = struct {
         code: u16,
         origin_code: u16,
         proxy: []const u8 = "",
-        req_time: i64,
-        req_resp_time: i64,
-        resp_resp_time: i64,
-        last_modified: i64,
+        request_time: i64,
+        response_time: i64,
+        storable: bool = false,
+        tier_body: bool = false,
+        tier_stamp: i64 = 0,
     };
 
     /// Copies `in` into a new object with one reference.
@@ -68,13 +75,19 @@ pub const CacheObj = struct {
             .code = in.code,
             .origin_code = in.origin_code,
             .proxy = try a.dupe(u8, in.proxy),
-            .req_time = in.req_time,
-            .req_resp_time = in.req_resp_time,
-            .resp_resp_time = in.resp_resp_time,
-            .last_modified = in.last_modified,
-            .size = in.body.len,
+            .request_time = in.request_time,
+            .response_time = in.response_time,
+            .storable = in.storable,
+            .tier_body = in.tier_body,
+            .tier_stamp = in.tier_stamp,
+            .size = in.body.len + fieldBytes(resp),
         };
         return obj;
+    }
+
+    /// The object as RFC 9111's rules see it.
+    pub fn stored(obj: *const CacheObj) rfc.Stored {
+        return .{ .code = obj.code, .fields = obj.resp_fields, .cc = obj.resp_cc, .request_time = obj.request_time, .response_time = obj.response_time };
     }
 
     pub fn retain(obj: *CacheObj) *CacheObj {
@@ -90,6 +103,12 @@ pub const CacheObj = struct {
     }
 };
 
+fn fieldBytes(fields: []const Field) u64 {
+    var n: u64 = 0;
+    for (fields) |f| n += f.name.len + f.value.len + 4;
+    return n;
+}
+
 test "create, retain, release" {
     const gpa = std.testing.allocator;
     var body = [_]u8{ 'h', 'i' };
@@ -99,14 +118,12 @@ test "create, retain, release" {
         .resp_fields = &.{.{ .name = "Cache-Control", .value = "max-age=9" }},
         .code = 200,
         .origin_code = 200,
-        .req_time = 1,
-        .req_resp_time = 2,
-        .resp_resp_time = 2,
-        .last_modified = 2,
+        .request_time = 1,
+        .response_time = 2,
     });
     body[0] = 'x';
     try std.testing.expectEqualStrings("hi", obj.body);
-    try std.testing.expectEqual(@as(?i64, 9), obj.resp_cc.deltaSeconds("max-age"));
+    try std.testing.expectEqual(rfc.CacheControl.Delta{ .value = 9 }, obj.resp_cc.delta("max-age"));
     _ = obj.retain();
     obj.release();
     obj.release();

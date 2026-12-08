@@ -73,7 +73,7 @@ pub fn parseDate(text: []const u8) ?i64 {
     return if (t == 0) null else t;
 }
 
-/// The HTTP-date in field `name`, if present and valid (go-rfc `GetHTTPDate`).
+/// The HTTP-date in field `name`, if present and valid.
 pub fn getDate(fields: []const Field, name: []const u8) ?i64 {
     return parseDate(get(fields, name) orelse return null);
 }

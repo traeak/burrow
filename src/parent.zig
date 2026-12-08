@@ -37,6 +37,8 @@ pub const Error = error{
     BadResponse,
     BodyTooLong,
     ParentFailed,
+    /// No connection could be made: nothing was sent.
+    ConnectFailed,
     /// No connection within `connect_timeout_ms`.
     ConnectTimeout,
     /// No complete response within `timeout_ms`.
@@ -52,16 +54,16 @@ pub const Error = error{
 /// With timeouts, the request runs as a task of its own beside a watcher;
 /// when a limit passes, the request is canceled (its blocking connect,
 /// read or write returns) and its connection is discarded.
-pub fn request(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options) Error!Response {
-    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0) return requestUntimed(client, arena, method, uri, fields, opts, null);
+pub fn request(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options) Error!Response {
+    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0) return requestUntimed(client, arena, method, uri, fields, body, opts, null);
     const io = client.io;
     var progress: Progress = .{};
     var buf: [2]Race = undefined;
     var sel: Io.Select(Race) = .init(io, &buf);
     // Without a unit of concurrency to spare, the request runs without
     // its limits rather than not at all.
-    sel.concurrent(.done, requestUntimed, .{ client, arena, method, uri, fields, opts, &progress }) catch
-        return requestUntimed(client, arena, method, uri, fields, opts, null);
+    sel.concurrent(.done, requestUntimed, .{ client, arena, method, uri, fields, body, opts, &progress }) catch
+        return requestUntimed(client, arena, method, uri, fields, body, opts, null);
     sel.concurrent(.limit, watch, .{ io, &progress, opts }) catch {};
     const first = sel.await() catch {
         sel.cancelDiscard();
@@ -114,21 +116,21 @@ fn watch(io: Io, progress: *Progress, opts: Options) Limit {
 /// A pooled connection the parent has meanwhile closed fails before any
 /// response arrives; GET and HEAD are then sent again on another
 /// connection.
-fn requestUntimed(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options, progress: ?*Progress) Error!Response {
+fn requestUntimed(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, progress: ?*Progress) Error!Response {
     const idempotent = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
     var attempts: usize = if (idempotent) 3 else 1;
     while (true) {
         attempts -= 1;
         // A cancelation is delivered once: retrying after one would block
         // with nothing left to stop it.
-        return exchange(client, arena, method, uri, fields, opts, progress) catch |err| switch (err) {
+        return exchange(client, arena, method, uri, fields, body, opts, progress) catch |err| switch (err) {
             error.NoResponse => if (attempts > 0) continue else error.ParentFailed,
             else => |e| e,
         };
     }
 }
 
-fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options, progress: ?*Progress) (Error || error{NoResponse})!Response {
+fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress) (Error || error{NoResponse})!Response {
     const io = client.io;
     const target = splitUri(uri) orelse return error.BadUri;
     const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(target.scheme, "http"))
@@ -143,7 +145,7 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
     const req_time = now(io);
     const conn = client.connect(host, port, protocol) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
-        else => error.ParentFailed,
+        else => error.ConnectFailed,
     };
     if (progress) |p| p.connected.store(true, .release);
     var reusable = false;
@@ -154,7 +156,8 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
 
     // The request head.
     const w = conn.writer();
-    writeHead(w, method, target, port, protocol, fields) catch return failure(conn, error.NoResponse);
+    writeHead(w, method, target, port, protocol, fields, req_body) catch return failure(conn, error.NoResponse);
+    if (req_body) |b| w.writeAll(b) catch return failure(conn, error.NoResponse);
     conn.flush() catch return failure(conn, error.NoResponse);
 
     // The response head. 1xx responses before the final one are skipped.
@@ -251,7 +254,9 @@ fn splitUri(uri: []const u8) ?Target {
     return .{ .scheme = scheme, .host = host, .port = port, .path = path };
 }
 
-fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: std.http.Client.Protocol, fields: []const Field) !void {
+/// The request head; with `body`, its Content-Length (the client's
+/// framing fields are not passed on).
+fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: std.http.Client.Protocol, fields: []const Field, body: ?[]const u8) !void {
     const slash = if (t.path[0] == '?') "/" else "";
     try w.print("{s} {s}{s} HTTP/1.1\r\n", .{ method, slash, t.path });
     // Host: the parent's FQDN, with the port when it is not the default.
@@ -263,10 +268,11 @@ fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: 
     if (port != defaultPort(protocol)) try w.print(":{d}", .{port});
     try w.writeAll("\r\n");
     for (fields) |f| {
-        if (std.ascii.eqlIgnoreCase(f.name, "Host") or http.isHopByHop(f.name)) continue;
+        if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
         if (std.mem.indexOfAny(u8, f.name, "\r\n:") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
         try w.print("{s}: {s}\r\n", .{ f.name, f.value });
     }
+    if (body) |b| try w.print("Content-Length: {d}\r\n", .{b.len});
     try w.writeAll("\r\n");
 }
 
@@ -354,7 +360,7 @@ test "a parent that never answers times out" {
     var buf: [64]u8 = undefined;
     const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
     const t0 = Io.Clock.awake.now(io);
-    try std.testing.expectError(error.Timeout, request(&client, arena.allocator(), "GET", uri, &.{}, .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.Timeout, request(&client, arena.allocator(), "GET", uri, &.{}, null, .{ .timeout_ms = 200 }));
     const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(ms >= 200 and ms < 2000);
 }

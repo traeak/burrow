@@ -5,7 +5,7 @@
 //! the cache-key URL (grove's `Rule.cacheUrl`, the post-remap URL ATS
 //! keys on), and the alternate is chosen from the client's own request
 //! fields with ATS's `SelectFromAlternates`. Freshness is then grove's
-//! decision (`rfc.canReuseStored`), as for memory objects.
+//! decision (`rfc.reuse`), as for memory objects.
 //!
 //! The spans must not be in use by ATS while grove reads them; nothing is
 //! ever written to them.

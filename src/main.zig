@@ -8,7 +8,7 @@ const grove = @import("grove");
 const usage =
     \\usage: grove -cfg FILE [--access-log]
     \\
-    \\An HTTP caching proxy (RFC 7234). FILE is the TOML config (see README.md);
+    \\An HTTP caching proxy (RFC 9111). FILE is the TOML config (see README.md);
     \\its "cyclone" section serves objects from an ATS disk cache, read-only.
     \\ATS must not be running on those spans.
     \\
@@ -104,12 +104,18 @@ pub fn main(init: std.process.Init) !void {
         .getter = .init(gpa, io),
         .throttlers = throttlers,
         .client = &client,
-        .strict = cfg.rfc_compliant,
+        .request_cache_control = cfg.request_cache_control,
+        .heuristic = .{
+            .lm_factor = cfg.heuristic_lm_factor,
+            .max = cfg.heuristic_max_s,
+            .no_last_modified = cfg.heuristic_no_last_modified_s,
+        },
         .connection_close = cfg.connection_close,
         .access_log = access_log,
         .parent_options = .{ .connect_timeout_ms = cfg.parent_request_timeout_ms },
     };
     defer handler.getter.deinit();
+    defer handler.invalidated.deinit(gpa);
 
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
     const listener = addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });

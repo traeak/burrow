@@ -30,7 +30,7 @@ those spans. Nothing is written to them; new objects go to memory only.
 ```bash
 zig build                          # zig-out/bin/grove
 zig build -Doptimize=ReleaseFast
-zig build test                     # unit tests, and replays of Go golden data
+zig build test                     # unit tests
 ./zig-out/bin/grove -cfg conf/grove.toml [--access-log]
 ```
 
@@ -78,33 +78,83 @@ ATS keys on after its own remap.
 When either passes, the request is canceled, its connection dropped, and
 the next parent is tried (up to `retry_num` retries). If every parent
 timed out the client gets 504 (502 when they refused or failed), or a stale
-cached copy where RFC 7234 allows serving stale.
+cached copy where RFC 9111 allows serving stale.
+
+## Caching
+
+grove is a shared cache following RFC 9111, with RFC 9110 for conditional
+requests. Each rule in `src/rfc.zig` cites its section, and is tested.
+
+- **Storing (§3):** GET and HEAD only; never `no-store` or `private`
+  responses, 206 (ranges are not cached) or unknown statuses; a response to
+  a request with `Authorization` only with `public`, `s-maxage` or
+  `must-revalidate` (§3.5). `must-understand` is honoured. Without explicit
+  freshness, only the heuristically cacheable statuses are stored (200, 203,
+  204, 206, 300, 301, 308, 404, 405, 410, 414, 501), or `public` ones.
+- **Freshness (§4.2):** `s-maxage`, then `max-age`, then `Expires` (an
+  invalid one, such as `0`, is already expired). Otherwise a heuristic:
+  `heuristic_lm_factor` (10%) of the time since Last-Modified, at most
+  `heuristic_max_s` (a day); `heuristic_no_last_modified_s` (0, so always
+  validate) without Last-Modified. Age counts the `Age` field and the
+  response delay (§4.2.3), and every response served from the cache
+  carries a fresh `Age`.
+- **Validation (§4.3):** with `If-None-Match` from the stored ETag and
+  `If-Modified-Since` from Last-Modified (or Date). A 304 updates the
+  stored fields (§3.2) only if its entity tag matches; otherwise grove
+  fetches the full response. `no-cache` responses are stored and validated
+  on every use. Client `If-None-Match` and `If-Modified-Since` are
+  answered by grove with a 304 when the response satisfies them.
+- **Stale (§4.2.4):** served only when the parent cannot be reached or
+  answers 5xx while validating, and never with `no-cache`,
+  `must-revalidate`, `proxy-revalidate` or `s-maxage` (the 5xx is passed on
+  instead). A client's `max-stale` is honoured.
+- **Request directives (§5.2.1):** `no-cache`, `no-store`, `max-age`,
+  `min-fresh`, `max-stale` and `only-if-cached` (504 when nothing stored
+  will do), unless `request_cache_control = false`. `Pragma` is deprecated
+  (§5.4) and ignored.
+- **Vary (§4.1):** field values compare with whitespace and line splits
+  normalised; `Vary: *` never matches.
+- **Collapsed requests (§4):** concurrent misses for a URL make one parent
+  request, but its response is shared only if it may be stored (so a
+  `private` or authenticated response is never handed to another client).
+- **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
+  straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
+  answer removes the URL from memory; ATS tier copies of it, which grove
+  cannot delete, are validated before their next use. That list is kept in
+  memory (lost on restart, at most 65536 URLs).
+- **Memory accounting** counts response fields as well as bodies.
+- **Retries (RFC 9110 §9.2.2):** each retry goes to the next *distinct*
+  parent on the ring. POST, PATCH and unknown methods are tried again
+  only when the connection could not be made (nothing was sent), and never
+  on a retry code.
+- **Date (RFC 9110 §6.6.1):** a response without one gets the time it was
+  received, before it is stored or forwarded.
+- **Superseded responses:** when validation gets a response that may not
+  be stored (now `private`, say), the stored copy is dropped (and a tier
+  copy marked), so it is never served stale later.
+- **Tier objects** stored by ATS that these rules would not store (for an
+  authenticated request, or `private`) are treated as misses.
+- **Tier objects** freshened by a 304 are kept in memory with their new
+  fields (the body too, up to `promote_max_bytes`), so they are not
+  validated again on every request.
 
 ## Where it differs from Go grove
 
-- **Vary is honoured for memory objects.** go-rfc's Vary check never
-  rejects (it looks the field up by a lower-case key Go never stores), so
-  Go grove serves a body stored for one Accept-Encoding to every client.
+- **The caching rules follow RFC 9111** (above), not go-rfc's.
 - **HEAD misses are fetched as GET**, and the client's own conditionals and
-  Range are not sent to the parent for GET or HEAD. In Go grove a HEAD or a
-  conditional request can store an empty body or a 304 under the GET key.
-- **Stale is served when no parent answers**, where RFC 7234 §4.2.4 allows
-  it (go-rfc's `ReuseMustRevalidateCanStale`). Go grove means to, but its
-  retry loop turns a connection failure into a 502 first.
-- **Parent timeouts are enforced.** Go grove's `timeout_ms` is required but
-  never used; only its connect timeout applies.
-- **Config is TOML only**, with the same key names.
+  Range are not sent to the parent for GET or HEAD.
+- **Parent timeouts are enforced**, and request bodies are forwarded.
+- **Retries go to another parent.** Go grove takes the next point on the
+  ring, which with 1024 points per parent is usually the same parent. The
+  first choice is unchanged (checked against Go's own chash).
+- **Config is TOML only.** `rfc_compliant` is now `request_cache_control`.
 - Memory eviction happens as objects are added, not in a background task.
-
-Everything else in go-rfc's storing and reuse rules, quirks included, is
-kept, and checked against Go's own code: `src/testdata/go_golden.tsv`
-(see `src/golden_test.zig` for how to regenerate it).
 
 ## Not ported yet
 
 HTTPS serving, HTTP/2, plugins (so no event log or stats endpoints),
 `log_location_*` (messages go to stderr), client-side timeouts (a client
 that stalls holds its connection's thread), per-parent `proxy_url`, DSCP,
-config reload on SIGHUP, graceful shutdown. Request bodies are not forwarded, as
-in Go grove. `grovetccfg` stays in Go.
+config reload on SIGHUP, graceful shutdown, Range requests (grove sends
+the whole representation). `grovetccfg` stays in Go.
 

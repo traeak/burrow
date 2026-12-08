@@ -88,6 +88,17 @@ pub const MemCache = struct {
         }
     }
 
+    /// Drops `key`'s object, if any.
+    pub fn remove(c: *MemCache, key: []const u8) void {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const kv = c.map.fetchRemove(key) orelse return;
+        const e = kv.value;
+        c.lru.remove(&e.node);
+        c.bytes -= e.obj.size;
+        c.freeEntry(e);
+    }
+
     fn freeEntry(c: *MemCache, e: *Entry) void {
         e.obj.release();
         c.gpa.free(e.key);
@@ -117,10 +128,8 @@ fn testObj(len: usize) !*CacheObj {
         .resp_fields = &.{},
         .code = 200,
         .origin_code = 200,
-        .req_time = 0,
-        .req_resp_time = 0,
-        .resp_resp_time = 0,
-        .last_modified = 0,
+        .request_time = 0,
+        .response_time = 0,
     });
 }
 

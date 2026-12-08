@@ -10,9 +10,18 @@ const gib = 1024 * 1024 * 1024;
 const mib = 1024 * 1024;
 
 pub const Config = struct {
-    /// Honour client `Cache-Control: no-cache` and the like. False protects
-    /// origins from clients that would bypass the cache.
-    rfc_compliant: bool = true,
+    /// Honour the client's Cache-Control request directives (no-cache,
+    /// no-store, max-age, min-fresh, max-stale, only-if-cached). RFC 9111
+    /// §5.2.1 makes them advisory; false protects origins from clients
+    /// that would bypass the cache.
+    request_cache_control: bool = true,
+    /// Freshness for responses that give none (RFC 9111 §4.2.2): this
+    /// fraction of the time since Last-Modified, at most
+    /// `heuristic_max_s`; `heuristic_no_last_modified_s` without
+    /// Last-Modified.
+    heuristic_lm_factor: f64 = 0.1,
+    heuristic_max_s: u32 = 24 * 60 * 60,
+    heuristic_no_last_modified_s: u32 = 0,
     port: u16 = 80,
     https_port: u16 = 443,
     disable_http2: bool = false,
@@ -117,7 +126,7 @@ test "a TOML config loads, with defaults" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     const cfg = try parse(Config, a.allocator(),
-        \\rfc_compliant = false
+        \\request_cache_control = false
         \\port = 8080
         \\cache_size_bytes = 50000
         \\remap_rules_file = "./remap.toml"
@@ -136,7 +145,7 @@ test "a TOML config loads, with defaults" {
         \\seed = "/dev/sdc"
         \\skip = 8192
     , &diag);
-    try std.testing.expect(!cfg.rfc_compliant);
+    try std.testing.expect(!cfg.request_cache_control);
     try std.testing.expectEqual(@as(u16, 8080), cfg.port);
     try std.testing.expectEqual(@as(u64, 50000), cfg.cache_size_bytes);
     try std.testing.expectEqual(@as(u32, 30000), cfg.parent_request_timeout_ms);
