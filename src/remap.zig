@@ -1,0 +1,494 @@
+//! Remap rules, ported from Go grove's `remap` and `remapdata`: literal
+//! prefix matching from client URL to parent URL, the cache key, parent
+//! selection, retries and client IP filtering.
+//!
+//! The rules file is TOML (`remap.toml`), or Go grove's JSON for any other
+//! file name; both have the same keys. Plugin settings are not read yet.
+
+const std = @import("std");
+const chash = @import("chash.zig");
+const config = @import("config.zig");
+
+pub const ParentSelection = enum { consistent_hash, round_robin };
+
+pub const QueryString = struct {
+    /// Pass the query string on to the parent.
+    remap: bool = false,
+    /// Include the query string in the cache key.
+    cache: bool = false,
+};
+
+pub const To = struct {
+    url: []const u8,
+    weight: f64 = 1.0,
+    proxy_url: ?[]const u8 = null,
+    timeout_ms: u32,
+    retry_num: u32,
+    retry_codes: []const u16,
+};
+
+pub const Rule = struct {
+    name: []const u8,
+    from: []const u8,
+    certificate_file: []const u8 = "",
+    certificate_key_file: []const u8 = "",
+    connection_close: bool = false,
+    query_string: QueryString = .{},
+    /// 0: the global limit.
+    concurrent_rule_requests: u32 = 0,
+    retry_num: u32,
+    dscp: u8 = 0,
+    timeout_ms: u32,
+    parent_selection: ParentSelection,
+    to: []const To,
+    allow: []const Cidr = &.{},
+    deny: []const Cidr = &.{},
+    retry_codes: []const u16,
+    /// For consistent-hash parent selection.
+    ring: ?chash.Ring = null,
+    /// Which cache stores this rule's objects; "" is the default.
+    cache_name: []const u8 = "",
+
+    pub fn allowed(r: *const Rule, ip: Ip) bool {
+        return allowedBy(r.allow, r.deny, ip);
+    }
+
+    /// The URL the cache is keyed on: the first parent's URL with the path
+    /// after `from`, without the query unless `query_string.cache`. This is
+    /// the URL ATS keys on, after its own remap, so it is also the cyclone
+    /// cache-key URL.
+    pub fn cacheUrl(r: *const Rule, arena: std.mem.Allocator, from_uri: []const u8) ![]const u8 {
+        var uri = try std.mem.concat(arena, u8, &.{ r.to[0].url, from_uri[r.from.len..] });
+        if (!r.query_string.cache) {
+            if (std.mem.indexOfScalar(u8, uri, '?')) |i| uri = uri[0..i];
+        }
+        return uri;
+    }
+
+    /// Go grove's cache key: `METHOD:URL`, HEAD sharing GET's key.
+    pub fn cacheKey(r: *const Rule, arena: std.mem.Allocator, method: []const u8, from_uri: []const u8) ![]const u8 {
+        const m = if (std.mem.eql(u8, method, "HEAD")) "GET" else method;
+        return std.mem.concat(arena, u8, &.{ m, ":", try r.cacheUrl(arena, from_uri) });
+    }
+
+    /// The parent to try after `failures` failed ones.
+    pub fn parent(r: *const Rule, path: []const u8, query: []const u8, failures: usize) *const To {
+        switch (r.parent_selection) {
+            .consistent_hash => if (r.ring) |ring| {
+                // Hashed on the decoded path (Go's `r.URL.Path`), and the
+                // raw query if it is passed on.
+                var buf: [4096]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                const name = blk: {
+                    percentDecode(&w, path) catch break :blk path;
+                    if (r.query_string.remap and query.len != 0) w.print("?{s}", .{query}) catch break :blk path;
+                    break :blk w.buffered();
+                };
+                if (ring.parent(name, failures)) |i| return &r.to[i];
+            },
+            // Go grove has no round robin: it uses the first parent.
+            .round_robin => {},
+        }
+        return &r.to[0];
+    }
+
+    /// The URI to request from `to`.
+    pub fn parentUri(r: *const Rule, arena: std.mem.Allocator, to: *const To, from_uri: []const u8) ![]const u8 {
+        var uri = try std.mem.concat(arena, u8, &.{ to.url, from_uri[r.from.len..] });
+        if (!r.query_string.remap) {
+            if (std.mem.indexOfScalar(u8, uri, '?')) |i| uri = uri[0..i];
+        }
+        return uri;
+    }
+
+    pub fn isRetryCode(codes: []const u16, code: u16) bool {
+        return std.mem.indexOfScalar(u16, codes, code) != null;
+    }
+};
+
+pub const Rules = struct {
+    rules: []const Rule,
+    /// Who may read the stats endpoints.
+    stats_allow: []const Cidr = &.{},
+    stats_deny: []const Cidr = &.{},
+
+    /// The first rule whose `from` prefixes `uri` (`scheme://host/path?q`).
+    pub fn find(rs: *const Rules, uri: []const u8) ?*const Rule {
+        for (rs.rules) |*r| if (std.mem.startsWith(u8, uri, r.from)) return r;
+        return null;
+    }
+
+    pub fn statsAllowed(rs: *const Rules, ip: Ip) bool {
+        return allowedBy(rs.stats_allow, rs.stats_deny, ip);
+    }
+
+    pub fn deinit(rs: *Rules, gpa: std.mem.Allocator) void {
+        for (rs.rules) |*r| if (r.ring) |*ring| @constCast(ring).deinit(gpa);
+    }
+};
+
+fn allowedBy(allow: []const Cidr, deny: []const Cidr, ip: Ip) bool {
+    for (deny) |n| if (n.contains(ip)) return false;
+    if (allow.len == 0) return true;
+    for (allow) |n| if (n.contains(ip)) return true;
+    return false;
+}
+
+/// An address as 16 bytes, IPv4 mapped into IPv6 (::ffff:a.b.c.d), so an
+/// IPv4 network matches a v4-mapped client as Go's `IPNet.Contains` does.
+pub const Ip = struct {
+    bytes: [16]u8,
+
+    pub fn fromAddress(a: std.Io.net.IpAddress) Ip {
+        return switch (a) {
+            .ip4 => |v4| fromV4(v4.bytes),
+            .ip6 => |v6| .{ .bytes = v6.bytes },
+        };
+    }
+
+    fn fromV4(b: [4]u8) Ip {
+        var ip: Ip = .{ .bytes = @splat(0) };
+        ip.bytes[10] = 0xff;
+        ip.bytes[11] = 0xff;
+        @memcpy(ip.bytes[12..], &b);
+        return ip;
+    }
+
+    pub fn parse(text: []const u8) !Ip {
+        return fromAddress(try std.Io.net.IpAddress.parse(text, 0));
+    }
+};
+
+pub const Cidr = struct {
+    ip: Ip,
+    /// Prefix length over the 16 bytes.
+    bits: u8,
+
+    pub fn parse(text: []const u8) !Cidr {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return error.InvalidCidr;
+        const addr = std.Io.net.IpAddress.parse(text[0..slash], 0) catch return error.InvalidCidr;
+        const len = std.fmt.parseInt(u8, text[slash + 1 ..], 10) catch return error.InvalidCidr;
+        const v4 = addr == .ip4;
+        if (len > @as(u8, if (v4) 32 else 128)) return error.InvalidCidr;
+        var c: Cidr = .{ .ip = .fromAddress(addr), .bits = if (v4) len + 96 else len };
+        // Keep only the network part, as Go's ParseCIDR does.
+        for (&c.ip.bytes, 0..) |*b, i| b.* &= maskByte(c.bits, i);
+        return c;
+    }
+
+    pub fn contains(c: Cidr, ip: Ip) bool {
+        for (c.ip.bytes, ip.bytes, 0..) |n, a, i| if (a & maskByte(c.bits, i) != n) return false;
+        return true;
+    }
+
+    fn maskByte(bits: u8, i: usize) u8 {
+        const start = i * 8;
+        if (bits >= start + 8) return 0xff;
+        if (bits <= start) return 0;
+        const keep: u3 = @intCast(bits - start);
+        return ~(@as(u8, 0xff) >> keep);
+    }
+};
+
+// The rules file, as written (the same keys in TOML and JSON).
+
+const ToFile = struct {
+    url: []const u8,
+    weight: ?f64 = null,
+    retry_num: ?u32 = null,
+    proxy_url: ?[]const u8 = null,
+    timeout_ms: ?u32 = null,
+    retry_codes: ?[]const u16 = null,
+};
+
+const RuleFile = struct {
+    name: []const u8 = "",
+    from: []const u8,
+    @"certificate-file": []const u8 = "",
+    @"certificate-key-file": []const u8 = "",
+    @"connection-close": bool = false,
+    @"query-string": QueryString = .{},
+    concurrent_rule_requests: u32 = 0,
+    retry_num: ?u32 = null,
+    dscp: u8 = 0,
+    timeout_ms: ?u32 = null,
+    parent_selection: ?[]const u8 = null,
+    to: []const ToFile = &.{},
+    allow: []const []const u8 = &.{},
+    deny: []const []const u8 = &.{},
+    retry_codes: ?[]const u16 = null,
+    cache_name: ?[]const u8 = null,
+};
+
+const StatsFile = struct {
+    allow: []const []const u8 = &.{},
+    deny: []const []const u8 = &.{},
+};
+
+const RulesFile = struct {
+    retry_num: ?u32 = null,
+    rules: []const RuleFile = &.{},
+    retry_codes: ?[]const u16 = null,
+    timeout_ms: ?u32 = null,
+    parent_selection: ?[]const u8 = null,
+    stats: StatsFile = .{},
+};
+
+pub const LoadError = error{InvalidRules};
+
+/// Why loading failed, for the message.
+pub const Diagnostic = struct {
+    message: []const u8 = "",
+};
+
+/// Loads and checks the rules file, TOML or JSON by its name. Everything
+/// but the hash rings lives in `arena`; rings are allocated with `gpa`
+/// (see `Rules.deinit`).
+pub fn load(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Rules {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024 * 1024));
+    return parse(gpa, arena, bytes, config.Format.of(path), diag);
+}
+
+pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, format: config.Format, diag: *Diagnostic) !Rules {
+    var cdiag: config.Diagnostic = .{};
+    const j = config.parse(RulesFile, arena, bytes, format, &cdiag) catch |err| switch (err) {
+        error.InvalidConfig => {
+            diag.message = cdiag.message;
+            return error.InvalidRules;
+        },
+        else => return err,
+    };
+    const fail = struct {
+        fn f(d: *Diagnostic, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) LoadError {
+            d.message = std.fmt.allocPrint(a, fmt, args) catch "out of memory";
+            return error.InvalidRules;
+        }
+    }.f;
+
+    if (j.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "retry code invalid: {d}", .{c});
+    const global_ps: ?ParentSelection = if (j.parent_selection) |s|
+        parseSelection(s) orelse return fail(diag, arena, "parent selection invalid: '{s}'", .{s})
+    else
+        null;
+
+    var out: Rules = .{ .rules = &.{} };
+    out.stats_allow = try cidrs(arena, j.stats.allow, diag);
+    out.stats_deny = try cidrs(arena, j.stats.deny, diag);
+
+    const rules = try arena.alloc(Rule, j.rules.len);
+    var built: usize = 0;
+    errdefer for (rules[0..built]) |*r| if (r.ring) |*ring| ring.deinit(gpa);
+    for (j.rules, rules) |jr, *r| {
+        const retry_codes = jr.retry_codes orelse j.retry_codes;
+        if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
+        const ps = if (jr.parent_selection) |s|
+            parseSelection(s) orelse return fail(diag, arena, "rule {s}: parent selection invalid: '{s}'", .{ jr.name, s })
+        else
+            global_ps orelse return fail(diag, arena, "rule {s}: no parent_selection - must be set at rules or rule level", .{jr.name});
+        if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
+        const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
+        const rule_retry_num = jr.retry_num orelse j.retry_num;
+
+        const tos = try arena.alloc(To, jr.to.len);
+        for (jr.to, tos) |jt, *t| {
+            const retry_num = jt.retry_num orelse rule_retry_num orelse
+                return fail(diag, arena, "to {s}: no retry_num - must be set at rules, rule, or to level", .{jt.url});
+            const timeout = jt.timeout_ms orelse rule_timeout orelse
+                return fail(diag, arena, "to {s}: no timeout_ms - must be set at rules, rule, or to level", .{jt.url});
+            const codes = jt.retry_codes orelse retry_codes orelse
+                return fail(diag, arena, "to {s}: no retry_codes - must be set at rules, rule, or to level", .{jt.url});
+            if (jt.retry_codes) |cs| for (cs) |c| if (!validCode(c)) return fail(diag, arena, "to {s}: retry code invalid: {d}", .{ jt.url, c });
+            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = jt.proxy_url, .timeout_ms = timeout, .retry_num = retry_num, .retry_codes = codes };
+        }
+
+        r.* = .{
+            .name = jr.name,
+            .from = jr.from,
+            .certificate_file = jr.@"certificate-file",
+            .certificate_key_file = jr.@"certificate-key-file",
+            .connection_close = jr.@"connection-close",
+            .query_string = jr.@"query-string",
+            .concurrent_rule_requests = jr.concurrent_rule_requests,
+            // Go grove leaves these nil when unset and fails at request
+            // time; the to-level checks above already guarantee values.
+            .retry_num = rule_retry_num orelse tos[0].retry_num,
+            .dscp = jr.dscp,
+            .timeout_ms = rule_timeout orelse tos[0].timeout_ms,
+            .parent_selection = ps,
+            .to = tos,
+            .allow = try cidrs(arena, jr.allow, diag),
+            .deny = try cidrs(arena, jr.deny, diag),
+            .retry_codes = retry_codes orelse tos[0].retry_codes,
+            .cache_name = jr.cache_name orelse "",
+        };
+        if (ps == .consistent_hash) {
+            const nodes = try arena.alloc(chash.Ring.Node, tos.len);
+            for (tos, nodes) |t, *n| n.* = .{ .name = t.url, .proxy_host = if (t.proxy_url) |p| proxyHost(p) else null, .weight = t.weight };
+            r.ring = try chash.Ring.init(gpa, nodes, chash.default_replicas);
+        }
+        built += 1;
+    }
+    out.rules = rules;
+    return out;
+}
+
+/// `%XX` decoding as Go's URL parser does for the path; `+` stays.
+fn percentDecode(w: *std.Io.Writer, s: []const u8) !void {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |b| {
+                try w.writeByte(b);
+                i += 2;
+                continue;
+            } else |_| {}
+        }
+        try w.writeByte(s[i]);
+    }
+}
+
+/// The host of a proxy URL (Go's `url.Hostname()`): no scheme, port or
+/// brackets.
+fn proxyHost(url: []const u8) []const u8 {
+    var s = url;
+    if (std.mem.indexOf(u8, s, "://")) |i| s = s[i + 3 ..];
+    if (std.mem.indexOfAny(u8, s, "/?#")) |i| s = s[0..i];
+    if (std.mem.lastIndexOfScalar(u8, s, '@')) |i| s = s[i + 1 ..];
+    if (s.len > 0 and s[0] == '[') {
+        if (std.mem.indexOfScalar(u8, s, ']')) |i| return s[1..i];
+    }
+    if (std.mem.lastIndexOfScalar(u8, s, ':')) |i| return s[0..i];
+    return s;
+}
+
+fn parseSelection(s: []const u8) ?ParentSelection {
+    if (std.ascii.eqlIgnoreCase(s, "consistent-hash")) return .consistent_hash;
+    if (std.ascii.eqlIgnoreCase(s, "round-robin")) return .round_robin;
+    return null;
+}
+
+fn validCode(c: u16) bool {
+    return c >= 100 and c <= 599;
+}
+
+fn cidrs(arena: std.mem.Allocator, texts: []const []const u8, diag: *Diagnostic) ![]const Cidr {
+    var out: std.ArrayList(Cidr) = .empty;
+    for (texts) |t| {
+        const s = std.mem.trim(u8, t, " \t");
+        if (s.len == 0) continue;
+        try out.append(arena, Cidr.parse(s) catch {
+            diag.message = try std.fmt.allocPrint(arena, "error parsing CIDR '{s}'", .{s});
+            return error.InvalidRules;
+        });
+    }
+    return out.items;
+}
+
+const testing = std.testing;
+
+test "the example remap.json" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\{ "retry_num": 2, "timeout_ms": 5000, "retry_codes": [500, 502],
+        \\  "parent_selection": "consistent-hash",
+        \\  "rules": [ { "name": "r", "from": "http://localhost:8080",
+        \\    "to": [ { "url": "https://www.example.com" }, { "url": "https://b.example.com", "weight": 0.5 } ],
+        \\    "allow": ["10.0.0.0/8", "::1/128"],
+        \\    "query-string": { "remap": false, "cache": false } } ] }
+    , .json, &diag);
+    defer rs.deinit(testing.allocator);
+    const r = rs.find("http://localhost:8080/a/b?x=1").?;
+    const ar = a.allocator();
+    try testing.expectEqualStrings("GET:https://www.example.com/a/b", try r.cacheKey(ar, "HEAD", "http://localhost:8080/a/b?x=1"));
+    try testing.expectEqual(@as(usize, 1024 + 512), r.ring.?.points.len);
+    const to = r.parent("/a/b", "x=1", 0);
+    try testing.expectEqualStrings(to.url, r.parent("/a/b", "", 0).url);
+    try testing.expect(!std.mem.endsWith(u8, try r.parentUri(ar, to, "http://localhost:8080/a/b?x=1"), "x=1"));
+    try testing.expect(r.allowed(try Ip.parse("10.1.2.3")));
+    try testing.expect(r.allowed(try Ip.parse("::1")));
+    try testing.expect(!r.allowed(try Ip.parse("11.1.2.3")));
+    try testing.expect(rs.find("http://elsewhere/") == null);
+}
+
+test "the same rules in TOML" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = parse(testing.allocator, a.allocator(),
+        \\retry_num = 2
+        \\timeout_ms = 5000
+        \\retry_codes = [500, 502]
+        \\parent_selection = "consistent-hash"
+        \\
+        \\[stats]
+        \\allow = ["127.0.0.1/32"]
+        \\
+        \\[[rules]]
+        \\name = "r"
+        \\from = "http://localhost:8080"
+        \\allow = ["10.0.0.0/8", "::1/128"]
+        \\query-string = { remap = false, cache = true }
+        \\connection-close = true
+        \\
+        \\[[rules.to]]
+        \\url = "https://www.example.com"
+        \\
+        \\[[rules.to]]
+        \\url = "https://b.example.com"
+        \\weight = 0.5
+        \\retry_codes = [503]
+    , .toml, &diag) catch |err| {
+        std.debug.print("{s}\n", .{diag.message});
+        return err;
+    };
+    defer rs.deinit(testing.allocator);
+    const r = rs.find("http://localhost:8080/a/b?x=1").?;
+    const ar = a.allocator();
+    try testing.expectEqualStrings("GET:https://www.example.com/a/b?x=1", try r.cacheKey(ar, "GET", "http://localhost:8080/a/b?x=1"));
+    try testing.expect(r.connection_close);
+    try testing.expectEqual(@as(u32, 2), r.retry_num);
+    try testing.expectEqual(@as(usize, 1024 + 512), r.ring.?.points.len);
+    try testing.expectEqual(@as(u16, 503), r.to[1].retry_codes[0]);
+    try testing.expectEqual(@as(u16, 500), r.to[0].retry_codes[0]);
+    try testing.expect(r.allowed(try Ip.parse("::1")));
+    try testing.expect(rs.statsAllowed(try Ip.parse("127.0.0.1")));
+    try testing.expect(!rs.statsAllowed(try Ip.parse("127.0.0.2")));
+}
+
+test "a rule without parent selection is refused" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
+        \\{ "rules": [ { "from": "http://a", "to": [ { "url": "http://b" } ] } ] }
+    , .json, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "parent_selection") != null);
+}
+
+test "parent hashing decodes the path" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\{ "retry_num": 0, "timeout_ms": 1, "retry_codes": [], "parent_selection": "consistent-hash",
+        \\  "rules": [ { "from": "http://a", "to": [ { "url": "http://p1" }, { "url": "http://p2" }, { "url": "http://p3" } ] } ] }
+    , .json, &diag);
+    defer rs.deinit(testing.allocator);
+    const r = &rs.rules[0];
+    for ([_][]const u8{ "/a b", "/x/y.js", "/caf\xc3\xa9" }) |decoded| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        for (decoded) |c| if (c == ' ' or c >= 0x80) try w.print("%{X:0>2}", .{c}) else try w.writeByte(c);
+        try testing.expectEqual(r.parent(decoded, "", 0), r.parent(w.buffered(), "", 0));
+    }
+}
+
+test "cidr" {
+    const n = try Cidr.parse("192.168.1.77/24");
+    try testing.expect(n.contains(try Ip.parse("192.168.1.5")));
+    try testing.expect(!n.contains(try Ip.parse("192.168.2.5")));
+    try testing.expect((try Cidr.parse("0.0.0.0/0")).contains(try Ip.parse("8.8.8.8")));
+    try testing.expectError(error.InvalidCidr, Cidr.parse("1.2.3.4/33"));
+}

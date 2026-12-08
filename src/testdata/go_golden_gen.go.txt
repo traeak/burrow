@@ -1,0 +1,113 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/apache/trafficcontrol/v8/grove/chash"
+	"github.com/apache/trafficcontrol/v8/lib/go-rfc"
+)
+
+func esc(s string) string { return strings.NewReplacer("\\", "\\\\", "\t", "\\t", "\n", "\\n").Replace(s) }
+
+func main() {
+	// Cache-Control parsing.
+	for _, v := range []string{
+		"", "max-age=60", "max-age=60, no-cache", " a = 1 , b", "a,,b", "a=", "=b", "a=\"x,y\", b",
+		"a=\"unterminated", "a=\"x\\\"y\", c=2", "private=\"a\\\\b\"", "no-store,", "x=1,y=2,z", "a=\"\"", "max-age=1, max-age=2",
+		"a=1,b", "a=\"q\"", "a=\"q\",b=\"r\"", "s-maxage=5 ,  public",
+	} {
+		h := http.Header{}
+		h.Add("Cache-Control", v)
+		m := rfc.ParseCacheControl(h)
+		keys := []string{}
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := []string{}
+		for _, k := range keys {
+			parts = append(parts, k+"="+m[k])
+		}
+		fmt.Printf("cc\t%s\t%s\n", esc(v), esc(strings.Join(parts, "|")))
+	}
+
+	// Storing and reuse. Times are offsets from now, in seconds.
+	now := time.Now().Truncate(time.Second)
+	fmt.Printf("now\t%d\n", now.Unix())
+	reqCCs := []string{"", "no-cache", "max-age=0", "no-store", "min-fresh=100", "max-stale=50", "max-age=10, max-stale", "authorization"}
+	respCCs := []string{"", "max-age=600", "max-age=60", "s-maxage=600, max-age=1", "no-cache", "must-revalidate, max-age=60",
+		"proxy-revalidate", "private", "no-store", "max-age=60, max-stale=100", "max-age=60, max-stale=1000", "public, max-age=\"30\"", "max-age=abc", "public"}
+	dateOffs := []int{-1, -300, -30}   // -1: no Date
+	expOffs := []int{0, 600, -10}      // 0: no Expires; else relative to Date (or now)
+	lmOffs := []int{0, -1000, -864000} // 0: no Last-Modified; relative to Date (or now)
+	for _, strict := range []bool{true, false} {
+		for _, rq := range reqCCs {
+			for _, rs := range respCCs {
+				for _, d := range dateOffs {
+					for _, e := range expOffs {
+						for _, l := range lmOffs {
+							reqH := http.Header{}
+							if rq != "" {
+								reqH.Set("Cache-Control", rq)
+							}
+							respH := http.Header{}
+							if rs != "" {
+								respH.Set("Cache-Control", rs)
+							}
+							base := now
+							if d != -1 {
+								base = now.Add(time.Duration(d) * time.Second)
+								respH.Set("Date", base.UTC().Format(time.RFC1123))
+							}
+							if e != 0 {
+								respH.Set("Expires", base.Add(time.Duration(e)*time.Second).UTC().Format(time.RFC1123))
+							}
+							if l != 0 {
+								respH.Set("Last-Modified", base.Add(time.Duration(l)*time.Second).UTC().Format(time.RFC1123))
+							}
+							respTime := base
+							reuse := rfc.CanReuseStored(reqH, respH, rfc.ParseCacheControl(reqH), rfc.ParseCacheControl(respH), reqH, respTime, respTime, strict)
+							c200 := rfc.CanCache("GET", reqH, 200, respH, strict)
+							c500 := rfc.CanCache("GET", reqH, 500, respH, strict)
+							fmt.Printf("reuse\t%v\t%s\t%s\t%d\t%d\t%d\t%d\t%v\t%v\n", strict, esc(rq), esc(rs), d, e, l, int(reuse), c200, c500)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Parent selection.
+	type nodeSpec struct {
+		name, proxy string
+		weight      float64
+	}
+	sets := [][]nodeSpec{
+		{{"http://a.example", "", 1}, {"http://b.example", "", 1}, {"http://c.example", "", 1}},
+		{{"http://a.example", "", 1}, {"http://b.example", "", 0.5}, {"http://c.example:8080", "", 2}},
+		{{"https://x.example", "http://proxy1.example:3128", 1}, {"https://y.example", "http://proxy2.example", 1}},
+	}
+	names := []string{"/", "/a", "/a/b/c.js", "/index.html?x=1", "/very/long/path/with/many/parts/and/a/file.mp4", "lookupasdf"}
+	for si, set := range sets {
+		h := chash.NewSimpleATSConsistentHash(1024)
+		for _, n := range set {
+			node := &chash.ATSConsistentHashNode{Name: n.name}
+			if n.proxy != "" {
+				node.ProxyURL, _ = url.Parse(n.proxy)
+			}
+			h.Insert(node, n.weight)
+		}
+		for _, name := range names {
+			it, _, _ := h.Lookup(name)
+			for f := 0; f < 4; f++ {
+				fmt.Printf("chash\t%d\t%s\t%d\t%s\n", si, name, f, it.Val().Name)
+				it = it.NextWrap()
+			}
+		}
+	}
+}

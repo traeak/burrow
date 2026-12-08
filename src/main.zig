@@ -1,0 +1,119 @@
+//! grove: an HTTP caching proxy, with an ATS disk cache read through
+//! cyclone as a tier behind memory.
+
+const std = @import("std");
+const Io = std.Io;
+const grove = @import("grove");
+
+const usage =
+    \\usage: grove -cfg FILE [--access-log]
+    \\
+    \\An HTTP caching proxy (RFC 7234). FILE is the config: TOML (grove.toml), or
+    \\Go grove's JSON for any other name (see README.md);
+    \\its "cyclone" section serves objects from an ATS disk cache, read-only.
+    \\ATS must not be running on those spans.
+    \\
+;
+
+fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("grove: " ++ fmt ++ "\n", args);
+    std.process.exit(1);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var cfg_path: ?[]const u8 = null;
+    var access_log = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-cfg") or std.mem.eql(u8, a, "--cfg")) {
+            i += 1;
+            if (i == args.len) fatal("-cfg needs a file", .{});
+            cfg_path = args[i];
+        } else if (std.mem.eql(u8, a, "--access-log")) {
+            access_log = true;
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            std.debug.print("{s}", .{usage});
+            return;
+        } else {
+            fatal("unknown argument '{s}'\n\n{s}", .{ a, usage });
+        }
+    }
+    var cdiag: grove.config.Diagnostic = .{};
+    const cfg = grove.config.load(arena, io, cfg_path orelse fatal("no -cfg given\n\n{s}", .{usage}), &cdiag) catch |err| switch (err) {
+        error.InvalidConfig => fatal("config '{s}': {s}", .{ cfg_path.?, cdiag.message }),
+        else => fatal("config '{s}': {s}", .{ cfg_path.?, @errorName(err) }),
+    };
+    if (cfg.https_port != 0 and cfg.cert_file.len != 0) std.debug.print("grove: HTTPS is not supported yet; serving HTTP only\n", .{});
+
+    var diag: grove.remap.Diagnostic = .{};
+    var rules = grove.remap.load(gpa, arena, io, cfg.remap_rules_file, &diag) catch |err| switch (err) {
+        error.InvalidRules => fatal("remap rules '{s}': {s}", .{ cfg.remap_rules_file, diag.message }),
+        else => fatal("remap rules '{s}': {s}", .{ cfg.remap_rules_file, @errorName(err) }),
+    };
+    defer rules.deinit(gpa);
+
+    // The default memory cache, and the cyclone tier behind the cache it
+    // names.
+    var caches: std.ArrayList(grove.handler.NamedCache) = .empty;
+    const default_mem = try arena.create(grove.memcache.MemCache);
+    default_mem.* = .init(gpa, io, cfg.cache_size_bytes);
+    defer default_mem.deinit();
+    try caches.append(arena, .{ .name = "", .mem = default_mem });
+
+    var tier: grove.cyclone_tier.Tier = undefined;
+    var have_tier = false;
+    defer if (have_tier) tier.deinit();
+    var tier_mem: ?*grove.memcache.MemCache = null;
+    defer if (tier_mem) |m| m.deinit();
+    if (cfg.cyclone) |cy| {
+        tier.init(gpa, io, cy) catch |err| fatal("cyclone: {s}", .{@errorName(err)});
+        have_tier = true;
+        if (cy.name.len == 0) {
+            caches.items[0].tier = &tier;
+            caches.items[0].promote_max = cy.promote_max_bytes;
+        } else {
+            const m = try arena.create(grove.memcache.MemCache);
+            m.* = .init(gpa, io, cfg.file_mem_bytes);
+            tier_mem = m;
+            try caches.append(arena, .{ .name = cy.name, .mem = m, .tier = &tier, .promote_max = cy.promote_max_bytes });
+        }
+    }
+    for (rules.rules) |r| {
+        var found = false;
+        for (caches.items) |c| found = found or std.mem.eql(u8, c.name, r.cache_name);
+        if (!found) fatal("rule {s}: cache name '{s}' not found", .{ r.name, r.cache_name });
+    }
+
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    const throttlers = try arena.alloc(grove.thread.Throttler, rules.rules.len);
+    for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
+
+    var handler: grove.handler.Handler = .{
+        .gpa = gpa,
+        .io = io,
+        .rules = &rules,
+        .caches = caches.items,
+        .getter = .init(gpa, io),
+        .throttlers = throttlers,
+        .client = &client,
+        .strict = cfg.rfc_compliant,
+        .connection_close = cfg.connection_close,
+        .access_log = access_log,
+    };
+    defer handler.getter.deinit();
+
+    const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
+    const listener = addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
+    std.debug.print("grove: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+
+    var server: grove.server.Server = .{ .handler = &handler, .listener = listener, .max_connections = cfg.max_connections };
+    server.run(io);
+}

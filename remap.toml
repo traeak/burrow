@@ -1,0 +1,13 @@
+# Remap rules (Zig grove): the keys of Go grove's remap.json.
+retry_num = 2
+timeout_ms = 5000
+retry_codes = [500, 502, 503, 504]
+parent_selection = "consistent-hash"
+
+[[rules]]
+name = "example"
+from = "http://localhost:8080"
+query-string = { remap = false, cache = false }
+
+[[rules.to]]
+url = "https://www.example.com"

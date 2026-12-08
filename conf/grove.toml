@@ -1,0 +1,19 @@
+# grove configuration (Zig grove). Keys are those of Go grove's grove.cfg;
+# see README.md.
+rfc_compliant = false
+port = 8080
+cache_size_bytes = 50000
+remap_rules_file = "./remap.toml"
+
+# The ATS disk cache, read-only, behind the memory cache. ATS must not be
+# running on these spans.
+# [cyclone]
+# avg_obj_size = 8000
+# volumes = [1]
+#
+# [[cyclone.spans]]
+# path = "/dev/sdb"
+#
+# [[cyclone.spans]]
+# path = "/dev/sdc"
+# seed = "/dev/disk/by-id/ata-EXAMPLE"
