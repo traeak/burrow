@@ -214,6 +214,43 @@ lookup index, in each memory cache.
 | `ram_admission_threshold` | 2 | Misses before a key's response is kept. |
 | `ram_admission_window_s` | 3600 | Seconds unseen before a key's count is forgotten (0: never). |
 
+## Stats
+
+With `stats_path` set in burrow.toml (say `"/_stats"`; default `""`,
+none), a GET or HEAD for that path, on any Host and with any query,
+answers JSON instead of being proxied. remap.toml's `[stats]` lists say
+who may read it (403 otherwise); with no `allow` list, anyone may, so set
+one:
+
+```toml
+[stats]
+allow = ["127.0.0.1/32", "10.0.0.0/8"]
+```
+
+```json
+{
+  "caches": [
+    {
+      "name": "",
+      "bytes": 148,
+      "objects": 1,
+      "admission": {
+        "slots": 1024, "used": 2, "threshold": 2, "window_s": 3600,
+        "admitted": 1, "refused": 2
+      }
+    }
+  ]
+}
+```
+
+One entry per memory cache (`name` is `""` for the default one, else the
+cyclone cache's name); `admission` is null without an admission table.
+`admitted` and `refused` count, since start, the new responses that were
+and were not kept in memory; `used` is the slots holding a key. A high
+`refused` with a low hit rate means the threshold is too strict, or the
+table too small to remember keys between their misses. The response is
+`no-store`; other methods get 405.
+
 ## Where it differs from Go grove
 
 - **The caching rules follow RFC 9111** (above), not go-rfc's.
@@ -228,7 +265,8 @@ lookup index, in each memory cache.
 
 ## Not ported yet
 
-HTTPS serving, HTTP/2, plugins (so no event log or stats endpoints),
+HTTPS serving, HTTP/2, plugins (so no event log, and no `/_astats`:
+burrow has its own smaller [stats endpoint](#stats)),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
 config reload on SIGHUP, graceful shutdown, WebSocket and other
 `Upgrade` pass-through, Range requests (burrow sends

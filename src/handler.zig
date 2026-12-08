@@ -103,6 +103,8 @@ pub const Handler = struct {
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
     client_timeouts: watchdog.Timeouts = .{},
+    /// The stats endpoint's path; "" for none.
+    stats_path: []const u8 = "",
     connection_close: bool,
     scheme: []const u8 = "http",
     access_log: bool = false,
@@ -235,6 +237,7 @@ const Request = struct {
             r.keep_alive = false;
             return r.sendError(501);
         }
+        if (h.stats_path.len != 0 and std.mem.eql(u8, pathOf(r.target), h.stats_path)) return r.sendStats(client_ip);
         const rule = h.rules.find(r.from_uri) orelse return r.sendError(404);
         if (!rule.allowed(client_ip)) return r.sendError(403);
         if (rule.connection_close) r.keep_alive = false;
@@ -744,6 +747,40 @@ const Request = struct {
     }
 
     /// The status and its text.
+    /// The stats endpoint: the memory caches and their admission tables,
+    /// as JSON. Never stored (`no-store`).
+    fn sendStats(r: *Request, client_ip: remap.Ip) !void {
+        const h = r.h;
+        if (!h.rules.statsAllowed(client_ip)) return r.sendError(403);
+        if (!cacheableMethod(r.method)) {
+            // RFC 9110 §15.5.6: a 405 lists the methods supported.
+            r.responded = true;
+            r.status_sent = 405;
+            r.result = .error_response;
+            return r.request.respond("Method Not Allowed", .{
+                .status = .method_not_allowed,
+                .keep_alive = r.keep_alive,
+                .extra_headers = &.{
+                    .{ .name = "Allow", .value = "GET, HEAD" },
+                    .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                },
+            });
+        }
+        var out: std.Io.Writer.Allocating = .init(r.arena);
+        try std.json.Stringify.value(try Stats.of(h, r.arena), .{ .whitespace = .indent_2 }, &out.writer);
+        try out.writer.writeByte('\n');
+        r.result = .not_cached;
+        r.responded = true;
+        r.status_sent = 200;
+        try r.request.respond(out.written(), .{
+            .keep_alive = r.keep_alive,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/json" },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            },
+        });
+    }
+
     fn sendError(r: *Request, code: u16) !void {
         const st: std.http.Status = @fromBackingInt(@intCast(code));
         r.responded = true;
@@ -756,6 +793,43 @@ const Request = struct {
         });
     }
 };
+
+/// What the stats endpoint reports.
+const Stats = struct {
+    caches: []const CacheStats,
+
+    const CacheStats = struct {
+        /// "" for the default cache.
+        name: []const u8,
+        bytes: u64,
+        objects: u64,
+        /// Null when the cache has no admission table.
+        admission: ?udi.Table.Stats,
+    };
+
+    fn of(h: *Handler, arena: std.mem.Allocator) !Stats {
+        const out = try arena.alloc(CacheStats, h.caches.len);
+        for (h.caches, out) |c, *o| o.* = .{
+            .name = c.name,
+            .bytes = c.mem.size(),
+            .objects = c.mem.count(),
+            .admission = if (c.admission) |t| t.stats() else null,
+        };
+        return .{ .caches = out };
+    }
+};
+
+/// The path of a request target (origin or absolute form), without its
+/// query.
+fn pathOf(target: []const u8) []const u8 {
+    var t = target;
+    // Absolute form (RFC 9112 §3.2.2) never starts with '/'.
+    if (!std.mem.startsWith(u8, t, "/")) if (std.mem.indexOf(u8, t, "://")) |i| {
+        const rest = t[i + 3 ..];
+        t = if (std.mem.indexOfAny(u8, rest, "/?#")) |j| (if (rest[j] == '/') rest[j..] else "/") else "/";
+    };
+    return t[0 .. std.mem.indexOfAny(u8, t, "?#") orelse t.len];
+}
 
 fn cacheableMethod(m: []const u8) bool {
     return std.mem.eql(u8, m, "GET") or std.mem.eql(u8, m, "HEAD");
@@ -795,4 +869,13 @@ fn respondWithoutBody(request: *std.http.Server.Request, status: u16, headers: [
     }
     try out.writeAll("\r\n");
     try out.flush();
+}
+
+test pathOf {
+    try std.testing.expectEqualStrings("/_stats", pathOf("/_stats"));
+    try std.testing.expectEqualStrings("/_stats", pathOf("/_stats?x=1"));
+    try std.testing.expectEqualStrings("/_stats", pathOf("http://h:80/_stats?x"));
+    try std.testing.expectEqualStrings("/", pathOf("http://h"));
+    try std.testing.expectEqualStrings("/", pathOf("http://h?x=/_stats"));
+    try std.testing.expectEqualStrings("/_stats", pathOf("/_stats?u=http://x/y"));
 }

@@ -36,6 +36,9 @@ pub const Config = struct {
     ram_admission_threshold: u32 = 2,
     /// Seconds a key may go unseen before its count is forgotten (0: never).
     ram_admission_window_s: u32 = 3600,
+    /// The path of the stats endpoint (JSON), on any host; "" for none.
+    /// Who may read it: remap.toml's [stats] allow and deny.
+    stats_path: []const u8 = "",
     remap_rules_file: []const u8 = "remap.config",
     /// Requests in flight to one remap rule's parents; a rule's own
     /// `concurrent_rule_requests` overrides it.

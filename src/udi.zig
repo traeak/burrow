@@ -123,6 +123,34 @@ pub const Table = struct {
         return 1;
     }
 
+    pub const Stats = struct {
+        slots: u64,
+        used: u64,
+        threshold: u32,
+        window_s: u32,
+        admitted: u64,
+        refused: u64,
+    };
+
+    pub fn stats(t: *Table) Stats {
+        var slots: u64 = 0;
+        var used: u64 = 0;
+        for (t.shards) |*s| {
+            s.mutex.lockUncancelable(t.io);
+            defer s.mutex.unlock(t.io);
+            slots += s.slots.len;
+            used += s.lookup.count();
+        }
+        return .{
+            .slots = slots,
+            .used = used,
+            .threshold = t.threshold,
+            .window_s = t.window_s,
+            .admitted = t.admitted.load(.monotonic),
+            .refused = t.refused.load(.monotonic),
+        };
+    }
+
     fn idle(t: *const Table, slot: Slot, now: u32) bool {
         return t.window_s != 0 and now -% slot.seen > t.window_s;
     }
@@ -160,6 +188,19 @@ test "an idle entry is vacated when the pointer visits it, and loses its score" 
     try std.testing.expectEqual(@as(u32, 0), t.event(1, 121));
     for (0..3) |_| _ = t.event(2, 121);
     try std.testing.expectEqual(@as(u32, 1), t.event(2, 140)); // seen again after idling: starts over
+}
+
+test "stats count admissions and refusals" {
+    const gpa = std.testing.allocator;
+    var t = (try Table.init(gpa, std.testing.io, .{ .slots = shard_count, .threshold = 2 })).?;
+    defer t.deinit(gpa);
+    try std.testing.expect(!t.admit("a"));
+    try std.testing.expect(t.admit("a"));
+    const st = t.stats();
+    try std.testing.expectEqual(@as(u64, shard_count), st.slots);
+    try std.testing.expectEqual(@as(u64, 1), st.used);
+    try std.testing.expectEqual(@as(u64, 1), st.admitted);
+    try std.testing.expectEqual(@as(u64, 1), st.refused);
 }
 
 test "no slots: no table" {

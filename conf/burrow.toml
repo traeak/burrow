@@ -6,6 +6,7 @@ cache_size_bytes = 50000
 # ram_admission_slots = 0        # memory admission table size (0: admit everything)
 # ram_admission_threshold = 2    # misses before a response is kept in memory
 # ram_admission_window_s = 3600  # seconds before an unseen key's count is forgotten
+# stats_path = "/_stats"         # JSON stats; who may read it: remap.toml [stats]
 remap_rules_file = "./remap.toml"
 
 # Timeouts, in milliseconds (0 for none); these are the defaults.

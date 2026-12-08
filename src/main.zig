@@ -133,6 +133,7 @@ pub fn main(init: std.process.Init) !void {
             .connect_timeout_ms = cfg.parent_request_timeout_ms,
             .header_timeout_ms = cfg.parent_response_header_timeout_ms,
         },
+        .stats_path = cfg.stats_path,
         .client_timeouts = .{
             .idle_ms = cfg.client_idle_timeout_ms,
             .header_ms = cfg.client_header_timeout_ms,
