@@ -70,6 +70,41 @@ The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query-string.cache` is set), which is what
 ATS keys on after its own remap.
 
+## Reload and shutdown
+
+`SIGHUP` reads burrow.toml and the remap rules again. If either fails to
+parse, or a rule names a cache that does not exist, burrow logs why and
+keeps running with what it had. Requests already in progress finish with
+the rules and settings they started with; new ones use the new ones.
+
+A reload takes up the remap rules (and the `[stats]` lists), plus these
+burrow.toml keys: `remap_rules_file`, `request_cache_control`,
+`heuristic_*`, `stats_path`, `concurrent_rule_requests`,
+`connection_close`, `parent_request_timeout_ms`,
+`parent_response_header_timeout_ms`, `client_*_timeout_ms` and
+`shutdown_timeout_ms`. Any other key that changed (the port, cache sizes,
+admission, `cyclone`, `max_connections`, the parent connection pool) is
+named in the log as needing a restart, and keeps its running value. The
+caches are kept across a reload, and so are the stats: a parent's counts
+carry over while a rule of the same name still has it (the stats list
+only the current rules' parents). A per-rule concurrency limit starts
+again from the new rules, so for a moment both old and new limits count.
+
+`SIGTERM` or `SIGINT` shuts down gracefully:
+
+1. The listener closes, so new connections are refused.
+2. Connections waiting for a request (kept alive, or just accepted with
+   nothing sent) are closed within about 0.1 s (RFC 9112 §9.5). So are
+   connections still in the kernel's accept queue.
+3. Requests in progress finish; their responses carry `Connection:
+   close` (RFC 9112 §9.6) and their connections then close.
+4. burrow exits 0 once every connection is closed.
+
+`shutdown_timeout_ms` (default 60000; 0 for no limit) bounds step 3.
+When it passes, or on a second `SIGTERM` or `SIGINT`, every client
+connection is shut down; if requests are still waiting on a parent a
+second later, burrow exits 1 without waiting for them.
+
 ## Timeouts
 
 Parent timeouts:
@@ -299,13 +334,16 @@ The response is `no-store`; other methods get 405.
   first choice is unchanged (checked against Go's own chash).
 - **Config is TOML only.** `rfc_compliant` is now `request_cache_control`.
 - Memory eviction happens as objects are added, not in a background task.
+- **A reload never changes caches or listeners**; Go grove rebinds a
+  changed port. A restart applies those. SIGTERM drains connections
+  instead of exiting at once.
 
 ## Not ported yet
 
 HTTPS serving, HTTP/2, plugins (so no event log, and no `/_astats`:
 burrow has its own smaller [stats endpoint](#stats)),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
-config reload on SIGHUP, graceful shutdown, WebSocket and other
+WebSocket and other
 `Upgrade` pass-through, Range requests (burrow sends
 the whole representation). `grovetccfg` (Go) does not apply to burrow.
 

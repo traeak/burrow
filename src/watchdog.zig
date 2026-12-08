@@ -33,6 +33,10 @@ pub const Timeouts = struct {
 pub const Phase = enum(u3) {
     none = 0,
     idle,
+    /// Waiting for a connection's first byte. Like `header` (it counts
+    /// toward the first request's head timeout), but nothing has been
+    /// asked yet, so a shutdown may close it like an idle connection.
+    first,
     header,
     body,
     write,
@@ -64,10 +68,15 @@ pub const Deadline = struct {
         return .{ .io = io, .stream = stream };
     }
 
-    /// Waits on `phase` for at most `ms` from now (0: no limit).
+    /// Waits on `phase` for at most `ms` from now (0: no limit, though a
+    /// shutdown still ends an idle wait).
     pub fn arm(d: *Deadline, phase: Phase, ms: u32) void {
-        if (ms == 0) return d.disarm();
-        const at: u64 = @intCast(nowMs(d.io) + ms);
+        d.armAt(phase, if (ms == 0) never else nowMs(d.io) + ms);
+    }
+
+    /// Waits on `phase` until `at_ms` on the awake clock (`nowMs`).
+    pub fn armAt(d: *Deadline, phase: Phase, at_ms: i64) void {
+        const at: u64 = @intCast(@max(at_ms, 1));
         d.state.store((at << 3) | @backingInt(phase), .release);
     }
 
@@ -84,7 +93,10 @@ pub const Deadline = struct {
     }
 };
 
-fn nowMs(io: Io) i64 {
+/// A deadline that never passes.
+const never: i64 = (1 << 60) - 1;
+
+pub fn nowMs(io: Io) i64 {
     return Io.Clock.awake.now(io).toMilliseconds();
 }
 
@@ -93,6 +105,11 @@ pub const Watchdog = struct {
     mutex: Io.Mutex = .init,
     list: std.DoublyLinkedList = .{},
     tick_ms: u32 = 100,
+    /// Shutting down: connections waiting for a request (`idle`, `first`)
+    /// are closed at the next tick, whatever their deadline (RFC 9112
+    /// §9.5: a connection may be closed at any time; a request racing the
+    /// close is the client's to retry).
+    draining: std.atomic.Value(bool) = .init(false),
 
     pub fn register(w: *Watchdog, d: *Deadline) void {
         w.mutex.lockUncancelable(w.io);
@@ -117,15 +134,31 @@ pub const Watchdog = struct {
         }
     }
 
+    /// Shuts down every connection's socket, both ways, whatever it is
+    /// doing: the end of a shutdown that took too long.
+    pub fn shutdownAll(w: *Watchdog) void {
+        w.mutex.lockUncancelable(w.io);
+        defer w.mutex.unlock(w.io);
+        var it = w.list.first;
+        while (it) |node| : (it = node.next) {
+            const d: *Deadline = @fieldParentPtr("node", node);
+            d.stream.shutdown(w.io, .both) catch {};
+        }
+    }
+
     fn scan(w: *Watchdog) void {
         const now: u64 = @intCast(nowMs(w.io));
+        const draining = w.draining.load(.acquire);
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
         var it = w.list.first;
         while (it) |node| : (it = node.next) {
             const d: *Deadline = @fieldParentPtr("node", node);
             const s = d.state.load(.acquire);
-            if (s == 0 or now < s >> 3) continue;
+            if (s == 0) continue;
+            const waiting: Phase = @fromBackingInt(@intCast(@as(u3, @truncate(s))));
+            const close_idle = draining and (waiting == .idle or waiting == .first);
+            if (now < s >> 3 and !close_idle) continue;
             // Only if the connection has not moved on meanwhile.
             if (d.state.cmpxchgStrong(s, 0, .acq_rel, .acquire) != null) continue;
             const phase: Phase = @fromBackingInt(@intCast(@as(u3, @truncate(s))));
@@ -167,4 +200,29 @@ test "a passed deadline wakes a blocked read, and says which" {
     var wr = conn.writer(io, &wbuf);
     try wr.interface.writeAll("HTTP/1.1 408 Request Timeout\r\n\r\n");
     try wr.interface.flush();
+}
+
+test "draining closes a connection waiting for a request, even with no idle limit" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const conn = try listener.accept(io);
+    defer conn.close(io);
+
+    var w: Watchdog = .{ .io = io, .tick_ms = 10 };
+    var future = try io.concurrent(Watchdog.run, .{&w});
+    defer future.cancel(io);
+    var d: Deadline = .init(io, conn);
+    w.register(&d);
+    defer w.unregister(&d);
+
+    d.arm(.idle, 0);
+    w.draining.store(true, .release);
+    var buf: [64]u8 = undefined;
+    var r = conn.reader(io, &buf);
+    try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
+    try std.testing.expectEqual(Phase.idle, d.fired().?);
 }

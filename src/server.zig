@@ -20,53 +20,145 @@ pub const Server = struct {
     max_connections: u32,
     active: std.atomic.Value(u32) = .init(0),
     watchdog: watchdog.Watchdog,
+    conns: Io.Group = .init,
+    wd_future: ?Io.Future(void) = null,
+    accept_future: ?Io.Future(void) = null,
+    stopping: std.atomic.Value(bool) = .init(false),
 
-    /// Accepts until the listener fails for good. Fails only if the
-    /// watchdog cannot start: serving without client timeouts would let
-    /// stalled clients hold every connection.
-    pub fn run(s: *Server, io: Io) !void {
-        var wd = try io.concurrent(watchdog.Watchdog.run, .{&s.watchdog});
-        defer wd.cancel(io);
-        var conns: Io.Group = .init;
-        defer conns.await(io) catch {};
+    /// Starts the watchdog and the accept loop, and returns. Fails only if
+    /// the watchdog cannot start: serving without client timeouts would
+    /// let stalled clients hold every connection.
+    pub fn start(s: *Server, io: Io) !void {
+        s.wd_future = try io.concurrent(watchdog.Watchdog.run, .{&s.watchdog});
+        errdefer {
+            s.wd_future.?.cancel(io);
+            s.wd_future = null;
+        }
+        s.accept_future = try io.concurrent(acceptLoop, .{ s, io });
+    }
+
+    /// How a shutdown ended.
+    pub const Drained = enum {
+        /// Every request in progress finished.
+        clean,
+        /// The time ran out, or `abort` said to stop: connections are
+        /// still open.
+        timed_out,
+        aborted,
+    };
+
+    /// Stops accepting, closes connections waiting for a request, and
+    /// waits for requests in progress to finish (each response closing
+    /// its connection), for at most `timeout_ms` (0: no limit) or until
+    /// `abort()` returns true. Returns once every connection is closed, or
+    /// at the limit; past it, connections are shut down, and those still
+    /// open (waiting on a parent) are left to the caller, which should
+    /// exit.
+    pub fn drain(s: *Server, io: Io, timeout_ms: u32, abort: *const fn () bool) Drained {
+        s.handler.draining.store(true, .release);
+        s.watchdog.draining.store(true, .release);
+        s.stopping.store(true, .release);
+        // Shutting the listener down wakes the accept (Linux: EINVAL,
+        // `SocketNotListening`); elsewhere, cancel it.
+        const ls: net.Stream = .{ .socket = s.listener.socket };
+        const shut = if (ls.shutdown(io, .both)) |_| listener_shut_down_works else |_| false;
+        if (s.accept_future) |*f| {
+            if (shut) f.await(io) else f.cancel(io);
+            s.accept_future = null;
+        }
+        s.listener.deinit(io);
+
+        const deadline = watchdog.nowMs(io) + timeout_ms;
+        var result: Drained = .clean;
+        while (s.active.load(.acquire) != 0) {
+            if (abort()) {
+                result = .aborted;
+                break;
+            }
+            if (timeout_ms != 0 and watchdog.nowMs(io) >= deadline) {
+                result = .timed_out;
+                break;
+            }
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        if (result != .clean) {
+            // Wake what is blocked on a client; what waits on a parent
+            // stays until its parent timeout.
+            s.watchdog.shutdownAll();
+            const grace = watchdog.nowMs(io) + 1000;
+            while (s.active.load(.acquire) != 0 and watchdog.nowMs(io) < grace)
+                io.sleep(.fromMilliseconds(20), .awake) catch {};
+            if (s.active.load(.acquire) != 0) return result;
+        }
+        s.conns.await(io) catch {};
+        if (s.wd_future) |*f| f.cancel(io);
+        s.wd_future = null;
+        return result;
+    }
+
+    /// Connections being served.
+    pub fn activeConnections(s: *const Server) u32 {
+        return s.active.load(.acquire);
+    }
+
+    /// Whether shutting down a listening socket wakes a blocked accept.
+    const listener_shut_down_works = @import("builtin").os.tag == .linux;
+
+    /// Accepts until the listener is shut down (or fails for good).
+    fn acceptLoop(s: *Server, io: Io) void {
         while (true) {
+            // Beyond the limit, accepting waits.
+            while (s.active.load(.acquire) >= s.max_connections) {
+                if (s.stopping.load(.acquire)) return;
+                io.sleep(.fromMilliseconds(5), .awake) catch return;
+            }
             const stream = s.listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return,
                 error.ConnectionAborted => continue,
                 else => {
+                    if (s.stopping.load(.acquire)) return;
                     std.debug.print("burrow: accept: {s}\n", .{@errorName(err)});
                     io.sleep(.fromMilliseconds(100), .awake) catch return;
                     continue;
                 },
             };
-            // Beyond the limit, or when no task can start, serve on this
-            // one: accepting waits meanwhile.
-            if (s.active.fetchAdd(1, .monotonic) < s.max_connections) {
-                if (conns.concurrent(io, serveCounted, .{ s, io, stream })) continue else |_| {}
+            if (s.stopping.load(.acquire)) {
+                stream.close(io);
+                return;
             }
+            _ = s.active.fetchAdd(1, .acq_rel);
+            // When no task can start, serve on this one: accepting waits
+            // meanwhile.
+            if (s.conns.concurrent(io, serveCounted, .{ s, io, stream })) continue else |_| {}
             serveCounted(s, io, stream);
         }
     }
 
     fn serveCounted(s: *Server, io: Io, stream: net.Stream) void {
-        defer _ = s.active.fetchSub(1, .monotonic);
+        defer _ = s.active.fetchSub(1, .acq_rel);
         defer stream.close(io);
         var deadline: Deadline = .init(io, stream);
-        // The deadline is armed from the accept, for the first request's
-        // head.
-        deadline.arm(.header, s.handler.client_timeouts.header_ms);
+        // The first request's head timeout runs from the accept.
+        const accepted = watchdog.nowMs(io);
+        const header_ms = s.handler.timeouts().header_ms;
+        deadline.arm(.first, header_ms);
         s.watchdog.register(&deadline);
         // Before the close, so a reused descriptor is never shut down.
         defer s.watchdog.unregister(&deadline);
-        serveConnection(s.handler, io, stream, &deadline);
+        // Not before registering: a shutdown that started meanwhile would
+        // not see this connection.
+        if (s.handler.isDraining()) return;
+        serveConnection(s.handler, io, stream, &deadline, if (header_ms == 0) null else accepted + header_ms);
     }
 };
 
-/// Serves one connection until the client closes it, an error ends it, or
-/// a client timeout passes.
-pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, deadline: *Deadline) void {
+/// Serves one connection until the client closes it, an error ends it, a
+/// client timeout passes, or a shutdown starts. `first_head_by` is when
+/// the first request's head must have arrived (awake clock, ms), if ever;
+/// `deadline` is armed `first` until then.
+pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, deadline: *Deadline, first_head_by: ?i64) void {
     const gpa = h.gpa;
-    const t = h.client_timeouts;
+    var t = h.timeouts();
     const buffers = gpa.alloc(u8, read_buffer_len + write_buffer_len + body_buffer_len) catch return;
     defer gpa.free(buffers);
     var in = stream.reader(io, buffers[0..read_buffer_len]);
@@ -81,10 +173,16 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, deadline: *Deadl
     var first = true;
     while (true) {
         _ = arena_state.reset(.retain_capacity);
-        // Between requests: the idle timeout until the next one starts,
-        // then the head timeout. (The first request's head timeout runs
-        // from the accept.)
-        if (!first) {
+        // Before a request: the idle timeout until it starts, then the
+        // head timeout. The first request's head timeout runs from the
+        // accept, and covers the wait for its first byte. A shutdown ends
+        // either wait (the watchdog shuts the socket down).
+        if (first) {
+            _ = in.interface.peek(1) catch return;
+            if (first_head_by) |at| deadline.armAt(.header, at) else deadline.arm(.header, 0);
+        } else {
+            if (h.isDraining()) return;
+            t = h.timeouts();
             deadline.arm(.idle, t.idle_ms);
             _ = in.interface.peek(1) catch return;
             deadline.arm(.header, t.header_ms);

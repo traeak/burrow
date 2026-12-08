@@ -17,6 +17,7 @@ remap_rules_file = "./remap.toml"
 # client_header_timeout_ms = 30000   # receiving a request head
 # client_body_timeout_ms = 60000     # no progress receiving a request body
 # client_write_timeout_ms = 60000    # no progress sending a response
+# shutdown_timeout_ms = 60000        # SIGTERM: time for requests in progress
 
 # The ATS disk cache, read-only, behind the memory cache. ATS must not be
 # running on these spans.

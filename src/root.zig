@@ -16,6 +16,8 @@ pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const udi = @import("udi.zig");
 pub const stats = @import("stats.zig");
+pub const live = @import("live.zig");
+pub const signals = @import("signals.zig");
 
 test {
     _ = @import("golden_test.zig");

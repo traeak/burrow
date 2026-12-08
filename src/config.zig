@@ -88,6 +88,10 @@ pub const Config = struct {
 
     /// Connections served at once; beyond that, accepting waits.
     max_connections: u32 = 1024,
+
+    /// On SIGTERM or SIGINT, how long requests in progress may take to
+    /// finish before burrow exits anyway (0: no limit).
+    shutdown_timeout_ms: u32 = 60_000,
 };
 
 pub const Cyclone = struct {

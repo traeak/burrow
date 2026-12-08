@@ -1,0 +1,220 @@
+//! What a config reload (SIGHUP) can change: the remap rules and the
+//! settings requests read, built from the config file as one unit.
+//!
+//! Each request takes a reference to the current `Live` for its whole
+//! life, so a reload never changes the rules under a request: requests
+//! already running finish with the old one, which is freed when the last
+//! of them ends.
+
+const std = @import("std");
+const Io = std.Io;
+const config = @import("config.zig");
+const remap = @import("remap.zig");
+const rfc = @import("rfc.zig");
+const parent = @import("parent.zig");
+const thread = @import("thread.zig");
+const watchdog = @import("watchdog.zig");
+const stats = @import("stats.zig");
+
+pub const Live = struct {
+    gpa: std.mem.Allocator,
+    arena_state: std.heap.ArenaAllocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    /// The whole config file, as read. Only the keys below take effect on
+    /// a reload; `restartOnlyChanges` names the others.
+    cfg: config.Config,
+    rules: remap.Rules,
+    /// One per rule, in rule order.
+    throttlers: []thread.Throttler,
+    /// Per rule, per `to`, in the rules' order.
+    parents: [][]*stats.Parent,
+
+    request_cache_control: bool,
+    heuristic: rfc.Heuristic,
+    connection_close: bool,
+    parent_options: parent.Options,
+    stats_path: []const u8,
+    client_timeouts: watchdog.Timeouts,
+
+    pub const Error = error{ InvalidConfig, InvalidRules, UnknownCache };
+
+    /// Why `load` failed, in the returned `Live`'s place.
+    pub const Diagnostic = struct {
+        buf: [512]u8 = undefined,
+        message: []const u8 = "",
+
+        fn set(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+            d.message = std.fmt.bufPrint(&d.buf, fmt, args) catch d.buf[0..];
+        }
+    };
+
+    /// Reads the config file at `cfg_path` and the remap rules it names.
+    /// Every rule's cache must be one of `cache_names`. The result has one
+    /// reference, the caller's.
+    pub fn load(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, cache_names: []const []const u8, counters: *stats.Counters, diag: *Diagnostic) !*Live {
+        const l = try gpa.create(Live);
+        errdefer gpa.destroy(l);
+        l.arena_state = .init(gpa);
+        errdefer l.arena_state.deinit();
+        const arena = l.arena_state.allocator();
+
+        var cdiag: config.Diagnostic = .{};
+        const cfg = config.load(arena, io, cfg_path, &cdiag) catch |err| {
+            diag.set("config '{s}': {s}", .{ cfg_path, if (err == error.InvalidConfig) cdiag.message else @errorName(err) });
+            return error.InvalidConfig;
+        };
+        var rdiag: remap.Diagnostic = .{};
+        var rules = remap.load(gpa, arena, io, cfg.remap_rules_file, &rdiag) catch |err| {
+            diag.set("remap rules '{s}': {s}", .{ cfg.remap_rules_file, if (err == error.InvalidRules) rdiag.message else @errorName(err) });
+            return error.InvalidRules;
+        };
+        errdefer rules.deinit(gpa);
+        for (rules.rules) |r| {
+            for (cache_names) |n| {
+                if (std.mem.eql(u8, n, r.cache_name)) break;
+            } else {
+                diag.set("rule {s}: cache name '{s}' not found", .{ r.name, r.cache_name });
+                return error.UnknownCache;
+            }
+        }
+        const throttlers = try arena.alloc(thread.Throttler, rules.rules.len);
+        for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
+
+        const parents = try counters.parentsFor(arena, io, rules.rules);
+        // Nothing more is allocated in the arena: its state can move into
+        // the result.
+        const arena_state = l.arena_state;
+        l.* = .{
+            .gpa = gpa,
+            .arena_state = arena_state,
+            .cfg = cfg,
+            .rules = rules,
+            .throttlers = throttlers,
+            .parents = parents,
+            .request_cache_control = cfg.request_cache_control,
+            .heuristic = .{
+                .lm_factor = cfg.heuristic_lm_factor,
+                .max = cfg.heuristic_max_s,
+                .no_last_modified = cfg.heuristic_no_last_modified_s,
+            },
+            .connection_close = cfg.connection_close,
+            .parent_options = .{
+                .connect_timeout_ms = cfg.parent_request_timeout_ms,
+                .header_timeout_ms = cfg.parent_response_header_timeout_ms,
+            },
+            .stats_path = cfg.stats_path,
+            .client_timeouts = .{
+                .idle_ms = cfg.client_idle_timeout_ms,
+                .header_ms = cfg.client_header_timeout_ms,
+                .body_ms = cfg.client_body_timeout_ms,
+                .write_ms = cfg.client_write_timeout_ms,
+            },
+        };
+        return l;
+    }
+
+    pub fn retain(l: *Live) *Live {
+        _ = l.refs.fetchAdd(1, .monotonic);
+        return l;
+    }
+
+    pub fn release(l: *Live) void {
+        if (l.refs.fetchSub(1, .acq_rel) != 1) return;
+        l.rules.deinit(l.gpa);
+        l.arena_state.deinit();
+        l.gpa.destroy(l);
+    }
+
+    /// The index of `rule`, one of `l.rules.rules`.
+    pub fn ruleIndex(l: *const Live, rule: *const remap.Rule) usize {
+        return (@intFromPtr(rule) - @intFromPtr(l.rules.rules.ptr)) / @sizeOf(remap.Rule);
+    }
+};
+
+/// The config keys a reload takes up. The others need a restart.
+const reloadable = [_][]const u8{
+    "request_cache_control",
+    "heuristic_lm_factor",
+    "heuristic_max_s",
+    "heuristic_no_last_modified_s",
+    "stats_path",
+    "remap_rules_file",
+    "concurrent_rule_requests",
+    "connection_close",
+    "parent_request_timeout_ms",
+    "parent_response_header_timeout_ms",
+    "client_idle_timeout_ms",
+    "client_header_timeout_ms",
+    "client_body_timeout_ms",
+    "client_write_timeout_ms",
+    "shutdown_timeout_ms",
+};
+
+/// Calls `f(ctx, name)` for each key that differs between `running` and
+/// `new` but takes a restart to apply.
+pub fn restartOnlyChanges(running: *const config.Config, new: *const config.Config, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) void) void {
+    @setEvalBranchQuota(10_000);
+    inline for (@typeInfo(config.Config).@"struct".field_names) |name| {
+        const skip = comptime for (reloadable) |n| {
+            if (std.mem.eql(u8, n, name)) break true;
+        } else false;
+        if (!skip and !deepEql(@field(running, name), @field(new, name))) f(ctx, name);
+    }
+}
+
+fn deepEql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.size != .slice) @compileError("deepEql: " ++ @typeName(T));
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| if (!deepEql(x, y)) return false;
+            return true;
+        },
+        .optional => {
+            if (a == null or b == null) return a == null and b == null;
+            return deepEql(a.?, b.?);
+        },
+        .@"struct" => |s| {
+            inline for (s.field_names) |name| if (!deepEql(@field(a, name), @field(b, name))) return false;
+            return true;
+        },
+        else => return a == b,
+    }
+}
+
+test "restart-only changes are named; reloadable ones are not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var d: config.Diagnostic = .{};
+    const old = try config.parse(config.Config, a.allocator(),
+        \\port = 8080
+        \\client_idle_timeout_ms = 1000
+        \\[cyclone]
+        \\records = ["a=1"]
+        \\[[cyclone.spans]]
+        \\path = "/dev/sdb"
+    , &d);
+    const new = try config.parse(config.Config, a.allocator(),
+        \\port = 8081
+        \\client_idle_timeout_ms = 2000
+        \\[cyclone]
+        \\records = ["a=1"]
+        \\[[cyclone.spans]]
+        \\path = "/dev/sdc"
+    , &d);
+    var names: std.ArrayList([]const u8) = .empty;
+    const Ctx = struct {
+        list: *std.ArrayList([]const u8),
+        gpa: std.mem.Allocator,
+        fn add(c: @This(), name: []const u8) void {
+            c.list.append(c.gpa, name) catch unreachable;
+        }
+    };
+    restartOnlyChanges(&old, &new, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
+    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+    try std.testing.expectEqualStrings("port", names.items[0]);
+    try std.testing.expectEqualStrings("cyclone", names.items[1]);
+    // Every reloadable key is a config key.
+    inline for (reloadable) |n| try std.testing.expect(@hasField(config.Config, n));
+}

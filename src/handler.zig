@@ -16,6 +16,7 @@ const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
 const stats = @import("stats.zig");
+const Live = @import("live.zig").Live;
 const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
@@ -89,28 +90,50 @@ pub const NamedCache = struct {
 pub const Handler = struct {
     gpa: std.mem.Allocator,
     io: Io,
-    rules: *const remap.Rules,
+    /// The rules and settings a reload replaces; see `acquire`.
+    live: *Live,
+    live_mutex: Io.Mutex = .init,
     caches: []const NamedCache,
     getter: thread.Getter,
-    /// One per rule, in rule order.
-    throttlers: []thread.Throttler,
     /// Connections to the parents.
     pool: *parent.Pool,
-    /// Honour request Cache-Control directives (`request_cache_control`).
-    request_cache_control: bool = true,
-    heuristic: rfc.Heuristic = .{},
+    /// Shutting down: every response closes its connection.
+    draining: std.atomic.Value(bool) = .init(false),
     /// URLs invalidated by unsafe requests, for the read-only tier.
     invalidated: Invalidations = .{},
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
-    client_timeouts: watchdog.Timeouts = .{},
-    /// The stats endpoint's path; "" for none.
-    stats_path: []const u8 = "",
     counters: *stats.Counters,
-    connection_close: bool,
     scheme: []const u8 = "http",
     access_log: bool = false,
-    parent_options: parent.Options = .{},
+
+    /// The current rules and settings, with a reference for the caller.
+    pub fn acquire(h: *Handler) *Live {
+        h.live_mutex.lockUncancelable(h.io);
+        defer h.live_mutex.unlock(h.io);
+        return h.live.retain();
+    }
+
+    /// Makes `new` current, taking over the caller's reference to it.
+    /// Requests already running keep the old one until they end.
+    pub fn swap(h: *Handler, new: *Live) void {
+        h.live_mutex.lockUncancelable(h.io);
+        const old = h.live;
+        h.live = new;
+        h.live_mutex.unlock(h.io);
+        old.release();
+    }
+
+    /// The current client timeouts.
+    pub fn timeouts(h: *Handler) watchdog.Timeouts {
+        const l = h.acquire();
+        defer l.release();
+        return l.client_timeouts;
+    }
+
+    pub fn isDraining(h: *const Handler) bool {
+        return h.draining.load(.acquire);
+    }
 
     pub fn cacheFor(h: *const Handler, name: []const u8) ?*const NamedCache {
         for (h.caches) |*c| if (std.mem.eql(u8, c.name, name)) return c;
@@ -121,15 +144,19 @@ pub const Handler = struct {
     /// the connection may be reused.
     pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline) !bool {
         const start = Io.Clock.awake.now(h.io);
+        // One version of the rules and settings for the whole request.
+        const g = h.acquire();
+        defer g.release();
         var ctx: Request = .{
             .h = h,
+            .g = g,
             .arena = arena,
             .request = request,
             .method = @tagName(request.head.method),
             .now = Io.Clock.real.now(h.io).toSeconds(),
             .body_buffer = body_buffer,
             .deadline = deadline,
-            .keep_alive = request.head.keep_alive and !h.connection_close,
+            .keep_alive = request.head.keep_alive and !g.connection_close and !h.isDraining(),
         };
         // Every request with a response, early refusals (400, 408, 413)
         // included.
@@ -152,14 +179,14 @@ pub const Handler = struct {
         // The request body, forwarded to the parent: read in chunks, each
         // within the body timeout.
         if (request.head.content_length != null or request.head.transfer_encoding != .none) {
-            deadline.arm(.write, h.client_timeouts.write_ms); // a 100-continue
+            deadline.arm(.write, g.client_timeouts.write_ms); // a 100-continue
             const reader = request.readerExpectContinue(body_buffer) catch {
                 ctx.keep_alive = false;
                 return false;
             };
             var body: Io.Writer.Allocating = .init(arena);
             while (true) {
-                deadline.arm(.body, h.client_timeouts.body_ms);
+                deadline.arm(.body, g.client_timeouts.body_ms);
                 _ = reader.stream(&body.writer, .limited(64 * 1024)) catch |err| switch (err) {
                     error.EndOfStream => break,
                     error.WriteFailed => return error.OutOfMemory,
@@ -193,7 +220,7 @@ pub const Handler = struct {
             ctx.body = body.written();
         }
         // Writing is what is left to wait on, but for the parent.
-        deadline.arm(.write, h.client_timeouts.write_ms);
+        deadline.arm(.write, g.client_timeouts.write_ms);
 
         ctx.run(client_ip) catch |err| {
             if (!ctx.responded) {
@@ -205,7 +232,7 @@ pub const Handler = struct {
             const us = start.durationTo(Io.Clock.awake.now(h.io)).toMicroseconds();
             std.debug.print("{s} {s} {d} {s} {d}us\n", .{ ctx.method, ctx.from_uri, ctx.status_sent, @tagName(ctx.result), us });
         }
-        return ctx.keep_alive;
+        return ctx.keepAlive();
     }
 };
 
@@ -215,6 +242,8 @@ const Result = stats.Result;
 /// One request in flight.
 const Request = struct {
     h: *Handler,
+    /// The rules and settings this request uses throughout.
+    g: *const Live,
     arena: std.mem.Allocator,
     request: *std.http.Server.Request,
     method: []const u8,
@@ -232,6 +261,15 @@ const Request = struct {
     status_sent: u16 = 0,
     result: Result = .none,
 
+    /// Whether the connection stays open after the response being sent:
+    /// decided as it starts, so a response sent once a shutdown has begun
+    /// closes its connection (RFC 9112 §9.6), even for a request that came
+    /// in before.
+    fn keepAlive(r: *Request) bool {
+        if (r.h.isDraining()) r.keep_alive = false;
+        return r.keep_alive;
+    }
+
     fn run(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
         // burrow is a reverse proxy and never tunnels (RFC 9110 §9.3.6):
@@ -242,8 +280,9 @@ const Request = struct {
             r.keep_alive = false;
             return r.sendError(501);
         }
-        if (h.stats_path.len != 0 and std.mem.eql(u8, pathOf(r.target), h.stats_path)) return r.sendStats(client_ip);
-        const rule = h.rules.find(r.from_uri) orelse return r.sendError(404);
+        const g = r.g;
+        if (g.stats_path.len != 0 and std.mem.eql(u8, pathOf(r.target), g.stats_path)) return r.sendStats(client_ip);
+        const rule = g.rules.find(r.from_uri) orelse return r.sendError(404);
         if (!rule.allowed(client_ip)) return r.sendError(403);
         if (rule.connection_close) r.keep_alive = false;
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
@@ -256,7 +295,7 @@ const Request = struct {
             return r.sendGot(r.fetchFromParents(rule, null), null);
         }
 
-        if (h.request_cache_control) r.req_cc = try rfc.parseCacheControl(r.arena, r.fields);
+        if (g.request_cache_control) r.req_cc = try rfc.parseCacheControl(r.arena, r.fields);
         // §5.2.1.7: a stored response, or 504.
         const only_if_cached = if (r.req_cc) |cc| cc.has("only-if-cached") else false;
         const key = try rule.cacheKey(r.arena, r.method, r.from_uri);
@@ -266,7 +305,7 @@ const Request = struct {
         if (cache.mem.get(key)) |obj| mem: {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
-            const reuse = rfc.reuse(r.req_cc, obj.stored(), r.now, h.heuristic);
+            const reuse = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
             if (reuse == .can) {
                 r.result = .mem_hit;
                 if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
@@ -336,7 +375,7 @@ const Request = struct {
             _ = try r.sendStored(rule, cache, obj, null);
             return;
         }
-        var reuse = rfc.reuse(r.req_cc, stored, r.now, h.heuristic);
+        var reuse = rfc.reuse(r.req_cc, stored, r.now, r.g.heuristic);
         // Invalidated since ATS stored it: validate first (§4.4).
         if (h.invalidated.since(h.io, url)) |t| if (t >= hit.resp_time) {
             reuse = .must_revalidate;
@@ -504,9 +543,10 @@ const Request = struct {
         const h = r.h;
         r.deadline.disarm();
         defer r.armWrite();
-        const ri = (@intFromPtr(rule) - @intFromPtr(h.rules.rules.ptr)) / @sizeOf(remap.Rule);
-        h.throttlers[ri].acquire(h.io);
-        defer h.throttlers[ri].release(h.io);
+        const g = r.g;
+        const ri = g.ruleIndex(rule);
+        g.throttlers[ri].acquire(h.io);
+        defer g.throttlers[ri].release(h.io);
 
         var fields = r.fields;
         // A HEAD miss is fetched as a GET: HEAD shares GET's cache key, so
@@ -531,10 +571,10 @@ const Request = struct {
         while (failures <= rule.retry_num) : (failures += 1) {
             const to = rule.parent(path, query, failures);
             const uri = rule.parentUri(r.arena, to, r.from_uri) catch return last;
-            var opts = h.parent_options;
+            var opts = g.parent_options;
             opts.timeout_ms = to.timeout_ms;
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
-            const counters = h.counters.parent(ri, (@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To));
+            const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
             _ = counters.attempts.fetchAdd(1, .monotonic);
             const resp = parent.request(h.pool, r.arena, method, uri, fields, r.body, opts) catch |err| {
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
@@ -559,7 +599,7 @@ const Request = struct {
     }
 
     fn armWrite(r: *Request) void {
-        r.deadline.arm(.write, r.h.client_timeouts.write_ms);
+        r.deadline.arm(.write, r.g.client_timeouts.write_ms);
     }
 
     fn failedGot(r: *Request) Got {
@@ -688,7 +728,7 @@ const Request = struct {
         const headers = try r.responseHeaders(try rfc.notModifiedFields(r.arena, s.fields), age);
         r.responded = true;
         r.status_sent = 304;
-        try respondWithoutBody(r.request, 304, headers, r.keep_alive);
+        try respondWithoutBody(r.request, 304, headers, r.keepAlive());
         return true;
     }
 
@@ -698,12 +738,12 @@ const Request = struct {
         r.responded = true;
         r.status_sent = obj.code;
         if (obj.code == 304 or obj.code == 204 or (obj.code >= 100 and obj.code < 200))
-            return respondWithoutBody(r.request, obj.code, headers, r.keep_alive);
+            return respondWithoutBody(r.request, obj.code, headers, r.keepAlive());
         var bw = try r.request.respondStreaming(r.body_buffer, .{
             .content_length = obj.body.len,
             .respond_options = .{
                 .status = @fromBackingInt(@intCast(obj.code)),
-                .keep_alive = r.keep_alive,
+                .keep_alive = r.keepAlive(),
                 .extra_headers = headers,
             },
         });
@@ -727,13 +767,13 @@ const Request = struct {
         r.responded = true;
         r.status_sent = hit.status;
         if (hit.status == 304 or hit.status == 204)
-            return respondWithoutBody(r.request, hit.status, headers, r.keep_alive);
+            return respondWithoutBody(r.request, hit.status, headers, r.keepAlive());
         var bw = try r.request.respondStreaming(r.body_buffer, .{
             .content_length = hit.size,
             .respond_options = .{
                 .status = @fromBackingInt(@intCast(hit.status)),
                 .reason = if (hit.reason.len != 0) hit.reason else null,
-                .keep_alive = r.keep_alive,
+                .keep_alive = r.keepAlive(),
                 .extra_headers = headers,
             },
         });
@@ -760,7 +800,7 @@ const Request = struct {
     /// as JSON. Never stored (`no-store`).
     fn sendStats(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
-        if (!h.rules.statsAllowed(client_ip)) return r.sendError(403);
+        if (!r.g.rules.statsAllowed(client_ip)) return r.sendError(403);
         if (!cacheableMethod(r.method)) {
             // RFC 9110 §15.5.6: a 405 lists the methods supported.
             r.responded = true;
@@ -768,7 +808,7 @@ const Request = struct {
             r.result = .error_response;
             return r.request.respond("Method Not Allowed", .{
                 .status = .method_not_allowed,
-                .keep_alive = r.keep_alive,
+                .keep_alive = r.keepAlive(),
                 .extra_headers = &.{
                     .{ .name = "Allow", .value = "GET, HEAD" },
                     .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
@@ -776,13 +816,13 @@ const Request = struct {
             });
         }
         var out: std.Io.Writer.Allocating = .init(r.arena);
-        try std.json.Stringify.value(try Stats.of(h, r.arena), .{ .whitespace = .indent_2 }, &out.writer);
+        try std.json.Stringify.value(try Stats.of(h, r.g, r.arena), .{ .whitespace = .indent_2 }, &out.writer);
         try out.writer.writeByte('\n');
         r.result = .stats;
         r.responded = true;
         r.status_sent = 200;
         try r.request.respond(out.written(), .{
-            .keep_alive = r.keep_alive,
+            .keep_alive = r.keepAlive(),
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "application/json" },
                 .{ .name = "Cache-Control", .value = "no-store" },
@@ -797,7 +837,7 @@ const Request = struct {
         r.result = .error_response;
         try r.request.respond(st.phrase() orelse "", .{
             .status = st,
-            .keep_alive = r.keep_alive,
+            .keep_alive = r.keepAlive(),
             .extra_headers = &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }},
         });
     }
@@ -822,7 +862,7 @@ const Stats = struct {
         admission: ?udi.Table.Stats,
     };
 
-    fn of(h: *Handler, arena: std.mem.Allocator) !Stats {
+    fn of(h: *Handler, g: *const Live, arena: std.mem.Allocator) !Stats {
         const caches = try arena.alloc(CacheStats, h.caches.len);
         for (h.caches, caches) |c, *o| o.* = .{
             .name = c.name,
@@ -830,7 +870,7 @@ const Stats = struct {
             .objects = c.mem.count(),
             .admission = if (c.admission) |t| t.stats() else null,
         };
-        const rep = try h.counters.report(arena, h.io, h.rules.rules);
+        const rep = try h.counters.report(arena, h.io, g.rules.rules, g.parents);
         return .{
             .uptime_s = rep.uptime_s,
             .requests = rep.requests,

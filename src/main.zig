@@ -12,6 +12,9 @@ const usage =
     \\its "cyclone" section serves objects from an ATS disk cache, read-only.
     \\ATS must not be running on those spans.
     \\
+    \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
+    \\in progress finish, then exits (a second one exits at once).
+    \\
 ;
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
@@ -50,15 +53,8 @@ pub fn main(init: std.process.Init) !void {
     };
     if (cfg.https_port != 0 and cfg.cert_file.len != 0) std.debug.print("burrow: HTTPS is not supported yet; serving HTTP only\n", .{});
 
-    var diag: burrow.remap.Diagnostic = .{};
-    var rules = burrow.remap.load(gpa, arena, io, cfg.remap_rules_file, &diag) catch |err| switch (err) {
-        error.InvalidRules => fatal("remap rules '{s}': {s}", .{ cfg.remap_rules_file, diag.message }),
-        else => fatal("remap rules '{s}': {s}", .{ cfg.remap_rules_file, @errorName(err) }),
-    };
-    defer rules.deinit(gpa);
-
     // The default memory cache, and the cyclone tier behind the cache it
-    // names.
+    // names. These are set up once: changing them takes a restart.
     var caches: std.ArrayList(burrow.handler.NamedCache) = .empty;
     const default_mem = try arena.create(burrow.memcache.MemCache);
     default_mem.* = .init(gpa, io, cfg.cache_size_bytes);
@@ -83,6 +79,19 @@ pub fn main(init: std.process.Init) !void {
             try caches.append(arena, .{ .name = cy.name, .mem = m, .tier = &tier, .promote_max = cy.promote_max_bytes });
         }
     }
+    const cache_names = try arena.alloc([]const u8, caches.items.len);
+    for (caches.items, cache_names) |c, *n| n.* = c.name;
+
+    var counters: burrow.stats.Counters = .init(gpa, io);
+    defer counters.deinit();
+
+    // The rules and the settings a reload can change.
+    var ldiag: burrow.live.Live.Diagnostic = .{};
+    const live = burrow.live.Live.load(gpa, io, cfg_path.?, cache_names, &counters, &ldiag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => fatal("{s}", .{ldiag.message}),
+    };
+
     // An admission filter for each memory cache.
     const admit_opts: burrow.udi.Options = .{
         .slots = cfg.ram_admission_slots,
@@ -98,58 +107,30 @@ pub fn main(init: std.process.Init) !void {
         c.admission = t;
     }
 
-    for (rules.rules) |r| {
-        var found = false;
-        for (caches.items) |c| found = found or std.mem.eql(u8, c.name, r.cache_name);
-        if (!found) fatal("rule {s}: cache name '{s}' not found", .{ r.name, r.cache_name });
-    }
-
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     client.connection_pool.free_size = cfg.parent_request_max_idle_connections;
     defer client.deinit();
     var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms };
     defer pool.deinit();
 
-    var counters = try burrow.stats.Counters.init(arena, io, rules.rules);
-
-    const throttlers = try arena.alloc(burrow.thread.Throttler, rules.rules.len);
-    for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
-
     var handler: burrow.handler.Handler = .{
         .gpa = gpa,
         .io = io,
-        .rules = &rules,
+        .live = live,
         .caches = caches.items,
         .getter = .init(gpa, io),
-        .throttlers = throttlers,
         .pool = &pool,
-        .request_cache_control = cfg.request_cache_control,
-        .heuristic = .{
-            .lm_factor = cfg.heuristic_lm_factor,
-            .max = cfg.heuristic_max_s,
-            .no_last_modified = cfg.heuristic_no_last_modified_s,
-        },
-        .connection_close = cfg.connection_close,
         .access_log = access_log,
-        .parent_options = .{
-            .connect_timeout_ms = cfg.parent_request_timeout_ms,
-            .header_timeout_ms = cfg.parent_response_header_timeout_ms,
-        },
-        .stats_path = cfg.stats_path,
         .counters = &counters,
-        .client_timeouts = .{
-            .idle_ms = cfg.client_idle_timeout_ms,
-            .header_ms = cfg.client_header_timeout_ms,
-            .body_ms = cfg.client_body_timeout_ms,
-            .write_ms = cfg.client_write_timeout_ms,
-        },
     };
+    defer handler.live.release();
     defer handler.getter.deinit();
     defer handler.invalidated.deinit(gpa);
 
+    burrow.signals.install();
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
     const listener = addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
-    std.debug.print("burrow: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+    std.debug.print("burrow: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
 
     var server: burrow.server.Server = .{
         .handler = &handler,
@@ -157,5 +138,44 @@ pub fn main(init: std.process.Init) !void {
         .max_connections = cfg.max_connections,
         .watchdog = .{ .io = io },
     };
-    server.run(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
+    server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
+
+    while (burrow.signals.stops() == 0) {
+        io.sleep(.fromMilliseconds(100), .awake) catch break;
+        if (burrow.signals.takeReload()) reload(&handler, io, cfg_path.?, &cfg, cache_names, &counters);
+    }
+
+    const timeout_ms = handler.live.cfg.shutdown_timeout_ms;
+    std.debug.print("burrow: shutting down: {d} connection(s) open; waiting up to {d} ms for requests in progress\n", .{ server.activeConnections(), timeout_ms });
+    switch (server.drain(io, timeout_ms, burrow.signals.stopAgain)) {
+        .clean => std.debug.print("burrow: stopped\n", .{}),
+        .timed_out, .aborted => |why| {
+            if (server.activeConnections() == 0) {
+                std.debug.print("burrow: stopped ({s})\n", .{if (why == .aborted) "second signal" else "timed out"});
+            } else {
+                std.debug.print("burrow: {s}; exiting with {d} request(s) still waiting on a parent\n", .{ if (why == .aborted) "second signal" else "shutdown timed out", server.activeConnections() });
+                std.process.exit(1);
+            }
+        },
+    }
+}
+
+/// SIGHUP: reads the config file and the remap rules again. If either is
+/// invalid, the running ones stay. Settings that take a restart are named.
+fn reload(h: *burrow.handler.Handler, io: Io, cfg_path: []const u8, running: *const burrow.config.Config, cache_names: []const []const u8, counters: *burrow.stats.Counters) void {
+    var diag: burrow.live.Live.Diagnostic = .{};
+    const new = burrow.live.Live.load(h.gpa, io, cfg_path, cache_names, counters, &diag) catch |err| {
+        const why = if (err == error.OutOfMemory) "out of memory" else diag.message;
+        std.debug.print("burrow: reload failed, keeping the running config: {s}\n", .{why});
+        return;
+    };
+    const Warn = struct {
+        fn f(_: void, name: []const u8) void {
+            std.debug.print("burrow: reload: '{s}' changed; restart to apply it\n", .{name});
+        }
+    };
+    burrow.live.restartOnlyChanges(running, &new.cfg, {}, Warn.f);
+    const n = new.rules.rules.len;
+    h.swap(new);
+    std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{n});
 }

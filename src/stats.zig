@@ -50,16 +50,43 @@ pub const Counters = struct {
     results: [n_results]Counter = @splat(.init(0)),
     /// 1xx to 5xx, sent to clients.
     status_classes: [5]Counter = @splat(.init(0)),
-    /// Per rule, per `to`, in the rules' order.
-    parents: [][]Parent,
+    /// Per parent, by rule (name and `from`) and URL, kept across config
+    /// reloads so
+    /// they count since start. Never freed before `deinit`: a parent
+    /// dropped by a reload costs its counters until exit.
+    parent_map: std.StringHashMapUnmanaged(*Parent) = .empty,
+    parent_arena: std.heap.ArenaAllocator,
+    mutex: Io.Mutex = .init,
 
-    pub fn init(arena: std.mem.Allocator, io: Io, rules: []const remap.Rule) !Counters {
-        const parents = try arena.alloc([]Parent, rules.len);
-        for (rules, parents) |r, *p| {
-            p.* = try arena.alloc(Parent, r.to.len);
-            @memset(p.*, .{});
+    pub fn init(gpa: std.mem.Allocator, io: Io) Counters {
+        return .{ .started = .now(io, .awake), .parent_arena = .init(gpa) };
+    }
+
+    pub fn deinit(c: *Counters) void {
+        c.parent_arena.deinit();
+    }
+
+    /// The counters for each rule's parents, in the rules' order, in
+    /// `arena`: the same ones as before for a rule name, `from` and URL.
+    pub fn parentsFor(c: *Counters, arena: std.mem.Allocator, io: Io, rules: []const remap.Rule) ![][]*Parent {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        const a = c.parent_arena.allocator();
+        const out = try arena.alloc([]*Parent, rules.len);
+        for (rules, out) |r, *ps| {
+            ps.* = try arena.alloc(*Parent, r.to.len);
+            for (r.to, ps.*) |to, *p| {
+                const key = try std.mem.concat(arena, u8, &.{ r.name, "\x00", r.from, "\x00", to.url });
+                const gop = try c.parent_map.getOrPut(a, key);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try a.dupe(u8, key);
+                    gop.value_ptr.* = try a.create(Parent);
+                    gop.value_ptr.*.* = .{};
+                }
+                p.* = gop.value_ptr.*;
+            }
         }
-        return .{ .started = .now(io, .awake), .parents = parents };
+        return out;
     }
 
     /// Counts a finished request (but not the stats endpoint's own).
@@ -69,12 +96,9 @@ pub const Counters = struct {
         if (status >= 100 and status < 600) _ = c.status_classes[status / 100 - 1].fetchAdd(1, .monotonic);
     }
 
-    pub fn parent(c: *Counters, rule: usize, to: usize) *Parent {
-        return &c.parents[rule][to];
-    }
-
     /// A snapshot, for JSON, allocated in `arena`.
-    pub fn report(c: *Counters, arena: std.mem.Allocator, io: Io, rules: []const remap.Rule) !Report {
+    /// `parents` is from `parentsFor(rules)`.
+    pub fn report(c: *Counters, arena: std.mem.Allocator, io: Io, rules: []const remap.Rule, parents_of: []const []*Parent) !Report {
         var requests: ResultCounts = undefined;
         inline for (@typeInfo(ResultCounts).@"struct".field_names) |name|
             @field(requests, name) = c.results[@backingInt(@field(Result, name))].load(.monotonic);
@@ -88,7 +112,7 @@ pub const Counters = struct {
 
         var parents: std.ArrayList(ParentReport) = .empty;
         var totals: ErrorCounts = std.mem.zeroes(ErrorCounts);
-        for (rules, c.parents) |r, ps| for (r.to, ps) |to, *p| {
+        for (rules, parents_of) |r, ps| for (r.to, ps) |to, p| {
             var errors: ErrorCounts = undefined;
             inline for (@typeInfo(ErrorCounts).@"struct".field_names) |name| {
                 const v = p.errors[@backingInt(@field(ParentError, name))].load(.monotonic);
@@ -165,7 +189,8 @@ test "counts and the hit ratio" {
     defer a.deinit();
     const io = std.testing.io;
     const rules: []const remap.Rule = &.{};
-    var c = try Counters.init(a.allocator(), io, rules);
+    var c: Counters = .init(std.testing.allocator, io);
+    defer c.deinit();
     c.request(.mem_hit, 200);
     c.request(.tier_revalidated, 200);
     c.request(.miss, 200);
@@ -173,7 +198,7 @@ test "counts and the hit ratio" {
     c.request(.write_through, 204);
     c.request(.error_response, 502);
     c.request(.stats, 200); // not counted
-    const rep = try c.report(a.allocator(), io, rules);
+    const rep = try c.report(a.allocator(), io, rules, &.{});
     try std.testing.expectEqual(@as(u64, 1), rep.requests.mem_hit);
     try std.testing.expectEqual(@as(u64, 5), rep.status.@"2xx");
     try std.testing.expectEqual(@as(u64, 1), rep.status.@"5xx");
@@ -186,4 +211,25 @@ test "parent errors by kind" {
     // Every kind has a field in the report.
     inline for (@typeInfo(ParentError).@"enum".field_names) |name| try std.testing.expect(@hasField(ErrorCounts, name));
     inline for (@typeInfo(ResultCounts).@"struct".field_names) |name| try std.testing.expect(@hasField(Result, name));
+}
+
+test "parent counters carry over a reload by rule name and URL" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var c: Counters = .init(std.testing.allocator, io);
+    defer c.deinit();
+    const to_a: []const remap.To = &.{ .{ .url = "http://a", .timeout_ms = 1, .retry_num = 0, .retry_codes = &.{} }, .{ .url = "http://b", .timeout_ms = 1, .retry_num = 0, .retry_codes = &.{} } };
+    const to_b: []const remap.To = &.{ to_a[1], .{ .url = "http://c", .timeout_ms = 1, .retry_num = 0, .retry_codes = &.{} } };
+    const old: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_a, .retry_codes = &.{} }};
+    const new: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_b, .retry_codes = &.{} }};
+    const p_old = try c.parentsFor(a.allocator(), io, old);
+    _ = p_old[0][1].attempts.fetchAdd(3, .monotonic);
+    const p_new = try c.parentsFor(a.allocator(), io, new);
+    try std.testing.expectEqual(p_old[0][1], p_new[0][0]);
+    try std.testing.expectEqual(@as(u64, 3), p_new[0][0].attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), p_new[0][1].attempts.load(.monotonic));
+    const rep = try c.report(a.allocator(), io, new, p_new);
+    try std.testing.expectEqualStrings("http://b", rep.parents[0].url);
+    try std.testing.expectEqual(@as(u64, 3), rep.parents[0].attempts);
 }
