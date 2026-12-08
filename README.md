@@ -17,10 +17,12 @@
     under the License.
 -->
 
-# burrow: the Zig port (in progress)
+# burrow
 
-burrow is grove rewritten in Zig (0.17.1), in `src/`. It is not compatible
-with Go grove, which stays in this tree as a reference. burrow reads an Apache
+burrow is an HTTP caching proxy (RFC 9111): Apache Traffic Control's grove
+rewritten in Zig (0.17.1), in progress. It is not compatible with Go grove,
+whose source (`~/master/grove`, branch `zig-port` for this history) is the
+reference for the port. burrow reads an Apache
 Traffic Server disk cache in-process through cyclone (a sibling checkout,
 `../cyclone`), as a read-only tier behind the memory cache: an object ATS
 stored is served from the spans, chosen among its alternates as ATS would,
