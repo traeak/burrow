@@ -110,6 +110,8 @@ pub fn main(init: std.process.Init) !void {
     var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms };
     defer pool.deinit();
 
+    var counters = try burrow.stats.Counters.init(arena, io, rules.rules);
+
     const throttlers = try arena.alloc(burrow.thread.Throttler, rules.rules.len);
     for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
 
@@ -134,6 +136,7 @@ pub fn main(init: std.process.Init) !void {
             .header_timeout_ms = cfg.parent_response_header_timeout_ms,
         },
         .stats_path = cfg.stats_path,
+        .counters = &counters,
         .client_timeouts = .{
             .idle_ms = cfg.client_idle_timeout_ms,
             .header_ms = cfg.client_header_timeout_ms,

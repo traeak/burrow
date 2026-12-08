@@ -15,6 +15,7 @@ pub const handler = @import("handler.zig");
 pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const udi = @import("udi.zig");
+pub const stats = @import("stats.zig");
 
 test {
     _ = @import("golden_test.zig");

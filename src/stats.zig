@@ -1,0 +1,189 @@
+//! Counters for the stats endpoint: requests by cache result and status
+//! class, and parent attempts and errors per parent. All count since
+//! start; rates come from two readings and `uptime_s`.
+
+const std = @import("std");
+const Io = std.Io;
+const remap = @import("remap.zig");
+
+const Counter = std.atomic.Value(u64);
+
+/// How a request was answered, as in the access log.
+pub const Result = enum { none, mem_hit, mem_revalidated, mem_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response, stats };
+
+/// How a parent request failed.
+pub const ParentError = enum {
+    connect_failed,
+    connect_timeout,
+    header_timeout,
+    timeout,
+    body_too_long,
+    bad_response,
+    /// The connection failed after the request was sent, or anything else.
+    failed,
+
+    pub fn of(err: anyerror) ParentError {
+        return switch (err) {
+            error.ConnectFailed => .connect_failed,
+            error.ConnectTimeout => .connect_timeout,
+            error.HeaderTimeout => .header_timeout,
+            error.Timeout => .timeout,
+            error.BodyTooLong => .body_too_long,
+            error.BadResponse => .bad_response,
+            else => .failed,
+        };
+    }
+};
+
+const n_results = @typeInfo(Result).@"enum".field_names.len;
+const n_errors = @typeInfo(ParentError).@"enum".field_names.len;
+
+pub const Parent = struct {
+    attempts: Counter = .init(0),
+    /// Responses with a 5xx status.
+    responses_5xx: Counter = .init(0),
+    errors: [n_errors]Counter = @splat(.init(0)),
+};
+
+pub const Counters = struct {
+    started: Io.Clock.Timestamp,
+    results: [n_results]Counter = @splat(.init(0)),
+    /// 1xx to 5xx, sent to clients.
+    status_classes: [5]Counter = @splat(.init(0)),
+    /// Per rule, per `to`, in the rules' order.
+    parents: [][]Parent,
+
+    pub fn init(arena: std.mem.Allocator, io: Io, rules: []const remap.Rule) !Counters {
+        const parents = try arena.alloc([]Parent, rules.len);
+        for (rules, parents) |r, *p| {
+            p.* = try arena.alloc(Parent, r.to.len);
+            @memset(p.*, .{});
+        }
+        return .{ .started = .now(io, .awake), .parents = parents };
+    }
+
+    /// Counts a finished request (but not the stats endpoint's own).
+    pub fn request(c: *Counters, result: Result, status: u16) void {
+        if (result == .stats) return;
+        _ = c.results[@backingInt(result)].fetchAdd(1, .monotonic);
+        if (status >= 100 and status < 600) _ = c.status_classes[status / 100 - 1].fetchAdd(1, .monotonic);
+    }
+
+    pub fn parent(c: *Counters, rule: usize, to: usize) *Parent {
+        return &c.parents[rule][to];
+    }
+
+    /// A snapshot, for JSON, allocated in `arena`.
+    pub fn report(c: *Counters, arena: std.mem.Allocator, io: Io, rules: []const remap.Rule) !Report {
+        var requests: ResultCounts = undefined;
+        inline for (@typeInfo(ResultCounts).@"struct".field_names) |name|
+            @field(requests, name) = c.results[@backingInt(@field(Result, name))].load(.monotonic);
+        var statuses: StatusCounts = undefined;
+        inline for (@typeInfo(StatusCounts).@"struct".field_names, 0..) |name, i|
+            @field(statuses, name) = c.status_classes[i].load(.monotonic);
+
+        const hits = requests.mem_hit + requests.mem_revalidated + requests.mem_stale +
+            requests.tier_hit + requests.tier_revalidated + requests.tier_stale;
+        const lookups = hits + requests.miss + requests.tier_refreshed;
+
+        var parents: std.ArrayList(ParentReport) = .empty;
+        var totals: ErrorCounts = std.mem.zeroes(ErrorCounts);
+        for (rules, c.parents) |r, ps| for (r.to, ps) |to, *p| {
+            var errors: ErrorCounts = undefined;
+            inline for (@typeInfo(ErrorCounts).@"struct".field_names) |name| {
+                const v = p.errors[@backingInt(@field(ParentError, name))].load(.monotonic);
+                @field(errors, name) = v;
+                @field(totals, name) += v;
+            }
+            try parents.append(arena, .{
+                .rule = r.name,
+                .url = to.url,
+                .attempts = p.attempts.load(.monotonic),
+                .responses_5xx = p.responses_5xx.load(.monotonic),
+                .errors = errors,
+            });
+        };
+        return .{
+            .uptime_s = @intCast(c.started.untilNow(io).raw.toSeconds()),
+            .requests = requests,
+            .status = statuses,
+            .hit_ratio = if (lookups == 0) null else @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(lookups)),
+            .parent_errors = totals,
+            .parents = parents.items,
+        };
+    }
+};
+
+pub const ResultCounts = struct {
+    mem_hit: u64,
+    mem_revalidated: u64,
+    mem_stale: u64,
+    tier_hit: u64,
+    tier_revalidated: u64,
+    tier_refreshed: u64,
+    tier_stale: u64,
+    miss: u64,
+    write_through: u64,
+    not_cached: u64,
+    error_response: u64,
+};
+
+pub const StatusCounts = struct { @"1xx": u64, @"2xx": u64, @"3xx": u64, @"4xx": u64, @"5xx": u64 };
+
+pub const ErrorCounts = struct {
+    connect_failed: u64,
+    connect_timeout: u64,
+    header_timeout: u64,
+    timeout: u64,
+    body_too_long: u64,
+    bad_response: u64,
+    failed: u64,
+};
+
+pub const ParentReport = struct {
+    rule: []const u8,
+    url: []const u8,
+    attempts: u64,
+    responses_5xx: u64,
+    errors: ErrorCounts,
+};
+
+pub const Report = struct {
+    uptime_s: u64,
+    requests: ResultCounts,
+    status: StatusCounts,
+    /// Of requests answered by a cache lookup, the share answered from a
+    /// stored response (fresh, revalidated, or stale); null before any.
+    hit_ratio: ?f64,
+    /// All parents together.
+    parent_errors: ErrorCounts,
+    parents: []const ParentReport,
+};
+
+test "counts and the hit ratio" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    const rules: []const remap.Rule = &.{};
+    var c = try Counters.init(a.allocator(), io, rules);
+    c.request(.mem_hit, 200);
+    c.request(.tier_revalidated, 200);
+    c.request(.miss, 200);
+    c.request(.tier_refreshed, 200);
+    c.request(.write_through, 204);
+    c.request(.error_response, 502);
+    c.request(.stats, 200); // not counted
+    const rep = try c.report(a.allocator(), io, rules);
+    try std.testing.expectEqual(@as(u64, 1), rep.requests.mem_hit);
+    try std.testing.expectEqual(@as(u64, 5), rep.status.@"2xx");
+    try std.testing.expectEqual(@as(u64, 1), rep.status.@"5xx");
+    try std.testing.expectEqual(@as(?f64, 0.5), rep.hit_ratio);
+}
+
+test "parent errors by kind" {
+    try std.testing.expectEqual(ParentError.header_timeout, ParentError.of(error.HeaderTimeout));
+    try std.testing.expectEqual(ParentError.failed, ParentError.of(error.ParentFailed));
+    // Every kind has a field in the report.
+    inline for (@typeInfo(ParentError).@"enum".field_names) |name| try std.testing.expect(@hasField(ErrorCounts, name));
+    inline for (@typeInfo(ResultCounts).@"struct".field_names) |name| try std.testing.expect(@hasField(Result, name));
+}

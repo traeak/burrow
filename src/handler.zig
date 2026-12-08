@@ -15,6 +15,7 @@ const Tier = @import("cyclone_tier.zig").Tier;
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
+const stats = @import("stats.zig");
 const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
@@ -105,6 +106,7 @@ pub const Handler = struct {
     client_timeouts: watchdog.Timeouts = .{},
     /// The stats endpoint's path; "" for none.
     stats_path: []const u8 = "",
+    counters: *stats.Counters,
     connection_close: bool,
     scheme: []const u8 = "http",
     access_log: bool = false,
@@ -129,6 +131,9 @@ pub const Handler = struct {
             .deadline = deadline,
             .keep_alive = request.head.keep_alive and !h.connection_close,
         };
+        // Every request with a response, early refusals (400, 408, 413)
+        // included.
+        defer if (ctx.responded) h.counters.request(ctx.result, ctx.status_sent);
         // Copy the request fields: the head's bytes are invalidated once a
         // response starts.
         var fields: std.ArrayList(Field) = .empty;
@@ -205,7 +210,7 @@ pub const Handler = struct {
 };
 
 /// How a request was answered, for the log.
-const Result = enum { none, mem_hit, mem_revalidated, mem_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response };
+const Result = stats.Result;
 
 /// One request in flight.
 const Request = struct {
@@ -529,7 +534,10 @@ const Request = struct {
             var opts = h.parent_options;
             opts.timeout_ms = to.timeout_ms;
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
+            const counters = h.counters.parent(ri, (@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To));
+            _ = counters.attempts.fetchAdd(1, .monotonic);
             const resp = parent.request(h.pool, r.arena, method, uri, fields, r.body, opts) catch |err| {
+                _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
                 if (last.failed) {
@@ -543,6 +551,7 @@ const Request = struct {
                 if (!idempotent and !unsent) break;
                 continue;
             };
+            if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
             last = .{ .status = resp.status, .fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch return r.failedGot(), .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "" };
             if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
         }
@@ -769,7 +778,7 @@ const Request = struct {
         var out: std.Io.Writer.Allocating = .init(r.arena);
         try std.json.Stringify.value(try Stats.of(h, r.arena), .{ .whitespace = .indent_2 }, &out.writer);
         try out.writer.writeByte('\n');
-        r.result = .not_cached;
+        r.result = .stats;
         r.responded = true;
         r.status_sent = 200;
         try r.request.respond(out.written(), .{
@@ -796,6 +805,12 @@ const Request = struct {
 
 /// What the stats endpoint reports.
 const Stats = struct {
+    uptime_s: u64,
+    requests: stats.ResultCounts,
+    status: stats.StatusCounts,
+    hit_ratio: ?f64,
+    parent_errors: stats.ErrorCounts,
+    parents: []const stats.ParentReport,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -808,14 +823,23 @@ const Stats = struct {
     };
 
     fn of(h: *Handler, arena: std.mem.Allocator) !Stats {
-        const out = try arena.alloc(CacheStats, h.caches.len);
-        for (h.caches, out) |c, *o| o.* = .{
+        const caches = try arena.alloc(CacheStats, h.caches.len);
+        for (h.caches, caches) |c, *o| o.* = .{
             .name = c.name,
             .bytes = c.mem.size(),
             .objects = c.mem.count(),
             .admission = if (c.admission) |t| t.stats() else null,
         };
-        return .{ .caches = out };
+        const rep = try h.counters.report(arena, h.io, h.rules.rules);
+        return .{
+            .uptime_s = rep.uptime_s,
+            .requests = rep.requests,
+            .status = rep.status,
+            .hit_ratio = rep.hit_ratio,
+            .parent_errors = rep.parent_errors,
+            .parents = rep.parents,
+            .caches = caches,
+        };
     }
 };
 

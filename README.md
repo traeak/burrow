@@ -229,27 +229,62 @@ allow = ["127.0.0.1/32", "10.0.0.0/8"]
 
 ```json
 {
+  "uptime_s": 3600,
+  "requests": {
+    "mem_hit": 2, "mem_revalidated": 0, "mem_stale": 0,
+    "tier_hit": 0, "tier_revalidated": 0, "tier_refreshed": 0, "tier_stale": 0,
+    "miss": 6, "write_through": 1, "not_cached": 1, "error_response": 1
+  },
+  "status": { "1xx": 0, "2xx": 7, "3xx": 0, "4xx": 1, "5xx": 3 },
+  "hit_ratio": 0.25,
+  "parent_errors": {
+    "connect_failed": 1, "connect_timeout": 0, "header_timeout": 1,
+    "timeout": 0, "body_too_long": 0, "bad_response": 0, "failed": 0
+  },
+  "parents": [
+    { "rule": "lab", "url": "http://127.0.0.1:18082", "attempts": 7,
+      "responses_5xx": 2, "errors": { "header_timeout": 1, ... } }
+  ],
   "caches": [
-    {
-      "name": "",
-      "bytes": 148,
-      "objects": 1,
-      "admission": {
-        "slots": 1024, "used": 2, "threshold": 2, "window_s": 3600,
-        "admitted": 1, "refused": 2
-      }
-    }
+    { "name": "", "bytes": 148, "objects": 1,
+      "admission": { "slots": 1024, "used": 2, "threshold": 2,
+                     "window_s": 3600, "admitted": 1, "refused": 2 } }
   ]
 }
 ```
 
-One entry per memory cache (`name` is `""` for the default one, else the
-cyclone cache's name); `admission` is null without an admission table.
-`admitted` and `refused` count, since start, the new responses that were
-and were not kept in memory; `used` is the slots holding a key. A high
-`refused` with a low hit rate means the threshold is too strict, or the
-table too small to remember keys between their misses. The response is
-`no-store`; other methods get 405.
+Everything counts since start; for rates, read twice and divide the
+differences by the difference in `uptime_s`. The stats endpoint's own
+requests are not counted.
+
+- **`requests`**: every request that got a response, by how it was
+  answered (the access log's result column): from memory or the tier,
+  fresh (`*_hit`), after a 304 (`*_revalidated`), stale because the
+  parents failed (`*_stale`); `tier_refreshed` when validating a tier
+  object brought a new response; `miss` when a parent was asked with
+  nothing usable stored (its failures included); `write_through` for
+  unsafe methods, `not_cached` for methods never cached (OPTIONS,
+  TRACE), `error_response` for burrow's own errors (no rule, refused,
+  bad request).
+- **`hit_ratio`**: of the requests a cache lookup answered (hits,
+  revalidations, stale, `tier_refreshed` and misses), the share answered
+  from a stored response; null before any.
+- **`status`**: responses sent to clients, by status class.
+- **`parent_errors`**: failed parent attempts, by kind, all parents
+  together; a retry that then succeeds still counts its failure.
+  `failed` is a connection lost after the request was sent, or any other
+  failure.
+- **`parents`**: per rule and parent: attempts (retries included),
+  responses with a 5xx status (not errors: the parent answered), and
+  errors by kind.
+- **`caches`**: per memory cache (`name` is `""` for the default one,
+  else the cyclone cache's name); `admission` is null without an
+  admission table. `admitted` and `refused` count the new responses that
+  were and were not kept in memory; `used` is the slots holding a key. A
+  high `refused` with a low hit rate means the threshold is too strict,
+  or the table too small to remember keys between their misses.
+
+The response is `no-store`; other methods get 405.
 
 ## Where it differs from Go grove
 
