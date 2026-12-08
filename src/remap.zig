@@ -10,6 +10,17 @@ const config = @import("config.zig");
 
 pub const ParentSelection = enum { consistent_hash, round_robin };
 
+/// What a Range request does when nothing is stored for it.
+pub const RangeMiss = enum {
+    /// Fetch the whole representation (to store it, if it may be and
+    /// fits), and send the client its ranges of it. One too large to
+    /// store is asked for again with the client's Range.
+    full,
+    /// Send the client's Range (and its conditionals) to the parent, and
+    /// pass the answer on, never stored.
+    forward,
+};
+
 pub const QueryString = struct {
     /// Pass the query string on to the parent.
     remap: bool = false,
@@ -50,6 +61,7 @@ pub const Rule = struct {
     ring: ?chash.Ring = null,
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
+    range_miss: RangeMiss = .full,
 
     pub fn allowed(r: *const Rule, ip: Ip) bool {
         return allowedBy(r.allow, r.deny, ip);
@@ -222,6 +234,7 @@ const RuleFile = struct {
     deny: []const []const u8 = &.{},
     retry_codes: ?[]const u16 = null,
     cache_name: ?[]const u8 = null,
+    range_miss: ?[]const u8 = null,
 };
 
 const StatsFile = struct {
@@ -236,6 +249,7 @@ const RulesFile = struct {
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?[]const u8 = null,
+    range_miss: ?[]const u8 = null,
     stats: StatsFile = .{},
 };
 
@@ -291,6 +305,10 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
         else
             global_ps orelse return fail(diag, arena, "rule {s}: no parent_selection - must be set at rules or rule level", .{jr.name});
         if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
+        const range_miss: RangeMiss = if (jr.range_miss orelse j.range_miss) |rm|
+            std.meta.stringToEnum(RangeMiss, rm) orelse return fail(diag, arena, "rule {s}: range_miss invalid: '{s}' (full or forward)", .{ jr.name, rm })
+        else
+            .full;
         const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
         const rule_header_timeout = jr.header_timeout_ms orelse j.header_timeout_ms;
         const rule_retry_num = jr.retry_num orelse j.retry_num;
@@ -326,6 +344,7 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
             .deny = try cidrs(arena, jr.deny, diag),
             .retry_codes = retry_codes orelse tos[0].retry_codes,
             .cache_name = jr.cache_name orelse "",
+            .range_miss = range_miss,
         };
         if (ps == .consistent_hash) {
             const nodes = try arena.alloc(chash.Ring.Node, tos.len);
@@ -509,4 +528,44 @@ test "header_timeout_ms: the most specific level wins" {
     try std.testing.expectEqual(@as(?u32, 100), rules.rules[1].to[0].header_timeout_ms);
     // 0 turns the limit off for a rule, whatever the global one.
     try std.testing.expectEqual(@as(?u32, 0), rules.rules[2].to[0].header_timeout_ms);
+}
+
+test "range_miss: the rule's, else the top level's, else full" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\retry_num = 0
+        \\timeout_ms = 1
+        \\retry_codes = []
+        \\parent_selection = "round-robin"
+        \\range_miss = "forward"
+        \\[[rules]]
+        \\name = "top"
+        \\from = "http://a"
+        \\[[rules.to]]
+        \\url = "http://p"
+        \\[[rules]]
+        \\name = "own"
+        \\from = "http://b"
+        \\range_miss = "full"
+        \\[[rules.to]]
+        \\url = "http://p"
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    try testing.expectEqual(RangeMiss.forward, rs.rules[0].range_miss);
+    try testing.expectEqual(RangeMiss.full, rs.rules[1].range_miss);
+    try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
+        \\retry_num = 0
+        \\timeout_ms = 1
+        \\retry_codes = []
+        \\parent_selection = "round-robin"
+        \\[[rules]]
+        \\name = "bad"
+        \\from = "http://a"
+        \\range_miss = "sometimes"
+        \\[[rules.to]]
+        \\url = "http://p"
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "range_miss") != null);
 }

@@ -41,6 +41,8 @@ pub const Phase = enum(u3) {
     body,
     write,
     linger,
+    /// Reading a response body from a parent (not a client connection).
+    parent,
 
     /// What to shut down when the phase's deadline passes. A late request
     /// keeps the send side, for the 408.

@@ -81,8 +81,9 @@ A reload takes up the remap rules (and the `[stats]` lists), plus these
 burrow.toml keys: `remap_rules_file`, `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
 `connection_close`, `parent_request_timeout_ms`,
-`parent_response_header_timeout_ms`, `client_*_timeout_ms` and
-`shutdown_timeout_ms`. Any other key that changed (the port, cache sizes,
+`parent_response_header_timeout_ms`, `client_*_timeout_ms`,
+`shutdown_timeout_ms` and `max_object_bytes`. Any other key that
+changed (the port, cache sizes,
 admission, `cyclone`, `max_connections`, the parent connection pool) is
 named in the log as needing a restart, and keeps its running value. The
 caches are kept across a reload, and so are the stats: a parent's counts
@@ -112,7 +113,7 @@ Parent timeouts:
 | Key | Where | Description |
 | --- | --- | --- |
 | `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
-| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte. The most specific level wins. |
+| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte; except for a body too large to store ([Large responses](#large-responses)), passed on as it arrives, which has `timeout_ms` to its response head and then for each read to make progress (a slow client may make it take longer in all). The most specific level wins. |
 | `parent_response_header_timeout_ms` | burrow.toml (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
 | `header_timeout_ms` | remap.toml: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
 | `parent_request_idle_connection_timeout_ms` | burrow.toml (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
@@ -223,11 +224,24 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 
 burrow answers Range requests (RFC 9110 §14) from the whole
 representation it has: from memory, from the cyclone tier, or from a
-parent's response it fetched whole. Range is never sent to a parent; a
-miss fetches the whole object (filling the cache as usual) and the
-client gets its ranges of it. A tier object is read from the fragment
-holding the range's first byte, so a range near the end of a large
-object does not read what comes before it.
+parent's response it fetched whole. A tier object is read from the
+fragment holding the range's first byte, so a range near the end of a
+large object does not read what comes before it.
+
+What a Range request does on a miss is the rule's `range_miss`
+(remap.toml, at the top level or in a rule):
+
+- **`full`** (the default): fetch the whole object, filling the cache
+  as usual, and send the client its ranges of it. If the response head
+  shows an object larger than `max_object_bytes` (see
+  [Large responses](#large-responses)), that request is dropped and the
+  parent is asked again with the client's Range, whose answer is passed
+  on. A chunked response that grows past the limit has no length to
+  take ranges of: the client gets all of it, as a 200.
+- **`forward`**: send the client's Range, If-Range and conditionals to
+  the parent and pass its answer (206, multipart, 416, 304 or 200) on as
+  it arrives, never stored. A later request without Range fills the
+  cache as usual.
 
 - **When (§14.2):** GET only (HEAD ignores Range), and only of a 200.
   The client's `If-None-Match` and `If-Modified-Since` are evaluated
@@ -255,6 +269,26 @@ object does not read what comes before it.
 
 206 responses from a parent are never stored (RFC 9111 §3.3 allows it;
 burrow does not).
+
+### Large responses
+
+A GET or HEAD response is read whole, and stored if it may be, when it
+fits in `max_object_bytes` (burrow.toml, default 32 MiB; never more than
+the memory cache): the client gets it once it has all arrived. A larger
+one (by its Content-Length, or a chunked one that grows past the limit)
+is passed to the client as it arrives and not stored, so memory use does
+not grow with it. Requests collapsed onto its fetch are let go at the
+response head (or when it grows past the limit) and each fetches for
+itself; so are those collapsed onto a response that may not be stored
+(`private`, say), which before waited for it to end.
+
+If the parent fails partway through a response being passed on, the
+client connection is closed with the response short (RFC 9112 §8: a
+Content-Length not reached, or no last chunk), never ended as if
+complete. A response read whole that is cut short is a 502, or a 504 if
+the parent stopped sending for `timeout_ms`; it is never stored. Without
+a Content-Length, an HTTP/1.0 client gets the body delimited by the
+connection's close.
 
 ### Memory admission
 
@@ -367,7 +401,10 @@ The response is `no-store`; other methods get 405.
 
 - **The caching rules follow RFC 9111** (above), not go-rfc's.
 - **HEAD misses are fetched as GET**, and the client's own conditionals and
-  Range are not sent to the parent for GET or HEAD.
+  Range are not sent to the parent for GET or HEAD (unless
+  `range_miss = "forward"`).
+- **Large bodies are streamed**, not held in memory whole (Go grove reads
+  every body whole); a body cut short is never stored.
 - **Parent timeouts are enforced**, and request bodies are forwarded.
 - **Retries go to another parent.** Go grove takes the next point on the
   ring, which with 1024 points per parent is usually the same parent. The
@@ -383,8 +420,8 @@ The response is `no-store`; other methods get 405.
 HTTPS serving, HTTP/2, plugins (so no event log, and no `/_astats`:
 burrow has its own smaller [stats endpoint](#stats)),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
-WebSocket and other `Upgrade` pass-through, and forwarding Range to a
-parent on a miss (burrow fetches the whole representation; see
-[Range requests](#range-requests)). `grovetccfg` (Go) does not apply to
-burrow.
+WebSocket and other `Upgrade` pass-through. Collapsed requests for a
+response too large to store each fetch for themselves rather than read
+it while it arrives (as ATS's read-while-writer does). `grovetccfg` (Go)
+does not apply to burrow.
 

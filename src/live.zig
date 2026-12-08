@@ -35,6 +35,7 @@ pub const Live = struct {
     parent_options: parent.Options,
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
+    max_object_bytes: u64,
 
     pub const Error = error{ InvalidConfig, InvalidRules, UnknownCache };
 
@@ -103,6 +104,7 @@ pub const Live = struct {
                 .header_timeout_ms = cfg.parent_response_header_timeout_ms,
             },
             .stats_path = cfg.stats_path,
+            .max_object_bytes = cfg.max_object_bytes,
             .client_timeouts = .{
                 .idle_ms = cfg.client_idle_timeout_ms,
                 .header_ms = cfg.client_header_timeout_ms,
@@ -148,6 +150,7 @@ const reloadable = [_][]const u8{
     "client_body_timeout_ms",
     "client_write_timeout_ms",
     "shutdown_timeout_ms",
+    "max_object_bytes",
 };
 
 /// Calls `f(ctx, name)` for each key that differs between `running` and

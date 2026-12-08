@@ -60,6 +60,17 @@ pub const MemCache = struct {
     pub fn add(c: *MemCache, key: []const u8, obj: *CacheObj) !void {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
+        // One larger than the whole cache would only push everything else
+        // out, then itself; and any earlier object for the key is now out
+        // of date.
+        if (obj.size > c.max_bytes) {
+            if (c.map.fetchRemove(key)) |kv| {
+                c.lru.remove(&kv.value.node);
+                c.bytes -= kv.value.obj.size;
+                c.freeEntry(kv.value);
+            }
+            return;
+        }
         const gop = try c.map.getOrPut(c.gpa, key);
         if (gop.found_existing) {
             const e = gop.value_ptr.*;
@@ -162,4 +173,21 @@ test "an object outlives its eviction while held" {
     try std.testing.expect(c.peek("a") == null);
     try std.testing.expectEqual(@as(usize, 10), held.body.len);
     held.release();
+}
+
+test "an object larger than the cache is not kept, and drops the key's older one" {
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, 25);
+    defer c.deinit();
+    const small = try testObj(10);
+    defer small.release();
+    try c.add("k", small);
+    try c.add("other", small);
+    const big = try testObj(30);
+    defer big.release();
+    try c.add("k", big);
+    try std.testing.expect(c.peek("k") == null);
+    // Nothing else was pushed out for it.
+    const other = c.peek("other").?;
+    other.release();
+    try std.testing.expectEqual(@as(u64, 10), c.size());
 }

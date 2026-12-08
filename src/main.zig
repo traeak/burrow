@@ -138,6 +138,8 @@ pub fn main(init: std.process.Init) !void {
         .max_connections = cfg.max_connections,
         .watchdog = .{ .io = io },
     };
+    // Parent bodies passed on as they arrive are read under its deadlines.
+    handler.watchdog = &server.watchdog;
     server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
 
     while (burrow.signals.stops() == 0) {

@@ -99,6 +99,8 @@ pub const Handler = struct {
     pool: *parent.Pool,
     /// Shutting down: every response closes its connection.
     draining: std.atomic.Value(bool) = .init(false),
+    /// Bounds reads of parent bodies passed on as they arrive.
+    watchdog: ?*watchdog.Watchdog = null,
     /// URLs invalidated by unsafe requests, for the read-only tier.
     invalidated: Invalidations = .{},
     /// The largest request body forwarded; a larger one gets 413.
@@ -292,7 +294,7 @@ const Request = struct {
         if (!rfc.safeMethod(r.method)) return r.writeThrough(rule, cache);
         if (!cacheableMethod(r.method)) {
             r.result = .not_cached;
-            return r.sendGot(r.fetchFromParents(rule, null), null);
+            return r.sendGot(r.fetchFromParents(rule, null, .{}), null);
         }
 
         if (g.request_cache_control) r.req_cc = try rfc.parseCacheControl(r.arena, r.fields);
@@ -313,7 +315,22 @@ const Request = struct {
                 break :mem;
             }
             if (only_if_cached) return r.sendError(504);
-            const fresh = r.fetch(rule, cache, key, obj);
+            const fresh = switch (r.fetch(rule, cache, key, obj)) {
+                .obj => |o| o,
+                .relay => |rl_in| {
+                    var rl = rl_in;
+                    // §4.2.4: a failing parent's large answer gives way
+                    // to the stale response, where that is allowed.
+                    if (reuse == .must_revalidate_can_stale and rl.got.status >= 500) {
+                        rl.got.finish(h.io);
+                        r.result = .mem_stale;
+                        if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
+                        return r.sendError(rl.got.status);
+                    }
+                    r.result = .miss;
+                    return r.sendRelay(rule, rl, false);
+                },
+            };
             defer fresh.release();
             // §4.2.4, §4.3.3: stale when the parent cannot be reached or
             // fails, unless that is forbidden.
@@ -336,17 +353,36 @@ const Request = struct {
         }
 
         if (only_if_cached) return r.sendError(504);
-        const obj = r.fetch(rule, cache, key, null);
-        defer obj.release();
+        // Nothing stored will do: a Range request may go to the parent as
+        // it is.
+        if (rule.range_miss == .forward and r.rangeRequested()) return r.forward(rule);
         r.result = .miss;
+        const obj = switch (r.fetch(rule, cache, key, null)) {
+            .obj => |o| o,
+            .relay => |rl| return r.sendRelay(rule, rl, false),
+        };
+        defer obj.release();
         _ = try r.sendStored(rule, cache, obj, null);
+    }
+
+    /// Whether the client asked for ranges of a GET (RFC 9110 §14.2).
+    fn rangeRequested(r: *const Request) bool {
+        return std.mem.eql(u8, r.method, "GET") and http.get(r.fields, "Range") != null;
+    }
+
+    /// Sends the request, Range and conditionals included, to the parent,
+    /// and passes the answer on as it arrives, never stored.
+    fn forward(r: *Request, rule: *const remap.Rule) !void {
+        r.result = .miss;
+        const got = r.fetchFromParents(rule, null, .{ .as_sent = true });
+        return r.sendRelay(rule, .{ .got = got }, true);
     }
 
     /// Sends an unsafe request to the parent, and invalidates the target
     /// URI after a non-error response (§4.4).
     fn writeThrough(r: *Request, rule: *const remap.Rule, cache: *const NamedCache) !void {
         const h = r.h;
-        const got = r.fetchFromParents(rule, null);
+        const got = r.fetchFromParents(rule, null, .{});
         if (!got.failed and got.status >= 200 and got.status < 400) {
             cache.mem.remove(try rule.cacheKey(r.arena, "GET", r.from_uri));
             if (cache.tier != null) h.invalidated.mark(h.gpa, h.io, try rule.cacheUrl(r.arena, r.from_uri), r.now);
@@ -369,9 +405,12 @@ const Request = struct {
         // or private) is not served: treated as a miss.
         if (!rfc.canStore("GET", hit.req_fields, null, hit.status, hit.resp_fields, stored.cc)) {
             if (only_if_cached) return r.sendError(504);
-            const obj = r.fetch(rule, cache, key, null);
-            defer obj.release();
             r.result = .miss;
+            const obj = switch (r.fetch(rule, cache, key, null)) {
+                .obj => |o| o,
+                .relay => |rl| return r.sendRelay(rule, rl, false),
+            };
+            defer obj.release();
             _ = try r.sendStored(rule, cache, obj, null);
             return;
         }
@@ -388,8 +427,9 @@ const Request = struct {
         }
         if (only_if_cached) return r.sendError(504);
 
-        var got = r.fetchFromParents(rule, try rfc.validators(r.arena, stored));
+        var got = r.fetchFromParents(rule, try rfc.validators(r.arena, stored), .{});
         if (got.status == 304) {
+            got.finish(h.io);
             if (try rfc.freshen(r.arena, hit.resp_fields, got.fields, got.resp_time)) |fields| {
                 r.result = .tier_revalidated;
                 const obj = try r.keepTier(cache, key, hit, stored, fields, got.req_time, got.resp_time);
@@ -398,13 +438,21 @@ const Request = struct {
                 return r.sendKept(cache.tier.?, hit, obj, null);
             }
             // §4.3.4: a 304 for another representation updates nothing.
-            got = r.fetchFromParents(rule, null);
+            got = r.fetchFromParents(rule, null, .{});
         }
         if (reuse == .must_revalidate_can_stale and (got.failed or got.status >= 500)) {
+            got.finish(h.io);
             r.result = .tier_stale;
             return r.sendTier(cache.tier.?, hit, stored, rfc.currentAge(stored, r.now));
         }
-        const obj = try r.store(cache, key, got, true, .{ .tier = rule });
+        const obj = switch (try r.settle(cache, key, &got, true, .{ .tier = rule }, null)) {
+            .obj => |o| o,
+            .relay => |rl| {
+                r.dropStored(rule, cache, key);
+                r.result = .tier_refreshed;
+                return r.sendRelay(rule, rl, false);
+            },
+        };
         defer obj.release();
         r.dropSuperseded(rule, cache, key, obj);
         r.result = .tier_refreshed;
@@ -469,15 +517,32 @@ const Request = struct {
 
     /// Fetches through the coalescer: concurrent misses for one key make
     /// one parent request. Never fails: a failure is a 502 or 504 object.
-    fn fetch(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, reval: ?*CacheObj) *CacheObj {
+    /// A response too large to keep in memory, or one that may not be
+    /// shared, lets the other requests go at once (each then fetches for
+    /// itself); one too large to keep comes back as a relay, its body
+    /// still to pass on.
+    fn fetch(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, reval: ?*CacheObj) Fetched {
         // Waiting on the parent, or on another request's fetch: no client
         // deadline (the parent has its own).
         r.deadline.disarm();
         defer r.armWrite();
         var f: Fetch = .{ .r = r, .rule = rule, .cache = cache, .key = key, .reval = reval };
-        if (r.h.getter.get(key, &f, Fetch.run, Fetch.canUse)) |obj| return obj;
-        return f.failure();
+        if (r.h.getter.get(key, &f, Fetch.run, Fetch.canUse)) |obj| return .{ .obj = obj };
+        if (f.relay) |rl| return .{ .relay = rl };
+        return .{ .obj = f.failure() };
     }
+
+    const Fetched = union(enum) {
+        obj: *CacheObj,
+        relay: Relay,
+    };
+
+    /// A parent response being passed on as it arrives, not stored:
+    /// `prefix` (already read), then the rest of `got.stream`.
+    const Relay = struct {
+        got: Got,
+        prefix: []const u8 = "",
+    };
 
     const Fetch = struct {
         r: *Request,
@@ -485,23 +550,34 @@ const Request = struct {
         cache: *const NamedCache,
         key: []const u8,
         reval: ?*CacheObj,
+        relay: ?Relay = null,
 
-        fn run(f: *Fetch) ?*CacheObj {
+        fn run(f: *Fetch, lease: *thread.Getter.Lease) ?*CacheObj {
             const r = f.r;
             const vals: ?[]const Field = if (f.reval) |o| rfc.validators(r.arena, o.stored()) catch return null else null;
-            var got = r.fetchFromParents(f.rule, vals);
+            var got = r.fetchFromParents(f.rule, vals, .{});
             if (f.reval) |old| if (got.status == 304) {
+                got.finish(r.h.io);
                 if (rfc.freshen(r.arena, old.resp_fields, got.fields, got.resp_time) catch return null) |fields| {
                     const obj = r.storeFreshened(f.cache, f.key, old, got, fields) catch return null;
                     r.dropSuperseded(f.rule, f.cache, f.key, obj);
                     return obj;
                 }
                 // §4.3.4: a 304 for another representation updates nothing.
-                got = r.fetchFromParents(f.rule, null);
+                got = r.fetchFromParents(f.rule, null, .{});
             };
-            const obj = r.store(f.cache, f.key, got, f.reval != null, if (f.reval != null) .memory else .none) catch return null;
-            if (f.reval != null) r.dropSuperseded(f.rule, f.cache, f.key, obj);
-            return obj;
+            const settled = r.settle(f.cache, f.key, &got, f.reval != null, if (f.reval != null) .memory else .none, lease) catch return null;
+            switch (settled) {
+                .obj => |obj| {
+                    if (f.reval != null) r.dropSuperseded(f.rule, f.cache, f.key, obj);
+                    return obj;
+                },
+                .relay => |rl| {
+                    if (f.reval != null) r.dropStored(f.rule, f.cache, f.key);
+                    f.relay = rl;
+                    return null;
+                },
+            }
         }
 
         /// Whether a request collapsed onto another's fetch may use its
@@ -534,25 +610,212 @@ const Request = struct {
         /// No parent answered: `status` is 502, or 504 after timeouts.
         failed: bool = false,
         proxy: []const u8 = "",
+        /// The body, still on the parent connection (GET and HEAD); `body`
+        /// is empty meanwhile. Holds the rule's throttler until finished.
+        stream: ?*parent.Body = null,
+        throttler: ?*thread.Throttler = null,
+        /// The parent's counters, for a failure while reading the body.
+        counters: ?*stats.Parent = null,
+
+        /// Closes the body (the connection is reused only if it was read
+        /// to its end) and lets the rule's next request go.
+        fn finish(got: *Got, io: Io) void {
+            if (got.stream) |b| b.close();
+            got.stream = null;
+            if (got.throttler) |t| t.release(io);
+            got.throttler = null;
+        }
+
+        /// Counts a failure reading the body.
+        fn bodyFailed(got: *const Got, err: anyerror) void {
+            if (got.counters) |c| _ = c.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
+        }
+    };
+
+    /// What `settle` made of a response.
+    const Settled = union(enum) {
+        /// Read whole; stored if it may be.
+        obj: *CacheObj,
+        relay: Relay,
+    };
+
+    /// Decides at the response head whether a streamed response is read
+    /// whole (and stored, if it may be: within `max_object_bytes` and the
+    /// memory cache) or passed on as it arrives. One that cannot be shared
+    /// with collapsed requests lets them go (`lease`) at once; so does one
+    /// that turns out too large while being read.
+    fn settle(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, revalidating: bool, replaces: Replaces, lease: ?*thread.Getter.Lease) !Settled {
+        const io = r.h.io;
+        const body = got.stream orelse return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
+        errdefer got.finish(io);
+        const fields = try storedFields(r.arena, got.fields);
+        const storable = rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
+        // Collapsed requests can use only what may be stored, or a
+        // parent's failure (`Fetch.canUse`).
+        if (!storable and !noParent(got.status)) if (lease) |l| l.release();
+        const cap: u64 = @min(r.g.max_object_bytes, cache.mem.max_bytes);
+        if (body.content_length) |n| if (n > cap) {
+            if (lease) |l| l.release();
+            return .{ .relay = .{ .got = got.* } };
+        };
+        // Read the body as it comes, with no client deadline; all of it
+        // within the parent's `timeout_ms`, as a body read whole always
+        // was (nothing but the parent sets the pace here).
+        r.deadline.disarm();
+        defer r.armWrite();
+        if (body.read_timeout_ms != 0) body.read_until_ms = watchdog.nowMs(io) + body.read_timeout_ms;
+        defer body.read_until_ms = null;
+        const part = body.readUpTo(r.arena, @intCast(cap)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                got.bodyFailed(err);
+                std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+                got.finish(io);
+                var failed = r.failedGot();
+                if (err == error.Timeout) failed.status = code_gateway_timeout;
+                return .{ .obj = try r.store(cache, key, failed, revalidating, replaces) };
+            },
+        };
+        if (!part.full) {
+            if (lease) |l| l.release();
+            return .{ .relay = .{ .got = got.*, .prefix = part.data } };
+        }
+        got.body = part.data;
+        got.finish(io);
+        return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
+    }
+
+    /// Passes a parent response on as it arrives: `rl.prefix`, then the
+    /// rest of its body. `as_sent`: a forwarded request's answer (206,
+    /// 416, 304 included), with its range fields. If the parent fails
+    /// partway, the client connection is closed with the response short
+    /// (RFC 9112 §8), never ended as if complete.
+    fn sendRelay(r: *Request, rule: *const remap.Rule, rl_in: Relay, as_sent: bool) anyerror!void {
+        var rl = rl_in;
+        const io = r.h.io;
+        defer rl.got.finish(io);
+        const got = &rl.got;
+        // Ranges of a representation too large to store, whose length is
+        // known: ask the parent for them rather than pass all of it.
+        if (!as_sent and rl.prefix.len == 0 and r.rangeRequested() and got.status == 200) if (got.stream) |b| if (b.content_length != null) {
+            got.finish(io);
+            return r.forward(rule);
+        };
+        if (got.failed and got.stream == null) return r.sendGot(got.*, null);
+        // The client's own conditionals were not sent: burrow answers them
+        // (RFC 9111 §4.3.2), as for a stored response.
+        if (!as_sent) {
+            const s: rfc.Stored = .{
+                .code = got.status,
+                .fields = got.fields,
+                .cc = try rfc.parseCacheControl(r.arena, got.fields),
+                .request_time = got.req_time,
+                .response_time = got.resp_time,
+            };
+            if (try r.sendNotModified(s, null)) return;
+        }
+        var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeadersKeeping(got.fields, null, as_sent));
+        r.responded = true;
+        r.status_sent = got.status;
+        const st = got.status;
+        if (st == 304 or st == 204 or (st >= 100 and st < 200))
+            return respondWithoutBody(r.request, st, headers.items, r.keepAlive());
+        const stream = got.stream orelse {
+            // Read whole already (a bodiless or failed answer).
+            var bw = try r.request.respondStreaming(r.body_buffer, .{
+                .content_length = got.body.len,
+                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .keep_alive = r.keepAlive(), .extra_headers = headers.items },
+            });
+            try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
+            r.armWrite();
+            return bw.end();
+        };
+        const length = stream.content_length;
+        // burrow asks the parent for ranges of it (see above).
+        if (!as_sent and st == 200 and length != null and cacheableMethod(r.method))
+            try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
+        // Without a length, an HTTP/1.0 client knows the end by the close
+        // (it has no chunked coding).
+        const http10 = r.request.head.version == .@"HTTP/1.0";
+        if (length == null and http10) r.keep_alive = false;
+        var bw = try r.request.respondStreaming(r.body_buffer, .{
+            .content_length = length,
+            .respond_options = .{
+                .status = @fromBackingInt(@intCast(st)),
+                .keep_alive = r.keepAlive(),
+                .extra_headers = headers.items,
+                .transfer_encoding = if (length == null and http10) .none else null,
+            },
+        });
+        if (bw.isEliding()) {
+            // HEAD: the fields only (the writer still counts the length).
+            // The parent connection is dropped.
+            if (length) |n| try bw.writer.splatByteAll(0, @intCast(n));
+            r.armWrite();
+            return bw.end();
+        }
+        var rest = rl.prefix;
+        while (rest.len > 0) {
+            const n = @min(rest.len, 64 * 1024);
+            r.armWrite();
+            try bw.writer.writeAll(rest[0..n]);
+            rest = rest[n..];
+        }
+        while (true) {
+            r.armWrite();
+            const dest = try bw.writer.writableSliceGreedy(1);
+            // Waiting on the parent (its own deadline), not the client.
+            r.deadline.disarm();
+            const n = stream.read(dest) catch |err| {
+                got.bodyFailed(err);
+                std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+                r.keep_alive = false;
+                return error.ParentBodyFailed;
+            };
+            if (n == 0) break;
+            bw.writer.advance(n);
+        }
+        r.armWrite();
+        try bw.end();
+    }
+
+    /// The stored response for `key` was superseded by one that is not
+    /// stored (passed on as it arrived): it must not be served again.
+    fn dropStored(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8) void {
+        cache.mem.remove(key);
+        if (cache.tier != null) {
+            const url = rule.cacheUrl(r.arena, r.from_uri) catch return;
+            r.h.invalidated.mark(r.h.gpa, r.h.io, url, r.now);
+        }
+    }
+
+    /// How `fetchFromParents` sends the request.
+    const FetchOptions = struct {
+        /// As the client sent it: its Range and conditionals go too.
+        as_sent: bool = false,
     };
 
     /// Tries the rule's parents in turn, up to `retry_num` retries, moving
     /// on after a connection failure or a retry code. Throttled per rule.
     /// `validators` are burrow's own preconditions (RFC 9111 §4.3.1).
-    fn fetchFromParents(r: *Request, rule: *const remap.Rule, validators: ?[]const Field) Got {
+    /// For GET and HEAD the body is left open (`Got.stream`), and the
+    /// rule's throttler held, until `Got.finish`.
+    fn fetchFromParents(r: *Request, rule: *const remap.Rule, validators: ?[]const Field, fo: FetchOptions) Got {
         const h = r.h;
         r.deadline.disarm();
         defer r.armWrite();
         const g = r.g;
         const ri = g.ruleIndex(rule);
         g.throttlers[ri].acquire(h.io);
-        defer g.throttlers[ri].release(h.io);
+        var held = false;
+        defer if (!held) g.throttlers[ri].release(h.io);
 
         var fields = r.fields;
         // A HEAD miss is fetched as a GET: HEAD shares GET's cache key, so
         // what is stored must have the body.
         const method = if (std.mem.eql(u8, r.method, "HEAD")) "GET" else r.method;
-        if (cacheableMethod(r.method)) {
+        const streamed = cacheableMethod(r.method);
+        if (streamed and !fo.as_sent) {
             // The client's own conditionals and ranges are not passed on:
             // the answer (a 304 or a 206) could not be stored. burrow
             // evaluates the conditionals itself.
@@ -576,7 +839,11 @@ const Request = struct {
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
             const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
             _ = counters.attempts.fetchAdd(1, .monotonic);
-            const resp = parent.request(h.pool, r.arena, method, uri, fields, r.body, opts) catch |err| {
+            const out = r.arena.create(parent.Body) catch return last;
+            const resp = (if (streamed)
+                parent.open(h.pool, r.arena, method, uri, fields, r.body, opts, out)
+            else
+                parent.request(h.pool, r.arena, method, uri, fields, r.body, opts)) catch |err| {
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
@@ -592,8 +859,19 @@ const Request = struct {
                 continue;
             };
             if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
-            last = .{ .status = resp.status, .fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch return r.failedGot(), .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "" };
+            // An earlier answer (a retry code) is not wanted.
+            if (last.stream) |b| b.close();
+            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "", .stream = resp.stream, .counters = counters };
+            if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, to.timeout_ms);
+            last.fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch {
+                if (last.stream) |b| b.close();
+                return r.failedGot();
+            };
             if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
+        }
+        if (last.stream != null) {
+            held = true;
+            last.throttler = &g.throttlers[ri];
         }
         return last;
     }
@@ -676,8 +954,15 @@ const Request = struct {
     /// The response headers, without hop-by-hop fields; with `age` as the
     /// Age field when given (RFC 9111 §4: replacing any stored one).
     fn responseHeaders(r: *Request, fields: []const Field, age: ?i64) ![]std.http.Header {
+        return r.responseHeadersKeeping(fields, age, false);
+    }
+
+    /// As `responseHeaders`; `keep_ranges` keeps the parent's
+    /// Accept-Ranges and Content-Range (a forwarded Range request's
+    /// answer).
+    fn responseHeadersKeeping(r: *Request, fields: []const Field, age: ?i64, keep_ranges: bool) ![]std.http.Header {
         var out: std.ArrayList(std.http.Header) = try .initCapacity(r.arena, fields.len + 1);
-        const ranges_own = cacheableMethod(r.method);
+        const ranges_own = cacheableMethod(r.method) and !keep_ranges;
         for (fields) |f| {
             if (http.isHopByHop(f.name) or std.ascii.eqlIgnoreCase(f.name, "Content-Length")) continue;
             // For GET and HEAD, ranges are burrow's own: it serves them

@@ -3,6 +3,7 @@ retry_num = 2
 timeout_ms = 5000
 retry_codes = [500, 502, 503, 504]
 parent_selection = "consistent-hash"
+# range_miss = "full"  # or "forward": send a Range miss's Range to the parent
 
 [[rules]]
 name = "example"

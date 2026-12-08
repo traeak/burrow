@@ -80,6 +80,12 @@ pub const Config = struct {
     client_body_timeout_ms: u32 = 60_000,
     client_write_timeout_ms: u32 = 60_000,
 
+    /// The largest response body kept in memory, and so the largest
+    /// fetched whole before it is sent. A larger one is passed from the
+    /// parent to the client as it arrives, and not stored. (Never more
+    /// than the memory cache itself.)
+    max_object_bytes: u64 = 32 * mib,
+
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,
 

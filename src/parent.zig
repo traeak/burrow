@@ -3,21 +3,140 @@
 //! Connections, TLS and the connection pool come from `std.http.Client`,
 //! but the exchange itself is done here: the std client refuses responses
 //! whose Content-Encoding it cannot decode (br, for one), and a proxy must
-//! pass any encoding through untouched. Bodies are read whole into memory,
-//! as Go grove does.
+//! pass any encoding through untouched. `request` reads the body whole
+//! into memory; `open` returns at the response head, with the body left
+//! to read (`Body`).
 
 const std = @import("std");
 const Io = std.Io;
 const http = @import("http.zig");
+const watchdog = @import("watchdog.zig");
 const Field = http.Field;
 
 pub const Response = struct {
     status: u16,
     fields: []const Field,
+    /// The whole body, from `request`; empty from `open`.
     body: []const u8,
     /// When the request was sent and the response received (seconds).
     req_time: i64,
     resp_time: i64,
+    /// From `open`: the body, still to read, unless the response has none
+    /// (HEAD, 204, 304). The caller must `close` it.
+    stream: ?*Body = null,
+};
+
+/// A response body still on the parent connection. Lives at a fixed
+/// address (its reader points into it), in storage the caller gives
+/// `open`. Reading may be bounded by a deadline on the parent socket
+/// (`watch`); closing returns the connection to the pool only if the body
+/// was read to its end.
+pub const Body = struct {
+    pool: *Pool,
+    conn: *std.http.Client.Connection,
+    reader: std.http.Reader,
+    transfer_buf: [64 * 1024]u8,
+    in: *Io.Reader,
+    /// The Content-Length, when the parent gave one.
+    content_length: ?u64,
+    keep_alive: bool,
+    open: bool = false,
+    /// Read to its end (by its framing, RFC 9112 §8).
+    complete: bool = false,
+    received: u64 = 0,
+    deadline: ?watchdog.Deadline = null,
+    wd: ?*watchdog.Watchdog = null,
+    /// No progress for this long ends a read (0: no limit).
+    read_timeout_ms: u32 = 0,
+    /// If set, no read goes past this (awake clock, ms): a body read whole
+    /// is bounded in all, as a request read whole is.
+    read_until_ms: ?i64 = null,
+
+    /// Bounds each read: a read that makes no progress for `ms` fails with
+    /// `error.Timeout` (the watchdog shuts the socket down).
+    pub fn watch(b: *Body, wd: *watchdog.Watchdog, ms: u32) void {
+        if (b.wd != null) return;
+        b.deadline = .init(wd.io, b.conn.stream_reader.stream);
+        b.wd = wd;
+        b.read_timeout_ms = ms;
+        wd.register(&b.deadline.?);
+    }
+
+    /// Reads up to `dest.len` bytes; 0 at the end of the body. A body cut
+    /// short (a Content-Length not reached, a chunked coding not
+    /// terminated) fails with `error.ParentFailed`.
+    pub fn read(b: *Body, dest: []u8) Error!usize {
+        if (b.complete or dest.len == 0) return 0;
+        if (b.deadline) |*d| {
+            const progress: ?i64 = if (b.read_timeout_ms != 0) watchdog.nowMs(d.io) + b.read_timeout_ms else null;
+            const at: ?i64 = if (progress) |p| (if (b.read_until_ms) |u| @min(p, u) else p) else b.read_until_ms;
+            if (at) |t| d.armAt(.parent, t) else d.disarm();
+        }
+        defer if (b.deadline) |*d| d.disarm();
+        var w: Io.Writer = .fixed(dest);
+        while (true) {
+            const n = b.in.stream(&w, .limited(dest.len)) catch |err| switch (err) {
+                error.EndOfStream => {
+                    // A passed deadline shuts the socket down, which reads
+                    // as the end of the stream.
+                    if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
+                    // §8: complete by its framing, or, without any, by the
+                    // close.
+                    if (b.reader.state == .ready or b.reader.state == .body_none) {
+                        b.complete = true;
+                        return 0;
+                    }
+                    return error.ParentFailed;
+                },
+                error.ReadFailed => return b.readFailure(),
+                error.WriteFailed => unreachable,
+            };
+            if (n == 0) continue;
+            b.received += n;
+            if (b.reader.state == .ready) b.complete = true;
+            return n;
+        }
+    }
+
+    fn readFailure(b: *Body) Error {
+        if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
+        return switch (failure(b.conn, error.ParentFailed)) {
+            error.Canceled => error.Canceled,
+            else => error.ParentFailed,
+        };
+    }
+
+    /// Reads the rest of the body into `arena`, up to `max` bytes. `full`
+    /// is false when the body goes on past `max`: what was read is
+    /// returned, and the rest is still to read.
+    pub fn readUpTo(b: *Body, arena: std.mem.Allocator, max: usize) Error!struct { data: []u8, full: bool } {
+        var out: std.ArrayList(u8) = .empty;
+        if (b.content_length) |n| if (n <= max) try out.ensureTotalCapacity(arena, @intCast(n));
+        while (true) {
+            if (out.items.len >= max) {
+                // Past the limit only if there is more.
+                if (b.complete) return .{ .data = out.items, .full = true };
+                return .{ .data = out.items, .full = false };
+            }
+            try out.ensureUnusedCapacity(arena, @min(64 * 1024, max - out.items.len));
+            const room = out.unusedCapacitySlice();
+            const n = try b.read(room[0..@min(room.len, max - out.items.len)]);
+            if (n == 0) return .{ .data = out.items, .full = true };
+            out.items.len += n;
+        }
+    }
+
+    /// Releases the connection: back to the pool if the body was read to
+    /// its end and the parent keeps it alive, else closed.
+    pub fn close(b: *Body) void {
+        if (!b.open) return;
+        b.open = false;
+        // Before the connection goes: the watchdog must not shut down a
+        // socket that has moved on.
+        if (b.wd) |wd| wd.unregister(&b.deadline.?);
+        const fired = if (b.deadline) |*d| d.fired() != null else false;
+        b.pool.release(b.conn, b.complete and !fired and b.keep_alive and b.reader.state == .ready);
+    }
 };
 
 /// The connections to parents: `std.http.Client`'s pool, plus how long
@@ -192,24 +311,44 @@ pub const Error = error{
 /// when a limit passes, the request is canceled (its blocking connect,
 /// read or write returns) and its connection is discarded.
 pub fn request(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options) Error!Response {
+    const out = try arena.create(Body);
+    return run(pool, arena, method, uri, fields, body, opts, .whole, out);
+}
+
+/// As `request`, but returns at the response head, with the body (if
+/// any) open in `out`, which must stay put until it is closed. The
+/// timeouts cover connecting and the head (`timeout_ms` included); bound
+/// the body's reads with `Body.watch`.
+pub fn open(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, out: *Body) Error!Response {
+    return run(pool, arena, method, uri, fields, body, opts, .open, out);
+}
+
+const Mode = enum { whole, open };
+
+fn run(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, mode: Mode, out: *Body) Error!Response {
     const client = pool.client;
-    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0 and opts.header_timeout_ms == 0) return requestUntimed(pool, arena, method, uri, fields, body, opts, null);
+    out.open = false;
+    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0 and opts.header_timeout_ms == 0) return requestUntimed(pool, arena, method, uri, fields, body, opts, null, mode, out);
     const io = client.io;
     var progress: Progress = .{};
     var buf: [2]Race = undefined;
     var sel: Io.Select(Race) = .init(io, &buf);
     // Without a unit of concurrency to spare, the request runs without
     // its limits rather than not at all.
-    sel.concurrent(.done, requestUntimed, .{ pool, arena, method, uri, fields, body, opts, &progress }) catch
-        return requestUntimed(pool, arena, method, uri, fields, body, opts, null);
+    sel.concurrent(.done, requestUntimed, .{ pool, arena, method, uri, fields, body, opts, &progress, mode, out }) catch
+        return requestUntimed(pool, arena, method, uri, fields, body, opts, null, mode, out);
     sel.concurrent(.limit, watch, .{ io, &progress, opts }) catch {};
     const first = sel.await() catch {
         sel.cancelDiscard();
+        out.close();
         return error.ParentFailed;
     };
     // The other task is canceled and waited for; the arena is not used by
     // two tasks at once.
     sel.cancelDiscard();
+    // A limit that won the race just as the request finished: the body
+    // that request opened is not wanted.
+    if (first != .done) out.close();
     return switch (first) {
         .done => |r| r,
         .limit => |l| switch (l) {
@@ -300,21 +439,21 @@ fn nowNs(io: Io) i64 {
 /// A pooled connection the parent has meanwhile closed fails before any
 /// response arrives; GET and HEAD are then sent again on another
 /// connection.
-fn requestUntimed(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, progress: ?*Progress) Error!Response {
+fn requestUntimed(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body) Error!Response {
     const idempotent = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
     var attempts: usize = if (idempotent) 3 else 1;
     while (true) {
         attempts -= 1;
         // A cancelation is delivered once: retrying after one would block
         // with nothing left to stop it.
-        return exchange(pool, arena, method, uri, fields, body, opts, progress) catch |err| switch (err) {
+        return exchange(pool, arena, method, uri, fields, body, opts, progress, mode, out) catch |err| switch (err) {
             error.NoResponse => if (attempts > 0) continue else error.ParentFailed,
             else => |e| e,
         };
     }
 }
 
-fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress) (Error || error{NoResponse})!Response {
+fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body) (Error || error{NoResponse})!Response {
     const io = pool.client.io;
     const target = splitUri(uri) orelse return error.BadUri;
     const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(target.scheme, "http"))
@@ -333,7 +472,9 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     };
     if (progress) |p| p.setConnected(io);
     var reusable = false;
-    defer pool.release(conn, reusable);
+    // Unless the body is handed over open, in `out`.
+    var handed = false;
+    defer if (!handed) pool.release(conn, reusable);
 
     // The request head.
     const w = conn.writer();
@@ -342,13 +483,15 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     conn.flush() catch return failure(conn, error.NoResponse);
 
     // The response head. 1xx responses before the final one are skipped.
-    var reader: std.http.Reader = .{
+    // The reader lives in `out`: an open body reads through it.
+    out.reader = .{
         .in = conn.reader(),
         .interface = undefined,
         .state = .ready,
         .max_head_len = opts.max_head,
         .side = .response,
     };
+    const reader = &out.reader;
     var head: Head = undefined;
     var first = true;
     while (true) {
@@ -362,21 +505,41 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     const resp_time = now(io);
 
     // The body: none for HEAD, 204 and 304 (RFC 9112 §6.3).
-    var body: []const u8 = &.{};
     const bodiless = std.mem.eql(u8, method, "HEAD") or head.status == 204 or head.status == 304;
     if (bodiless) {
         reader.state = .ready;
-    } else {
-        var transfer_buf: [64 * 1024]u8 = undefined;
-        const br = reader.bodyReader(&transfer_buf, head.transfer_encoding, head.content_length);
-        body = br.allocRemaining(arena, .limited(opts.max_body)) catch |err| return switch (err) {
-            error.StreamTooLong => error.BodyTooLong,
-            error.OutOfMemory => error.OutOfMemory,
-            else => failure(conn, error.ParentFailed),
-        };
+        reusable = head.keep_alive;
+        return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time };
     }
-    reusable = head.keep_alive and reader.state == .ready;
-    return .{ .status = head.status, .fields = head.fields, .body = body, .req_time = req_time, .resp_time = resp_time };
+    // Every field set, the rest to their defaults; the reader (which
+    // holds the head's state) carried over.
+    const head_reader = out.reader;
+    out.* = .{
+        .pool = pool,
+        .conn = conn,
+        .reader = head_reader,
+        .transfer_buf = undefined,
+        .in = undefined,
+        .content_length = head.content_length,
+        .keep_alive = head.keep_alive,
+    };
+    out.in = reader.bodyReader(&out.transfer_buf, head.transfer_encoding, head.content_length);
+    if (head.content_length == 0) out.complete = true;
+    out.open = true;
+    handed = true;
+    switch (mode) {
+        .open => return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .stream = out },
+        .whole => {
+            defer out.close();
+            const got = out.readUpTo(arena, opts.max_body) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Canceled => error.Canceled,
+                else => error.ParentFailed,
+            };
+            if (!got.full) return error.BodyTooLong;
+            return .{ .status = head.status, .fields = head.fields, .body = got.data, .req_time = req_time, .resp_time = resp_time };
+        },
+    }
 }
 
 /// `otherwise`, unless the connection failed because the task was
@@ -571,4 +734,73 @@ test "a parent that sends no response head hits the header timeout first" {
     }));
     const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
     try std.testing.expect(ms >= 200 and ms < 2000);
+}
+
+/// Accepts one connection on `listener`, reads a request head, and sends
+/// `reply`, then closes the connection.
+fn replyOnce(io: Io, listener: *Io.net.Server, reply: []const u8) void {
+    const conn = listener.accept(io) catch return;
+    defer conn.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = conn.reader(io, &rbuf);
+    while (true) {
+        const line = r.interface.takeDelimiterInclusive('\n') catch return;
+        if (std.mem.eql(u8, line, "\r\n")) break;
+    }
+    var wbuf: [256]u8 = undefined;
+    var w = conn.writer(io, &wbuf);
+    w.interface.writeAll(reply) catch return;
+    w.interface.flush() catch return;
+}
+
+test "a body shorter than its Content-Length fails (RFC 9112 §8)" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(replyOnce, .{ io, &listener, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc" });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    try std.testing.expectError(error.ParentFailed, request(&pool, arena.allocator(), "GET", uri, &.{}, null, .{}));
+}
+
+test "an open body read up to a limit says whether there is more" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(replyOnce, .{ io, &listener, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n" });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    var body: Body = undefined;
+    const resp = try open(&pool, arena.allocator(), "GET", uri, &.{}, null, .{}, &body);
+    const b = resp.stream.?;
+    defer b.close();
+    try std.testing.expectEqual(@as(?u64, null), b.content_length);
+    const first = try b.readUpTo(arena.allocator(), 7);
+    try std.testing.expect(!first.full);
+    try std.testing.expectEqualStrings("hello w", first.data);
+    var rest: [16]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = try b.read(rest[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try std.testing.expectEqualStrings("orld", rest[0..n]);
+    try std.testing.expect(b.complete);
 }
