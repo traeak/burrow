@@ -306,7 +306,7 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
             }
         } else if (std.ascii.eqlIgnoreCase(f.name, "Transfer-Encoding")) {
             // Chunked must be last (RFC 9112 §6.1); other codings stay in
-            // the body, which grove passes on as received.
+            // the body, which burrow passes on as received.
             const v = std.mem.trim(u8, f.value, " \t");
             const last = if (std.mem.lastIndexOfScalar(u8, v, ',')) |i| std.mem.trim(u8, v[i + 1 ..], " \t") else v;
             if (std.ascii.eqlIgnoreCase(last, "chunked")) h.transfer_encoding = .chunked else return error.BadResponse;

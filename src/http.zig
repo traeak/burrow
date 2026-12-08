@@ -1,4 +1,4 @@
-//! Header fields as grove handles them: a list of name/value pairs, in
+//! Header fields as burrow handles them: a list of name/value pairs, in
 //! order, with duplicates kept. The type is cyclone's, so stored alternates
 //! and client requests can be passed between the two without copying.
 

@@ -1,4 +1,4 @@
-# grove configuration (Zig grove); see README.md.
+# burrow configuration (burrow); see README.md.
 # Honour clients' Cache-Control request directives (RFC 9111 §5.2.1).
 request_cache_control = false
 port = 8080

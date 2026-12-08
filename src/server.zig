@@ -27,7 +27,7 @@ pub const Server = struct {
                 error.Canceled => return,
                 error.ConnectionAborted => continue,
                 else => {
-                    std.debug.print("grove: accept: {s}\n", .{@errorName(err)});
+                    std.debug.print("burrow: accept: {s}\n", .{@errorName(err)});
                     io.sleep(.fromMilliseconds(100), .awake) catch return;
                     continue;
                 },

@@ -2,12 +2,12 @@
 //! in-process through cyclone.
 //!
 //! An object is found the way ATS finds it: the cache key is the MD5 of
-//! the cache-key URL (grove's `Rule.cacheUrl`, the post-remap URL ATS
+//! the cache-key URL (burrow's `Rule.cacheUrl`, the post-remap URL ATS
 //! keys on), and the alternate is chosen from the client's own request
-//! fields with ATS's `SelectFromAlternates`. Freshness is then grove's
+//! fields with ATS's `SelectFromAlternates`. Freshness is then burrow's
 //! decision (`rfc.reuse`), as for memory objects.
 //!
-//! The spans must not be in use by ATS while grove reads them; nothing is
+//! The spans must not be in use by ATS while burrow reads them; nothing is
 //! ever written to them.
 
 const std = @import("std");
@@ -41,7 +41,7 @@ pub const Tier = struct {
         errdefer for (spans[0..opened]) |*sp| sp.close(gpa, io);
         for (cfg.spans, spans) |s, *sp| {
             sp.* = cyclone.Span.open(gpa, io, s.path, .{ .seed = s.seed, .skip = s.skip }) catch |err| {
-                std.debug.print("grove: cyclone: {s}: cannot open the span: {s}\n", .{ s.path, @errorName(err) });
+                std.debug.print("burrow: cyclone: {s}: cannot open the span: {s}\n", .{ s.path, @errorName(err) });
                 return err;
             };
             opened += 1;
@@ -62,12 +62,12 @@ pub const Tier = struct {
         // Every stripe is opened up front, so lookups from many threads
         // only read shared state.
         const unusable = try t.cache.openAll();
-        if (unusable != 0) std.debug.print("grove: cyclone: {d} stripe(s) have no usable directory (is avg_obj_size right?); their objects will miss\n", .{unusable});
+        if (unusable != 0) std.debug.print("burrow: cyclone: {d} stripe(s) have no usable directory (is avg_obj_size right?); their objects will miss\n", .{unusable});
         if (cfg.load_directories) {
             const t0 = Io.Clock.awake.now(io);
             const bytes = try t.cache.loadDirectories();
             const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
-            std.debug.print("grove: cyclone: directories in memory: {Bi:.1} in {d} ms\n", .{ bytes, ms });
+            std.debug.print("burrow: cyclone: directories in memory: {Bi:.1} in {d} ms\n", .{ bytes, ms });
         }
     }
 
@@ -99,7 +99,7 @@ pub const Tier = struct {
         miss,
         /// The object is there but cannot be served: no alternate matches
         /// the request, or fragments are missing. ATS would go to the
-        /// parent; so does grove.
+        /// parent; so does burrow.
         unusable: []const u8,
     };
 

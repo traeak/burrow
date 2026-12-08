@@ -1,4 +1,4 @@
-# Remap rules (Zig grove): the keys of Go grove's remap.json.
+# Remap rules (burrow): the keys of Go grove's remap.json.
 retry_num = 2
 timeout_ms = 5000
 retry_codes = [500, 502, 503, 504]

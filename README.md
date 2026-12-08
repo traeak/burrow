@@ -17,10 +17,10 @@
     under the License.
 -->
 
-# Zig port (in progress)
+# burrow: the Zig port (in progress)
 
-grove is being ported to Zig (0.17.1), in `src/`, with the Go tree kept as
-the reference until the port is complete. The Zig grove reads an Apache
+burrow is grove rewritten in Zig (0.17.1), in `src/`. It is not compatible
+with Go grove, which stays in this tree as a reference. burrow reads an Apache
 Traffic Server disk cache in-process through cyclone (a sibling checkout,
 `../cyclone`), as a read-only tier behind the memory cache: an object ATS
 stored is served from the spans, chosen among its alternates as ATS would,
@@ -28,14 +28,14 @@ and revalidated with the parent when stale. ATS must not be running on
 those spans. Nothing is written to them; new objects go to memory only.
 
 ```bash
-zig build                          # zig-out/bin/grove
+zig build                          # zig-out/bin/burrow
 zig build -Doptimize=ReleaseFast
 zig build test                     # unit tests
-./zig-out/bin/grove -cfg conf/grove.toml [--access-log]
+./zig-out/bin/burrow -cfg conf/burrow.toml [--access-log]
 ```
 
-Configuration is TOML: `conf/grove.toml` and `remap.toml` are examples
-(the JSON files beside them are the Go grove's). The ATS tier is the
+Configuration is TOML: `conf/burrow.toml` and `remap.toml` are examples
+(the JSON files beside them are Go grove's). The ATS tier is the
 `cyclone` table:
 
 ```toml
@@ -72,7 +72,7 @@ ATS keys on after its own remap.
 
 | Key | Where | Description |
 | --- | --- | --- |
-| `parent_request_timeout_ms` | grove.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
+| `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
 | `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte. The most specific level wins. |
 
 When either passes, the request is canceled, its connection dropped, and
@@ -82,7 +82,7 @@ cached copy where RFC 9111 allows serving stale.
 
 ## Caching
 
-grove is a shared cache following RFC 9111, with RFC 9110 for conditional
+burrow is a shared cache following RFC 9111, with RFC 9110 for conditional
 requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 
 - **Storing (§3):** GET and HEAD only; never `no-store` or `private`
@@ -100,10 +100,10 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   carries a fresh `Age`.
 - **Validation (§4.3):** with `If-None-Match` from the stored ETag and
   `If-Modified-Since` from Last-Modified (or Date). A 304 updates the
-  stored fields (§3.2) only if its entity tag matches; otherwise grove
+  stored fields (§3.2) only if its entity tag matches; otherwise burrow
   fetches the full response. `no-cache` responses are stored and validated
   on every use. Client `If-None-Match` and `If-Modified-Since` are
-  answered by grove with a 304 when the response satisfies them.
+  answered by burrow with a 304 when the response satisfies them.
 - **Stale (§4.2.4):** served only when the parent cannot be reached or
   answers 5xx while validating, and never with `no-cache`,
   `must-revalidate`, `proxy-revalidate` or `s-maxage` (the 5xx is passed on
@@ -119,7 +119,7 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   `private` or authenticated response is never handed to another client).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
   straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
-  answer removes the URL from memory; ATS tier copies of it, which grove
+  answer removes the URL from memory; ATS tier copies of it, which burrow
   cannot delete, are validated before their next use. That list is kept in
   memory (lost on restart, at most 65536 URLs).
 - **Memory accounting** counts response fields as well as bodies.
@@ -155,6 +155,6 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 HTTPS serving, HTTP/2, plugins (so no event log or stats endpoints),
 `log_location_*` (messages go to stderr), client-side timeouts (a client
 that stalls holds its connection's thread), per-parent `proxy_url`, DSCP,
-config reload on SIGHUP, graceful shutdown, Range requests (grove sends
-the whole representation). `grovetccfg` stays in Go.
+config reload on SIGHUP, graceful shutdown, Range requests (burrow sends
+the whole representation). `grovetccfg` (Go) does not apply to burrow.
 

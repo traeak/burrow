@@ -1,5 +1,5 @@
 //! The ATS parent selection consistent hash, ported from Go grove's
-//! `chash`, so grove deployed alongside ATS sends each URL to the same
+//! `chash`, so burrow deployed alongside ATS sends each URL to the same
 //! parent (mid-tier) cache that ATS would. Hashes are SipHash-2-4 with a
 //! zero key (ATS `ATSHash64Sip24`).
 
@@ -73,8 +73,6 @@ pub const Ring = struct {
         return if (i == r.points.len) 0 else i;
     }
 
-    /// The parent for `name` after `failures` earlier parents failed: each
-    /// failure moves one point along the ring (Go grove `NextWrap`).
     /// The parent for `name` after `failures` failed tries: the
     /// `failures`-th distinct node met walking the ring from `name`'s
     /// point, cycling when every node has failed. Each retry so goes to

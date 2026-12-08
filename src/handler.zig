@@ -19,7 +19,7 @@ pub const code_connect_failure: u16 = 502;
 /// The status sent when no parent answered in time.
 pub const code_gateway_timeout: u16 = 504;
 
-/// A status grove made up because no parent answered.
+/// A status burrow made up because no parent answered.
 fn noParent(code: u16) bool {
     return code == code_connect_failure or code == code_gateway_timeout;
 }
@@ -149,7 +149,7 @@ pub const Handler = struct {
 
         ctx.run(client_ip) catch |err| {
             if (!ctx.responded) {
-                std.debug.print("grove: {s} {s}: {s}\n", .{ ctx.method, ctx.from_uri, @errorName(err) });
+                std.debug.print("burrow: {s} {s}: {s}\n", .{ ctx.method, ctx.from_uri, @errorName(err) });
                 try ctx.sendError(500);
             } else return err;
         };
@@ -437,7 +437,7 @@ const Request = struct {
 
     /// Tries the rule's parents in turn, up to `retry_num` retries, moving
     /// on after a connection failure or a retry code. Throttled per rule.
-    /// `validators` are grove's own preconditions (RFC 9111 §4.3.1).
+    /// `validators` are burrow's own preconditions (RFC 9111 §4.3.1).
     fn fetchFromParents(r: *Request, rule: *const remap.Rule, validators: ?[]const Field) Got {
         const h = r.h;
         const ri = (@intFromPtr(rule) - @intFromPtr(h.rules.rules.ptr)) / @sizeOf(remap.Rule);
@@ -450,7 +450,7 @@ const Request = struct {
         const method = if (std.mem.eql(u8, r.method, "HEAD")) "GET" else r.method;
         if (cacheableMethod(r.method)) {
             // The client's own conditionals and ranges are not passed on:
-            // the answer (a 304 or a 206) could not be stored. grove
+            // the answer (a 304 or a 206) could not be stored. burrow
             // evaluates the conditionals itself.
             for (client_only_fields) |name| fields = http.set(r.arena, fields, name, null) catch return r.failedGot();
             if (validators) |vs| for (vs) |v| {
@@ -470,7 +470,7 @@ const Request = struct {
             var opts = h.parent_options;
             opts.timeout_ms = to.timeout_ms;
             const resp = parent.request(h.client, r.arena, method, uri, fields, r.body, opts) catch |err| {
-                std.debug.print("grove: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
+                std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
                 if (last.failed) {
                     const timed_out = err == error.Timeout or err == error.ConnectTimeout;
@@ -684,10 +684,8 @@ const client_only_fields = [_][]const u8{ "If-None-Match", "If-Modified-Since", 
 /// A 304, 204 or 1xx: no Content-Length at all (`respond` would send
 /// `content-length: 0`, which for a 304 claims an empty representation).
 fn respondWithoutBody(request: *std.http.Server.Request, status: u16, headers: []const std.http.Header, keep_alive: bool) !void {
-    // A request body is never read (Go grove drops them too), so the
-    // connection cannot be reused after one.
-    const ka = keep_alive and request.head.keep_alive and request.head.content_length == null and
-        request.head.transfer_encoding == .none;
+    // Any request body has been read in full by now (`Handler.serve`).
+    const ka = keep_alive and request.head.keep_alive;
     if (ka) request.server.reader.state = .ready;
     const out = request.server.out;
     const st: std.http.Status = @fromBackingInt(@intCast(status));

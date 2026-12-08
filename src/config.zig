@@ -1,4 +1,4 @@
-//! The grove config file, plus a `cyclone` section for the ATS disk cache
+//! The burrow config file, plus a `cyclone` section for the ATS disk cache
 //! tier.
 //!
 //! The file is TOML. Unknown keys are ignored.

@@ -25,10 +25,10 @@ pub const CacheObj = struct {
     origin_code: u16,
     /// The parent's proxy host, for the event log.
     proxy: []const u8,
-    /// When grove sent the request to the parent, or last validated the
+    /// When burrow sent the request to the parent, or last validated the
     /// response (seconds; RFC 9111 §4.2.3 request_time).
     request_time: i64,
-    /// When grove received that response (response_time).
+    /// When burrow received that response (response_time).
     response_time: i64,
     /// Whether the response may be stored (RFC 9111 §3), so shared with
     /// other requests: concurrent ones collapsed onto its fetch included.

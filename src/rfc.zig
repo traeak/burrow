@@ -35,8 +35,8 @@ pub fn heuristicallyCacheable(code: u16) bool {
     };
 }
 
-/// Whether grove implements the caching rules of a status code (§3,
-/// "understood"). 206 is not: grove never combines or serves ranges. 304
+/// Whether burrow implements the caching rules of a status code (§3,
+/// "understood"). 206 is not: burrow never combines or serves ranges. 304
 /// only ever freshens a stored response (§4.3.4).
 pub fn understood(code: u16) bool {
     if (code == 206 or code == 304 or code < 200 or code > 599) return false;
@@ -190,7 +190,7 @@ fn isTchar(c: u8) bool {
 
 // Storing (§3).
 
-/// Whether a response may be stored by grove, a shared cache (§3, §3.5,
+/// Whether a response may be stored by burrow, a shared cache (§3, §3.5,
 /// §5.2.1.5). `req_cc` is null when request directives are not honoured
 /// (they are advisory, §5.2.1).
 pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, code: u16, resp: []const Field, resp_cc: CacheControl) bool {
