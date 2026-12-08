@@ -113,6 +113,12 @@ pub fn main(init: std.process.Init) !void {
         .connection_close = cfg.connection_close,
         .access_log = access_log,
         .parent_options = .{ .connect_timeout_ms = cfg.parent_request_timeout_ms },
+        .client_timeouts = .{
+            .idle_ms = cfg.client_idle_timeout_ms,
+            .header_ms = cfg.client_header_timeout_ms,
+            .body_ms = cfg.client_body_timeout_ms,
+            .write_ms = cfg.client_write_timeout_ms,
+        },
     };
     defer handler.getter.deinit();
     defer handler.invalidated.deinit(gpa);
@@ -121,6 +127,11 @@ pub fn main(init: std.process.Init) !void {
     const listener = addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
     std.debug.print("burrow: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
 
-    var server: burrow.server.Server = .{ .handler = &handler, .listener = listener, .max_connections = cfg.max_connections };
-    server.run(io);
+    var server: burrow.server.Server = .{
+        .handler = &handler,
+        .listener = listener,
+        .max_connections = cfg.max_connections,
+        .watchdog = .{ .io = io },
+    };
+    server.run(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
 }

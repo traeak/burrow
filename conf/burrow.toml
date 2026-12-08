@@ -1,9 +1,16 @@
-# burrow configuration (burrow); see README.md.
+# burrow configuration; see README.md.
 # Honour clients' Cache-Control request directives (RFC 9111 §5.2.1).
 request_cache_control = false
 port = 8080
 cache_size_bytes = 50000
 remap_rules_file = "./remap.toml"
+
+# Timeouts, in milliseconds (0 for none); these are the defaults.
+# parent_request_timeout_ms = 30000  # connecting to a parent
+# client_idle_timeout_ms = 60000     # between requests on a connection
+# client_header_timeout_ms = 30000   # receiving a request head
+# client_body_timeout_ms = 60000     # no progress receiving a request body
+# client_write_timeout_ms = 60000    # no progress sending a response
 
 # The ATS disk cache, read-only, behind the memory cache. ATS must not be
 # running on these spans.

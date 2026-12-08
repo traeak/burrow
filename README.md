@@ -70,6 +70,8 @@ ATS keys on after its own remap.
 
 ## Timeouts
 
+Parent timeouts:
+
 | Key | Where | Description |
 | --- | --- | --- |
 | `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
@@ -79,6 +81,30 @@ When either passes, the request is canceled, its connection dropped, and
 the next parent is tried (up to `retry_num` retries). If every parent
 timed out the client gets 504 (502 when they refused or failed), or a stale
 cached copy where RFC 9111 allows serving stale.
+
+Client timeouts, all in burrow.toml (0 for none):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `client_idle_timeout_ms` | 60000 | Waiting for the next request on a kept-alive connection. The connection is closed. |
+| `client_header_timeout_ms` | 30000 | Receiving a request head, from its first byte (from the accept for a connection's first request). An absolute limit, so a head trickled a byte at a time still ends. The client gets 408. |
+| `client_body_timeout_ms` | 60000 | Receiving a request body: the longest time without progress. The client gets 408, and nothing is sent to the parent. |
+| `client_write_timeout_ms` | 60000 | Sending a response: the longest time without progress, so a slow client that keeps reading is not cut off. |
+
+While a request waits on a parent (or on another request's fetch of the
+same URL), no client timeout runs; the parent timeouts bound it. One
+watchdog task checks every connection's deadline about ten times a second
+and shuts the socket down when one passes, which wakes the connection's
+blocked read or write. Connections close in stages (RFC 9112 §9.6): the
+send side first, then up to 2 s of draining, to make it less likely that
+a TCP reset loses the last response (after a 408, whose receive side is
+already shut, a client still sending may see a reset anyway). A
+connection that sends nothing before the head timeout is closed without a
+response. A body shorter than its Content-Length is refused
+with 400, never forwarded.
+
+`CONNECT` gets 501 and the connection is closed: burrow is a reverse proxy
+and does not tunnel.
 
 ## Caching
 
@@ -153,8 +179,8 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 ## Not ported yet
 
 HTTPS serving, HTTP/2, plugins (so no event log or stats endpoints),
-`log_location_*` (messages go to stderr), client-side timeouts (a client
-that stalls holds its connection's thread), per-parent `proxy_url`, DSCP,
-config reload on SIGHUP, graceful shutdown, Range requests (burrow sends
+`log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
+config reload on SIGHUP, graceful shutdown, WebSocket and other
+`Upgrade` pass-through, Range requests (burrow sends
 the whole representation). `grovetccfg` (Go) does not apply to burrow.
 

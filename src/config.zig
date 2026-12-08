@@ -49,6 +49,15 @@ pub const Config = struct {
     parent_request_timeout_ms: u32 = 30 * 1000,
     /// Idle parent connections kept for reuse, across all parents.
     parent_request_max_idle_connections: u32 = 100,
+    /// Client timeouts (0 for none). Idle: waiting for the next request on
+    /// a kept-alive connection. Header: receiving a request head, from its
+    /// first byte (from the accept for a connection's first request).
+    /// Body and write: the longest time without progress receiving a
+    /// request body or sending a response.
+    client_idle_timeout_ms: u32 = 60_000,
+    client_header_timeout_ms: u32 = 30_000,
+    client_body_timeout_ms: u32 = 60_000,
+    client_write_timeout_ms: u32 = 60_000,
 
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,

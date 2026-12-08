@@ -13,6 +13,8 @@ const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
 const Tier = @import("cyclone_tier.zig").Tier;
 const thread = @import("thread.zig");
+const watchdog = @import("watchdog.zig");
+const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
 pub const code_connect_failure: u16 = 502;
@@ -90,6 +92,7 @@ pub const Handler = struct {
     invalidated: Invalidations = .{},
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
+    client_timeouts: watchdog.Timeouts = .{},
     connection_close: bool,
     scheme: []const u8 = "http",
     access_log: bool = false,
@@ -102,7 +105,7 @@ pub const Handler = struct {
 
     /// Serves `request`, read from a client at `client_ip`. Returns whether
     /// the connection may be reused.
-    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, client_ip: remap.Ip, body_buffer: []u8) !bool {
+    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline) !bool {
         const start = Io.Clock.awake.now(h.io);
         var ctx: Request = .{
             .h = h,
@@ -111,6 +114,7 @@ pub const Handler = struct {
             .method = @tagName(request.head.method),
             .now = Io.Clock.real.now(h.io).toSeconds(),
             .body_buffer = body_buffer,
+            .deadline = deadline,
             .keep_alive = request.head.keep_alive and !h.connection_close,
         };
         // Copy the request fields: the head's bytes are invalidated once a
@@ -128,24 +132,51 @@ pub const Handler = struct {
         ctx.target = target;
         ctx.from_uri = try std.mem.concat(arena, u8, &.{ h.scheme, "://", host, target });
 
-        // The request body, forwarded to the parent.
+        // The request body, forwarded to the parent: read in chunks, each
+        // within the body timeout.
         if (request.head.content_length != null or request.head.transfer_encoding != .none) {
+            deadline.arm(.write, h.client_timeouts.write_ms); // a 100-continue
             const reader = request.readerExpectContinue(body_buffer) catch {
                 ctx.keep_alive = false;
                 return false;
             };
-            ctx.body = reader.allocRemaining(arena, .limited(h.max_request_body)) catch |err| switch (err) {
-                error.StreamTooLong => {
+            var body: Io.Writer.Allocating = .init(arena);
+            while (true) {
+                deadline.arm(.body, h.client_timeouts.body_ms);
+                _ = reader.stream(&body.writer, .limited(64 * 1024)) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    error.WriteFailed => return error.OutOfMemory,
+                    error.ReadFailed => {
+                        ctx.keep_alive = false;
+                        // RFC 9110 §15.5.9; the send side is still open.
+                        if (deadline.fired() == .body) try ctx.sendError(408);
+                        return false;
+                    },
+                };
+                if (body.written().len > h.max_request_body) {
                     ctx.keep_alive = false;
                     try ctx.sendError(413);
                     return false;
-                },
-                else => {
-                    ctx.keep_alive = false;
-                    return false;
-                },
-            };
+                }
+            }
+            // A receive side shut by the body timeout reads as the end of
+            // the stream; and a body shorter than its Content-Length is
+            // never forwarded as if complete.
+            // With a Content-Length, the length decides: a body that is all
+            // there is complete, even if its deadline passed as it landed.
+            const incomplete = if (request.head.content_length) |n|
+                body.written().len != n
+            else
+                deadline.fired() == .body;
+            if (incomplete) {
+                ctx.keep_alive = false;
+                try ctx.sendError(if (deadline.fired() == .body) 408 else 400);
+                return false;
+            }
+            ctx.body = body.written();
         }
+        // Writing is what is left to wait on, but for the parent.
+        deadline.arm(.write, h.client_timeouts.write_ms);
 
         ctx.run(client_ip) catch |err| {
             if (!ctx.responded) {
@@ -178,6 +209,7 @@ const Request = struct {
     req_cc: ?rfc.CacheControl = null,
     now: i64,
     body_buffer: []u8,
+    deadline: *Deadline,
     keep_alive: bool,
     responded: bool = false,
     status_sent: u16 = 0,
@@ -185,6 +217,14 @@ const Request = struct {
 
     fn run(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
+        // burrow is a reverse proxy and never tunnels (RFC 9110 §9.3.6):
+        // 501, "not capable of supporting it for any resource" (§15.6.2).
+        // The connection closes, since a client may already be sending
+        // what it meant for the tunnel.
+        if (std.mem.eql(u8, r.method, "CONNECT")) {
+            r.keep_alive = false;
+            return r.sendError(501);
+        }
         const rule = h.rules.find(r.from_uri) orelse return r.sendError(404);
         if (!rule.allowed(client_ip)) return r.sendError(403);
         if (rule.connection_close) r.keep_alive = false;
@@ -373,6 +413,10 @@ const Request = struct {
     /// Fetches through the coalescer: concurrent misses for one key make
     /// one parent request. Never fails: a failure is a 502 or 504 object.
     fn fetch(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, reval: ?*CacheObj) *CacheObj {
+        // Waiting on the parent, or on another request's fetch: no client
+        // deadline (the parent has its own).
+        r.deadline.disarm();
+        defer r.armWrite();
         var f: Fetch = .{ .r = r, .rule = rule, .cache = cache, .key = key, .reval = reval };
         if (r.h.getter.get(key, &f, Fetch.run, Fetch.canUse)) |obj| return obj;
         return f.failure();
@@ -440,6 +484,8 @@ const Request = struct {
     /// `validators` are burrow's own preconditions (RFC 9111 §4.3.1).
     fn fetchFromParents(r: *Request, rule: *const remap.Rule, validators: ?[]const Field) Got {
         const h = r.h;
+        r.deadline.disarm();
+        defer r.armWrite();
         const ri = (@intFromPtr(rule) - @intFromPtr(h.rules.rules.ptr)) / @sizeOf(remap.Rule);
         h.throttlers[ri].acquire(h.io);
         defer h.throttlers[ri].release(h.io);
@@ -487,6 +533,10 @@ const Request = struct {
             if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
         }
         return last;
+    }
+
+    fn armWrite(r: *Request) void {
+        r.deadline.arm(.write, r.h.client_timeouts.write_ms);
     }
 
     fn failedGot(r: *Request) Got {
@@ -608,11 +658,25 @@ const Request = struct {
         r.status_sent = obj.code;
         if (obj.code == 304 or obj.code == 204 or (obj.code >= 100 and obj.code < 200))
             return respondWithoutBody(r.request, obj.code, headers, r.keep_alive);
-        try r.request.respond(obj.body, .{
-            .status = @fromBackingInt(@intCast(obj.code)),
-            .keep_alive = r.keep_alive,
-            .extra_headers = headers,
+        var bw = try r.request.respondStreaming(r.body_buffer, .{
+            .content_length = obj.body.len,
+            .respond_options = .{
+                .status = @fromBackingInt(@intCast(obj.code)),
+                .keep_alive = r.keep_alive,
+                .extra_headers = headers,
+            },
         });
+        // In chunks, each within the write timeout: a slow client that
+        // keeps reading is not cut off.
+        var rest = obj.body;
+        while (rest.len > 0) {
+            const n = @min(rest.len, 64 * 1024);
+            r.armWrite();
+            try bw.writer.writeAll(rest[0..n]);
+            rest = rest[n..];
+        }
+        r.armWrite();
+        try bw.end();
     }
 
     /// Streams a tier hit's body from the spans, with the fields of `s`.
@@ -637,6 +701,7 @@ const Request = struct {
         } else {
             var sent: u64 = 0;
             while (true) {
+                r.armWrite();
                 const dest = try bw.writer.writableSliceGreedy(1);
                 const n = try hit.body.read(dest);
                 if (n == 0) break;
@@ -645,6 +710,7 @@ const Request = struct {
             }
             if (sent != hit.size) return error.Truncated;
         }
+        r.armWrite();
         try bw.end();
     }
 
