@@ -2,8 +2,7 @@
 //! prefix matching from client URL to parent URL, the cache key, parent
 //! selection, retries and client IP filtering.
 //!
-//! The rules file is TOML (`remap.toml`), or Go grove's JSON for any other
-//! file name; both have the same keys. Plugin settings are not read yet.
+//! The rules file is TOML (`remap.toml`). Plugin settings are not read yet.
 
 const std = @import("std");
 const chash = @import("chash.zig");
@@ -190,7 +189,7 @@ pub const Cidr = struct {
     }
 };
 
-// The rules file, as written (the same keys in TOML and JSON).
+// The rules file, as written.
 
 const ToFile = struct {
     url: []const u8,
@@ -241,17 +240,17 @@ pub const Diagnostic = struct {
     message: []const u8 = "",
 };
 
-/// Loads and checks the rules file, TOML or JSON by its name. Everything
+/// Loads and checks the TOML rules file. Everything
 /// but the hash rings lives in `arena`; rings are allocated with `gpa`
 /// (see `Rules.deinit`).
 pub fn load(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Rules {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024 * 1024));
-    return parse(gpa, arena, bytes, config.Format.of(path), diag);
+    return parse(gpa, arena, bytes, diag);
 }
 
-pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, format: config.Format, diag: *Diagnostic) !Rules {
+pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !Rules {
     var cdiag: config.Diagnostic = .{};
-    const j = config.parse(RulesFile, arena, bytes, format, &cdiag) catch |err| switch (err) {
+    const j = config.parse(RulesFile, arena, bytes, &cdiag) catch |err| switch (err) {
         error.InvalidConfig => {
             diag.message = cdiag.message;
             return error.InvalidRules;
@@ -386,33 +385,7 @@ fn cidrs(arena: std.mem.Allocator, texts: []const []const u8, diag: *Diagnostic)
 
 const testing = std.testing;
 
-test "the example remap.json" {
-    var a: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer a.deinit();
-    var diag: Diagnostic = .{};
-    var rs = try parse(testing.allocator, a.allocator(),
-        \\{ "retry_num": 2, "timeout_ms": 5000, "retry_codes": [500, 502],
-        \\  "parent_selection": "consistent-hash",
-        \\  "rules": [ { "name": "r", "from": "http://localhost:8080",
-        \\    "to": [ { "url": "https://www.example.com" }, { "url": "https://b.example.com", "weight": 0.5 } ],
-        \\    "allow": ["10.0.0.0/8", "::1/128"],
-        \\    "query-string": { "remap": false, "cache": false } } ] }
-    , .json, &diag);
-    defer rs.deinit(testing.allocator);
-    const r = rs.find("http://localhost:8080/a/b?x=1").?;
-    const ar = a.allocator();
-    try testing.expectEqualStrings("GET:https://www.example.com/a/b", try r.cacheKey(ar, "HEAD", "http://localhost:8080/a/b?x=1"));
-    try testing.expectEqual(@as(usize, 1024 + 512), r.ring.?.points.len);
-    const to = r.parent("/a/b", "x=1", 0);
-    try testing.expectEqualStrings(to.url, r.parent("/a/b", "", 0).url);
-    try testing.expect(!std.mem.endsWith(u8, try r.parentUri(ar, to, "http://localhost:8080/a/b?x=1"), "x=1"));
-    try testing.expect(r.allowed(try Ip.parse("10.1.2.3")));
-    try testing.expect(r.allowed(try Ip.parse("::1")));
-    try testing.expect(!r.allowed(try Ip.parse("11.1.2.3")));
-    try testing.expect(rs.find("http://elsewhere/") == null);
-}
-
-test "the same rules in TOML" {
+test "rules" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     var diag: Diagnostic = .{};
@@ -439,7 +412,7 @@ test "the same rules in TOML" {
         \\url = "https://b.example.com"
         \\weight = 0.5
         \\retry_codes = [503]
-    , .toml, &diag) catch |err| {
+    , &diag) catch |err| {
         std.debug.print("{s}\n", .{diag.message});
         return err;
     };
@@ -462,8 +435,11 @@ test "a rule without parent selection is refused" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
-        \\{ "rules": [ { "from": "http://a", "to": [ { "url": "http://b" } ] } ] }
-    , .json, &diag));
+        \\[[rules]]
+        \\from = "http://a"
+        \\[[rules.to]]
+        \\url = "http://b"
+    , &diag));
     try testing.expect(std.mem.indexOf(u8, diag.message, "parent_selection") != null);
 }
 
@@ -472,9 +448,14 @@ test "parent hashing decodes the path" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     var rs = try parse(testing.allocator, a.allocator(),
-        \\{ "retry_num": 0, "timeout_ms": 1, "retry_codes": [], "parent_selection": "consistent-hash",
-        \\  "rules": [ { "from": "http://a", "to": [ { "url": "http://p1" }, { "url": "http://p2" }, { "url": "http://p3" } ] } ] }
-    , .json, &diag);
+        \\retry_num = 0
+        \\timeout_ms = 1
+        \\retry_codes = []
+        \\parent_selection = "consistent-hash"
+        \\[[rules]]
+        \\from = "http://a"
+        \\to = [ { url = "http://p1" }, { url = "http://p2" }, { url = "http://p3" } ]
+    , &diag);
     defer rs.deinit(testing.allocator);
     const r = &rs.rules[0];
     for ([_][]const u8{ "/a b", "/x/y.js", "/caf\xc3\xa9" }) |decoded| {

@@ -14,9 +14,15 @@ const MemCache = @import("memcache.zig").MemCache;
 const Tier = @import("cyclone_tier.zig").Tier;
 const thread = @import("thread.zig");
 
-/// The status sent when no parent could be reached (Go grove
-/// `CodeConnectFailure`).
+/// The status sent when no parent could be reached.
 pub const code_connect_failure: u16 = 502;
+/// The status sent when no parent answered in time.
+pub const code_gateway_timeout: u16 = 504;
+
+/// A status grove made up because no parent answered.
+fn noParent(code: u16) bool {
+    return code == code_connect_failure or code == code_gateway_timeout;
+}
 
 /// A cache a remap rule can name: memory, with an optional cyclone tier
 /// behind it.
@@ -137,7 +143,7 @@ const Request = struct {
                 .must_revalidate, .must_revalidate_can_stale => {
                     const fresh = r.fetch(rule, cache, key, obj);
                     defer fresh.release();
-                    if (fresh.origin_code == code_connect_failure and reuse == .must_revalidate_can_stale) {
+                    if (noParent(fresh.origin_code) and reuse == .must_revalidate_can_stale) {
                         r.result = .mem_hit;
                         return r.sendObj(obj);
                     }
@@ -185,7 +191,7 @@ const Request = struct {
             if (http.get(got.fields, "Date")) |d| fields = try http.set(r.arena, fields, "Date", d);
             return r.sendTier(hit, fields);
         }
-        if (got.status == code_connect_failure and got.failed and reuse == .must_revalidate_can_stale) {
+        if (got.failed and reuse == .must_revalidate_can_stale) {
             r.result = .tier_stale;
             return r.sendTier(hit, hit.resp_fields);
         }
@@ -276,7 +282,7 @@ const Request = struct {
         body: []const u8,
         req_time: i64,
         resp_time: i64,
-        /// No parent answered: `status` is `code_connect_failure`.
+        /// No parent answered: `status` is 502, or 504 after timeouts.
         failed: bool = false,
         proxy: []const u8 = "",
     };
@@ -314,8 +320,16 @@ const Request = struct {
         while (failures <= rule.retry_num) : (failures += 1) {
             const to = rule.parent(path, query, failures);
             const uri = rule.parentUri(r.arena, to, r.from_uri) catch return last;
-            const resp = parent.request(h.client, r.arena, method, uri, fields, h.parent_options) catch |err| {
+            var opts = h.parent_options;
+            opts.timeout_ms = to.timeout_ms;
+            const resp = parent.request(h.client, r.arena, method, uri, fields, opts) catch |err| {
                 std.debug.print("grove: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
+                // When every parent timed out, the client is told so.
+                if (last.failed) {
+                    const timed_out = err == error.Timeout or err == error.ConnectTimeout;
+                    last.status = if (timed_out) code_gateway_timeout else code_connect_failure;
+                    last.body = if (timed_out) "Gateway Timeout" else "Bad Gateway";
+                }
                 continue;
             };
             last = .{ .status = resp.status, .fields = resp.fields, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "" };

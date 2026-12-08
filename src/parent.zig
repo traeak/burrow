@@ -24,6 +24,11 @@ pub const Options = struct {
     /// Largest body accepted; a larger one fails the request.
     max_body: usize = 1024 * 1024 * 1024,
     max_head: usize = 64 * 1024,
+    /// Time to connect, TLS handshake included; 0 for no limit.
+    connect_timeout_ms: u32 = 0,
+    /// Time for the whole request, from connecting to the last body byte;
+    /// 0 for no limit.
+    timeout_ms: u32 = 0,
 };
 
 pub const Error = error{
@@ -32,28 +37,98 @@ pub const Error = error{
     BadResponse,
     BodyTooLong,
     ParentFailed,
+    /// No connection within `connect_timeout_ms`.
+    ConnectTimeout,
+    /// No complete response within `timeout_ms`.
+    Timeout,
+    /// The request's task was canceled (by the watcher, on a timeout).
+    Canceled,
 } || std.mem.Allocator.Error;
 
 /// Sends `method uri` with `fields` (hop-by-hop fields and Host are
 /// dropped; Host is set from `uri`) and reads the whole response.
 /// Everything returned is allocated in `arena`.
 ///
+/// With timeouts, the request runs as a task of its own beside a watcher;
+/// when a limit passes, the request is canceled (its blocking connect,
+/// read or write returns) and its connection is discarded.
+pub fn request(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options) Error!Response {
+    if (opts.timeout_ms == 0 and opts.connect_timeout_ms == 0) return requestUntimed(client, arena, method, uri, fields, opts, null);
+    const io = client.io;
+    var progress: Progress = .{};
+    var buf: [2]Race = undefined;
+    var sel: Io.Select(Race) = .init(io, &buf);
+    // Without a unit of concurrency to spare, the request runs without
+    // its limits rather than not at all.
+    sel.concurrent(.done, requestUntimed, .{ client, arena, method, uri, fields, opts, &progress }) catch
+        return requestUntimed(client, arena, method, uri, fields, opts, null);
+    sel.concurrent(.limit, watch, .{ io, &progress, opts }) catch {};
+    const first = sel.await() catch {
+        sel.cancelDiscard();
+        return error.ParentFailed;
+    };
+    // The other task is canceled and waited for; the arena is not used by
+    // two tasks at once.
+    sel.cancelDiscard();
+    return switch (first) {
+        .done => |r| r,
+        .limit => |l| switch (l) {
+            .connect => error.ConnectTimeout,
+            .total => error.Timeout,
+            // Only after the request finished, which then came first.
+            .canceled => error.ParentFailed,
+        },
+    };
+}
+
+const Race = union(enum) {
+    done: Error!Response,
+    limit: Limit,
+};
+
+const Limit = enum { connect, total, canceled };
+
+/// What the request has got to, for the watcher.
+const Progress = struct {
+    connected: std.atomic.Value(bool) = .init(false),
+};
+
+/// Waits out the connect limit, then the rest of the total limit; returns
+/// which passed, or `canceled` once the request finished first.
+fn watch(io: Io, progress: *Progress, opts: Options) Limit {
+    const start = Io.Clock.awake.now(io);
+    const total = opts.timeout_ms;
+    if (opts.connect_timeout_ms != 0 and (total == 0 or opts.connect_timeout_ms < total)) {
+        io.sleep(.fromMilliseconds(opts.connect_timeout_ms), .awake) catch return .canceled;
+        if (!progress.connected.load(.acquire)) return .connect;
+    }
+    if (total == 0) {
+        while (true) io.sleep(.fromSeconds(3600), .awake) catch return .canceled;
+    }
+    const spent: i64 = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    const left = @as(i64, total) - spent;
+    if (left > 0) io.sleep(.fromMilliseconds(left), .awake) catch return .canceled;
+    return .total;
+}
+
 /// A pooled connection the parent has meanwhile closed fails before any
 /// response arrives; GET and HEAD are then sent again on another
-/// connection, as Go's transport does for idempotent requests.
-pub fn request(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options) Error!Response {
+/// connection.
+fn requestUntimed(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options, progress: ?*Progress) Error!Response {
     const idempotent = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
     var attempts: usize = if (idempotent) 3 else 1;
     while (true) {
         attempts -= 1;
-        return exchange(client, arena, method, uri, fields, opts) catch |err| switch (err) {
+        // A cancelation is delivered once: retrying after one would block
+        // with nothing left to stop it.
+        return exchange(client, arena, method, uri, fields, opts, progress) catch |err| switch (err) {
             error.NoResponse => if (attempts > 0) continue else error.ParentFailed,
             else => |e| e,
         };
     }
 }
 
-fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options) (Error || error{NoResponse})!Response {
+fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, opts: Options, progress: ?*Progress) (Error || error{NoResponse})!Response {
     const io = client.io;
     const target = splitUri(uri) orelse return error.BadUri;
     const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(target.scheme, "http"))
@@ -66,7 +141,11 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
     const host = Io.net.HostName.init(target.host) catch return error.BadUri;
 
     const req_time = now(io);
-    const conn = client.connect(host, port, protocol) catch return error.ParentFailed;
+    const conn = client.connect(host, port, protocol) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        else => error.ParentFailed,
+    };
+    if (progress) |p| p.connected.store(true, .release);
     var reusable = false;
     defer {
         conn.closing = conn.closing or !reusable;
@@ -75,8 +154,8 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
 
     // The request head.
     const w = conn.writer();
-    writeHead(w, method, target, port, protocol, fields) catch return error.NoResponse;
-    conn.flush() catch return error.NoResponse;
+    writeHead(w, method, target, port, protocol, fields) catch return failure(conn, error.NoResponse);
+    conn.flush() catch return failure(conn, error.NoResponse);
 
     // The response head. 1xx responses before the final one are skipped.
     var reader: std.http.Reader = .{
@@ -89,7 +168,7 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
     var head: Head = undefined;
     var first = true;
     while (true) {
-        const bytes = reader.receiveHead() catch return if (first) error.NoResponse else error.ParentFailed;
+        const bytes = reader.receiveHead() catch return failure(conn, if (first) error.NoResponse else error.ParentFailed);
         first = false;
         head = try parseHead(arena, bytes);
         if (head.status >= 200 or head.status == 101) break;
@@ -108,11 +187,19 @@ fn exchange(client: *std.http.Client, arena: std.mem.Allocator, method: []const 
         body = br.allocRemaining(arena, .limited(opts.max_body)) catch |err| return switch (err) {
             error.StreamTooLong => error.BodyTooLong,
             error.OutOfMemory => error.OutOfMemory,
-            else => error.ParentFailed,
+            else => failure(conn, error.ParentFailed),
         };
     }
     reusable = head.keep_alive and reader.state == .ready;
     return .{ .status = head.status, .fields = head.fields, .body = body, .req_time = req_time, .resp_time = resp_time };
+}
+
+/// `otherwise`, unless the connection failed because the task was
+/// canceled.
+fn failure(conn: *std.http.Client.Connection, otherwise: (Error || error{NoResponse})) (Error || error{NoResponse}) {
+    if (conn.stream_reader.err) |e| if (e == error.Canceled) return error.Canceled;
+    if (conn.stream_writer.err) |e| if (e == error.Canceled) return error.Canceled;
+    return otherwise;
 }
 
 fn defaultPort(p: std.http.Client.Protocol) u16 {
@@ -250,4 +337,24 @@ test "parse head keeps any content-encoding" {
     try std.testing.expectEqual(@as(?u64, 3), h.content_length);
     try std.testing.expect(!h.keep_alive);
     try std.testing.expectEqualStrings("br", http.get(h.fields, "content-encoding").?);
+}
+
+test "a parent that never answers times out" {
+    const io = std.testing.io;
+    // The kernel completes the handshake from the backlog; nothing ever
+    // reads or answers.
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    const t0 = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, request(&client, arena.allocator(), "GET", uri, &.{}, .{ .timeout_ms = 200 }));
+    const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try std.testing.expect(ms >= 200 and ms < 2000);
 }

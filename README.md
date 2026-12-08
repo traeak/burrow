@@ -34,10 +34,9 @@ zig build test                     # unit tests, and replays of Go golden data
 ./zig-out/bin/grove -cfg conf/grove.toml [--access-log]
 ```
 
-Configuration is TOML: `conf/grove.toml` and `remap.toml` are examples. A
-file whose name does not end in `.toml` is read as Go grove's JSON, so
-`grove.cfg` and `remap.json` still work. Both formats have the same keys.
-The ATS tier is the `cyclone` table:
+Configuration is TOML: `conf/grove.toml` and `remap.toml` are examples
+(the JSON files beside them are the Go grove's). The ATS tier is the
+`cyclone` table:
 
 ```toml
 [cyclone]
@@ -69,7 +68,19 @@ The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query-string.cache` is set), which is what
 ATS keys on after its own remap.
 
-## Where it differs from Go grove, on purpose
+## Timeouts
+
+| Key | Where | Description |
+| --- | --- | --- |
+| `parent_request_timeout_ms` | grove.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
+| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte. The most specific level wins. |
+
+When either passes, the request is canceled, its connection dropped, and
+the next parent is tried (up to `retry_num` retries). If every parent
+timed out the client gets 504 (502 when they refused or failed), or a stale
+cached copy where RFC 7234 allows serving stale.
+
+## Where it differs from Go grove
 
 - **Vary is honoured for memory objects.** go-rfc's Vary check never
   rejects (it looks the field up by a lower-case key Go never stores), so
@@ -80,6 +91,9 @@ ATS keys on after its own remap.
 - **Stale is served when no parent answers**, where RFC 7234 §4.2.4 allows
   it (go-rfc's `ReuseMustRevalidateCanStale`). Go grove means to, but its
   retry loop turns a connection failure into a 502 first.
+- **Parent timeouts are enforced.** Go grove's `timeout_ms` is required but
+  never used; only its connect timeout applies.
+- **Config is TOML only**, with the same key names.
 - Memory eviction happens as objects are added, not in a background task.
 
 Everything else in go-rfc's storing and reuse rules, quirks included, is
@@ -89,8 +103,8 @@ kept, and checked against Go's own code: `src/testdata/go_golden.tsv`
 ## Not ported yet
 
 HTTPS serving, HTTP/2, plugins (so no event log or stats endpoints),
-`log_location_*` (messages go to stderr), parent request timeouts (a hung
-parent holds its connection's thread), per-parent `proxy_url`, DSCP, config
-reload on SIGHUP, graceful shutdown. Request bodies are not forwarded, as
+`log_location_*` (messages go to stderr), client-side timeouts (a client
+that stalls holds its connection's thread), per-parent `proxy_url`, DSCP,
+config reload on SIGHUP, graceful shutdown. Request bodies are not forwarded, as
 in Go grove. `grovetccfg` stays in Go.
 

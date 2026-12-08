@@ -1,9 +1,7 @@
 //! The grove config file, plus a `cyclone` section for the ATS disk cache
 //! tier.
 //!
-//! TOML is the format (a file ending in `.toml`); any other file is read
-//! as Go grove's JSON, so existing config files load unchanged. Both map
-//! onto the same fields, and keys this port does not use are ignored.
+//! The file is TOML. Unknown keys are ignored.
 
 const std = @import("std");
 const toml = @import("toml");
@@ -38,14 +36,10 @@ pub const Config = struct {
 
     plugins: []const []const u8 = &.{},
 
+    /// Time to connect to a parent, TLS handshake included.
     parent_request_timeout_ms: u32 = 30 * 1000,
-    parent_request_keep_alive_ms: u32 = 30 * 1000,
+    /// Idle parent connections kept for reuse, across all parents.
     parent_request_max_idle_connections: u32 = 100,
-    parent_request_idle_connection_timeout_ms: u32 = 90 * 1000,
-
-    server_idle_timeout_ms: u32 = 10 * 1000,
-    server_write_timeout_ms: u32 = 3 * 1000,
-    server_read_timeout_ms: u32 = 3 * 1000,
 
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,
@@ -89,21 +83,10 @@ pub const Cyclone = struct {
     };
 };
 
-pub const Format = enum {
-    toml,
-    json,
-
-    /// TOML for a `.toml` file, JSON (Go grove's format) for anything else.
-    pub fn of(path: []const u8) Format {
-        return if (std.ascii.endsWithIgnoreCase(path, ".toml")) .toml else .json;
-    }
-};
-
-/// Loads `path`, in the format its name says. Strings point into memory
-/// owned by `arena`.
+/// Loads the TOML file `path`. Strings point into memory owned by `arena`.
 pub fn load(arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * mib));
-    return parse(Config, arena, bytes, Format.of(path), diag);
+    return parse(Config, arena, bytes, diag);
 }
 
 /// Where a config file failed to parse.
@@ -113,52 +96,20 @@ pub const Diagnostic = struct {
 
 /// Parses `bytes` into `T`, ignoring unknown keys. The result lives in
 /// `arena`.
-pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, format: Format, diag: *Diagnostic) !T {
-    switch (format) {
-        .json => return std.json.parseFromSliceLeaky(T, arena, bytes, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch |err| {
-            diag.message = try std.fmt.allocPrint(arena, "JSON: {s}", .{@errorName(err)});
-            return error.InvalidConfig;
-        },
-        .toml => {
-            var p = toml.Parser(T).init(arena);
-            defer p.deinit();
-            // The parse result's own arena is a child of `arena`: never
-            // freed separately, so the strings stay valid.
-            const parsed = p.parseString(bytes) catch |err| {
-                diag.message = if (p.error_info) |info| switch (info) {
-                    .parse => |pos| try std.fmt.allocPrint(arena, "TOML: {s} at line {d}, column {d}", .{ @errorName(err), pos.line, pos.pos }),
-                    .struct_mapping => |path| try std.fmt.allocPrint(arena, "TOML: {s} at {s}", .{ @errorName(err), try std.mem.join(arena, ".", path) }),
-                    .unknown_fields => try std.fmt.allocPrint(arena, "TOML: {s}", .{@errorName(err)}),
-                } else try std.fmt.allocPrint(arena, "TOML: {s}", .{@errorName(err)});
-                return error.InvalidConfig;
-            };
-            return parsed.value;
-        },
-    }
-}
-
-test "a JSON config (Go grove's) loads, with defaults" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    var diag: Diagnostic = .{};
-    const cfg = try parse(Config, a.allocator(),
-        \\{ "rfc_compliant": false, "port": 8080, "cache_size_bytes": 50000,
-        \\  "remap_rules_file": "./remap.json",
-        \\  "plugins": ["ats_log", "http_stats", "if_modified_since", "record_stats"],
-        \\  "log_location_error": "/var/log/grove/grove.log",
-        \\  "cache_files": { "disk": [ { "path": "/x", "size_bytes": 1 } ] },
-        \\  "cyclone": { "spans": [ { "path": "/dev/sdb" }, { "path": "/x", "seed": "/dev/sdc" } ], "volumes": [1] } }
-    , .json, &diag);
-    try std.testing.expect(!cfg.rfc_compliant);
-    try std.testing.expectEqual(@as(u16, 8080), cfg.port);
-    try std.testing.expectEqual(@as(u32, 30000), cfg.parent_request_timeout_ms);
-    try std.testing.expectEqual(@as(usize, 4), cfg.plugins.len);
-    const cy = cfg.cyclone.?;
-    try std.testing.expectEqualStrings("/dev/sdc", cy.spans[1].seed.?);
-    try std.testing.expectEqual(@as(u32, 8000), cy.avg_obj_size);
+pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !T {
+    var p = toml.Parser(T).init(arena);
+    defer p.deinit();
+    // The parse result's own arena is a child of `arena`: never freed
+    // separately, so the strings stay valid.
+    const parsed = p.parseString(bytes) catch |err| {
+        diag.message = if (p.error_info) |info| switch (info) {
+            .parse => |pos| try std.fmt.allocPrint(arena, "{s} at line {d}, column {d}", .{ @errorName(err), pos.line, pos.pos }),
+            .struct_mapping => |path| try std.fmt.allocPrint(arena, "{s} at {s}", .{ @errorName(err), try std.mem.join(arena, ".", path) }),
+            .unknown_fields => try std.fmt.allocPrint(arena, "{s}", .{@errorName(err)}),
+        } else try std.fmt.allocPrint(arena, "{s}", .{@errorName(err)});
+        return error.InvalidConfig;
+    };
+    return parsed.value;
 }
 
 test "a TOML config loads, with defaults" {
@@ -184,7 +135,7 @@ test "a TOML config loads, with defaults" {
         \\path = "/x"
         \\seed = "/dev/sdc"
         \\skip = 8192
-    , .toml, &diag);
+    , &diag);
     try std.testing.expect(!cfg.rfc_compliant);
     try std.testing.expectEqual(@as(u16, 8080), cfg.port);
     try std.testing.expectEqual(@as(u64, 50000), cfg.cache_size_bytes);
@@ -204,6 +155,6 @@ test "a TOML error says where" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     var diag: Diagnostic = .{};
-    try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), "port = \"x\"\n", .toml, &diag));
+    try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), "port = \"x\"\n", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "port") != null);
 }

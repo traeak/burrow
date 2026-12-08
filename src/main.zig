@@ -8,8 +8,7 @@ const grove = @import("grove");
 const usage =
     \\usage: grove -cfg FILE [--access-log]
     \\
-    \\An HTTP caching proxy (RFC 7234). FILE is the config: TOML (grove.toml), or
-    \\Go grove's JSON for any other name (see README.md);
+    \\An HTTP caching proxy (RFC 7234). FILE is the TOML config (see README.md);
     \\its "cyclone" section serves objects from an ATS disk cache, read-only.
     \\ATS must not be running on those spans.
     \\
@@ -91,6 +90,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    client.connection_pool.free_size = cfg.parent_request_max_idle_connections;
     defer client.deinit();
 
     const throttlers = try arena.alloc(grove.thread.Throttler, rules.rules.len);
@@ -107,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
         .strict = cfg.rfc_compliant,
         .connection_close = cfg.connection_close,
         .access_log = access_log,
+        .parent_options = .{ .connect_timeout_ms = cfg.parent_request_timeout_ms },
     };
     defer handler.getter.deinit();
 
