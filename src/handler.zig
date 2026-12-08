@@ -14,6 +14,7 @@ const MemCache = @import("memcache.zig").MemCache;
 const Tier = @import("cyclone_tier.zig").Tier;
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
+const udi = @import("udi.zig");
 const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
@@ -74,6 +75,14 @@ pub const NamedCache = struct {
     tier: ?*Tier = null,
     /// Bodies up to this size are copied from the tier into memory.
     promote_max: u64 = 0,
+    /// Which new objects the memory cache takes; null: all.
+    admission: ?*udi.Table = null,
+
+    /// Whether a new object for `key` may go into memory: counts a miss.
+    fn admit(c: *const NamedCache, key: []const u8) bool {
+        const t = c.admission orelse return true;
+        return t.admit(key);
+    }
 };
 
 pub const Handler = struct {
@@ -348,7 +357,7 @@ const Request = struct {
             r.result = .tier_stale;
             return r.sendTier(hit, stored, rfc.currentAge(stored, r.now));
         }
-        const obj = try r.store(cache, key, got, true);
+        const obj = try r.store(cache, key, got, true, .{ .tier = rule });
         defer obj.release();
         r.dropSuperseded(rule, cache, key, obj);
         r.result = .tier_refreshed;
@@ -388,7 +397,7 @@ const Request = struct {
         errdefer obj.release();
         // A tier hit served as it is need not be kept without its body:
         // the tier has it all already.
-        if (storable and (small or response_time != hit.resp_time)) try cache.mem.add(key, obj);
+        if (storable and (small or response_time != hit.resp_time) and cache.admit(key)) try cache.mem.add(key, obj);
         return obj;
     }
 
@@ -443,7 +452,7 @@ const Request = struct {
                 // §4.3.4: a 304 for another representation updates nothing.
                 got = r.fetchFromParents(f.rule, null);
             };
-            const obj = r.store(f.cache, f.key, got, f.reval != null) catch return null;
+            const obj = r.store(f.cache, f.key, got, f.reval != null, if (f.reval != null) .memory else .none) catch return null;
             if (f.reval != null) r.dropSuperseded(f.rule, f.cache, f.key, obj);
             return obj;
         }
@@ -546,9 +555,13 @@ const Request = struct {
     }
 
     /// Makes the object for a parent response, and stores it in memory if
-    /// RFC 9111 §3 allows. While revalidating, a 5xx does not replace the
-    /// stored response (§4.3.3).
-    fn store(r: *Request, cache: *const NamedCache, key: []const u8, got: Got, revalidating: bool) !*CacheObj {
+    /// RFC 9111 §3 allows and the cache admits it. While revalidating, a
+    /// 5xx does not replace the stored response (§4.3.3). A response that
+    /// replaces an object in memory needs no admission; one replacing a
+    /// tier object does, and if refused, the tier copy (now superseded,
+    /// though kept nowhere) is marked so it is validated before any reuse
+    /// and never served stale.
+    fn store(r: *Request, cache: *const NamedCache, key: []const u8, got: Got, revalidating: bool, replaces: Replaces) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
         const storable = !got.failed and
@@ -565,9 +578,23 @@ const Request = struct {
             .storable = storable,
         });
         errdefer obj.release();
-        if (storable and !(revalidating and got.status >= 500)) try cache.mem.add(key, obj);
+        if (storable and !(revalidating and got.status >= 500)) {
+            if (replaces == .memory or cache.admit(key)) {
+                try cache.mem.add(key, obj);
+            } else if (replaces == .tier) {
+                r.h.invalidated.mark(r.h.gpa, r.h.io, try replaces.tier.cacheUrl(r.arena, r.from_uri), r.now);
+            }
+        }
         return obj;
     }
+
+    /// What a response given to `store` replaces.
+    const Replaces = union(enum) {
+        none,
+        memory,
+        /// A tier object, for the rule's cache URL.
+        tier: *const remap.Rule,
+    };
 
     /// A stored response freshened by a 304 (RFC 9111 §4.3.4), now as old
     /// as that 304.

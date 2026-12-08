@@ -14,6 +14,7 @@ pub const cyclone_tier = @import("cyclone_tier.zig");
 pub const handler = @import("handler.zig");
 pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");
+pub const udi = @import("udi.zig");
 
 test {
     _ = @import("golden_test.zig");

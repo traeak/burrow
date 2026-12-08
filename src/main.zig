@@ -83,6 +83,21 @@ pub fn main(init: std.process.Init) !void {
             try caches.append(arena, .{ .name = cy.name, .mem = m, .tier = &tier, .promote_max = cy.promote_max_bytes });
         }
     }
+    // An admission filter for each memory cache.
+    const admit_opts: burrow.udi.Options = .{
+        .slots = cfg.ram_admission_slots,
+        .threshold = cfg.ram_admission_threshold,
+        .window_s = cfg.ram_admission_window_s,
+    };
+    const tables = try arena.alloc(burrow.udi.Table, caches.items.len);
+    var tables_made: usize = 0;
+    defer for (tables[0..tables_made]) |*t| t.deinit(gpa);
+    for (caches.items, tables) |*c, *t| {
+        t.* = (try burrow.udi.Table.init(gpa, io, admit_opts)) orelse break;
+        tables_made += 1;
+        c.admission = t;
+    }
+
     for (rules.rules) |r| {
         var found = false;
         for (caches.items) |c| found = found or std.mem.eql(u8, c.name, r.cache_name);

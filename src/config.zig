@@ -27,6 +27,15 @@ pub const Config = struct {
     disable_http2: bool = false,
     /// The memory cache, in bytes (a soft limit).
     cache_size_bytes: u64 = gib,
+    /// The memory caches' admission filter (one per memory cache): a
+    /// fixed table of recently missed keys. A new response is kept in
+    /// memory only once its key has missed `ram_admission_threshold`
+    /// times, so one-off requests do not push out popular objects.
+    /// 0 slots: everything storable is kept.
+    ram_admission_slots: u32 = 0,
+    ram_admission_threshold: u32 = 2,
+    /// Seconds a key may go unseen before its count is forgotten (0: never).
+    ram_admission_window_s: u32 = 3600,
     remap_rules_file: []const u8 = "remap.config",
     /// Requests in flight to one remap rule's parents; a rule's own
     /// `concurrent_rule_requests` overrides it.

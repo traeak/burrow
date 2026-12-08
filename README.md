@@ -182,6 +182,38 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   fields (the body too, up to `promote_max_bytes`), so they are not
   validated again on every request.
 
+### Memory admission
+
+With `ram_admission_slots` set, a memory cache keeps a new response only
+once its key has missed `ram_admission_threshold` times (default 2), so a
+burst of one-off requests (a crawler, a scan) does not push popular
+objects out. This applies to responses fetched from a parent and to
+objects promoted from the cyclone tier (revalidated ones included). A
+response that revalidates an object already in memory replaces it
+without being counted. A tier object superseded by a response that is not
+admitted is marked, like an invalidated one, so it is validated before
+any reuse and never served stale.
+
+"Misses before kept" is a minimum: while the table is full, a key that
+loses its contest is not counted, so it may take more misses (and
+`ram_admission_threshold = 1` still filters). Requests sharing one
+fetch count once, and all get the response either way.
+
+The counts are kept in a fixed table, after ATS's `UdiTable` ("King of
+the Hill"): a new key contests one slot, the next under a pointer that
+cycles through the table, and takes it if the slot is empty, idle longer
+than `ram_admission_window_s` (default 3600), or has a score of 0;
+otherwise the slot's score drops by one. Frequently missed keys keep
+their slots, one-off keys wear each other out, and a key unseen for the
+window starts counting again. Each slot costs about 24 bytes, plus the
+lookup index, in each memory cache.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `ram_admission_slots` | 0 (off: everything storable is kept) | Keys tracked, per memory cache. A few times the number of objects the cache holds is a good start. |
+| `ram_admission_threshold` | 2 | Misses before a key's response is kept. |
+| `ram_admission_window_s` | 3600 | Seconds unseen before a key's count is forgotten (0: never). |
+
 ## Where it differs from Go grove
 
 - **The caching rules follow RFC 9111** (above), not go-rfc's.
