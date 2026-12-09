@@ -381,9 +381,6 @@ fn fail(d: *Diagnostic, a: std.mem.Allocator, comptime fmt: []const u8, args: an
 }
 
 fn parseProxy(arena: std.mem.Allocator, url: []const u8, proxy_url: []const u8, diag: *Diagnostic) (LoadError || std.mem.Allocator.Error)!parent.Proxy {
-    if (std.ascii.startsWithIgnoreCase(url, "https://")) {
-        return fail(diag, arena, "to {s}: proxy_url is for http parents; an https parent can't be reached through a proxy (CONNECT) yet", .{url});
-    }
     return parent.Proxy.parse(arena, proxy_url) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.ProxySchemeUnsupported => fail(diag, arena, "to {s}: proxy_url must be an http:// proxy", .{url}),
@@ -514,7 +511,6 @@ test "proxy_url is parsed when the rules load, and bad ones are refused" {
     try testing.expectEqualStrings("Basic dUB4OnA=", p.authorization.?);
 
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "\"https://b\", .proxy_url = \"http://proxy\"", "an https parent can't be reached through a proxy" },
         .{ "\"http://b\", .proxy_url = \"https://proxy\"", "must be an http:// proxy" },
         .{ "\"http://b\", .proxy_url = \"socks5://proxy:1080\"", "must be an http:// proxy" },
         .{ "\"http://b\", .proxy_url = \"proxy:3128\"", "must be http://[user:password@]host[:port]" },

@@ -152,7 +152,12 @@ pub fn main(init: std.process.Init) !void {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     client.connection_pool.free_size = cfg.parent_request_max_idle_connections;
     defer client.deinit();
-    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms };
+    // TLS both ways: to clients (below) and to https parents.
+    burrow.tls.init() catch fatal("cannot set up TLS", .{});
+    var tdiag: burrow.tls.Diagnostic = .{};
+    var parent_tls = burrow.tls.Client.init(null, &tdiag) catch fatal("TLS for parents: {s}", .{tdiag.message});
+    defer parent_tls.deinit();
+    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls };
     defer pool.deinit();
 
     var handler: burrow.handler.Handler = .{
@@ -175,7 +180,6 @@ pub fn main(init: std.process.Init) !void {
     // HTTPS: with cert_file and key_file (checked by `Live.load`).
     var tls_listener: ?Io.net.Server = null;
     if (cfg.https_port != 0 and live.certs != null) {
-        burrow.tls.init() catch fatal("cannot set up TLS", .{});
         const tls_addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.https_port) };
         tls_listener = tls_addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
     }

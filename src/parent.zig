@@ -11,6 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const http = @import("http.zig");
 const watchdog = @import("watchdog.zig");
+const tls = @import("tls.zig");
 const Field = http.Field;
 
 pub const Response = struct {
@@ -33,7 +34,7 @@ pub const Response = struct {
 /// was read to its end.
 pub const Body = struct {
     pool: *Pool,
-    conn: *std.http.Client.Connection,
+    link: Link,
     reader: std.http.Reader,
     transfer_buf: [64 * 1024]u8,
     in: *Io.Reader,
@@ -56,7 +57,7 @@ pub const Body = struct {
     /// `error.Timeout` (the watchdog shuts the socket down).
     pub fn watch(b: *Body, wd: *watchdog.Watchdog, ms: u32) void {
         if (b.wd != null) return;
-        b.deadline = .init(wd.io, b.conn.stream_reader.stream);
+        b.deadline = .init(wd.io, b.link.stream());
         b.wd = wd;
         b.read_timeout_ms = ms;
         wd.register(&b.deadline.?);
@@ -100,7 +101,7 @@ pub const Body = struct {
 
     fn readFailure(b: *Body) Error {
         if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
-        return switch (failure(b.conn, error.ParentFailed)) {
+        return switch (failure(b.link, error.ParentFailed)) {
             error.Canceled => error.Canceled,
             else => error.ParentFailed,
         };
@@ -151,7 +152,7 @@ pub const Body = struct {
         // socket that has moved on.
         if (b.wd) |wd| wd.unregister(&b.deadline.?);
         const fired = if (b.deadline) |*d| d.fired() != null else false;
-        b.pool.release(b.conn, b.complete and !fired and b.keep_alive and b.reader.state == .ready);
+        b.pool.releaseLink(b.link, b.complete and !fired and b.keep_alive and b.reader.state == .ready);
     }
 };
 
@@ -171,11 +172,120 @@ pub const Pool = struct {
     /// in the pool without an entry counts as expired.
     released: std.AutoHashMapUnmanaged(*Connection, i64) = .empty,
     last_sweep: i64 = 0,
+    /// For https parents; without it, an https parent fails.
+    tls_client: ?*const tls.Client = null,
+    /// Idle TLS connections, oldest first; at most the std pool's
+    /// `free_size` of them.
+    tls_idle: std.DoublyLinkedList = .{},
+    tls_idle_len: usize = 0,
 
     const Connection = std.http.Client.Connection;
 
     pub fn deinit(p: *Pool) void {
         p.released.deinit(p.gpa);
+        while (p.tls_idle.popFirst()) |node| p.destroyTls(@fieldParentPtr("node", node));
+        p.tls_idle_len = 0;
+    }
+
+    fn releaseLink(p: *Pool, link: Link, reusable: bool) void {
+        switch (link) {
+            .plain => |c| p.release(c, reusable),
+            .tls => |t| p.releaseTls(t, reusable),
+        }
+    }
+
+    /// An idle TLS connection to `host:port` through `proxy` (or none)
+    /// that is neither expired nor closed, else a new one: through the
+    /// proxy, a CONNECT tunnel first (RFC 9110 §9.3.6), then TLS with the
+    /// parent.
+    fn connectTls(p: *Pool, host: []const u8, port: u16, proxy: ?*const Proxy) Error!*TlsLink {
+        const io = p.client.io;
+        const client = p.tls_client orelse return error.UnsupportedUriScheme;
+        const proxy_name = if (proxy) |x| x.name else "";
+        while (p.takeIdleTls(proxy_name, host, port)) |t| {
+            if (p.usableTls(t)) return t;
+            p.destroyTls(t);
+        }
+        const hn = Io.net.HostName.init(if (proxy) |x| x.host else host) catch return error.BadUri;
+        const stream = hn.connect(io, if (proxy) |x| x.port else port, .{ .mode = .stream }) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            else => error.ConnectFailed,
+        };
+        const t = p.gpa.create(TlsLink) catch {
+            stream.close(io);
+            return error.OutOfMemory;
+        };
+        t.* = .{ .stream = stream, .sock_reader = undefined, .sock_writer = undefined, .conn = undefined, .port = port };
+        t.sock_reader = stream.reader(io, &t.sock_rbuf);
+        t.sock_writer = stream.writer(io, &t.sock_wbuf);
+        errdefer p.destroyTls(t);
+        if (proxy_name.len + host.len > t.key_buf.len) return error.BadUri;
+        @memcpy(t.key_buf[0..proxy_name.len], proxy_name);
+        @memcpy(t.key_buf[proxy_name.len..][0..host.len], host);
+        t.proxy = t.key_buf[0..proxy_name.len];
+        t.host = t.key_buf[proxy_name.len..][0..host.len];
+        if (proxy) |x| try t.tunnel(x);
+        t.conn.initClient(client, host, &t.sock_reader.interface, &t.sock_writer.interface, &t.rbuf, &t.wbuf) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidServerName => error.BadUri,
+        };
+        t.ready = true;
+        var why: []const u8 = "";
+        t.conn.connect(&why) catch {
+            if (t.canceled()) return error.Canceled;
+            std.debug.print("burrow: TLS with parent {s}:{d}: {s}\n", .{ host, port, why });
+            return error.TlsFailed;
+        };
+        return t;
+    }
+
+    fn takeIdleTls(p: *Pool, proxy_name: []const u8, host: []const u8, port: u16) ?*TlsLink {
+        const io = p.client.io;
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        var it = p.tls_idle.last;
+        while (it) |node| : (it = node.prev) {
+            const t: *TlsLink = @fieldParentPtr("node", node);
+            if (t.port == port and std.mem.eql(u8, t.host, host) and std.mem.eql(u8, t.proxy, proxy_name)) {
+                p.tls_idle.remove(node);
+                p.tls_idle_len -= 1;
+                return t;
+            }
+        }
+        return null;
+    }
+
+    fn usableTls(p: *Pool, t: *TlsLink) bool {
+        if (p.idle_timeout_ms != 0 and nowMs(p.client.io) - t.released_ms > p.idle_timeout_ms) return false;
+        if (t.conn.reader.bufferedLen() != 0) return false;
+        return keptOpen(&t.sock_reader.interface, t.stream);
+    }
+
+    fn releaseTls(p: *Pool, t: *TlsLink, reusable: bool) void {
+        const io = p.client.io;
+        if (!reusable or t.conn.failed) return p.destroyTls(t);
+        t.released_ms = nowMs(io);
+        var evicted: ?*TlsLink = null;
+        p.mutex.lockUncancelable(io);
+        p.tls_idle.append(&t.node);
+        p.tls_idle_len += 1;
+        if (p.tls_idle_len > p.client.connection_pool.free_size) {
+            evicted = @fieldParentPtr("node", p.tls_idle.popFirst().?);
+            p.tls_idle_len -= 1;
+        }
+        p.mutex.unlock(io);
+        if (evicted) |e| p.destroyTls(e);
+        p.sweep();
+    }
+
+    fn destroyTls(p: *Pool, t: *TlsLink) void {
+        const io = p.client.io;
+        if (t.ready) {
+            t.conn.close();
+            t.conn.deinit();
+        }
+        t.stream.close(io);
+        p.gpa.destroy(t);
     }
 
     /// A pooled connection that is neither expired nor closed by the
@@ -237,6 +347,19 @@ pub const Pool = struct {
         defer p.mutex.unlock(io);
         if (now_ms - p.last_sweep < 1000) return;
         p.last_sweep = now_ms;
+        if (p.idle_timeout_ms != 0) {
+            var it = p.tls_idle.first;
+            while (it) |node| {
+                it = node.next;
+                const t: *TlsLink = @fieldParentPtr("node", node);
+                if (now_ms - t.released_ms <= p.idle_timeout_ms) continue;
+                p.tls_idle.remove(node);
+                p.tls_idle_len -= 1;
+                // Closed at once: nothing is sent on an expired one.
+                t.conn.failed = true;
+                p.destroyTls(t);
+            }
+        }
         pool.mutex.lockUncancelable(io);
         defer pool.mutex.unlock(io);
         var live: std.AutoHashMapUnmanaged(*Connection, void) = .empty;
@@ -271,11 +394,15 @@ pub const Pool = struct {
 /// peek finds neither its close nor stray bytes. (Linux; elsewhere the
 /// idle timeout alone decides.)
 fn parentKeptOpen(conn: *std.http.Client.Connection) bool {
-    if (conn.stream_reader.interface.bufferedLen() != 0) return false;
+    return keptOpen(&conn.stream_reader.interface, conn.stream_reader.stream);
+}
+
+fn keptOpen(in: *Io.Reader, stream: Io.net.Stream) bool {
+    if (in.bufferedLen() != 0) return false;
     if (@import("builtin").os.tag != .linux) return true;
     const linux = std.os.linux;
     var byte: [1]u8 = undefined;
-    const rc = linux.recvfrom(conn.stream_reader.stream.socket.handle, &byte, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+    const rc = linux.recvfrom(stream.socket.handle, &byte, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
     return switch (linux.errno(rc)) {
         .AGAIN => true, // nothing to read: still open
         else => false, // closed (0 bytes), data, or an error
@@ -303,8 +430,8 @@ pub const Options = struct {
     /// file's `send_request` set it). Not through a proxy: there Host is
     /// the target's authority (RFC 9112 §3.2).
     host_field: ?[]const u8 = null,
-    /// The forward proxy to send the request through (`proxy_url`); only
-    /// for an http parent.
+    /// The forward proxy to send the request through (`proxy_url`): for an
+    /// http parent the request itself, for an https one a CONNECT tunnel.
     proxy: ?*const Proxy = null,
 };
 
@@ -396,6 +523,9 @@ pub const Error = error{
     /// The proxy answered 407: it wants credentials `proxy_url` didn't
     /// have, or refused them.
     ProxyAuthRequired,
+    /// The TLS handshake with an https parent failed, as when its
+    /// certificate isn't trusted or doesn't name it.
+    TlsFailed,
 } || std.mem.Allocator.Error;
 
 /// Sends `method uri` with `fields` (hop-by-hop fields and Host are
@@ -559,24 +689,30 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
         return error.UnsupportedUriScheme;
     const port = target.port orelse defaultPort(protocol);
     const proxy = opts.proxy;
-    // Tunneling to an https parent (CONNECT) isn't supported.
-    if (proxy != null and protocol == .tls) return error.UnsupportedUriScheme;
-    const host = Io.net.HostName.init(if (proxy) |p| p.host else target.host) catch return error.BadUri;
 
     const req_time = now(io);
-    const conn = pool.connect(host, if (proxy) |p| p.port else port, protocol) catch |err| return switch (err) {
-        error.Canceled => error.Canceled,
-        else => error.ConnectFailed,
+    const conn: Link = switch (protocol) {
+        // Through a proxy, inside a CONNECT tunnel.
+        .tls => .{ .tls = try pool.connectTls(target.host, port, proxy) },
+        .plain => plain: {
+            const host = Io.net.HostName.init(if (proxy) |p| p.host else target.host) catch return error.BadUri;
+            break :plain .{ .plain = pool.connect(host, if (proxy) |p| p.port else port, protocol) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                else => error.ConnectFailed,
+            } };
+        },
     };
+    // The proxy that sees the request itself: a tunnel's sees only CONNECT.
+    const forward_proxy = if (protocol == .plain) proxy else null;
     if (progress) |p| p.setConnected(io);
     var reusable = false;
     // Unless the body is handed over open, in `out`.
     var handed = false;
-    defer if (!handed) pool.release(conn, reusable);
+    defer if (!handed) pool.releaseLink(conn, reusable);
 
     // The request head.
     const w = conn.writer();
-    writeHead(w, method, target, port, protocol, opts.host_field, fields, req_body, proxy) catch return failure(conn, error.NoResponse);
+    writeHead(w, method, target, port, protocol, opts.host_field, fields, req_body, forward_proxy) catch return failure(conn, error.NoResponse);
     if (req_body) |b| w.writeAll(b) catch return failure(conn, error.NoResponse);
     conn.flush() catch return failure(conn, error.NoResponse);
 
@@ -601,7 +737,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     }
     // The proxy's own refusal, not the parent's answer; the connection,
     // with its body unread, is closed.
-    if (proxy != null and head.status == 407) return error.ProxyAuthRequired;
+    if (forward_proxy != null and head.status == 407) return error.ProxyAuthRequired;
     if (progress) |p| p.head.set(io);
     const resp_time = now(io);
 
@@ -617,7 +753,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     const head_reader = out.reader;
     out.* = .{
         .pool = pool,
-        .conn = conn,
+        .link = conn,
         .reader = head_reader,
         .transfer_buf = undefined,
         .in = undefined,
@@ -645,11 +781,116 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
 
 /// `otherwise`, unless the connection failed because the task was
 /// canceled.
-fn failure(conn: *std.http.Client.Connection, otherwise: (Error || error{NoResponse})) (Error || error{NoResponse}) {
-    if (conn.stream_reader.err) |e| if (e == error.Canceled) return error.Canceled;
-    if (conn.stream_writer.err) |e| if (e == error.Canceled) return error.Canceled;
-    return otherwise;
+fn failure(link: Link, otherwise: (Error || error{NoResponse})) (Error || error{NoResponse}) {
+    return if (link.canceled()) error.Canceled else otherwise;
 }
+
+/// A connection to a parent (or its proxy): std's for plain HTTP,
+/// burrow's own for TLS.
+const Link = union(enum) {
+    plain: *std.http.Client.Connection,
+    tls: *TlsLink,
+
+    fn writer(l: Link) *Io.Writer {
+        return switch (l) {
+            .plain => |c| c.writer(),
+            .tls => |t| &t.conn.writer,
+        };
+    }
+
+    fn reader(l: Link) *Io.Reader {
+        return switch (l) {
+            .plain => |c| c.reader(),
+            .tls => |t| &t.conn.reader,
+        };
+    }
+
+    fn flush(l: Link) Io.Writer.Error!void {
+        return switch (l) {
+            .plain => |c| c.flush(),
+            .tls => |t| t.conn.writer.flush(),
+        };
+    }
+
+    fn stream(l: Link) Io.net.Stream {
+        return switch (l) {
+            .plain => |c| c.stream_reader.stream,
+            .tls => |t| t.stream,
+        };
+    }
+
+    /// Whether it failed because the task was canceled.
+    fn canceled(l: Link) bool {
+        switch (l) {
+            .plain => |c| {
+                if (c.stream_reader.err) |e| if (e == error.Canceled) return true;
+                if (c.stream_writer.err) |e| if (e == error.Canceled) return true;
+                return false;
+            },
+            .tls => |t| return t.canceled(),
+        }
+    }
+};
+
+/// A TLS connection to an https parent, direct or through a proxy's
+/// CONNECT tunnel; OpenSSL over the socket (`tls.Conn`). Lives at a fixed
+/// address, from the pool's allocator.
+const TlsLink = struct {
+    stream: Io.net.Stream,
+    sock_reader: Io.net.Stream.Reader,
+    sock_writer: Io.net.Stream.Writer,
+    conn: tls.Conn,
+    /// `conn` was set up (and must be freed).
+    ready: bool = false,
+    /// What it connects to: the proxy's name ("" for none), the parent.
+    proxy: []const u8 = "",
+    host: []const u8 = "",
+    port: u16,
+    key_buf: [512]u8 = undefined,
+    released_ms: i64 = 0,
+    node: std.DoublyLinkedList.Node = .{},
+    // A TLS record whole; the response head; the request head.
+    sock_rbuf: [17 * 1024]u8 = undefined,
+    sock_wbuf: [17 * 1024]u8 = undefined,
+    rbuf: [64 * 1024]u8 = undefined,
+    wbuf: [4096]u8 = undefined,
+
+    fn canceled(t: *const TlsLink) bool {
+        if (t.sock_reader.err) |e| if (e == error.Canceled) return true;
+        if (t.sock_writer.err) |e| if (e == error.Canceled) return true;
+        return false;
+    }
+
+    /// CONNECT host:port (RFC 9110 §9.3.6): a 2xx opens the tunnel, and
+    /// what follows its head is the parent's.
+    fn tunnel(t: *TlsLink, proxy: *const Proxy) Error!void {
+        const w = &t.sock_writer.interface;
+        const r = &t.sock_reader.interface;
+        (blk: {
+            w.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n", .{ t.host, t.port, t.host, t.port }) catch |e| break :blk e;
+            if (proxy.authorization) |a| w.print("Proxy-Authorization: {s}\r\n", .{a}) catch |e| break :blk e;
+            w.writeAll("\r\n") catch |e| break :blk e;
+            w.flush() catch |e| break :blk e;
+        }) catch return if (t.canceled()) error.Canceled else error.ConnectFailed;
+        var status: u16 = 0;
+        var first = true;
+        while (true) {
+            const line = r.takeDelimiterInclusive('\n') catch return if (t.canceled()) error.Canceled else error.ConnectFailed;
+            if (first) {
+                first = false;
+                // HTTP/1.x NNN reason
+                if (line.len < 12 or !std.mem.startsWith(u8, line, "HTTP/1.")) return error.ConnectFailed;
+                status = std.fmt.parseInt(u16, line[9..12], 10) catch return error.ConnectFailed;
+                continue;
+            }
+            if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+        }
+        if (status / 100 == 2) return;
+        if (status == 407) return error.ProxyAuthRequired;
+        std.debug.print("burrow: proxy {s} refused CONNECT {s}:{d}: {d}\n", .{ proxy.name, t.host, t.port, status });
+        return error.ConnectFailed;
+    }
+};
 
 fn defaultPort(p: std.http.Client.Protocol) u16 {
     return switch (p) {
@@ -937,7 +1178,47 @@ test "a 407 from the proxy fails the request" {
     defer arena.deinit();
     const proxy: Proxy = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() };
     try std.testing.expectError(error.ProxyAuthRequired, request(&pool, arena.allocator(), "GET", "http://parent.example/", &.{}, null, .{ .proxy = &proxy }));
-    try std.testing.expectError(error.UnsupportedUriScheme, request(&pool, arena.allocator(), "GET", "https://parent.example/", &.{}, null, .{ .proxy = &proxy }));
+}
+
+test "an https parent through a proxy is asked with CONNECT, and a 407 fails it" {
+    const io = std.testing.io;
+    try tls.init();
+    var tdiag: tls.Diagnostic = .{};
+    var tc = try tls.Client.init(null, &tdiag);
+    defer tc.deinit();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(std.testing.allocator);
+    var server = try io.concurrent(captureOnce, .{ io, &listener, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n", &head });
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator, .tls_client = &tc };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var proxy = try Proxy.parse(arena.allocator(), "http://user:pw@127.0.0.1");
+    proxy.port = listener.socket.address.getPort();
+    try std.testing.expectError(error.ProxyAuthRequired, request(&pool, arena.allocator(), "GET", "https://parent.example/a", &.{.{ .name = "X-A", .value = "1" }}, null, .{ .proxy = &proxy }));
+    server.await(io);
+    // Only the CONNECT: no request, and the port though it is the default.
+    try std.testing.expectEqualStrings(
+        "CONNECT parent.example:443 HTTP/1.1\r\n" ++
+            "Host: parent.example:443\r\n" ++
+            "Proxy-Authorization: Basic dXNlcjpwdw==\r\n\r\n",
+        head.items,
+    );
+}
+
+test "an https parent fails without TLS set up for parents" {
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.UnsupportedUriScheme, request(&pool, arena.allocator(), "GET", "https://parent.example/", &.{}, null, .{}));
 }
 
 test "Proxy.parse" {

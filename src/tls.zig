@@ -7,6 +7,11 @@
 //! BIO), so client timeouts and shutdown work as for plain HTTP, and the
 //! plaintext is an `Io.Reader` and `Io.Writer` for `std.http.Server`.
 //!
+//! `Client` and `Conn.initClient` are the other side, for parents: the
+//! system's trusted CAs (or `SSL_CERT_FILE`), the parent's name checked
+//! against its certificate, and the certificate's dates against the clock
+//! at every handshake.
+//!
 //! Only TLS 1.2 and 1.3; no renegotiation; no ALPN (HTTP/1.1 only).
 
 const std = @import("std");
@@ -20,8 +25,20 @@ const SSL_METHOD = opaque {};
 const BIO = opaque {};
 const BIO_METHOD = opaque {};
 const X509 = opaque {};
+const X509_VERIFY_PARAM = opaque {};
 
 extern fn TLS_server_method() ?*const SSL_METHOD;
+extern fn TLS_client_method() ?*const SSL_METHOD;
+extern fn SSL_CTX_set_default_verify_paths(ctx: *SSL_CTX) c_int;
+extern fn SSL_CTX_load_verify_locations(ctx: *SSL_CTX, file: ?[*:0]const u8, path: ?[*:0]const u8) c_int;
+extern fn SSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, cb: ?*const anyopaque) void;
+extern fn SSL_ctrl(ssl: *SSL, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+extern fn SSL_set1_host(ssl: *SSL, host: [*:0]const u8) c_int;
+extern fn SSL_get0_param(ssl: *SSL) ?*X509_VERIFY_PARAM;
+extern fn X509_VERIFY_PARAM_set1_ip_asc(param: *X509_VERIFY_PARAM, ip: [*:0]const u8) c_int;
+extern fn SSL_connect(ssl: *SSL) c_int;
+extern fn SSL_get_verify_result(ssl: *const SSL) c_long;
+extern fn X509_verify_cert_error_string(n: c_long) [*:0]const u8;
 extern fn SSL_CTX_new(method: ?*const SSL_METHOD) ?*SSL_CTX;
 extern fn SSL_CTX_free(ctx: *SSL_CTX) void;
 extern fn SSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
@@ -65,6 +82,8 @@ extern fn BIO_clear_flags(b: *BIO, flags: c_int) void;
 const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB = 53;
 const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG = 54;
 const SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME = 55;
+const SSL_VERIFY_PEER = 1;
 const TLS1_2_VERSION = 0x0303;
 const TLSEXT_NAMETYPE_host_name = 0;
 const SSL_TLSEXT_ERR_OK = 0;
@@ -225,6 +244,46 @@ pub const Certs = struct {
     }
 };
 
+/// The TLS client side, for connections to parents.
+pub const Client = struct {
+    ctx: *SSL_CTX,
+
+    /// Trusts the system's CAs (OpenSSL's default paths, which
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR` override), and `ca_file`'s too.
+    pub fn init(ca_file: ?[]const u8, diag: *Diagnostic) error{ TlsInit, OutOfMemory }!Client {
+        ERR_clear_error();
+        const ctx = SSL_CTX_new(TLS_client_method()) orelse return error.OutOfMemory;
+        errdefer SSL_CTX_free(ctx);
+        if (SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, null) != 1) {
+            diag.setSsl("setting the minimum TLS version", .{});
+            return error.TlsInit;
+        }
+        // As for clients: the response's framing shows a cut-off body.
+        _ = SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_IGNORE_UNEXPECTED_EOF);
+        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            diag.setSsl("loading the system's trusted certificates", .{});
+            return error.TlsInit;
+        }
+        if (ca_file) |f| {
+            var buf: [4096]u8 = undefined;
+            if (f.len >= buf.len) return error.TlsInit;
+            @memcpy(buf[0..f.len], f);
+            buf[f.len] = 0;
+            const path: [*:0]const u8 = buf[0..f.len :0];
+            if (SSL_CTX_load_verify_locations(ctx, path, null) != 1) {
+                diag.setSsl("CA file '{s}'", .{f});
+                return error.TlsInit;
+            }
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null);
+        return .{ .ctx = ctx };
+    }
+
+    pub fn deinit(c: *Client) void {
+        SSL_CTX_free(c.ctx);
+    }
+};
+
 /// One TLS connection over a socket's reader and writer. Must not move
 /// once `init` has run.
 pub const Conn = struct {
@@ -243,7 +302,47 @@ pub const Conn = struct {
     /// Starts a connection with `certs`' default certificate. `rbuf` and
     /// `wbuf` buffer the plaintext.
     pub fn init(c: *Conn, certs: *const Certs, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{OutOfMemory}!void {
-        const ssl = SSL_new(certs.default) orelse return error.OutOfMemory;
+        return c.initCtx(certs.default, in, out, rbuf, wbuf);
+    }
+
+    /// Starts the client side of a connection to `server`, a name or an
+    /// IP address, which its certificate must cover; a name is also sent
+    /// as SNI (RFC 6066 §3).
+    pub fn initClient(c: *Conn, client: *const Client, server: []const u8, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{ OutOfMemory, InvalidServerName }!void {
+        var buf: [256]u8 = undefined;
+        if (server.len >= buf.len or std.mem.indexOfScalar(u8, server, 0) != null) return error.InvalidServerName;
+        @memcpy(buf[0..server.len], server);
+        buf[server.len] = 0;
+        const name: [*:0]const u8 = buf[0..server.len :0];
+        try c.initCtx(client.ctx, in, out, rbuf, wbuf);
+        errdefer c.deinit();
+        ERR_clear_error();
+        const is_ip = if (Io.net.IpAddress.parse(server, 0)) |_| true else |_| false;
+        if (is_ip) {
+            const param = SSL_get0_param(c.ssl) orelse return error.OutOfMemory;
+            if (X509_VERIFY_PARAM_set1_ip_asc(param, name) != 1) return error.InvalidServerName;
+        } else {
+            if (SSL_set1_host(c.ssl, name) != 1) return error.InvalidServerName;
+            if (SSL_ctrl(c.ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, @constCast(name)) != 1) return error.InvalidServerName;
+        }
+        ERR_clear_error();
+    }
+
+    /// The client handshake. On failure, `why` says why when the
+    /// certificate was refused.
+    pub fn connect(c: *Conn, why: *[]const u8) error{Handshake}!void {
+        ERR_clear_error();
+        if (SSL_connect(c.ssl) != 1) {
+            ERR_clear_error();
+            c.failed = true;
+            const v = SSL_get_verify_result(c.ssl);
+            why.* = if (v != 0) std.mem.span(X509_verify_cert_error_string(v)) else "handshake failed";
+            return error.Handshake;
+        }
+    }
+
+    fn initCtx(c: *Conn, ctx: *SSL_CTX, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{OutOfMemory}!void {
+        const ssl = SSL_new(ctx) orelse return error.OutOfMemory;
         errdefer SSL_free(ssl);
         const bio = BIO_new(bio_method.?) orelse return error.OutOfMemory;
         _ = bios_live.fetchAdd(1, .monotonic);
