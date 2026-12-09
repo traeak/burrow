@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Compares burrow with ATS under the same load: the same origin, objects,
+# client (h2load, HTTP/1.1), cores and cache sizes.
+#
+#   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
+#                  [--work DIR] [--quick] [--rev REV]
+#
+# --rev builds that commit of burrow (default HEAD).
+# --quick sends a tenth of the requests, to check the setup.
+#
+# Each scenario warms the cache, then measures: requests per second,
+# MB/s, median, p99 and max request time, the proxy's CPU seconds per 10k
+# requests, its RSS, and how many requests reached the origin while
+# measuring (0 for a hit scenario, or it isn't measuring hits).
+#
+# Cores: the proxy on 0..N-1, the origin on the next two, h2load on the
+# N after those. burrow is built ReleaseFast into the work directory;
+# ATS must be a release build (an -O0 one makes the comparison
+# meaningless). Both get a disk cache: ATS a span file, burrow a store.
+#
+# The numbers compare the two on this machine; everything shares one
+# box, so they are not capacities. Disk-hit scenarios read through the
+# page cache unless it is dropped (needs root; not done here).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+ats=""
+cores=4
+only=""
+work=""
+div=1
+build_rev=HEAD
+while [ $# -gt 0 ]; do
+  case $1 in
+    --ats) ats=$2; shift 2 ;;
+    --cores) cores=$2; shift 2 ;;
+    --only) only=$2; shift 2 ;;
+    --work) work=$2; shift 2 ;;
+    --quick) div=10; shift ;;
+    --rev) build_rev=$2; shift 2 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$ats" ] || { echo "usage: $0 --ats ATS_PREFIX [--cores N] [--only NAME,...] [--work DIR]" >&2; exit 2; }
+[ -x "$ats/bin/traffic_server" ] || { echo "no $ats/bin/traffic_server" >&2; exit 2; }
+command -v h2load >/dev/null || { echo "h2load is needed (nghttp2)" >&2; exit 2; }
+ncpu=$(nproc)
+[ $((cores + 2 + cores)) -le "$ncpu" ] || { echo "--cores $cores needs $((cores * 2 + 2)) CPUs, have $ncpu" >&2; exit 2; }
+
+work=${work:-$(mktemp -d "${TMPDIR:-/tmp}/burrow-bench.XXXXXX")}
+mkdir -p "$work"
+proxy_cpus="0-$((cores - 1))"
+origin_cpus="$cores-$((cores + 1))"
+client_cpus="$((cores + 2))-$((cores * 2 + 1))"
+origin_port=18901
+proxy_port=18900
+disk_size=2G
+
+pids=()
+cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
+trap cleanup EXIT
+
+say() { echo "== $*" >&2; }
+
+# --- builds and the origin ---
+
+# From the committed HEAD, not the working tree: the numbers belong to a
+# commit, and work in progress doesn't break the build.
+rev=$(git -C "$repo" rev-parse --short "$build_rev")
+say "building burrow $rev (ReleaseFast) into $work/burrow"
+rm -rf "$work/src" && mkdir -p "$work/src"
+git -C "$repo" archive "$rev" | tar -x -C "$work/src"
+ln -sfn "$(cd "$repo/../cyclone" && pwd)" "$work/cyclone" # build.zig.zon's ../cyclone
+(cd "$work/src" && zig build -Doptimize=ReleaseFast -p "$work/burrow") >&2
+burrow=$work/burrow/bin/burrow
+
+for port in $origin_port $proxy_port; do
+  if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+    echo "port $port is in use (a run left behind?): $(ss -ltnpH "sport = :$port" 2>/dev/null)" >&2; exit 1
+  fi
+done
+taskset -c "$origin_cpus" python3 -I "$here/bench-origin.py" "$origin_port" &
+pids+=($!)
+for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$origin_port/count" && break; sleep 0.1; done
+origin_count() { curl -s "http://127.0.0.1:$origin_port/count"; }
+
+# --- the proxies: start NAME RAM_BYTES; stop ---
+
+proxy_pid=""
+start_burrow() { # RAM_BYTES
+  local d=$work/burrow-run
+  rm -rf "$d"; mkdir -p "$d"
+  "$burrow" -format-disk "$d/store" "$disk_size" >/dev/null
+  cat > "$d/burrow.zon" <<EOF
+.{
+    .port = $proxy_port,
+    .https_port = 0,
+    .remap_rules_file = "$d/remap.zon",
+    .cache_size_bytes = $1,
+    .max_object_bytes = $(( $1 < 33554432 ? $1 : 33554432 )),
+    .max_connections = 4096,
+    .disk = .{ .path = "$d/store" },
+}
+EOF
+  cat > "$d/remap.zon" <<EOF
+.{
+    .parent_selection = .consistent_hash,
+    .retry_num = 0,
+    .timeout_ms = 30000,
+    .retry_codes = .{},
+    .rules = .{
+        .{ .name = "bench", .from = "http://127.0.0.1:$proxy_port", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
+    },
+}
+EOF
+  taskset -c "$proxy_cpus" "$burrow" -cfg "$d/burrow.zon" > "$d/burrow.log" 2>&1 &
+  proxy_pid=$!
+  pids+=($proxy_pid)
+  wait_up "$d/burrow.log"
+}
+
+start_ats() { # RAM_BYTES
+  local d=$work/ats-run rr
+  rr=$d/runroot
+  rm -rf "$d"; mkdir -p "$d"
+  "$ats/bin/traffic_layout" init --path "$rr" --copy-style soft --absolute >/dev/null 2>&1 || true
+  sed -i -e "s|^runtimedir:.*|runtimedir: $rr/var/run|" -e "s|^logdir:.*|logdir: $rr/var/log/trafficserver|" \
+    -e "s|^cachedir:.*|cachedir: $rr/var/cache|" "$rr/runroot.yaml"
+  mkdir -p "$rr/var/run" "$rr/var/cache" "$rr/var/log/trafficserver"
+  local etc
+  etc=$(sed -n 's/^sysconfdir: *//p' "$rr/runroot.yaml")
+  # A soft copy links to the install's files: replace, don't edit.
+  rm -f "$etc/remap.config" "$etc/storage.yaml" "$etc/plugin.config"
+  echo "map http://127.0.0.1:$proxy_port/ http://127.0.0.1:$origin_port/" > "$etc/remap.config"
+  : > "$etc/plugin.config"
+  truncate -s "$disk_size" "$d/span.db"
+  cat > "$etc/storage.yaml" <<EOF
+cache:
+  spans:
+    - name: span0
+      path: $d/span.db
+      size: $disk_size
+  volumes:
+    - id: 1
+      size: 100%
+EOF
+  env \
+    PROXY_CONFIG_HTTP_SERVER_PORTS="$proxy_port" \
+    PROXY_CONFIG_EXEC_THREAD_AUTOCONFIG_ENABLED=0 \
+    PROXY_CONFIG_EXEC_THREAD_LIMIT="$cores" \
+    PROXY_CONFIG_ACCEPT_THREADS=1 \
+    PROXY_CONFIG_CACHE_RAM_CACHE_SIZE="$1" \
+    PROXY_CONFIG_CACHE_RAM_CACHE_CUTOFF=33554432 \
+    PROXY_CONFIG_LOG_LOGGING_ENABLED=0 \
+    PROXY_CONFIG_DIAGS_DEBUG_ENABLED=0 \
+    PROXY_CONFIG_HTTP_INSERT_RESPONSE_VIA_STR=0 \
+    PROXY_CONFIG_HTTP_KEEP_ALIVE_NO_ACTIVITY_TIMEOUT_IN=60 \
+    PROXY_CONFIG_NET_CONNECTIONS_THROTTLE=30000 \
+    taskset -c "$proxy_cpus" "$ats/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$d/ats.log" 2>&1 &
+  proxy_pid=$!
+  pids+=($proxy_pid)
+  wait_up "$d/ats.log" "$rr/var/log/trafficserver/diags.log"
+}
+
+wait_up() { # LOG...
+  for _ in $(seq 150); do
+    if ! kill -0 "$proxy_pid" 2>/dev/null; then
+      echo "the proxy exited:" >&2; tail -20 "$@" >&2 2>/dev/null; exit 1
+    fi
+    curl -s -o /dev/null "http://127.0.0.1:$proxy_port/obj/1/up" && return 0
+    sleep 0.2
+  done
+  echo "the proxy did not start:" >&2; tail -20 "$@" >&2 2>/dev/null; exit 1
+}
+
+stop_proxy() {
+  [ -n "$proxy_pid" ] || return 0
+  kill -TERM "$proxy_pid" 2>/dev/null || true
+  wait "$proxy_pid" 2>/dev/null || true
+  proxy_pid=""
+}
+
+cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$proxy_pid/stat"; }
+rss_mb() { awk '/^VmRSS/ { printf "%d", $2 / 1024 }' "/proc/$proxy_pid/status"; }
+
+# --- scenarios: NAME RAM URLS_FILE CONNECTIONS REQUESTS ---
+
+urls() { # FILE KIND SIZE COUNT
+  : > "$1"
+  for i in $(seq 0 $(($4 - 1))); do echo "http://127.0.0.1:$proxy_port/$2/$3/$i" >> "$1"; done
+}
+urls "$work/u-1k" obj 1024 1
+urls "$work/u-64k" obj 65536 1
+urls "$work/u-1m" obj 1048576 1
+urls "$work/u-many-16k" obj 16384 2000
+urls "$work/u-miss-1k" nostore 1024 1
+urls "$work/u-disk-256k" obj 262144 2000
+
+# name ram urls connections requests warm(0/1)
+scenarios=(
+  "hit-1k 268435456 u-1k 64 200000 1"
+  "hit-64k 268435456 u-64k 64 50000 1"
+  "hit-1m 268435456 u-1m 32 5000 1"
+  "hit-many-16k 268435456 u-many-16k 64 100000 1"
+  "miss-1k 268435456 u-miss-1k 16 5000 0"
+  "disk-256k 8388608 u-disk-256k 32 20000 1"
+)
+
+ticks_per_s=$(getconf CLK_TCK)
+results=$work/results.tsv
+printf 'scenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\n' > "$results"
+
+run_one() { # PROXY NAME URLS C N WARM
+  local proxy=$1 name=$2 file=$work/$3 c=$4 n=$5 warm=$6 out before after o0 o1
+  if [ "$warm" = 1 ]; then
+    # One connection through the whole list: h2load starts every
+    # connection at the top of it, so more would warm only the first
+    # part. Twice, so a store still being written on the first pass is
+    # there.
+    for _ in 1 2; do taskset -c "$client_cpus" h2load --h1 -c 1 -t 1 -n "$(wc -l < "$file")" -i "$file" >/dev/null 2>&1 || true; done
+    sleep 1
+  fi
+  o0=$(origin_count)
+  before=$(cpu_ticks)
+  out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$cores" -n "$n" -i "$file" 2>&1) || true
+  printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
+  after=$(cpu_ticks)
+  o1=$(origin_count)
+  python3 -I - "$out" "$proxy" "$name" "$before" "$after" "$ticks_per_s" "$(rss_mb)" "$((o1 - o0))" >> "$results" <<'PY'
+import re, sys
+out, proxy, name, before, after, hz, rss, origin = sys.argv[1:]
+def grab(pat, default="-"):
+    m = re.search(pat, out)
+    return m.groups() if m else None
+fin = grab(r"finished in [\d.]+[mu]?s, ([\d.]+) req/s, ([\d.]+)([KMG]?B)/s")
+rq = grab(r"requests: (\d+) total, \d+ started, (\d+) done, (\d+) succeeded, (\d+) failed")
+# request : min max median p95 p99 mean sd
+tm = grab(r"\nrequest\s*:\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)")
+def ms(t):
+    for unit, f in (("us", 1e-3), ("ms", 1), ("s", 1e3)):
+        if t.endswith(unit):
+            v = float(t[: -len(unit)]) * f
+            return f"{v:.2f}" if v < 100 else f"{v:.0f}"
+    return t
+if not fin or not rq:
+    print(f"{name}\t{proxy}\tFAILED: {out.strip().splitlines()[-1] if out.strip() else 'no output'}")
+    sys.exit()
+scale = {"B": 1e-6, "KB": 1e-3, "MB": 1, "GB": 1e3}[fin[2]]
+done = int(rq[1]) or 1
+cpu = (int(after) - int(before)) / int(hz)
+print("\t".join([name, proxy, f"{float(fin[0]):.0f}", f"{float(fin[1]) * scale:.1f}",
+                 ms(tm[2]) if tm else "-", ms(tm[4]) if tm else "-", ms(tm[1]) if tm else "-",
+                 f"{cpu * 10000 / done:.3f}", rss, origin, rq[3]]))
+PY
+}
+
+selected() { [ -z "$only" ] || [[ ",$only," == *",$1,"* ]]; }
+
+for proxy in ats burrow; do
+  ram=""
+  for s in "${scenarios[@]}"; do
+    read -r name sram file c n warm <<< "$s"
+    n=$((n / div))
+    selected "$name" || continue
+    if [ "$sram" != "$ram" ]; then
+      stop_proxy
+      say "starting $proxy (memory cache $((sram / 1048576)) MiB, $cores cores)"
+      "start_$proxy" "$sram"
+      ram=$sram
+    fi
+    say "$proxy: $name"
+    run_one "$proxy" "$name" "$file" "$c" "$n" "$warm"
+  done
+  stop_proxy
+done
+
+echo
+column -t -s $'\t' "$results"
+echo
+echo "burrow $rev; ATS $("$ats/bin/traffic_server" -V 2>&1 | head -1)"
+echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
+echo " user+system CPU per 10,000 requests; origin is requests that reached"
+echo " the origin while measuring. Work directory: $work)"
