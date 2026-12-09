@@ -21,7 +21,9 @@ Decided 2026-12-09:
 - Eviction is oldest written first (a ring); rewriting hot hits may come
   later as an option.
 
-Open (the question at the end): when objects are written.
+- Write-through: every object the memory cache keeps is also queued for
+  disk. A crash loses only what was still queued (victim writes would
+  lose everything only in memory; neither risks corruption).
 
 ## What is stored
 
@@ -45,7 +47,7 @@ One file or block device per store, of fixed size, formatted only by an
 explicit command (`burrow -format-disk PATH SIZE`). burrow refuses to
 format, or to open, anything it does not recognise: an ATS span (cyclone's
 span header), a filesystem signature, or any non-zero byte in the first
-64 KiB, unless told `-force`.
+1 MiB, unless told `-force`.
 
 ```
 superblock (4 KiB)   magic "BURROWD1", version, store id (128 bits, random
@@ -181,23 +183,37 @@ derivation, directory layout and the port of ATS's recovery.
 
 ## Steps
 
-1. Format, superblock, record encoding, index, writer and reader in
-   `src/disk/`, unit-tested against the model; no burrow integration yet.
+1. ~~Format, superblock, record encoding, index, writer and reader~~
+   done, in `src/disk/` (`format.zig`, `meta.zig`, `store.zig`); no burrow
+   integration yet, and a store opened again starts empty until step 2.
+   Unit tests:
+   - formatting refuses a file with anything in its first 1 MiB (file
+     systems keep superblocks there: btrfs's is at 64 KiB), and a
+     store, unless forced; opening refuses what is not a store;
+   - 3000 random stores of 60 keys against the model: every hit is the
+     key's newest body, byte for byte, and every key whose newest store
+     fits in the last lap (less the largest record) and the index is a
+     hit, and nothing was written past the store;
+   - an index entry pointing at another key's record, at the right record
+     with another seq (as an earlier lap's), or with the wrong length is a
+     miss: the index is only a hint;
+   - a body read the writer laps is cut short (`Overwritten`), and one
+     read during the write over it (after the bytes, before filing) fails
+     too: the write limit comes first;
+   - a damaged metadata byte makes a miss and a damaged body byte ends
+     the read with `BodyCorrupt`, both counted and dropped.
+
+   Negative controls in the same tests: without the check after reading,
+   the lapped read is sent the writer's bytes; with the write limit moved
+   after the write, the read during it passes; without the header and body
+   checks, the damage is served, and so is each planted index entry.
+   Mutations run by hand, each alone: not dropping overwritten records
+   fails the model test and both read tests; not comparing a record's seq
+   fails the planted-entry test; writing the wrap's pad block when the
+   last record ended at the log's end (a bug found that way) writes past
+   the store and fails the model test.
 2. Checkpoints and recovery, with the crash faults.
 3. burrow integration: config (`[disk]`), lookup order, promotion, stats,
    the queue.
 4. Updates and tombstones.
-5. Whatever the open questions decide (eviction on hit, victim writes).
-
-## Open question
-
-**When objects are written.** Write-through (every object the memory cache
-keeps is also queued for disk) or victim (written when memory evicts it).
-Neither risks corruption: a torn record fails its CRC and ends replay, an
-old lap's fails its seq, and readers re-check after every read. They
-differ in loss: write-through loses only what was still queued after a
-crash; victim loses everything that was only in memory (often the hottest,
-newest objects). Victim also widens the window in which an older disk copy
-of an object replaced or freshened in memory comes back after a crash. In
-either mode a replacement in memory queues a tombstone for the disk copy at
-once. Default: write-through.
+5. Rewriting hot hits, if wanted.
