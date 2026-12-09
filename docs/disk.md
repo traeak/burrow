@@ -165,10 +165,18 @@ A checkpoint is the index, in write order (key hash, seq, offset, length,
 body reference: 56 bytes an entry), plus the head, the next seq, a
 generation and CRCs of its header and entries. Formatting writes an empty
 one (generation 1) in A. Each one after goes to the slot the newest is not
-in, so a torn checkpoint leaves the one before it. It is copied under the
-lock; then, without it, the file is synced (the records it names are on
-disk before it is), the copy written, and synced again (the order
-cyclone-d's periodic sync uses). It is written every
+in, so a torn checkpoint leaves the one before it. It is the index as it
+was when the checkpoint started, copied without holding the lock for
+long: the write order is walked 4096 records per hold of the lock (it is
+in seq order, so the entries come out sorted), and an entry that leaves
+the index (replaced, removed or evicted) before the walk reaches its
+record is first kept aside for the walk. One exception: an entry whose
+record is evicted before the walk reaches it is left out. The write that
+evicted it comes after the checkpoint's head, so replay evicts it again.
+Then the file is synced (the records it names are on disk before it is),
+the copy written, and synced again (the order cyclone-d's periodic sync
+uses). A checkpoint the writer forces still holds the writer for the
+whole walk (stores queue meanwhile); lookups wait at most one chunk. It is written every
 `checkpoint_interval` seconds (60 by default; step 3), at shutdown, and
 by the writer before its head would reach the last whole checkpoint's
 head a lap on: replay starts there, so what was written there must still
@@ -348,11 +356,6 @@ derivation, directory layout and the port of ATS's recovery.
      empty store all 40 come from the origin.
 
    Still open:
-   - A checkpoint copies the index under the lock lookups and stores
-     take: about 18 ms at 1 M entries and 280 ms at 16 M (a 1 TB store of
-     64 KiB objects; ReleaseFast), every `checkpoint_interval_s`. Copying
-     in slices, or keeping the write order as the checkpoint's source,
-     would bound the pause.
    - Block devices.
 4. Updates and tombstones. Done: `Store.putUpdate` (with `refOf`, which
    finds the body an entry has) and `Store.putTombstone`; replay files
@@ -412,3 +415,31 @@ derivation, directory layout and the port of ATS's recovery.
      a drop at the same point stays dropped after a crash (control: no
      tombstone, the rewrite's record brings it back).
    Still open: objects hot in memory are never rewritten (see Eviction).
+6. The checkpoint pause. A checkpoint held the lock lookups take for its
+   whole copy of the index (a fresh allocation, then the index walked);
+   it now walks the write order a chunk at a time and keeps aside what
+   leaves the index ahead of the walk (`Store.checkpoint`, `noteOld`,
+   with every index change through `setEntry` and `removeEntry`). With
+   no sort and no allocation per checkpoint, checkpoints are faster
+   too. Measured on the store (ReleaseFast, entries planted in the index,
+   a second thread looking keys up through a checkpoint; the earlier
+   18 ms and 280 ms came from a standalone copy of the old loop):
+
+   | entries | longest lookup wait, before | after | checkpoint, before | after |
+   |---|---|---|---|---|
+   | 100 K | 1.9 ms | 0.10 ms | 76 ms | 4 ms |
+   | 1 M | 22 ms | 0.26 ms | 1221 ms | 70 ms |
+   | 4 M | 88 ms | 0.27 ms | 6642 ms | 295 ms |
+
+   The stats report `checkpoint_longest_hold_us`.
+   Tests, in `store.zig`:
+   - the crash test with checkpoints walking three records at a time and
+     random stores, updates and tombstones between chunks (an update
+     half the time, for keys the walk has not reached), then a crash:
+     the twins agree (four seeds, 45 to 81 such updates each). Control:
+     without the entries kept aside, every seed disagrees, at its first
+     or second such update (the key is left out, and replay refuses its
+     update);
+   - a writer thread (stores, updates, tombstones) and a thread
+     checkpointing over and over: reopened without a last checkpoint,
+     the index is the same.

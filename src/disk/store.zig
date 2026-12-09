@@ -146,6 +146,10 @@ const Live = struct {
     fn bySeq(_: void, a: Live, b: Live) bool {
         return a.seq < b.seq;
     }
+
+    fn orderSeq(seq: u64, l: Live) std.math.Order {
+        return std.math.order(seq, l.seq);
+    }
 };
 
 /// Where a crash test stops the store, as a crash there would (the
@@ -192,6 +196,14 @@ pub const Hooks = struct {
     no_forced_checkpoint: bool = false,
     /// Recovery goes on from the seq replay stopped at.
     no_seq_gap: bool = false,
+    /// A checkpoint walks this many records per hold of `lock` (0: the
+    /// default).
+    walk_chunk: usize = 0,
+    /// Called between a checkpoint's chunks, `lock` not held (tests).
+    between_chunks: ?Callback = null,
+    /// A negative control: entries leaving the index during a walk are
+    /// not kept aside for it.
+    skip_walk_notes: bool = false,
     /// Evicting a record leaves the updates that take their body from it.
     keep_orphan_updates: bool = false,
     /// Replay passes over tombstones.
@@ -281,6 +293,11 @@ pub const Store = struct {
     ckpt_gen: u64 = 0,
     ckpt_pos: u64 = 0,
     ckpt_buf: ?[]align(block) u8 = null,
+    /// A checkpoint's walk of the write order, while one runs (under
+    /// `lock`): see `checkpoint`.
+    walk: ?Walk = null,
+    /// The longest a checkpoint has held `lock` at once, in microseconds.
+    ckpt_longest_hold_us: std.atomic.Value(u64) = .init(0),
     recovery: Recovery = .{},
     hooks: Hooks = .{},
 
@@ -316,6 +333,8 @@ pub const Store = struct {
     }
 
     fn freeMemory(s: *Store) void {
+        if (s.walk) |*w| w.side.deinit(s.gpa);
+        s.walk = null;
         s.index.deinit(s.gpa);
         s.order.deinit(s.gpa);
         if (s.ckpt_buf) |b| s.gpa.free(b);
@@ -376,6 +395,33 @@ pub const Store = struct {
         return seq;
     }
 
+    /// Sets `hash`'s entry (under `lock`), noting the one it replaces for a
+    /// checkpoint's walk (`noteOld`).
+    fn setEntry(s: *Store, hash: KeyHash, e: Entry) !void {
+        const old = try s.index.fetchPut(s.gpa, hash, e);
+        if (old) |kv| s.noteOld(hash, kv.value);
+    }
+
+    /// Drops `hash`'s entry (under `lock`), noting it as `setEntry` does.
+    fn removeEntry(s: *Store, hash: KeyHash) ?Entry {
+        const kv = s.index.fetchRemove(hash) orelse return null;
+        s.noteOld(hash, kv.value);
+        return kv.value;
+    }
+
+    /// An entry leaving the index while a checkpoint walks the write order
+    /// (under `lock`): if the checkpoint holds it (older than its start)
+    /// and the walk has not reached its record yet, kept aside for the
+    /// walk. Without room for it, the checkpoint fails.
+    fn noteOld(s: *Store, hash: KeyHash, old: Entry) void {
+        const w = &(s.walk orelse return);
+        if (s.hooks.skip_walk_notes) return;
+        if (old.seq >= w.start_next or old.seq <= w.cursor) return;
+        w.side.put(s.gpa, old.seq, .{ .hash = hash, .e = old }) catch {
+            w.failed = true;
+        };
+    }
+
     /// Files a record just written (or replayed) at the head: in the
     /// write order always (its space is used), in the index unless
     /// `cancel` is set. Whether it went in the index.
@@ -384,7 +430,7 @@ pub const Store = struct {
         defer s.lock.unlock(s.io);
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
         const filed = if (cancel) |c| !c.load(.acquire) else true;
-        if (filed) try s.index.put(s.gpa, hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = seq, .body_off = s.head });
+        if (filed) try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = seq, .body_off = s.head });
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -424,8 +470,7 @@ pub const Store = struct {
         const hash = keyHash(key);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        const kv = s.index.fetchRemove(hash) orelse return null;
-        return kv.value;
+        return s.removeEntry(hash);
     }
 
     /// Where `e`'s body is (an entry of `key`, live or taken), read from
@@ -477,7 +522,7 @@ pub const Store = struct {
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
         const live = body_seq >= s.oldest_live.load(.acquire) and body_seq < seq;
         const filed = live and if (cancel) |c| !c.load(.acquire) else true;
-        if (filed) try s.index.put(s.gpa, hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
+        if (filed) try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -508,7 +553,7 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
-        _ = s.index.remove(hash);
+        _ = s.removeEntry(hash);
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -562,7 +607,7 @@ pub const Store = struct {
             // The key's entry goes with its record, or with the record
             // holding its body (an update's).
             if (s.index.get(f.hash)) |e| if (e.seq == f.seq or (e.body_seq == f.seq and !s.hooks.keep_orphan_updates)) {
-                _ = s.index.remove(f.hash);
+                _ = s.removeEntry(f.hash);
             };
             s.front += 1;
         }
@@ -609,10 +654,19 @@ pub const Store = struct {
     const Snap = struct {
         hash: KeyHash,
         e: Entry,
+    };
 
-        fn bySeq(_: void, a: Snap, b: Snap) bool {
-            return a.e.seq < b.e.seq;
-        }
+    /// Records a checkpoint walks per hold of `lock`.
+    const walk_chunk = 4096;
+
+    /// A checkpoint's walk: the seq it started at (later records are
+    /// replayed, not checkpointed), the last record walked, and the
+    /// entries that left the index ahead of it, by seq.
+    const Walk = struct {
+        start_next: u64,
+        cursor: u64 = 0,
+        side: std.AutoHashMapUnmanaged(u64, Snap) = .empty,
+        failed: bool = false,
     };
 
     /// Writes a checkpoint: the index, head and next seq copied under
@@ -624,31 +678,83 @@ pub const Store = struct {
         defer s.ckpt_lock.unlock(s.io);
         if (s.ckpt_buf == null) s.ckpt_buf = try s.gpa.alignedAlloc(u8, .fromByteUnits(block), @intCast(s.sb.checkpoint_len));
         const buf = s.ckpt_buf.?;
-
-        var c: format.Checkpoint = undefined;
-        var pos: u64 = undefined;
-        const copy = blk: {
-            s.lock.lockUncancelable(s.io);
-            defer s.lock.unlock(s.io);
-            const copy = try s.gpa.alloc(Snap, s.index.count());
-            var it = s.index.iterator();
-            var i: usize = 0;
-            while (it.next()) |kv| : (i += 1) copy[i] = .{ .hash = kv.key_ptr.*, .e = kv.value_ptr.* };
-            c = .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .count = copy.len, .entries_crc = 0 };
-            pos = s.pos;
-            break :blk copy;
-        };
-        defer s.gpa.free(copy);
-        std.mem.sort(Snap, copy, {}, Snap.bySeq);
-
         const hl = format.checkpoint_header_len;
         const el = format.checkpoint_entry_len;
-        for (copy, 0..) |x, i| {
-            const e: format.CheckpointEntry = .{ .hash = x.hash, .seq = x.e.seq, .off = x.e.off, .len = x.e.len, .body_seq = x.e.body_seq, .body_off = x.e.body_off };
-            e.encode(buf[hl + i * el ..][0..el]);
+
+        // The index as it is now, copied without holding `lock` for long:
+        // the write order is walked a chunk at a time, and an entry that
+        // leaves the index before the walk reaches its record is kept
+        // aside for it (`noteOld`). Every entry older than the start is
+        // then written as it was at the start, in seq order, except one
+        // whose record is evicted meanwhile: the write that evicted it is
+        // after the checkpoint's head, and replay evicts it again.
+        var c: format.Checkpoint = undefined;
+        var pos: u64 = undefined;
+        {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            c = .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .count = 0, .entries_crc = 0 };
+            pos = s.pos;
+            s.walk = .{ .start_next = s.next_seq };
         }
-        const used: usize = @intCast(format.Checkpoint.usedLen(copy.len));
-        const len: usize = @intCast(format.Checkpoint.len(copy.len));
+        defer {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            s.walk.?.side.deinit(s.gpa);
+            s.walk = null;
+        }
+        const chunk_len = if (s.hooks.walk_chunk > 0) s.hooks.walk_chunk else walk_chunk;
+        const chunk = try s.gpa.alloc(Snap, chunk_len);
+        defer s.gpa.free(chunk);
+        var n_out: usize = 0;
+        while (true) {
+            if (s.hooks.between_chunks) |cb| cb.f(cb.ctx);
+            var got: usize = 0;
+            var done = false;
+            {
+                s.lock.lockUncancelable(s.io);
+                const t0 = Io.Clock.awake.now(s.io);
+                defer {
+                    const held: u64 = @intCast(@max(0, t0.durationTo(Io.Clock.awake.now(s.io)).toMicroseconds()));
+                    _ = s.ckpt_longest_hold_us.fetchMax(held, .monotonic);
+                    s.lock.unlock(s.io);
+                }
+                const w = &s.walk.?;
+                if (w.failed) return error.OutOfMemory;
+                const live = s.order.items[s.front..];
+                // The first record after the last one walked (the list
+                // may have been compacted since).
+                var i = std.sort.lowerBound(Live, live, w.cursor + 1, Live.orderSeq);
+                while (got < chunk.len) : (i += 1) {
+                    if (i == live.len or live[i].seq >= w.start_next) {
+                        done = true;
+                        break;
+                    }
+                    const l = live[i];
+                    // The key's entry if it is this record's, else the
+                    // one kept aside for it, if any.
+                    const cur = s.index.get(l.hash);
+                    if (cur != null and cur.?.seq == l.seq) {
+                        chunk[got] = .{ .hash = l.hash, .e = cur.? };
+                        got += 1;
+                    } else if (w.side.fetchRemove(l.seq)) |kv| {
+                        chunk[got] = kv.value;
+                        got += 1;
+                    }
+                    w.cursor = l.seq;
+                }
+            }
+            if (n_out + got > s.sb.max_entries) return error.OutOfMemory;
+            for (chunk[0..got], n_out..) |x, k| {
+                const e: format.CheckpointEntry = .{ .hash = x.hash, .seq = x.e.seq, .off = x.e.off, .len = x.e.len, .body_seq = x.e.body_seq, .body_off = x.e.body_off };
+                e.encode(buf[hl + k * el ..][0..el]);
+            }
+            n_out += got;
+            if (done) break;
+        }
+        c.count = n_out;
+        const used: usize = @intCast(format.Checkpoint.usedLen(n_out));
+        const len: usize = @intCast(format.Checkpoint.len(n_out));
         c.entries_crc = format.Crc.hash(buf[hl..used]);
         c.encode(buf[0..hl]);
         @memset(buf[used..len], 0);
@@ -954,7 +1060,7 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         if (s.index.get(hash)) |e| if (e.seq == seq) {
-            _ = s.index.remove(hash);
+            _ = s.removeEntry(hash);
         };
     }
 
@@ -1376,6 +1482,9 @@ const CrashRun = struct {
     checkpoints: bool = true,
     /// For the crashing store (the negative controls).
     hooks: Hooks = .{},
+    /// Checkpoints walk three records at a time, and operations run
+    /// between their chunks.
+    walk_ops: bool = false,
 };
 
 const keys_in_run = 60;
@@ -1386,6 +1495,110 @@ const Outcome = struct {
     /// The longest replay, in bytes of log.
     longest_replay: u64 = 0,
     forced_checkpoints: u64 = 0,
+    /// Updates made during a checkpoint's walk of an entry it had not yet
+    /// reached.
+    ahead_updates: u64 = 0,
+};
+
+/// The state of a crash run, and one random operation on both stores.
+const RunState = struct {
+    run: *const CrashRun,
+    s: *Store,
+    t: *Store,
+    rand: std.Random,
+    latest: [keys_in_run]?[]u8 = @splat(null),
+    /// Each key's newest status code: an update changes it, not the body.
+    codes: [keys_in_run]u16 = @splat(200),
+    updates: usize = 0,
+    tombstones: usize = 0,
+    /// Operations made while a checkpoint walked, and of them updates of
+    /// an entry the walk had not reached (what only its notes keep).
+    walk_ops: usize = 0,
+    ahead_updates: usize = 0,
+    /// An operation in a checkpoint's walk that failed.
+    walk_err: ?anyerror = null,
+
+    fn deinit(rs: *RunState) void {
+        for (rs.latest) |l| if (l) |b| testing.allocator.free(b);
+    }
+
+    /// A store, an update or a tombstone of a random key, on both: whether
+    /// the crashing store crashed.
+    fn op(rs: *RunState) !bool {
+        const gpa = testing.allocator;
+        const s = rs.s;
+        const t = rs.t;
+        const rand = rs.rand;
+        const run = rs.run;
+        const k = rand.uintLessThan(usize, keys_in_run);
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "GET http://c/{d}", .{k});
+        const o = rand.uintLessThan(u32, 100);
+        const update_pct = if (s.walk != null) 50 else run.update_pct;
+        if (o >= update_pct + run.tombstone_pct or rs.latest[k] == null) {
+            const b = try gpa.alloc(u8, 64 + rand.uintLessThan(usize, 64 * 1024));
+            rand.bytes(b);
+            if (s.put(key, testMeta(200), b)) |_| {
+                _ = try t.put(key, testMeta(200), b);
+                if (rs.latest[k]) |old| gpa.free(old);
+                rs.latest[k] = b;
+                rs.codes[k] = 200;
+            } else |err| {
+                gpa.free(b);
+                if (err != error.Crashed) return err;
+                return true;
+            }
+        } else if (o < update_pct) {
+            // New metadata for the body the key has, on both, if both
+            // still have it.
+            const code: u16 = 201 + rand.uintLessThan(u16, 50);
+            const se = s.index.get(keyHash(key));
+            const te = t.index.get(keyHash(key));
+            const sref = if (se) |e| try s.refOf(key, e) else null;
+            const tref = if (te) |e| try t.refOf(key, e) else null;
+            if (sref != null and tref != null) {
+                if (s.putUpdate(key, testMeta(code), sref.?, null)) |_| {
+                    _ = try t.putUpdate(key, testMeta(code), tref.?, null);
+                    rs.codes[k] = code;
+                    rs.updates += 1;
+                    if (s.walk) |w| if (se.?.seq > w.cursor and se.?.seq < w.start_next) {
+                        rs.ahead_updates += 1;
+                    };
+                } else |err| {
+                    if (err != error.Crashed) return err;
+                    return true;
+                }
+            }
+        } else {
+            if (s.putTombstone(key)) |_| {
+                _ = try t.putTombstone(key);
+                if (rs.latest[k]) |old| gpa.free(old);
+                rs.latest[k] = null;
+                rs.tombstones += 1;
+            } else |err| {
+                if (err != error.Crashed) return err;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Between a checkpoint's chunks: an operation now and then, with no
+    /// crash armed, and only with room for it without a forced checkpoint
+    /// (which would wait for this one).
+    fn between(ctx: *anyopaque) void {
+        const rs: *RunState = @ptrCast(@alignCast(ctx));
+        if (rs.walk_err != null or rs.rand.uintLessThan(u32, 3) != 0) return;
+        const s = rs.s;
+        if (s.pos + 512 * 1024 > s.ckpt_pos + s.sb.logLen()) return;
+        const armed = s.hooks.crash;
+        s.hooks.crash = null;
+        defer s.hooks.crash = armed;
+        rs.walk_ops += 1;
+        _ = rs.op() catch |err| {
+            rs.walk_err = err;
+        };
+    }
 };
 
 /// Runs `run`, until the first time the two disagree.
@@ -1396,24 +1609,25 @@ fn crashRun(run: CrashRun) !Outcome {
     defer tmp.cleanup();
     _ = try formatStore(io, tmp.dir, "s", 2 << 20, .{ .avg_object_bytes = 4096 });
     _ = try formatStore(io, tmp.dir, "t", 2 << 20, .{ .avg_object_bytes = 4096 });
-    var s_slot: ?Store = try Store.open(gpa, io, tmp.dir, "s", .{ .hooks = run.hooks });
+    var s_slot: ?Store = null;
     defer if (s_slot) |*s| s.close();
     var t = try Store.open(gpa, io, tmp.dir, "t", .{});
     defer t.close();
     var prng: std.Random.DefaultPrng = .init(run.seed);
-    const rand = prng.random();
-
-    var latest: [keys_in_run]?[]u8 = @splat(null);
-    defer for (latest) |l| if (l) |b| gpa.free(b);
-    // Each key's newest status code: an update changes it, not the body.
-    var codes: [keys_in_run]u16 = @splat(200);
+    var rs: RunState = .{ .run = &run, .s = undefined, .t = &t, .rand = prng.random() };
+    defer rs.deinit();
+    var hooks = run.hooks;
+    if (run.walk_ops) hooks.walk_chunk = 3;
+    s_slot = try Store.open(gpa, io, tmp.dir, "s", .{ .hooks = hooks });
+    rs.s = &s_slot.?;
+    // Not during recovery's checkpoint, in `open`.
+    if (run.walk_ops) rs.s.hooks.between_chunks = .{ .ctx = &rs, .f = RunState.between };
+    const rand = rs.rand;
     // Entries the crashing store dropped at recovery (a torn record may
     // have reached them) that the twin still has.
     var dropped: std.AutoHashMapUnmanaged(KeyHash, u64) = .empty;
     defer dropped.deinit(gpa);
     var crashes: usize = 0;
-    var updates: usize = 0;
-    var tombstones: usize = 0;
     var out: Outcome = .{};
 
     for (0..run.steps) |_| {
@@ -1428,85 +1642,43 @@ fn crashRun(run: CrashRun) !Outcome {
         if (r < run.crash_pct) {
             crashed = true;
         } else if (r < 90 or !run.checkpoints) {
-            const k = rand.uintLessThan(usize, keys_in_run);
-            var key_buf: [32]u8 = undefined;
-            const key = try std.fmt.bufPrint(&key_buf, "GET http://c/{d}", .{k});
-            const op = rand.uintLessThan(u32, 100);
-            if (op >= run.update_pct + run.tombstone_pct or latest[k] == null) {
-                const b = try gpa.alloc(u8, 64 + rand.uintLessThan(usize, 64 * 1024));
-                rand.bytes(b);
-                if (s.put(key, testMeta(200), b)) |_| {
-                    _ = try t.put(key, testMeta(200), b);
-                    if (latest[k]) |old| gpa.free(old);
-                    latest[k] = b;
-                    codes[k] = 200;
-                } else |err| {
-                    gpa.free(b);
-                    if (err != error.Crashed) return err;
-                    crashed = true;
-                }
-            } else if (op < run.update_pct) {
-                // New metadata for the body the key has, on both, if both
-                // still have it.
-                const code: u16 = 201 + rand.uintLessThan(u16, 50);
-                const se = s.index.get(keyHash(key));
-                const te = t.index.get(keyHash(key));
-                const sref = if (se) |e| try s.refOf(key, e) else null;
-                const tref = if (te) |e| try t.refOf(key, e) else null;
-                if (sref != null and tref != null) {
-                    if (s.putUpdate(key, testMeta(code), sref.?, null)) |_| {
-                        _ = try t.putUpdate(key, testMeta(code), tref.?, null);
-                        codes[k] = code;
-                        updates += 1;
-                    } else |err| {
-                        if (err != error.Crashed) return err;
-                        crashed = true;
-                    }
-                }
-            } else {
-                if (s.putTombstone(key)) |_| {
-                    _ = try t.putTombstone(key);
-                    if (latest[k]) |old| gpa.free(old);
-                    latest[k] = null;
-                    tombstones += 1;
-                } else |err| {
-                    if (err != error.Crashed) return err;
-                    crashed = true;
-                }
-            }
-        } else if (r < 96) {
-            s.checkpoint() catch |err| {
-                if (err != error.Crashed) return err;
-                crashed = true;
-            };
+            crashed = try rs.op();
         } else {
+            const before = rs.walk_ops;
             s.checkpoint() catch |err| {
                 if (err != error.Crashed) return err;
                 crashed = true;
             };
-            clean = !crashed;
+            if (rs.walk_err) |err| return err;
+            // What changed during the walk is replayed over it: crash
+            // now, before another checkpoint covers it.
+            if (rs.walk_ops > before) crashed = true;
+            clean = !crashed and r >= 96;
         }
         if (!crashed and !clean) continue;
         if (crashed) crashes += 1;
         out.forced_checkpoints += s.forced_checkpoints.load(.monotonic);
         s.close();
         s_slot = null;
-        var hooks = run.hooks;
-        hooks.crash = null;
-        s_slot = try Store.open(gpa, io, tmp.dir, "s", .{ .hooks = hooks });
+        var reopen = hooks;
+        reopen.crash = null;
+        s_slot = try Store.open(gpa, io, tmp.dir, "s", .{ .hooks = reopen });
+        if (run.walk_ops) rs.s.hooks.between_chunks = .{ .ctx = &rs, .f = RunState.between };
         out.longest_replay = @max(out.longest_replay, s_slot.?.recovery.replayed_bytes);
         // A write that crashed after wrapping left its pad, which replay
         // keeps: the twin, which never made the write, pads too.
         if (crashed and s_slot.?.head == s_slot.?.sb.log_start and t.head != s_slot.?.head and t.head != t.sb.log_end and
             s_slot.?.recovery.dropped_from == s_slot.?.sb.log_start) try t.wrap();
-        if (!try agree(&s_slot.?, &t, &latest, &codes, &dropped, clean)) {
+        if (!try agree(&s_slot.?, &t, &rs.latest, &rs.codes, &dropped, clean)) {
             out.agreed = false;
+            out.ahead_updates = rs.ahead_updates;
             return out;
         }
     }
+    out.ahead_updates = rs.ahead_updates;
     try testing.expect(crashes >= 10);
-    if (run.update_pct > 0) try testing.expect(updates >= 20);
-    if (run.tombstone_pct > 0) try testing.expect(tombstones >= 20);
+    if (run.update_pct > 0) try testing.expect(rs.updates >= 20);
+    if (run.tombstone_pct > 0) try testing.expect(rs.tombstones >= 20);
     return out;
 }
 
@@ -1562,6 +1734,24 @@ fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const 
         if (f.meta.code != codes[k]) return false;
     }
     return true;
+}
+
+test "operations during a checkpoint's walk: the checkpoint is the index at its start" {
+    var ahead: u64 = 0;
+    for ([_]u64{ 21, 22, 23, 24 }) |seed| {
+        const o = try crashRun(.{ .seed = seed, .walk_ops = true });
+        try testing.expect(o.agreed);
+        ahead += o.ahead_updates;
+    }
+    try testing.expect(ahead >= 20);
+    // Negative control: without the entries kept aside, an update of an
+    // entry the walk had not reached leaves the key out of the checkpoint,
+    // and replay refuses the update.
+    var failed = false;
+    for ([_]u64{ 21, 22, 23, 24 }) |seed| {
+        if (!(try crashRun(.{ .seed = seed, .walk_ops = true, .hooks = .{ .skip_walk_notes = true } })).agreed) failed = true;
+    }
+    try testing.expect(failed);
 }
 
 test "crashes anywhere recover to what the twin holds" {
@@ -1902,5 +2092,81 @@ test "an update replayed over a body no checkpoint knows is not filed" {
             try testing.expect(filed);
             try testing.expect(evicted and t.store.index.contains(keyHash("GET http://u")));
         } else try testing.expect(!filed);
+    }
+}
+
+const WalkThreads = struct {
+    store: *Store,
+    done: std.atomic.Value(bool) = .init(false),
+    checkpoints: usize = 0,
+    err: ?anyerror = null,
+
+    fn write(wt: *WalkThreads) void {
+        defer wt.done.store(true, .release);
+        wt.writeOps() catch |err| {
+            wt.err = err;
+        };
+    }
+
+    fn writeOps(wt: *WalkThreads) !void {
+        const s = wt.store;
+        var prng: std.Random.DefaultPrng = .init(31);
+        const rand = prng.random();
+        var buf: [16 * 1024]u8 = undefined;
+        for (0..3000) |_| {
+            var key_buf: [32]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "GET http://w/{d}", .{rand.uintLessThan(u32, 200)});
+            const o = rand.uintLessThan(u32, 100);
+            if (o < 15) {
+                const e = blk: {
+                    s.lock.lockUncancelable(s.io);
+                    defer s.lock.unlock(s.io);
+                    break :blk s.index.get(keyHash(key));
+                } orelse continue;
+                const ref = try s.refOf(key, e) orelse continue;
+                _ = try s.putUpdate(key, testMeta(201 + rand.uintLessThan(u16, 50)), ref, null);
+            } else if (o < 20) {
+                _ = try s.putTombstone(key);
+            } else {
+                rand.bytes(&buf);
+                _ = try s.put(key, testMeta(200), buf[0 .. 64 + rand.uintLessThan(usize, buf.len - 64)]);
+            }
+        }
+    }
+
+    fn checkpointLoop(wt: *WalkThreads) void {
+        while (!wt.done.load(.acquire)) {
+            wt.store.checkpoint() catch |err| {
+                wt.err = err;
+                return;
+            };
+            wt.checkpoints += 1;
+        }
+    }
+};
+
+test "checkpoints while the writer writes: reopened, the index is the same" {
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    t.store.hooks.walk_chunk = 8;
+    var wt: WalkThreads = .{ .store = &t.store };
+    const w = try std.Thread.spawn(.{}, WalkThreads.write, .{&wt});
+    const c = try std.Thread.spawn(.{}, WalkThreads.checkpointLoop, .{&wt});
+    w.join();
+    c.join();
+    if (wt.err) |err| return err;
+    try testing.expect(wt.checkpoints >= 5);
+    var want: std.AutoHashMapUnmanaged(KeyHash, Entry) = .empty;
+    defer want.deinit(testing.allocator);
+    var it = t.store.index.iterator();
+    while (it.next()) |kv| try want.put(testing.allocator, kv.key_ptr.*, kv.value_ptr.*);
+    // A crash: no checkpoint at close. The last one, and replay after it.
+    t.store.close();
+    t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
+    try testing.expectEqual(want.count(), t.store.index.count());
+    var wit = want.iterator();
+    while (wit.next()) |kv| {
+        const got = t.store.index.get(kv.key_ptr.*) orelse return error.Missing;
+        try testing.expectEqual(kv.value_ptr.*, got);
     }
 }

@@ -433,6 +433,9 @@ pub const DiskTier = struct {
         write_errors: u64,
         checkpoint_errors: u64,
         forced_checkpoints: u64,
+        /// The longest a checkpoint held the index lock at once (what a
+        /// lookup can wait for one), in microseconds.
+        checkpoint_longest_hold_us: u64,
         removed: u64,
         rewrites: u64,
         updates: u64,
@@ -463,6 +466,7 @@ pub const DiskTier = struct {
             .write_errors = c.write_errors.load(.monotonic),
             .checkpoint_errors = c.checkpoint_errors.load(.monotonic),
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
+            .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
             .removed = c.removed.load(.monotonic),
             .rewrites = c.rewrites.load(.monotonic),
             .updates = c.updates.load(.monotonic),
