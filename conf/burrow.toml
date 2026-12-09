@@ -12,6 +12,7 @@ cache_size_bytes = 50000
 # ram_admission_window_s = 3600  # seconds before an unseen key's count is forgotten
 # stats_path = "/_stats"         # JSON stats; who may read it: remap.toml [stats]
 # max_object_bytes = 33554432     # larger responses are streamed, not stored
+# share_window_bytes = 4194304    # held for requests sharing a larger one
 remap_rules_file = "./remap.toml"
 
 # Timeouts, in milliseconds (0 for none); these are the defaults.

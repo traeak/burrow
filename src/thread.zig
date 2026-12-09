@@ -55,6 +55,9 @@ pub const Getter = struct {
             defer g.mutex.unlock(g.io);
             f.result = obj.retain();
             f.done = true;
+            // The waiters, and the author, so they all read a windowed
+            // body from its start.
+            if (obj.fill) |fl| fl.pin(f.holders);
             g.cond.broadcast(g.io);
             return .{ .g = g, .flight = f };
         }

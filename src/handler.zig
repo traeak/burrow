@@ -251,6 +251,8 @@ const Request = struct {
     arena: std.mem.Allocator,
     request: *std.http.Server.Request,
     method: []const u8,
+    /// The rule matched, once it is.
+    rule: ?*const remap.Rule = null,
     target: []const u8 = "",
     from_uri: []const u8 = "",
     fields: []const Field = &.{},
@@ -288,6 +290,7 @@ const Request = struct {
         if (g.stats_path.len != 0 and std.mem.eql(u8, pathOf(r.target), g.stats_path)) return r.sendStats(client_ip);
         const rule = g.rules.find(r.from_uri) orelse return r.sendError(404);
         if (!rule.allowed(client_ip)) return r.sendError(403);
+        r.rule = rule;
         if (rule.connection_close) r.keep_alive = false;
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
 
@@ -515,7 +518,8 @@ const Request = struct {
     /// the stored one, which must not be served again, stale or not: the
     /// memory copy goes, and the tier copy is marked for validation.
     fn dropSuperseded(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, obj: *CacheObj) void {
-        if (obj.storable or serverFailed(obj.origin_code)) return;
+        // A shared response too large to keep is not stored either.
+        if ((obj.storable and !obj.windowed()) or serverFailed(obj.origin_code)) return;
         cache.mem.remove(key);
         if (cache.tier != null) {
             const url = rule.cacheUrl(r.arena, r.from_uri) catch return;
@@ -532,10 +536,10 @@ const Request = struct {
 
     /// Fetches through the coalescer: concurrent misses for one key make
     /// one parent request. Never fails: a failure is a 502 or 504 object.
-    /// A response too large to keep in memory, or one that may not be
-    /// shared, lets the other requests go at once (each then fetches for
-    /// itself); one too large to keep comes back as a relay, its body
-    /// still to pass on.
+    /// A response that may not be shared lets the other requests go at
+    /// once (each then fetches for itself); so does one too large to keep
+    /// that cannot be shared through a window (`shareable`), which comes
+    /// back as a relay, its body still to pass on.
     fn fetch(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, reval: ?*CacheObj) Fetched {
         // Waiting on the parent, or on another request's fetch: no client
         // deadline (the parent has its own).
@@ -597,10 +601,11 @@ const Request = struct {
 
         /// Whether a request collapsed onto another's fetch may use its
         /// result (RFC 9111 §4): only a storable response, or a failure to
-        /// reach the parent, and only for the same Vary field values.
+        /// reach the parent, and only for the same Vary field values; one
+        /// still arriving only while it can all be read (`Fill.joinable`).
         fn canUse(f: *Fetch, obj: *CacheObj) bool {
             if (!obj.storable and !noParent(obj.origin_code)) return false;
-            if (obj.fill) |fl| if (fl.failed()) return false;
+            if (obj.fill) |fl| if (!fl.joinable()) return false;
             return rfc.varyMatches(f.r.fields, obj.req_fields, obj.resp_fields);
         }
 
@@ -659,7 +664,8 @@ const Request = struct {
 
     /// Decides at the response head whether a streamed response is read
     /// whole (and stored, if it may be: within `max_object_bytes` and the
-    /// memory cache) or passed on as it arrives. One that cannot be shared
+    /// memory cache), shared through a window (too large to keep, but
+    /// `shareable`), or passed on as it arrives. One that cannot be shared
     /// with collapsed requests lets them go (`lease`) at once; so does one
     /// that turns out too large while being read.
     fn settle(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, revalidating: bool, replaces: Replaces, lease: ?*thread.Getter.Lease) !Settled {
@@ -673,6 +679,10 @@ const Request = struct {
         if (!storable and !noParent(got.status)) if (lease) |l| l.release();
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.max_bytes);
         if (body.content_length) |n| if (n > cap) {
+            // Too large to keep, but shared with requests collapsed onto
+            // this one, and those that come while it arrives.
+            if (try r.shareable(got, fields, storable, lease))
+                return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(r.g.share_window_bytes)) };
             if (lease) |l| l.release();
             return .{ .relay = .{ .got = got.* } };
         };
@@ -680,7 +690,7 @@ const Request = struct {
         // (and to collapsed requests) as it arrives, while it is read and
         // then stored.
         if (storable and got.status == 200) if (body.content_length) |n| if (n > fill_min_bytes) {
-            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease) };
+            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, null) };
         };
         // Read the body as it comes, with no client deadline; all of it
         // within the parent's `timeout_ms`, as a body read whole always
@@ -714,11 +724,32 @@ const Request = struct {
     /// Bodies up to this size are read whole before anything is sent.
     const fill_min_bytes = 256 * 1024;
 
+    /// Whether a response too large to keep is shared through a window
+    /// (`CacheObj.Fill.windowed`): a storable 200 to a whole GET, with a
+    /// flight to share it on, and a strong validator, so a client that
+    /// falls behind the window can be given the rest from the parent with
+    /// Range (RFC 9110 §13.1.5, §15.3.7.3).
+    fn shareable(r: *Request, got: *const Got, fields: []const Field, storable: bool, lease: ?*thread.Getter.Lease) !bool {
+        const l = lease orelse return false;
+        if (l.flight == null or !storable or got.status != 200) return false;
+        if (!std.mem.eql(u8, r.method, "GET") or http.get(r.fields, "Range") != null) return false;
+        const s: rfc.Stored = .{
+            .code = got.status,
+            .fields = fields,
+            .cc = try rfc.parseCacheControl(r.arena, fields),
+            .request_time = got.req_time,
+            .response_time = got.resp_time,
+        };
+        return rfc.ifRangeValue(s) != null;
+    }
+
     /// Makes the object for `got` (a storable 200 whose body of `len`
     /// bytes is still on the parent connection), gives it to collapsed
     /// requests at once (`lease`), and fills it: whether it will be stored
-    /// is decided now. The fill takes over `got`'s body and throttler.
-    fn startFill(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, len: usize, replaces: Replaces, lease: ?*thread.Getter.Lease) !*CacheObj {
+    /// is decided now. With a `window`, only that much is held at once,
+    /// and it is never stored. The fill takes over `got`'s body and
+    /// throttler.
+    fn startFill(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, len: usize, replaces: Replaces, lease: ?*thread.Getter.Lease, window: ?usize) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
         const obj = try CacheObj.createFilling(h.gpa, h.io, .{
@@ -731,11 +762,12 @@ const Request = struct {
             .request_time = got.req_time,
             .response_time = got.resp_time,
             .storable = true,
-        }, len);
+        }, len, window);
         errdefer obj.release();
-        // As `store` decides, at the head.
-        const add = replaces == .memory or cache.admit(key);
-        if (!add and replaces == .tier) r.h.invalidated.mark(h.gpa, h.io, try replaces.tier.cacheUrl(r.arena, r.from_uri), r.now);
+        // As `store` decides, at the head. A windowed object is never
+        // stored: what it supersedes is dropped (`dropSuperseded`).
+        const add = !obj.windowed() and (replaces == .memory or cache.admit(key));
+        if (!add and !obj.windowed() and replaces == .tier) r.h.invalidated.mark(h.gpa, h.io, try replaces.tier.cacheUrl(r.arena, r.from_uri), r.now);
 
         const job = try h.gpa.create(FillJob);
         errdefer h.gpa.destroy(job);
@@ -760,9 +792,14 @@ const Request = struct {
         got.stream = null;
         got.throttler = null;
         // On its own task, so no client (the author's included) sets the
-        // parent's pace; where no task can start, here, and the client
-        // gets the body once it has all come.
-        h.fills.concurrent(h.io, FillJob.run, .{job}) catch job.run();
+        // parent's pace. Where no task can start: a whole body is read
+        // here, and the client gets it once it has all come; a windowed
+        // one is not read at all (no client could read it as it came),
+        // and each client asks the parent for it with Range instead.
+        h.fills.concurrent(h.io, FillJob.run, .{job}) catch {
+            if (obj.fill.?.windowed()) obj.fill.?.stop();
+            job.run();
+        };
         return obj;
     }
 
@@ -790,12 +827,23 @@ const Request = struct {
             const f = j.obj.fill.?;
             const b = j.body;
             // All of it within the parent's `timeout_ms`, as a body read
-            // whole always was.
-            if (b.read_timeout_ms != 0) b.read_until_ms = watchdog.nowMs(io) + b.read_timeout_ms;
+            // whole always was; a windowed one as fast as its readers go,
+            // each read bounded alone.
+            if (b.read_timeout_ms != 0 and !f.windowed()) b.read_until_ms = watchdog.nowMs(io) + b.read_timeout_ms;
             var failure: ?anyerror = null;
             var filled: usize = 0;
-            while (filled < f.buf.len) {
-                const n = b.read(f.buf[filled..]) catch |err| {
+            while (filled < f.total) {
+                const dest = f.reserve() catch |err| {
+                    failure = err;
+                    break;
+                };
+                // Once a newcomer could not read it all, it starts a fetch
+                // of its own (others then collapse onto that one).
+                if (j.hold) |hd| if (!f.joinable()) {
+                    hd.end();
+                    j.hold = null;
+                };
+                const n = b.read(dest) catch |err| {
                     failure = err;
                     break;
                 };
@@ -810,9 +858,15 @@ const Request = struct {
             b.destroy(j.pool);
             if (j.throttler) |t| t.release(io);
             if (failure) |err| {
-                if (j.counters) |c| _ = c.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
-                std.debug.print("burrow: parent body for {s}: {s}\n", .{ j.url, @errorName(err) });
-                f.end(false, if (err == error.Timeout) code_gateway_timeout else code_connect_failure);
+                if (err == error.Abandoned) {
+                    // No reader was left, and none could come: any that
+                    // does gets the body elsewhere.
+                    f.stop();
+                } else {
+                    if (j.counters) |c| _ = c.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
+                    std.debug.print("burrow: parent body for {s}: {s}\n", .{ j.url, @errorName(err) });
+                    f.end(false, if (err == error.Timeout) code_gateway_timeout else code_connect_failure);
+                }
             } else {
                 f.end(true, 0);
                 // Stored before the flight closes: no newcomer misses it.
@@ -1198,7 +1252,7 @@ const Request = struct {
         fn size(c: Content) u64 {
             return switch (c) {
                 .memory => |b| b.len,
-                .filling => |o| o.body.len,
+                .filling => |o| o.fill.?.total,
                 .tier => |t| t.hit.size,
             };
         }
@@ -1320,14 +1374,14 @@ const Request = struct {
                 // client. If the fill fails, the response is cut short
                 // and the connection closed (RFC 9112 §8).
                 const f = obj.fill.?;
+                if (f.windowed()) return r.writeShared(bw, obj, range);
                 const end: usize = @intCast(range.end);
                 var pos: usize = @intCast(range.start);
                 while (pos < end) {
                     r.deadline.disarm();
                     const there = f.wait(pos) catch {
-                        r.keep_alive = false;
                         r.armWrite();
-                        return error.ParentBodyFailed;
+                        return r.cutShort();
                     };
                     const upto = @min(there, end);
                     while (pos < upto) {
@@ -1356,6 +1410,120 @@ const Request = struct {
                 if (sent != range.len()) return error.Truncated;
             },
         }
+    }
+
+    /// Bytes `range` of a shared body (`CacheObj.Fill.windowed`): from
+    /// the window while this client keeps up with it, and the rest from
+    /// the parent (`catchUp`).
+    fn writeShared(r: *Request, bw: *std.http.BodyWriter, obj: *CacheObj, range: rfc.ByteRange) !void {
+        const f = obj.fill.?;
+        const end: usize = @intCast(range.end);
+        var pos: usize = @intCast(range.start);
+        if (pos == end) return;
+        var reader: CacheObj.Fill.Reader = .{};
+        if (f.attach(&reader, pos)) {
+            defer f.detach(&reader);
+            while (pos < end) {
+                const n = r.copyShared(bw, f, &reader, end - pos) catch |err| switch (err) {
+                    error.Behind => break,
+                    error.FillFailed => return r.cutShort(),
+                    else => |e| return e,
+                };
+                pos += n;
+            }
+        }
+        if (pos < end) try r.catchUp(bw, obj, pos, end);
+    }
+
+    /// Copies what there is for `reader` (up to `max` bytes) into the
+    /// client's buffer; if nothing yet, sends what is buffered and waits
+    /// for it.
+    fn copyShared(r: *Request, bw: *std.http.BodyWriter, f: *CacheObj.Fill, reader: *CacheObj.Fill.Reader, max: usize) !usize {
+        r.armWrite();
+        var dest = try bw.writer.writableSliceGreedy(1);
+        var n = try f.copy(reader, dest[0..@min(dest.len, max)], false);
+        if (n == null) {
+            try bw.writer.flush();
+            dest = try bw.writer.writableSliceGreedy(1);
+            // Waiting on the parent, not the client.
+            r.deadline.disarm();
+            n = try f.copy(reader, dest[0..@min(dest.len, max)], true);
+        }
+        bw.writer.advance(n.?);
+        return n.?;
+    }
+
+    /// Bytes `pos` to `end` of a shared body, for a client that fell
+    /// behind its window (or came too late, or asked too far ahead):
+    /// asked of the parent with Range (RFC 9110 §14.2), as long as the
+    /// representation is still the one being sent (If-Range, §13.1.5).
+    /// An answer whose content cannot be combined with what was sent
+    /// (§15.3.7.3) cuts the response short; a 200 to the same
+    /// representation (a parent that ignores Range) is read from `pos`.
+    fn catchUp(r: *Request, bw: *std.http.BodyWriter, obj: *CacheObj, pos: usize, end: usize) !void {
+        const io = r.h.io;
+        const rule = r.rule orelse return r.cutShort();
+        const s = obj.stored();
+        const validator = rfc.ifRangeValue(s) orelse return r.cutShort();
+        const total = obj.fill.?.total;
+        const vals = [_]Field{
+            .{ .name = "Range", .value = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ pos, end - 1 }) },
+            .{ .name = "If-Range", .value = validator },
+        };
+        // What was written goes before waiting on the parent.
+        r.armWrite();
+        try bw.writer.flush();
+        var got = r.fetchFromParents(rule, &vals, .{});
+        defer got.finish(io);
+        const body = got.stream orelse return r.cutShort();
+        var skip: usize = 0;
+        switch (got.status) {
+            206 => {
+                const want = try rfc.contentRange(r.arena, .{ .start = pos, .end = end }, total);
+                const have = http.get(got.fields, "Content-Range") orelse return r.cutShort();
+                if (!std.mem.eql(u8, std.mem.trim(u8, have, " \t"), want)) return r.cutShort();
+                if (body.content_length) |n| if (n != end - pos) return r.cutShort();
+            },
+            200 => {
+                if (body.content_length != total) return r.cutShort();
+                skip = pos;
+            },
+            else => return r.cutShort(),
+        }
+        if (!rfc.sameStrongValidator(s, got.fields)) return r.cutShort();
+        r.deadline.disarm();
+        if (skip > 0) {
+            const scratch = try r.arena.alloc(u8, 64 * 1024);
+            while (skip > 0) {
+                const n = body.read(scratch[0..@min(scratch.len, skip)]) catch |err| return r.catchUpFailed(&got, err);
+                if (n == 0) return r.catchUpFailed(&got, error.ParentFailed);
+                skip -= n;
+            }
+        }
+        var left = end - pos;
+        while (left > 0) {
+            r.armWrite();
+            const dest = try bw.writer.writableSliceGreedy(1);
+            r.deadline.disarm();
+            const n = body.read(dest[0..@min(dest.len, left)]) catch |err| return r.catchUpFailed(&got, err);
+            if (n == 0) return r.catchUpFailed(&got, error.ParentFailed);
+            bw.writer.advance(n);
+            left -= n;
+        }
+        r.armWrite();
+    }
+
+    fn catchUpFailed(r: *Request, got: *const Got, err: anyerror) error{ParentBodyFailed} {
+        got.bodyFailed(err);
+        std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+        return r.cutShort();
+    }
+
+    /// The response cannot be completed: the connection closes with it
+    /// short (RFC 9112 §8), never ended as if complete.
+    fn cutShort(r: *Request) error{ParentBodyFailed} {
+        r.keep_alive = false;
+        return error.ParentBodyFailed;
     }
 
     /// The status and its text.

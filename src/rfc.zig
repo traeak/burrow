@@ -695,6 +695,38 @@ fn ifRangeHolds(req: []const Field, s: Stored) bool {
     return lm == d and s.date() - lm >= 1;
 }
 
+/// The If-Range value for asking for more of the response `s` (§13.1.5):
+/// its entity tag if strong; else, without one, its Last-Modified if that
+/// is a strong validator (§8.8.2.2: the Date at least a second later).
+/// Null if it has neither: no other response's parts can be combined
+/// with its own (§15.3.7.3).
+pub fn ifRangeValue(s: Stored) ?[]const u8 {
+    if (http.get(s.fields, "ETag")) |t| {
+        const tag = ETag.parse(t) orelse return null;
+        return if (tag.weak) null else std.mem.trim(u8, t, " \t");
+    }
+    const text = http.get(s.fields, "Last-Modified") orelse return null;
+    const lm = http.getDate(s.fields, "Last-Modified") orelse return null;
+    if (s.date() - lm < 1) return null;
+    return std.mem.trim(u8, text, " \t");
+}
+
+/// Whether a response with `fields` has the strong validator of `s`
+/// (`ifRangeValue`), so its content can be combined with that of `s`
+/// (§15.3.7.3).
+pub fn sameStrongValidator(s: Stored, fields: []const Field) bool {
+    if (ifRangeValue(s) == null) return false;
+    if (http.get(s.fields, "ETag")) |t| {
+        const have = ETag.parse(t) orelse return false;
+        const got = ETag.parse(http.get(fields, "ETag") orelse return false) orelse return false;
+        return have.strongEql(got);
+    }
+    // §13.1.5: by exact match, the date included.
+    if (http.get(fields, "ETag") != null) return false;
+    const lm = http.getDate(s.fields, "Last-Modified") orelse return false;
+    return http.getDate(fields, "Last-Modified") == lm;
+}
+
 /// `bytes first-last/size` (§14.4), or `bytes */size` for a 416.
 pub fn contentRange(arena: std.mem.Allocator, r: ?ByteRange, size: u64) ![]const u8 {
     if (r) |b| return std.fmt.allocPrint(arena, "bytes {d}-{d}/{d}", .{ b.start, b.end - 1, size });
@@ -1074,6 +1106,49 @@ test "RFC 9110 §13.1.5, §8.8.2.2: If-Range" {
         .{ .name = "Last-Modified", .value = lm },
     });
     try testing.expect(try plan(ar, weak, lm) == .full);
+}
+
+test "RFC 9110 §13.1.5, §15.3.7.3: asking for more of a response, and combining" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const lm = try date(ar, t0 - 10);
+    const later = try date(ar, t0);
+    const tagged = try storedAt(ar, &.{
+        .{ .name = "Date", .value = later },
+        .{ .name = "ETag", .value = " \"v1\"" },
+        .{ .name = "Last-Modified", .value = lm },
+    });
+    try testing.expectEqualStrings("\"v1\"", ifRangeValue(tagged).?);
+    try testing.expect(sameStrongValidator(tagged, &.{.{ .name = "ETag", .value = "\"v1\"" }}));
+    try testing.expect(!sameStrongValidator(tagged, &.{.{ .name = "ETag", .value = "\"v2\"" }}));
+    try testing.expect(!sameStrongValidator(tagged, &.{.{ .name = "ETag", .value = "W/\"v1\"" }}));
+    // The tag decides: the same date does not do.
+    try testing.expect(!sameStrongValidator(tagged, &.{.{ .name = "Last-Modified", .value = lm }}));
+    // A weak tag: no date may be used in its place.
+    const weak_tag = try storedAt(ar, &.{
+        .{ .name = "Date", .value = later },
+        .{ .name = "ETag", .value = "W/\"v1\"" },
+        .{ .name = "Last-Modified", .value = lm },
+    });
+    try testing.expect(ifRangeValue(weak_tag) == null);
+    try testing.expect(!sameStrongValidator(weak_tag, &.{.{ .name = "ETag", .value = "W/\"v1\"" }}));
+    // No tag: a strong Last-Modified, matched exactly.
+    const dated = try storedAt(ar, &.{
+        .{ .name = "Date", .value = later },
+        .{ .name = "Last-Modified", .value = lm },
+    });
+    try testing.expectEqualStrings(lm, ifRangeValue(dated).?);
+    try testing.expect(sameStrongValidator(dated, &.{.{ .name = "Last-Modified", .value = lm }}));
+    try testing.expect(!sameStrongValidator(dated, &.{.{ .name = "Last-Modified", .value = later }}));
+    try testing.expect(!sameStrongValidator(dated, &.{}));
+    // A weak Last-Modified, or none at all.
+    const weak_lm = try storedAt(ar, &.{
+        .{ .name = "Date", .value = lm },
+        .{ .name = "Last-Modified", .value = lm },
+    });
+    try testing.expect(ifRangeValue(weak_lm) == null);
+    try testing.expect(ifRangeValue(try storedAt(ar, &.{.{ .name = "Date", .value = later }})) == null);
 }
 
 test "RFC 9110 §14.4: Content-Range" {

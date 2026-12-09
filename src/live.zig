@@ -37,6 +37,7 @@ pub const Live = struct {
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
     max_object_bytes: u64,
+    share_window_bytes: u64,
     /// The certificates for HTTPS: set when config.toml has `cert_file`
     /// and `key_file`. Read again on every reload.
     certs: ?*tls.Certs,
@@ -68,6 +69,10 @@ pub const Live = struct {
             diag.set("config '{s}': {s}", .{ cfg_path, if (err == error.InvalidConfig) cdiag.message else @errorName(err) });
             return error.InvalidConfig;
         };
+        if (cfg.share_window_bytes < 16 * 1024) {
+            diag.set("config '{s}': share_window_bytes: at least 16384", .{cfg_path});
+            return error.InvalidConfig;
+        }
         var rdiag: remap.Diagnostic = .{};
         var rules = remap.load(gpa, arena, io, cfg.remap_rules_file, &rdiag) catch |err| {
             diag.set("remap rules '{s}': {s}", .{ cfg.remap_rules_file, if (err == error.InvalidRules) rdiag.message else @errorName(err) });
@@ -112,6 +117,7 @@ pub const Live = struct {
             },
             .stats_path = cfg.stats_path,
             .max_object_bytes = cfg.max_object_bytes,
+            .share_window_bytes = cfg.share_window_bytes,
             .certs = certs,
             .client_timeouts = .{
                 .idle_ms = cfg.client_idle_timeout_ms,
@@ -185,6 +191,7 @@ const reloadable = [_][]const u8{
     "client_write_timeout_ms",
     "shutdown_timeout_ms",
     "max_object_bytes",
+    "share_window_bytes",
     "cert_file",
     "key_file",
 };

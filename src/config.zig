@@ -85,6 +85,9 @@ pub const Config = struct {
     /// parent to the client as it arrives, and not stored. (Never more
     /// than the memory cache itself.)
     max_object_bytes: u64 = 32 * mib,
+    /// A larger response is shared with requests that come for it while
+    /// it arrives, through a window of this many bytes (see README.md).
+    share_window_bytes: u64 = 4 * mib,
 
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,
