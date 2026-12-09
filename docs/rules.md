@@ -64,6 +64,8 @@ A rules file contains, in any order:
   [When an operation fails](#when-an-operation-fails).
 - Counter declarations, such as `const denied = burrow.counter("rules.denied");`.
   See [Counters](#counters).
+- State declarations, such as `const tier = burrow.state("tier");`. See
+  [Request state](#request-state).
 - One `pub fn` for each hook the rules use, such as
   `pub fn send_response(resp: burrow.ClientResponse) void { ... }`.
 
@@ -672,6 +674,54 @@ The [stats endpoint](../README.md#stats) lists every counter under
   in several rules files is one counter.
 - **Order.** `respond` and redirects end the `remap` rules, so an
   `increment()` after one in the same hook doesn't run. Put it first.
+
+## Request state
+
+A state is a value a request carries from hook to hook. It is never part of
+a message: nothing strips it, a client can't set it, and it reaches no
+parent, client or cache. Declare it at the top of the file, then set it,
+test it, and use it in values:
+
+```zig
+const burrow = @import("burrow");
+const tier = burrow.state("tier");
+
+pub fn remap(req: burrow.ClientRequest) void {
+    tier.set("gold");
+    if (req.path().startsWith("free/")) {
+        tier.set(.{ "free-", req.header("X-Plan") });
+    }
+}
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    if (tier.startsWith("free")) {
+        resp.setHeader("Cache-Control", "no-store");
+    }
+    resp.setHeader("X-Tier", tier);
+}
+```
+
+| Operation | What it does |
+| --- | --- |
+| `tier.set(value)` | Sets the state to a value, built as a header's is. |
+| `tier.clear()` | Unsets it. |
+| `tier.exists()`, `tier.eql("gold")`, `tier.matches(...)`, ... | Tests it, as a header's value; one not set doesn't exist and matches nothing. |
+| `tier` in a value, as in `setHeader("X-Tier", tier)` | Its value, or nothing when it isn't set. |
+
+- **It lasts one request.** Every request starts with no states set, and a
+  state set in a hook can be read in the hooks after it.
+- **Set what `send_response` needs in `remap`.** `send_request` and
+  `read_response` run only when this request asks a parent: not on a cache
+  hit, and not for a request served from another's fetch. A state set only
+  there is unset in `send_response` then. A request that falls behind a
+  shared body and asks the parent for the rest with Range runs
+  `send_request` again, with its own states.
+- **Names** are letters, digits and `._-`, at most 64 of them, and at most 64
+  states per file. The name, not the constant, is what the state is: the
+  top-level rules file and a rule's own share a state they both declare as
+  `burrow.state("tier")`. Two declarations of one name in a file are an
+  error.
+- **Size.** A value is at most 8 KiB, like any value rules build.
 
 ## When an operation fails
 

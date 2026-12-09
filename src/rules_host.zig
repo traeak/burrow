@@ -67,6 +67,29 @@ pub const Set = struct {
     }
 };
 
+/// The states a request's rules have set (`burrow.state`), by name, so the
+/// rules files of a request share them. Values live in the request's
+/// arena; a request starts with none.
+pub const States = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct { name: []const u8, value: []const u8 };
+
+    pub fn get(s: *const States, name: []const u8) ?[]const u8 {
+        for (s.entries.items) |e| if (std.mem.eql(u8, e.name, name)) return e.value;
+        return null;
+    }
+
+    /// `value` must already be the request's own copy; null clears.
+    fn set(s: *States, arena: std.mem.Allocator, name: []const u8, value: ?[]const u8) !void {
+        for (s.entries.items, 0..) |*e, i| if (std.mem.eql(u8, e.name, name)) {
+            if (value) |v| e.value = v else _ = s.entries.swapRemove(i);
+            return;
+        };
+        if (value) |v| try s.entries.append(arena, .{ .name = name, .value = v });
+    }
+};
+
 /// How running a hook's rules ended.
 pub const Outcome = enum {
     /// Every file's rules ran, or stopped at an answer (`Host.answer`).
@@ -216,6 +239,8 @@ pub const Host = struct {
 
     /// The client connection's mark, for `setDscp`.
     mark: ?*dscp.Mark = null,
+    /// The request's states.
+    states: ?*States = null,
 
     /// Set by the rules.
     cache_key: ?[]const u8 = null,
@@ -409,6 +434,24 @@ pub const Host = struct {
         return error.HostFailure;
     }
 
+    fn stateName(h: *Host, index: u16) Error![]const u8 {
+        const f = h.file orelse return error.HostFailure;
+        if (index >= f.rules.states.len) return error.HostFailure;
+        return f.rules.states[index].name;
+    }
+
+    pub fn stateGet(h: *Host, index: u16) Error!?[]const u8 {
+        const s = h.states orelse return error.HostFailure;
+        return s.get(try h.stateName(index));
+    }
+
+    pub fn stateSet(h: *Host, index: u16, value: ?[]const u8) Error!void {
+        const s = h.states orelse return error.HostFailure;
+        const name = try h.stateName(index);
+        const copy = if (value) |v| try h.dupe(v) else null;
+        s.set(h.arena, name, copy) catch return error.HostFailure;
+    }
+
     /// Applied at once: the hooks that have it (remap, send_response) run
     /// before the response to the client goes out.
     pub fn setDscp(h: *Host, value: u6) Error!void {
@@ -536,6 +579,70 @@ test "a hook's rules change a message" {
     try std.testing.expectEqualStrings("Cache-Control", out[3].name);
     try std.testing.expectEqual(@as(u16, 503), resp.status);
     try std.testing.expectEqual(@as(u64, 1), (try registry.get(std.testing.io, "rules.seen")).load(.monotonic));
+}
+
+test "rules files share a request's states across hooks" {
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var diag: loader.Diagnostic = .{};
+    const top = try File.load(a, "top.zig",
+        \\const burrow = @import("burrow");
+        \\const tier = burrow.state("tier");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    tier.set("gold");
+        \\    if (req.path().startsWith("free/")) {
+        \\        tier.set(req.header("X-Plan"));
+        \\    }
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer top.destroy(a);
+    const own = try File.load(a, "own.zig",
+        \\const burrow = @import("burrow");
+        \\const plan = burrow.state("tier");
+        \\const unset = burrow.state("never");
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (plan.eql("free")) {
+        \\        resp.setHeader("Cache-Control", "no-store");
+        \\    }
+        \\    if (plan.exists() and !unset.exists()) {
+        \\        resp.setHeader("X-Tier", plan);
+        \\        resp.setHeader("X-Never", unset);
+        \\    }
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer own.destroy(a);
+    const set: Set = .{ .files = &.{ top, own } };
+
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "http://o/free/a", "free", true },
+        .{ "http://o/paid/a", "gold", false },
+    }) |case| {
+        var states: States = .{};
+        var req = try Msg.init(arena, &.{.{ .name = "X-Plan", .value = "free" }}, 0);
+        var resp = try Msg.init(arena, &.{}, 200);
+        var url = ClientUrl.parse(case[0]).?;
+        var host: Host = .{ .arena = arena, .now_s = 0, .url = &url, .states = &states };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        host.msgs[@backingInt(Target.client_response)] = &resp;
+        try std.testing.expectEqual(Outcome.done, run(set, .remap, &host));
+        // The state is never part of a message.
+        try std.testing.expectEqual(@as(usize, 1), (try req.fields(arena)).len);
+        try std.testing.expectEqual(Outcome.done, run(set, .send_response, &host));
+        const out = try resp.fields(arena);
+        var tier: ?[]const u8 = null;
+        var no_store = false;
+        for (out) |f| {
+            if (std.mem.eql(u8, f.name, "X-Tier")) tier = f.value;
+            if (std.mem.eql(u8, f.name, "Cache-Control")) no_store = true;
+            if (std.mem.eql(u8, f.name, "X-Never")) try std.testing.expectEqualStrings("", f.value);
+        }
+        try std.testing.expectEqualStrings(case[1], tier.?);
+        try std.testing.expectEqual(case[2], no_store);
+    }
 }
 
 test "burrow refuses what it cannot run" {

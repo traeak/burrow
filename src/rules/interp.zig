@@ -45,6 +45,8 @@
 //!   setStrategy(?index) Error!void           (the indexth strategy, or null to clear)
 //!   setCacheKey(key) Error!void              (core keeps the first key set)
 //!   setDscp(u6) Error!void                   (marks the response to the client)
+//!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
+//!     (the request's indexth declared state; stateSet copies the value)
 //!   cacheKey(dst) Error!?usize               (copies the lookup's key into dst; null if none)
 //!   method(Hdr) Error![]const u8
 //!   status(Hdr) Error!u16                    setStatus(Hdr, u16) Error!void
@@ -246,6 +248,7 @@ fn Context(comptime Host: type) type {
                     .increment => |n| try self.host.increment(n),
                     .set_strategy => |n| try self.host.setStrategy(n),
                     .set_dscp => |v| try self.host.setDscp(v),
+                    .set_state => |s| try self.host.stateSet(s.index, if (s.value) |v| try self.buildValue(v) else null),
                     .set_cache_key => |v| {
                         const key = try self.buildValue(v);
                         if (!plan_mod.cacheKeyAllowed(key)) {
@@ -458,7 +461,7 @@ fn Context(comptime Host: type) type {
                     return matches(match, try self.host.method(try self.hdr(.client_request)), expected);
                 },
                 // execute sends these to evalClientIp and evalSlow.
-                .client_ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status => return error.InvalidPlan,
+                .client_ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state => return error.InvalidPlan,
             }
         }
 
@@ -513,6 +516,13 @@ fn Context(comptime Host: type) type {
                 },
                 .method => return self.testText(match, capture, decode, try self.host.method(try self.hdr(.client_request))),
                 .cache_status => return self.testText(match, capture, false, try self.host.cacheStatus()),
+                .state => |i| {
+                    const value = (try self.host.stateGet(i)) orelse return false;
+                    if (match.kind == .exists) {
+                        return true;
+                    }
+                    return self.testText(match, capture, false, value);
+                },
                 .client_ip => return error.InvalidPlan,
             }
         }
@@ -667,6 +677,9 @@ fn Context(comptime Host: type) type {
                     },
                     .client_ip => if (try self.host.clientAddr()) |addr| {
                         try self.appendFromMessage(&len, addr.text);
+                    },
+                    .state => |i| if (try self.host.stateGet(i)) |stored| {
+                        try self.appendFromMessage(&len, stored);
                     },
                 }
             }

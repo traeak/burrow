@@ -470,6 +470,9 @@ pub const Part = union(enum) {
     sorted_query,
     /// The URL the cache lookup used, "" when there was none.
     cache_key,
+    /// The nth state the rule set declared (n < Plan.state_count), or
+    /// nothing when the request hasn't set it.
+    state: u16,
 };
 
 /// A value built by concatenating Plan.parts[start .. start + len].
@@ -518,6 +521,9 @@ pub const Subject = union(enum) {
     query_param_decoded: StrId,
     /// The transaction's cache lookup result; see cache_statuses.
     cache_status,
+    /// The nth state the rule set declared; one the request hasn't set
+    /// doesn't exist.
+    state: u16,
 };
 
 /// What cacheStatus() reads, as header_rewrite's CACHE names it: the cache
@@ -608,6 +614,10 @@ pub const Op = union(enum) {
     /// parent.config applies. In remap only: parent selection reads it
     /// before any later hook.
     set_strategy: ?u16,
+    /// Sets the nth state the rule set declared to the built value, or with
+    /// null clears it. A state lasts the request, in every hook, and is
+    /// never part of a message.
+    set_state: struct { index: u16, value: ?Value },
     /// Marks the packets of the response to the client with this DSCP
     /// (RFC 2474), in remap and send_response only. The last mark set
     /// before the response goes out wins.
@@ -653,6 +663,23 @@ pub fn strategyNameAllowed(name: []const u8) bool {
 /// The most counters one rules file may declare.
 pub const max_counters = 64;
 
+/// The most states one rules file may declare.
+pub const max_states = 64;
+
+/// Whether name may be a state's name, which the rules files of a request
+/// share it by: letters, digits and "._-", at most 64 of them.
+pub fn stateNameAllowed(name: []const u8) bool {
+    if (name.len == 0 or 64 < name.len) {
+        return false;
+    }
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Whether name may be a counter's statistic name: letters, digits and
 /// "._-", at most 255 of them. Core's own statistics are named "proxy.",
 /// and a counter of one of their names would add to that statistic, so
@@ -685,6 +712,7 @@ pub const Plan = struct {
     configs: []const ConfigSet = &.{},
     plugin_count: u16 = 0,
     counter_count: u16 = 0,
+    state_count: u16 = 0,
     strategy_count: u16 = 0,
     regexes: []const Regex = &.{},
     captures: []const Capture = &.{},
@@ -700,6 +728,7 @@ pub const ValidationError = error{
     TooManyParts,
     PluginOutOfRange,
     CounterOutOfRange,
+    StateOutOfRange,
     StrategyOutOfRange,
     StrategyNotAllowed,
     CacheKeyNotAllowed,
@@ -926,6 +955,16 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         .increment => |n| if (plan.counter_count <= n) {
             return error.CounterOutOfRange;
         },
+        .set_state => |s| {
+            if (plan.state_count <= s.index) {
+                return error.StateOutOfRange;
+            }
+            if (s.value) |v| {
+                for (try valueParts(plan, v)) |part| {
+                    try validatePart(plan, part);
+                }
+            }
+        },
         .set_strategy => |n| {
             if (plan.hook != .remap) {
                 return error.StrategyNotAllowed;
@@ -1106,6 +1145,9 @@ fn validateSubject(plan: Plan, subject: Subject) ValidationError!void {
         .cache_status => if (!cacheStatusAvailable(plan.hook)) {
             return error.CacheStatusNotAvailable;
         },
+        .state => |i| if (plan.state_count <= i) {
+            return error.StateOutOfRange;
+        },
     }
 }
 
@@ -1146,6 +1188,9 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         .capture => |c| try validateCapturePart(c.slot, c.group),
         .cache_status, .cache_key => if (!cacheStatusAvailable(plan.hook)) {
             return error.CacheStatusNotAvailable;
+        },
+        .state => |i| if (plan.state_count <= i) {
+            return error.StateOutOfRange;
         },
     }
 }
@@ -1548,6 +1593,23 @@ test "validate bounds increment by the counters declared" {
         try validate(.{ .hook = hook, .ops = &ops, .strings = &.{}, .parts = &.{}, .counter_count = 2 }, &diag);
     }
     try expectInvalid(error.CounterOutOfRange, .{ .hook = .remap, .ops = &ops, .strings = &.{}, .parts = &.{}, .counter_count = 1 }, 1);
+}
+
+test "validate bounds states by the states declared, in any hook" {
+    var diag: Diagnostic = .{};
+    const strings = [_][]const u8{"v"};
+    const parts = [_]Part{ .{ .literal = 0 }, .{ .state = 1 } };
+    const ops = [_]Op{
+        .{ .set_state = .{ .index = 0, .value = .{ .start = 0, .len = 2 } } },
+        .{ .set_state = .{ .index = 1, .value = null } },
+        .{ .cond = .{ .subject = .{ .state = 1 }, .match = .{ .kind = .exists } } },
+    };
+    for ([_]Hook{ .remap, .send_request, .read_response, .send_response }) |hook| {
+        try validate(.{ .hook = hook, .ops = &ops, .strings = &strings, .parts = &parts, .state_count = 2 }, &diag);
+    }
+    try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
+    try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[1..2], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
+    try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[2..], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
 }
 
 test "validate allows setting a strategy only in remap, bounded by the strategies named" {

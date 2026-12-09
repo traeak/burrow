@@ -85,6 +85,8 @@ pub const Rules = struct {
     config_decls: []const ConfigDecl,
     /// The counters every plan's increment ops index.
     counters: []const CounterDecl,
+    /// The states every plan's set_state ops and state reads index.
+    states: []const StateDecl,
     /// The next-hop strategies every plan's set_strategy ops index, each
     /// name once.
     strategies: []const StrategyDecl,
@@ -115,6 +117,10 @@ pub const ConfigDecl = struct { name: []const u8, line: usize, column: usize };
 /// the constant the rules increment it through. Position is the
 /// declaration's name, 1-based.
 pub const CounterDecl = struct { decl_name: []const u8, name: []const u8, line: usize, column: usize };
+
+/// A burrow.state("name") declaration: name is what the rules files of a
+/// request share the state by, decl_name the constant the rules use.
+pub const StateDecl = struct { decl_name: []const u8, name: []const u8 };
 
 /// A strategy name setNextHopStrategy uses, and the position, 1-based, of
 /// its first use.
@@ -318,6 +324,7 @@ pub fn load(gpa: Allocator, source: []const u8, diag: *Diagnostic) Error!Rules {
         .configs = lowerer.configs.items,
         .config_decls = lowerer.config_decls.items,
         .counters = lowerer.counters.items,
+        .states = lowerer.states.items,
         .strategies = lowerer.strategies.items,
         .regexes = lowerer.regexes.items,
         .op_positions = op_positions,
@@ -478,6 +485,7 @@ const Accessor = union(enum) {
     cache_status,
     sorted_query,
     cache_key,
+    state: u16,
 };
 
 /// Jump ops whose target is the position of a later op, filled in once
@@ -504,6 +512,7 @@ const Lowerer = struct {
     configs: std.ArrayList(plan.ConfigSet) = .empty,
     config_decls: std.ArrayList(ConfigDecl) = .empty,
     counters: std.ArrayList(CounterDecl) = .empty,
+    states: std.ArrayList(StateDecl) = .empty,
     strategies: std.ArrayList(StrategyDecl) = .empty,
     regexes: std.ArrayList(plan.Regex) = .empty,
     captures: std.ArrayList(plan.Capture) = .empty,
@@ -589,6 +598,7 @@ const Lowerer = struct {
                 p.configs = self.configs.items;
                 p.plugin_count = @intCast(self.plugins.items.len);
                 p.counter_count = @intCast(self.counters.items.len);
+                p.state_count = @intCast(self.states.items.len);
                 p.strategy_count = @intCast(self.strategies.items.len);
                 p.on_error = self.on_error;
                 p.regexes = self.regexes.items;
@@ -650,8 +660,11 @@ const Lowerer = struct {
             if (self.isDslMember(call.ast.fn_expr, "counter")) {
                 return self.lowerCounterDecl(name, name_token, init, call.ast.params);
             }
+            if (self.isDslMember(call.ast.fn_expr, "state")) {
+                return self.lowerStateDecl(name, name_token, init, call.ast.params);
+            }
         }
-        return self.failNode(init, "a declaration must be @import(\"burrow\"), burrow.plugin(...), burrow.counter(...) or on_error", .{});
+        return self.failNode(init, "a declaration must be @import(\"burrow\"), burrow.plugin(...), burrow.counter(...), burrow.state(...) or on_error", .{});
     }
 
     fn isNameTaken(self: *const Lowerer, name: []const u8) bool {
@@ -660,7 +673,44 @@ const Lowerer = struct {
                 return true;
             }
         }
-        return self.pluginIndex(name) != null or self.counterIndex(name) != null;
+        return self.pluginIndex(name) != null or self.counterIndex(name) != null or self.stateIndex(name) != null;
+    }
+
+    fn stateIndex(self: *const Lowerer, name: []const u8) ?usize {
+        for (self.states.items, 0..) |s, i| {
+            if (std.mem.eql(u8, s.decl_name, name)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// The state an identifier names, if it names one.
+    fn stateRef(self: *const Lowerer, node: Node.Index) ?u16 {
+        if (self.tree.nodeTag(node) != .identifier) {
+            return null;
+        }
+        const i = self.stateIndex(self.tokenText(self.tree.nodeMainToken(node))) orelse return null;
+        return @intCast(i);
+    }
+
+    fn lowerStateDecl(self: *Lowerer, name: []const u8, name_token: TokenIndex, call: Node.Index, args: []const Node.Index) Error!void {
+        if (args.len != 1) {
+            return self.failNode(call, "burrow.state takes the state's name", .{});
+        }
+        if (plan.max_states <= self.states.items.len) {
+            return self.fail(name_token, "a rules file may declare at most {d} states", .{plan.max_states});
+        }
+        const state_name = try self.stringLiteral(args[0]);
+        if (!plan.stateNameAllowed(state_name)) {
+            return self.failNode(args[0], "a state's name is 1-64 letters, digits and \"._-\"", .{});
+        }
+        for (self.states.items) |s| {
+            if (std.mem.eql(u8, s.name, state_name)) {
+                return self.failNode(args[0], "state \"{s}\" is already declared, as {s}", .{ state_name, s.decl_name });
+            }
+        }
+        try self.states.append(self.a, .{ .decl_name = name, .name = state_name });
     }
 
     fn counterIndex(self: *const Lowerer, name: []const u8) ?usize {
@@ -1150,7 +1200,7 @@ const Lowerer = struct {
         const subject_node, const method_token = try self.methodCall(call.ast.fn_expr);
         const method = self.tokenText(method_token);
         // req.header("A") alone reads a value but tests nothing.
-        if (self.tree.nodeTag(subject_node) == .identifier) {
+        if (self.tree.nodeTag(subject_node) == .identifier and self.stateRef(subject_node) == null) {
             return self.failNode(node, "a condition is a test such as req.header(\"X\").exists(), not a value", .{});
         }
         if (try self.timeField(subject_node)) |field| {
@@ -1188,6 +1238,7 @@ const Lowerer = struct {
             .cache_key => return self.fail(method_token, "cacheKey() is part of a value, such as a header's, and can't be tested", .{}),
             .status => return self.fail(method_token, "status() supports in(lo, hi) and eql(code)", .{}),
             .cache_status => .cache_status,
+            .state => |i| .{ .state = i },
         };
         if (accessor == .cache_status and (std.mem.eql(u8, method, "eql") or std.mem.eql(u8, method, "eqlNoCase"))) {
             try self.expectArgs(method_token, args, 1);
@@ -1212,8 +1263,8 @@ const Lowerer = struct {
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .cidr, .value = try self.lowerCidrList(args[0]) } } };
         }
         if (std.mem.eql(u8, method, "exists")) {
-            if (accessor != .header and accessor != .cookie and accessor != .query_param) {
-                return self.fail(method_token, "exists() applies to header(...), cookie(...) and queryParam(...)", .{});
+            if (accessor != .header and accessor != .cookie and accessor != .query_param and accessor != .state) {
+                return self.fail(method_token, "exists() applies to header(...), cookie(...), queryParam(...) and states", .{});
             }
             try self.expectArgs(method_token, args, 0);
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .exists } } };
@@ -1450,6 +1501,9 @@ const Lowerer = struct {
     /// percent-decodes a header or the path, query or host once, as
     /// header_rewrite's [NORM] does.
     fn lowerSource(self: *Lowerer, node: Node.Index) Error!struct { Accessor, bool } {
+        if (self.stateRef(node)) |i| {
+            return .{ .{ .state = i }, false };
+        }
         var buf: [1]Node.Index = undefined;
         if (self.tree.fullCall(&buf, node)) |call| {
             if (self.tree.nodeTag(call.ast.fn_expr) == .field_access) {
@@ -1552,7 +1606,7 @@ const Lowerer = struct {
             return self.lowerSetConfig(args[0], args[1], token);
         }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, and burrow.plugin and burrow.counter are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
@@ -1562,6 +1616,19 @@ const Lowerer = struct {
                 try self.expectArgs(method_token, args, 0);
                 _ = try self.emit(.{ .increment = @intCast(i) }, token);
                 return;
+            }
+            if (self.stateIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
+                if (std.mem.eql(u8, method, "set")) {
+                    try self.expectArgs(method_token, args, 1);
+                    _ = try self.emit(.{ .set_state = .{ .index = @intCast(i), .value = try self.lowerValue(args[0]) } }, token);
+                    return;
+                }
+                if (std.mem.eql(u8, method, "clear")) {
+                    try self.expectArgs(method_token, args, 0);
+                    _ = try self.emit(.{ .set_state = .{ .index = @intCast(i), .value = null } }, token);
+                    return;
+                }
+                return self.fail(method_token, "a state has set(value) and clear(), and is tested and used in values as it is: if (tier.eql(\"gold\")), setHeader(\"X\", tier)", .{});
             }
             if (self.pluginIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
                 if (!std.mem.eql(u8, method, "run")) {
@@ -1935,6 +2002,7 @@ const Lowerer = struct {
             .cache_status => .cache_status,
             .sorted_query => .sorted_query,
             .cache_key => .cache_key,
+            .state => |i| .{ .state = i },
         };
     }
 
@@ -2037,7 +2105,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
     return switch (err) {
         error.TooManyOps => "too many operations",
         error.JumpNotForward => "internal error: backward jump",
-        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
+        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",

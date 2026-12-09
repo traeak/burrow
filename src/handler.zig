@@ -382,6 +382,8 @@ const Request = struct {
     deadline: *Deadline,
     /// The client connection's DSCP mark.
     mark: *dscp.Mark,
+    /// What the rules files remember for this request (`burrow.state`).
+    rules_states: rules_host.States = .{},
     /// `X-Request-Id`: the client's, or one burrow made.
     request_id: []const u8,
     /// For the access log: the last parent asked, its status, the time to
@@ -1448,6 +1450,7 @@ const Request = struct {
             .lookup_key = r.lookup_key,
             .url = r.rules_url,
             .mark = r.mark,
+            .states = &r.rules_states,
         };
         host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
         return host;

@@ -100,6 +100,10 @@ strategy_set: bool = false,
 /// first. cache_key_calls counts every call.
 cache_key: std.ArrayList(u8) = .empty,
 cache_key_calls: usize = 0,
+/// The states, by index; set ones are owned copies, which, as the request
+/// arena's do, last until deinit.
+states: [64]?[]u8 = @splat(null),
+state_copies: std.ArrayList([]u8) = .empty,
 /// Every DSCP setDscp set, in order.
 dscps: std.ArrayList(u6) = .empty,
 /// What cacheKey() returns: the key the cache lookup used, or null.
@@ -136,6 +140,8 @@ pub fn deinit(self: *MockHost) void {
     }
     self.open_handles.deinit(self.gpa);
     self.dscps.deinit(self.gpa);
+    for (self.state_copies.items) |c| self.gpa.free(c);
+    self.state_copies.deinit(self.gpa);
     self.cache_key.deinit(self.gpa);
     self.plugins_called.deinit(self.gpa);
     self.configs_set.deinit(self.gpa);
@@ -394,6 +400,27 @@ pub fn setStrategy(self: *MockHost, index: ?u16) Error!void {
     try self.tick();
     self.strategy = index;
     self.strategy_set = true;
+}
+
+pub fn stateGet(self: *MockHost, index: u16) Error!?[]const u8 {
+    try self.tick();
+    if (index >= self.states.len) return error.HostFailure;
+    return self.states[index];
+}
+
+pub fn stateSet(self: *MockHost, index: u16, value: ?[]const u8) Error!void {
+    try self.tick();
+    if (index >= self.states.len) return error.HostFailure;
+    const v = value orelse {
+        self.states[index] = null;
+        return;
+    };
+    const copy = self.gpa.dupe(u8, v) catch return error.HostFailure;
+    self.state_copies.append(self.gpa, copy) catch {
+        self.gpa.free(copy);
+        return error.HostFailure;
+    };
+    self.states[index] = copy;
 }
 
 pub fn setDscp(self: *MockHost, value: u6) Error!void {

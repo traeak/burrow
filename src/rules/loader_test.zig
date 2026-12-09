@@ -1902,12 +1902,83 @@ test "counters are checked when the rules load" {
         .{ head ++ "const c = burrow.counter(\"a\");\nconst c = burrow.counter(\"b\");\n" ++ remap, 3, "'c' is already declared" },
         .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap() void {\n    c.add(2);\n}", 4, "a counter only has increment()" },
         .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap() void {\n    c.increment(2);\n}", 4, "takes 0 argument(s), not 1" },
-        .{ head ++ "pub fn remap() void {\n    burrow.counter(\"a\");\n}", 3, "burrow.counter are declared at the top level" },
+        .{ head ++ "pub fn remap() void {\n    burrow.counter(\"a\");\n}", 3, "burrow.state are declared at the top level" },
         .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", c);\n}", 4, "" },
     };
     for (cases) |c| {
         try expectRejected(c[0], c[1], c[2]);
     }
+}
+
+test "states are set, cleared, tested and used in values" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const tier = burrow.state("tier");
+        \\const note = burrow.state("note");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    tier.set("gold");
+        \\    note.set(req.path());
+        \\    if (req.path().startsWith("free/")) {
+        \\        tier.set(.{ "free-", req.method() });
+        \\        note.clear();
+        \\    }
+        \\    if (tier.startsWith("free") and !note.exists()) {
+        \\        req.setHeader("X-Tier", tier);
+        \\    }
+        \\    if (tier.matches("^gold$")) {
+        \\        req.setHeader("X-Gold", note);
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 2), rules.states.len);
+    try testing.expectEqualStrings("tier", rules.states[0].name);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "free/x";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try expectHeader(&host, .client_request, "X-Tier", &.{"free-GET"});
+    try expectHeader(&host, .client_request, "X-Gold", &.{});
+
+    var paid = MockHost.init(testing.allocator);
+    defer paid.deinit();
+    paid.messages[@backingInt(Target.client_request)].path = "paid/x";
+    _ = runRemap(&rules, &paid);
+    try expectHeader(&paid, .client_request, "X-Tier", &.{});
+    try expectHeader(&paid, .client_request, "X-Gold", &.{"paid/x"});
+}
+
+test "states are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = "pub fn remap() void {\n    s.set(\"a\");\n}";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "const s = burrow.state(\"\");\n" ++ remap, 2, "a state's name is 1-64" },
+        .{ head ++ "const s = burrow.state(\"a b\");\n" ++ remap, 2, "a state's name is 1-64" },
+        .{ head ++ "const s = burrow.state(\"a\", \"b\");\n" ++ remap, 2, "burrow.state takes the state's name" },
+        .{ head ++ "const s = burrow.state(\"a\");\nconst t = burrow.state(\"a\");\n" ++ remap, 3, "state \"a\" is already declared, as s" },
+        .{ head ++ "const s = burrow.state(\"a\");\nconst s = burrow.counter(\"b\");\n" ++ remap, 3, "'s' is already declared" },
+        .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.append(\"x\");\n}", 4, "a state has set(value) and clear()" },
+        .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.set();\n}", 4, "takes 1 argument(s), not 0" },
+        .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.clear(\"x\");\n}", 4, "takes 0 argument(s), not 1" },
+        .{ head ++ "pub fn remap() void {\n    t.set(\"a\");\n}", 3, "" },
+        .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    if (s.decoded().eql(\"x\")) {\n        s.clear();\n    }\n}", 4, "" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "a rules file declares at most max_states states" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "const burrow = @import(\"burrow\");\n");
+    for (0..plan.max_states + 1) |i| {
+        try source.print(testing.allocator, "const s{d} = burrow.state(\"s{d}\");\n", .{ i, i });
+    }
+    try expectRejected(source.items, plan.max_states + 2, "at most 64 states");
 }
 
 test "a rules file declares at most max_counters counters" {
