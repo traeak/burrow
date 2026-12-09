@@ -1,0 +1,2084 @@
+//  Licensed to the Apache Software Foundation (ASF) under one
+//  or more contributor license agreements.  See the NOTICE file
+//  distributed with this work for additional information
+//  regarding copyright ownership.  The ASF licenses this file
+//  to you under the Apache License, Version 2.0 (the
+//  "License"); you may not use this file except in compliance
+//  with the License.  You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+
+const std = @import("std");
+const plan = @import("plan.zig");
+const interp = @import("interp.zig");
+const loader = @import("loader.zig");
+const MockHost = @import("mock_host.zig");
+
+const testing = std.testing;
+const Target = plan.Target;
+
+/// The overview example from the plugin's documentation, which uses most of
+/// what the loader accepts. Tests count its lines from after the license
+/// header, which the documentation leaves out too.
+const doc_example = afterLicense(@embedFile("examples/overview.zig"));
+
+/// The example files the documentation includes. Each must load as a remap
+/// rule's rules file.
+const examples = [_]struct { name: []const u8, source: []const u8 }{
+    .{ .name = "cors.zig", .source = @embedFile("examples/cors.zig") },
+    .{ .name = "debug.zig", .source = @embedFile("examples/debug.zig") },
+    .{ .name = "best_effort.zig", .source = @embedFile("examples/best_effort.zig") },
+    .{ .name = "cache_report.zig", .source = @embedFile("examples/cache_report.zig") },
+    .{ .name = "hello.zig", .source = @embedFile("examples/hello.zig") },
+    .{ .name = "origin_errors.zig", .source = @embedFile("examples/origin_errors.zig") },
+    .{ .name = "origin_request.zig", .source = @embedFile("examples/origin_request.zig") },
+    .{ .name = "overview.zig", .source = @embedFile("examples/overview.zig") },
+    .{ .name = "plugins.zig", .source = @embedFile("examples/plugins.zig") },
+    .{ .name = "redirects.zig", .source = @embedFile("examples/redirects.zig") },
+    .{ .name = "patterns.zig", .source = @embedFile("examples/patterns.zig") },
+    .{ .name = "client_ip.zig", .source = @embedFile("examples/client_ip.zig") },
+    .{ .name = "security_headers.zig", .source = @embedFile("examples/security_headers.zig") },
+    .{ .name = "settings.zig", .source = @embedFile("examples/settings.zig") },
+    .{ .name = "tenants.zig", .source = @embedFile("examples/tenants.zig") },
+    .{ .name = "urls.zig", .source = @embedFile("examples/urls.zig") },
+};
+
+fn afterLicense(comptime source: []const u8) []const u8 {
+    const marker = "limitations under the License.\n\n";
+    const at = std.mem.indexOf(u8, source, marker) orelse @compileError("example has no license header");
+    return source[at + marker.len ..];
+}
+
+fn loadOk(source: []const u8) !loader.Rules {
+    var diag: loader.Diagnostic = .{};
+    return loader.load(testing.allocator, source, &diag) catch |err| {
+        std.debug.print("unexpected load failure at {d}:{d}: {s}\n", .{ diag.line, diag.column, diag.message() });
+        return err;
+    };
+}
+
+fn expectRejected(source: []const u8, line: usize, needle: []const u8) !void {
+    var diag: loader.Diagnostic = .{};
+    if (loader.load(testing.allocator, source, &diag)) |rules| {
+        var r = rules;
+        r.deinit();
+        std.debug.print("expected rejection containing \"{s}\" for:\n{s}\n", .{ needle, source });
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expectEqual(error.InvalidRules, err);
+    }
+    if (diag.line != line or std.mem.indexOf(u8, diag.message(), needle) == null) {
+        std.debug.print("expected line {d} containing \"{s}\", got {d}:{d}: {s}\nsource:\n{s}\n", .{ line, needle, diag.line, diag.column, diag.message(), source });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn runRemap(rules: *const loader.Rules, host: *MockHost) interp.Result {
+    var scratch: [256]u8 = undefined;
+    return interp.run(MockHost, host, rules.planFor(.remap).?, &scratch);
+}
+
+fn expectHeader(host: *MockHost, target: Target, name: []const u8, expected: []const []const u8) !void {
+    var buf: [8][]const u8 = undefined;
+    const got = host.values(target, name, &buf);
+    try testing.expectEqual(expected.len, got.len);
+    for (expected, got) |e, g| {
+        try testing.expectEqualStrings(e, g);
+    }
+}
+
+test "the doc example loads" {
+    var rules = try loadOk(doc_example);
+    defer rules.deinit();
+
+    try testing.expectEqual(plan.ErrorPolicy.fail_closed, rules.on_error);
+    try testing.expectEqual(@as(usize, 2), rules.plugins.len);
+    try testing.expectEqualStrings("cachekey", rules.plugins[0].name);
+    try testing.expectEqualStrings("cachekey.so", rules.plugins[0].path);
+    try testing.expectEqual(@as(usize, 2), rules.plugins[0].args.len);
+    try testing.expectEqualStrings("--remove-all-params=true", rules.plugins[0].args[1]);
+    try testing.expectEqual(@as(usize, 13), rules.plugins[1].line);
+    try testing.expect(rules.planFor(.remap) != null);
+    try testing.expect(rules.planFor(.send_response) != null);
+    try testing.expect(rules.planFor(.read_request) == null);
+}
+
+test "the doc example routes requests" {
+    var rules = try loadOk(doc_example);
+    defer rules.deinit();
+
+    const Case = struct { method: []const u8, path: []const u8, ctype: ?[]const u8, debug: bool, route: []const u8, plugins: []const u16 };
+    const cases = [_]Case{
+        .{ .method = "GET", .path = "static/a.png", .ctype = null, .debug = false, .route = "static", .plugins = &.{1} },
+        .{ .method = "GET", .path = "x/site.css", .ctype = null, .debug = true, .route = "static", .plugins = &.{ 1, 0 } },
+        .{ .method = "POST", .path = "api/v1", .ctype = "Application/JSON; charset=utf-8", .debug = false, .route = "api", .plugins = &.{} },
+        .{ .method = "POST", .path = "api/v1", .ctype = "text/plain", .debug = false, .route = "web", .plugins = &.{} },
+        .{ .method = "GET", .path = "", .ctype = null, .debug = true, .route = "web", .plugins = &.{0} },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.method = c.method;
+        req.path = c.path;
+        try host.addField(.client_request, "Cookie", "a=1");
+        if (c.ctype) |t| {
+            try host.addField(.client_request, "Content-Type", t);
+        }
+        if (c.debug) {
+            try host.addField(.client_request, "X-Debug", "1");
+        }
+
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        try expectHeader(&host, .client_request, "X-Route", &.{c.route});
+        try testing.expectEqualSlices(u16, c.plugins, host.plugins_called.items);
+        const cookie: []const []const u8 = if (std.mem.eql(u8, c.route, "api")) &.{} else &.{"a=1"};
+        try expectHeader(&host, .client_request, "Cookie", cookie);
+        var info_buf: [64]u8 = undefined;
+        const info = try std.fmt.bufPrint(&info_buf, "m={s};p={s}", .{ c.method, c.path });
+        try expectHeader(&host, .client_request, "X-Request-Info", &.{info});
+    }
+}
+
+test "the doc example's response hook uses the status" {
+    var rules = try loadOk(doc_example);
+    defer rules.deinit();
+
+    for ([_]u16{ 200, 503 }) |code| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_response)].status = code;
+        try host.addField(.client_response, "Server", "ATS");
+        try host.addField(.client_request, "Origin", "https://a.example");
+        try host.addField(.client_response, "Vary", "Accept-Encoding");
+
+        var scratch: [64]u8 = undefined;
+        const result = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        try expectHeader(&host, .client_response, "Server", &.{});
+        try expectHeader(&host, .client_response, "Vary", &.{ "Accept-Encoding", "Origin" });
+        const cc: []const []const u8 = if (500 <= code) &.{"no-store"} else &.{};
+        try expectHeader(&host, .client_response, "Cache-Control", cc);
+    }
+}
+
+test "on_error, setStatus, escapes and empty tuples" {
+    var rules = try loadOk(
+        \\const burrow = @import("burrow");
+        \\pub const on_error = .fail_closed;
+        \\const p = burrow.plugin("p.so", .{});
+        \\pub fn read_response(resp: burrow.ServerResponse) void {
+        \\    if (resp.status().eql(404)) {
+        \\        resp.setStatus(410);
+        \\        resp.setHeader("X-Esc", "tab\there \x41");
+        \\        resp.setHeader("X-Empty", .{});
+        \\    }
+        \\}
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    p.run();
+        \\}
+    );
+    defer rules.deinit();
+    try testing.expectEqual(plan.ErrorPolicy.fail_closed, rules.on_error);
+    try testing.expectEqual(@as(usize, 0), rules.plugins[0].args.len);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.server_response)].status = 404;
+    var scratch: [64]u8 = undefined;
+    const p = rules.planFor(.read_response).?;
+    try testing.expectEqual(plan.ErrorPolicy.fail_closed, p.on_error);
+    _ = interp.run(MockHost, &host, p, &scratch);
+    try testing.expectEqual(@as(u16, 410), host.messages[@backingInt(Target.server_response)].status);
+    try expectHeader(&host, .server_response, "X-Esc", &.{"tab\there A"});
+    try expectHeader(&host, .server_response, "X-Empty", &.{""});
+}
+
+test "rejected at load, with the line of the problem" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const Case = struct { []const u8, usize, []const u8 };
+    const cases = [_]Case{
+        // The doc's list of load-time rejections.
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest, resp: burrow.ClientResponse) void {}", 2, "cannot see the client response" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.setHeader(\"A\", \"b\");\n}", 3, "send_response cannot change the client request" },
+        .{ head ++ "const p = burrow.plugin(\"p.so\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    p.run();\n}", 4, "plugins can only run in remap" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    while (true) {}\n}", 3, "'while' is not allowed" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    for (x) |y| {}\n}", 3, "'for' is not allowed" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    remap(req);\n}", 3, "expected a method call" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    const x = 1;\n}", 3, "only if/else and method calls" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    x = 1;\n}", 3, "only if/else and method calls" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"A\", x[0]);\n}", 3, "'[' is not allowed" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"A\", 1 + 2);\n}", 3, "'+' is not allowed" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"Bad Name\", \"v\");\n}", 3, "token characters" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.addHeader(\"A\", \"x\\r\\nInjected: 1\");\n}", 3, "CR, LF or NUL" },
+        // Syntax and structure.
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"A\" \"b\");\n}", 3, "expected" },
+        .{ head ++ "fn remap(req: burrow.ClientRequest) void {}", 2, "only allowed in 'pub fn hook" },
+        .{ head ++ "pub fn helper(req: burrow.ClientRequest) void {}", 2, "is not a hook" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {}\npub fn remap(req: burrow.ClientRequest) void {}", 3, "defined twice" },
+        .{ head ++ "pub fn remap(req: u32) void {}", 2, "parameter type must be" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) u32 {}", 2, "must return void" },
+        .{ head ++ "var x = 1;", 2, "'var' is not allowed" },
+        .{ head ++ "const x = 1;", 2, "a declaration must be" },
+        .{ head ++ "const std = @import(\"std\");", 2, "only import allowed" },
+        .{ head ++ "pub const on_error = .maybe;", 2, "on_error must be" },
+        .{ head ++ "const p = burrow.plugin(\"p.so\");\nconst p = burrow.plugin(\"q.so\");", 3, "already declared" },
+        .{ head ++ "const p = burrow.plugin(\"\");", 2, "plugin path is empty" },
+        .{ head ++ "const p = burrow.plugin(\"p.so\", .{1});", 2, "expected a string literal" },
+        .{ head ++ "const p = burrow.plugin(\"p.so\\x00\");", 2, "may not contain NUL" },
+        .{ head ++ "const p = burrow.plugin(\"p.so\", .{\"a\\x00b\"});", 2, "may not contain NUL" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"A\", \"\\q\");\n}", 3, "invalid escape" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    other.setHeader(\"A\", \"b\");\n}", 3, "'other' is not a parameter" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.frob(\"A\");\n}", 3, "unknown method 'frob'" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"A\");\n}", 3, "takes 2 argument" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.header(\"A\")) {}\n}", 3, "a condition is a test" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.header(\"A\").like(\"x\")) {}\n}", 3, "unknown test 'like'" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.path().exists()) {}\n}", 3, "exists() applies to header" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.status().eql(200)) {}\n}", 3, "status() is only available in read_response and send_response" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    if (req.status().eql(200)) {\n        resp.rmHeader(\"A\");\n    }\n}", 3, "status() in send_response is only available on the client response" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setStatus(500);\n}", 3, "setStatus() is only available in read_response and send_response" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setStatus(700);\n}", 3, "outside 100-599" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setStatus(0x1F4);\n}", 3, "plain decimal" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    if (resp.status().in(599, 500)) {}\n}", 3, "is empty" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setHeader(\"A\", resp.path());\n}", 3, "only available on the client request" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest, req: burrow.ClientRequest, r2: burrow.ClientRequest) void {}", 2, "already parameter 'req'" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.header(\"A\").exists()) |x| {}\n}", 3, "only matches(...) and matchesNoCase(...) can capture" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"A\", .{ \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\", \"10\", \"11\", \"12\", \"13\", \"14\", \"15\", \"16\", \"17\" });\n}", 3, "at most 16 parts" },
+        .{ "const a = 1;\x00", 1, "NUL byte" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "files over the size limit are rejected" {
+    const big = try testing.allocator.alloc(u8, loader.max_source_len + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try expectRejected(big, 1, "larger than");
+}
+
+test "the token patterns that make the parser recurse are rejected" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const body = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const Case = struct { []const u8, usize, []const u8 };
+    const cases = [_]Case{
+        // An if as another if's unbraced body, or as an expression.
+        .{ body ++ "    if (req.header(\"A\").exists()) if (req.header(\"B\").exists()) req.rmHeader(\"C\");\n}", 3, "'if' must start a statement" },
+        .{ body ++ "    req.setHeader(\"A\", if (x) \"a\" else \"b\");\n}", 3, "'if' must start a statement" },
+        // A fn type, whose return type can be another fn type.
+        .{ head ++ "pub fn remap(req: fn () fn () void) void {}", 2, "only allowed in 'pub fn hook" },
+        // A binary ! builds an error union type.
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) a!b {}", 2, "'!' is only allowed as 'not'" },
+        .{ body ++ "    pub const x = 1;\n}", 3, "'pub' is only allowed at the top level" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "deep nesting is rejected before the parser recurses" {
+    const pre = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
+    const post = "}\n";
+    const leaf = "req.header(\"A\").exists()";
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+
+    // Parentheses, negations and nested blocks in a condition, and an
+    // else-if chain, far past the limit.
+    const shapes = [_][3][]const u8{
+        .{ "if (", "(", leaf ++ ") {}\n" },
+        .{ "if (", "!", leaf ++ ") {}\n" },
+        .{ "if (", "{", leaf ++ ") {}\n" },
+        .{ "if (" ++ leaf ++ ") {} ", "else if (" ++ leaf ++ ") {} ", "\n" },
+    };
+    for (shapes) |shape| {
+        buf.clearRetainingCapacity();
+        try buf.appendSlice(testing.allocator, pre);
+        try buf.appendSlice(testing.allocator, shape[0]);
+        for (0..5000) |_| {
+            try buf.appendSlice(testing.allocator, shape[1]);
+        }
+        try buf.appendSlice(testing.allocator, shape[2]);
+        try buf.appendSlice(testing.allocator, post);
+        var diag: loader.Diagnostic = .{};
+        try testing.expectError(error.InvalidRules, loader.load(testing.allocator, buf.items, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.message(), "nest more than") != null);
+    }
+}
+
+test "an else-if chain within the nesting limit loads and runs" {
+    const n = 40;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    const a = testing.allocator;
+    try buf.appendSlice(a, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n");
+    for (0..n) |i| {
+        try buf.print(a, "    {s}if (req.header(\"X-K\").eql(\"{d}\")) {{ req.setHeader(\"X-Hit\", \"{d}\"); }}", .{ if (i == 0) "" else "else ", i, i });
+    }
+    try buf.appendSlice(a, " else { req.setHeader(\"X-Hit\", \"none\"); }\n}\n");
+    var rules = try loadOk(buf.items);
+    defer rules.deinit();
+
+    for ([_][]const u8{ "0", "17", "39", "40" }) |k| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        try host.addField(.client_request, "X-K", k);
+        _ = runRemap(&rules, &host);
+        const expected = if (std.mem.eql(u8, k, "40")) "none" else k;
+        try expectHeader(&host, .client_request, "X-Hit", &.{expected});
+    }
+}
+
+/// A random boolean expression over headers A, B and C, rendered as DSL
+/// source and evaluated directly as the reference.
+const Expr = struct {
+    source: std.ArrayList(u8) = .empty,
+
+    fn gen(self: *Expr, a: std.mem.Allocator, rng: std.Random, depth: usize, eval: *const [3]bool, value: *bool) !void {
+        const choice = if (depth == 0) 0 else rng.uintLessThan(u8, 5);
+        switch (choice) {
+            0, 1 => {
+                const i = rng.uintLessThan(usize, 3);
+                try self.source.print(a, "req.header(\"{c}\").exists()", .{"ABC"[i]});
+                value.* = eval[i];
+            },
+            2 => {
+                try self.source.appendSlice(a, "!");
+                // Wrap so `!` applies to the whole operand.
+                try self.source.appendSlice(a, "(");
+                var v: bool = undefined;
+                try self.gen(a, rng, depth - 1, eval, &v);
+                try self.source.appendSlice(a, ")");
+                value.* = !v;
+            },
+            else => {
+                const is_and = choice == 3;
+                var l: bool = undefined;
+                var r: bool = undefined;
+                try self.source.appendSlice(a, "(");
+                try self.gen(a, rng, depth - 1, eval, &l);
+                try self.source.appendSlice(a, if (is_and) " and " else " or ");
+                try self.gen(a, rng, depth - 1, eval, &r);
+                try self.source.appendSlice(a, ")");
+                value.* = if (is_and) l and r else l or r;
+            },
+        }
+    }
+};
+
+test "boolean conditions agree with a reference evaluator" {
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const rng = prng.random();
+    const a = testing.allocator;
+
+    for (0..300) |_| {
+        const seed = rng.int(u64);
+        // Generate once per assignment from the same seed, so the source is
+        // identical and only the reference value changes.
+        var results: [8]bool = undefined;
+        var source: []u8 = &.{};
+        defer a.free(source);
+        for (0..8) |bits| {
+            const eval = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            var gen_prng: std.Random.DefaultPrng = .init(seed);
+            var expr: Expr = .{};
+            defer expr.source.deinit(a);
+            try expr.gen(a, gen_prng.random(), 4, &eval, &results[bits]);
+            if (bits == 0) {
+                source = try std.fmt.allocPrint(a,
+                    \\const burrow = @import("burrow");
+                    \\pub fn remap(req: burrow.ClientRequest) void {{
+                    \\    if ({s}) {{ req.setHeader("X-R", "t"); }} else {{ req.setHeader("X-R", "f"); }}
+                    \\}}
+                , .{expr.source.items});
+            }
+        }
+
+        var rules = try loadOk(source);
+        defer rules.deinit();
+        for (0..8) |bits| {
+            var host = MockHost.init(a);
+            defer host.deinit();
+            for (0..3) |i| {
+                if (bits & (@as(usize, 1) << @intCast(i)) != 0) {
+                    try host.addField(.client_request, "ABC"[i..][0..1], "1");
+                }
+            }
+            _ = runRemap(&rules, &host);
+            const expected: []const u8 = if (results[bits]) "t" else "f";
+            expectHeader(&host, .client_request, "X-R", &.{expected}) catch |err| {
+                std.debug.print("assignment {b:0>3} for {s}\n", .{ bits, source });
+                return err;
+            };
+        }
+    }
+}
+
+test "a long flat and/or chain loads and evaluates" {
+    const a = testing.allocator;
+    // 500 operands: the parser builds them left-deep, one level each.
+    const n = 500;
+    for ([_][]const u8{ " or ", " and " }) |op| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    if (");
+        for (0..n) |i| {
+            if (i != 0) {
+                try buf.appendSlice(a, op);
+            }
+            // The last operand differs, so it decides "or" when the rest are false.
+            try buf.appendSlice(a, if (i == n - 1) "req.header(\"Last\").exists()" else "req.header(\"A\").exists()");
+        }
+        try buf.appendSlice(a, ") { req.setHeader(\"X-R\", \"t\"); } else { req.setHeader(\"X-R\", \"f\"); }\n}\n");
+        var rules = try loadOk(buf.items);
+        defer rules.deinit();
+
+        const is_or = std.mem.eql(u8, op, " or ");
+        for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, false }, .{ true, true } }) |present| {
+            var host = MockHost.init(a);
+            defer host.deinit();
+            if (present[0]) {
+                try host.addField(.client_request, "A", "1");
+            }
+            if (present[1]) {
+                try host.addField(.client_request, "Last", "1");
+            }
+            _ = runRemap(&rules, &host);
+            const want = if (is_or) present[0] or present[1] else present[0] and present[1];
+            try expectHeader(&host, .client_request, "X-R", &.{if (want) "t" else "f"});
+        }
+    }
+}
+
+test "every prefix of a valid file loads or fails cleanly" {
+    for (0..doc_example.len + 1) |n| {
+        var diag: loader.Diagnostic = .{};
+        if (loader.load(testing.allocator, doc_example[0..n], &diag)) |rules| {
+            var r = rules;
+            r.deinit();
+        } else |err| {
+            try testing.expectEqual(error.InvalidRules, err);
+            try testing.expect(1 <= diag.line);
+        }
+    }
+}
+
+fn loadForAllocFailure(gpa: std.mem.Allocator, source: []const u8) !void {
+    var diag: loader.Diagnostic = .{};
+    var rules = try loader.load(gpa, source, &diag);
+    rules.deinit();
+}
+
+test "allocation failure anywhere in load leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, loadForAllocFailure, .{doc_example});
+}
+
+const NestingResult = struct { ok: bool = false };
+
+fn loadAtLimit(source: []const u8, result: *NestingResult) void {
+    var diag: loader.Diagnostic = .{};
+    var rules = loader.load(std.heap.page_allocator, source, &diag) catch return;
+    rules.deinit();
+    result.ok = true;
+}
+
+test "a file at the nesting limit loads on a small stack" {
+    // Every kind of nesting the pre-scan counts is used at once. The body's
+    // brace is depth 1; the else-if chain at depth 1 has one link per unit
+    // (the first if starts it, the first nested if extends it); each nested
+    // if leaves a brace open; the innermost if then adds a paren and a run of
+    // bangs. At the bangs: depth 17 + chain 15 + 16 bangs = 48.
+    const a = testing.allocator;
+    const leaf = "req.header(\"A\").exists()";
+    const units = 15;
+    var sources: [2][]u8 = undefined;
+    for (&sources, [_]usize{ 16, 17 }) |*src, bangs| {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(a);
+        try buf.appendSlice(a, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n");
+        for (0..units) |_| {
+            try buf.appendSlice(a, "if (" ++ leaf ++ ") {} else ");
+        }
+        for (0..units) |_| {
+            try buf.appendSlice(a, "if (!(" ++ leaf ++ ")) { ");
+        }
+        try buf.appendSlice(a, "if (");
+        try buf.appendNTimes(a, '!', bangs);
+        try buf.appendSlice(a, "(((((" ++ leaf ++ ")))))) { req.setHeader(\"X-Deep\", \"1\"); }");
+        for (0..units) |_| {
+            try buf.appendSlice(a, " }");
+        }
+        try buf.appendSlice(a, "\n}\n");
+        src.* = try buf.toOwnedSlice(a);
+    }
+    defer for (sources) |src| a.free(src);
+
+    var diag: loader.Diagnostic = .{};
+    try testing.expectError(error.InvalidRules, loader.load(a, sources[1], &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "nest more than") != null);
+
+    // ATS threads default to 1 MiB stacks. Measured at this limit, a load
+    // needs 32-64 KiB of stack in ReleaseSafe and 128-192 KiB in Debug, so
+    // 256 KiB fails loudly if parsing or lowering grows much. The test
+    // binary's static TLS comes out of the thread's stack, so it is added
+    // on top.
+    var result: NestingResult = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = test_tls_allowance + 256 * 1024 }, loadAtLimit, .{ sources[0], &result });
+    thread.join();
+    if (!result.ok) {
+        _ = loader.load(a, sources[0], &diag) catch {};
+        std.debug.print("{d}:{d}: {s}\n", .{ diag.line, diag.column, diag.message() });
+    }
+    try testing.expect(result.ok);
+}
+
+/// The test runner's static TLS (about 256 KiB), which glibc carves out of
+/// each thread's stack, rounded up. If a toolchain's TLS outgrows it,
+/// Thread.spawn aborts on EINVAL instead of the test failing, so raise it.
+const test_tls_allowance = 272 * 1024;
+
+/// Repeats unit to fill budget between pre and post.
+fn repeated(a: std.mem.Allocator, pre: []const u8, unit: []const u8, post: []const u8, budget: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, pre);
+    const room = budget -| (pre.len + post.len);
+    for (0..room / unit.len) |_| {
+        try buf.appendSlice(a, unit);
+    }
+    try buf.appendSlice(a, post);
+    return buf.toOwnedSlice(a);
+}
+
+const SweepState = struct { loaded: usize = 0, rejected: usize = 0 };
+
+fn sweepLoad(source: []const u8, state: *SweepState) void {
+    var diag: loader.Diagnostic = .{};
+    if (loader.load(std.heap.page_allocator, source, &diag)) |rules| {
+        var r = rules;
+        r.deinit();
+        state.loaded += 1;
+    } else |_| {
+        state.rejected += 1;
+    }
+}
+
+test "repeating any allowed token pattern in any position cannot overflow the stack" {
+    // Each pattern is repeated to fill a short file and a file at the size
+    // limit, in each position a rule can put it, and loaded on a thread
+    // with a bounded stack: a stack overflow kills the test. The worst
+    // case, nesting .{ to the limit, needs up to 256 KiB in ReleaseSafe
+    // and 384-512 KiB in Debug, against ATS's 1 MiB thread stacks.
+    const units = [_][]const u8{
+        "(",               ")",               "{",                 "}",          "!",                               ".",                               ",",                                             ";",
+        ":",               "=",               "a ",                "\"s\"",      "1 ",                              "@import",                         "and ",                                          "or ",
+        "if ",             "else ",           "const ",            "pub ",       "fn ",                             "/// d\n",                         "//! d\n",                                       "a.",
+        ".{",              "a(",              "a.b(",              "x: ",        "a = ",                            "!(",                              "(!",                                            "a and ",
+        "a or ",           ".{.",             "@import(",          "a: {",       "{a: ",                            "x = .{",                          ".a = ",                                         "a.b.c",
+        "a()(",            "a()",             ".a",                "= =",        "a!",                              "!a",                              "a.b().c(",                                      "if (a) ",
+        "else {",          "fn () ",          "a: ",               "({",         "{(",                              ".{ .{",                           "a(.{",                                          "if (a) {",
+        "else if (a) {} ", "if (a) {} else ", "pub fn x() void {", "const a = ", "req.header(\"A\").exists() and ", "!req.header(\"A\").exists() or ", "pub fn remap(req: burrow.ClientRequest) void {} ",
+    };
+    const hdr = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
+    const contexts = [_][2][]const u8{
+        .{ "", "" },
+        .{ hdr, "\n}\n" },
+        .{ hdr ++ "if (", ") {}\n}\n" },
+        .{ hdr ++ "req.setHeader(\"A\", ", ");\n}\n" },
+        .{ "const burrow = @import(\"burrow\");\nconst p = burrow.plugin(\"x\", ", ");\n" },
+        .{ "const burrow = @import(\"burrow\");\npub fn remap(", ") void {}" },
+        .{ hdr ++ "if (req.header(\"A\").exists()) {} else ", "\n}\n" },
+    };
+    const usable: usize = if (@import("builtin").mode == .debug) 512 * 1024 else 256 * 1024;
+
+    var state: SweepState = .{};
+    for (contexts) |ctx| {
+        for (units) |unit| {
+            for ([_]usize{ 60, loader.max_source_len }) |budget| {
+                const source = try repeated(testing.allocator, ctx[0], unit, ctx[1], budget);
+                defer testing.allocator.free(source);
+                const thread = try std.Thread.spawn(.{ .stack_size = test_tls_allowance + usable }, sweepLoad, .{ source, &state });
+                thread.join();
+            }
+        }
+    }
+    try testing.expectEqual(contexts.len * units.len * 2, state.loaded + state.rejected);
+}
+
+test "every documentation example loads as a remap rule's rules file" {
+    for (examples) |e| {
+        var diag: loader.Diagnostic = .{};
+        var rules = loader.load(testing.allocator, e.source, &diag) catch |err| {
+            std.debug.print("{s}:{d}:{d}: {s}\n", .{ e.name, diag.line, diag.column, diag.message() });
+            return err;
+        };
+        defer rules.deinit();
+        loader.checkRemapRule(&rules, &diag) catch |err| {
+            std.debug.print("{s}:{d}:{d}: {s}\n", .{ e.name, diag.line, diag.column, diag.message() });
+            return err;
+        };
+    }
+}
+
+fn expectRemapRejected(source: []const u8, line: usize, column: usize, message: []const u8) !void {
+    var diag: loader.Diagnostic = .{};
+    var rules = try loader.load(testing.allocator, source, &diag);
+    defer rules.deinit();
+    try testing.expectError(error.InvalidRules, loader.checkRemapRule(&rules, &diag));
+    try testing.expectEqualStrings(message, diag.message());
+    try testing.expectEqual(line, diag.line);
+    try testing.expectEqual(column, diag.column);
+}
+
+test "a remap rule's rules file cannot use read_request or call zig_dsl.so" {
+    try expectRemapRejected(
+        \\const burrow = @import("burrow");
+        \\pub fn read_request(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-A", "1");
+        \\}
+    , 2, 8, "read_request runs before remap, so a remap rule cannot use it; use remap");
+    try expectRemapRejected(
+        \\const burrow = @import("burrow");
+        \\const me = burrow.plugin("/opt/ats/libexec/zig_dsl.so", .{"rules.zig"});
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    me.run();
+        \\}
+    , 2, 7, "a rules file cannot call zig_dsl.so itself");
+}
+
+test "a remap rule's rules file declares at most max_plugins plugins" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, "const burrow = @import(\"burrow\");\n");
+    for (0..loader.max_plugins + 1) |i| {
+        try buf.print(testing.allocator, "const p{d} = burrow.plugin(\"a.so\", .{{}});\n", .{i});
+    }
+    var msg: [64]u8 = undefined;
+    try expectRemapRejected(buf.items, loader.max_plugins + 2, 7, try std.fmt.bufPrint(&msg, "a rules file may declare at most {d} plugins", .{loader.max_plugins}));
+}
+
+test "setConfig takes a literal of the setting's type, in any hook" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("live/")) {
+        \\        burrow.setConfig("proxy.config.http.cache.http", false);
+        \\        burrow.setConfig("proxy.config.http.cache.max_open_read_retries", -1);
+        \\        burrow.setConfig("proxy.config.http.connect_attempts_timeout", 0x1E);
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response() void {
+        \\    burrow.setConfig("proxy.config.http.response_server_str", "edge");
+        \\    burrow.setConfig("proxy.config.http.cache.heuristic_lm_factor", 0.5);
+        \\    burrow.setConfig("proxy.config.http.background_fill_completed_threshold", 1);
+        \\    burrow.setConfig("proxy.config.http.chunking_enabled", true);
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const c = rules.configs;
+    try testing.expectEqual(@as(usize, 7), c.len);
+    try testing.expectEqual(plan.findSetting("proxy.config.http.cache.http").?, c[0].setting);
+    try testing.expectEqual(@as(i64, 0), c[0].value.int);
+    try testing.expectEqual(@as(i64, -1), c[1].value.int);
+    try testing.expectEqual(@as(i64, 30), c[2].value.int);
+    try testing.expectEqual(@as(f32, 0.5), c[4].value.float);
+    try testing.expectEqual(@as(f32, 1), c[5].value.float);
+    try testing.expectEqual(@as(i64, 1), c[6].value.int);
+    try testing.expectEqual(@as(usize, 12), rules.config_decls[3].line);
+    try testing.expectEqual(@as(usize, 5), rules.config_decls[3].column);
+    try testing.expectEqualStrings("proxy.config.http.response_server_str", rules.config_decls[3].name);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "live/a";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    var scratch: [1]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    const set = host.configs_set.items;
+    try testing.expectEqual(@as(usize, 7), set.len);
+    try testing.expectEqualStrings("edge", set[3].value.string);
+    try testing.expectEqual(@as(u8, 0), set[3].value.string.ptr[set[3].value.string.len]);
+}
+
+test "setConfig rejects unknown settings and values of the wrong type" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "burrow.setConfig(\"\", 0);\n}", 3, "setting name is empty" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.future\", req.header(\"A\"));\n}", 3, "takes a number, true, false or a string literal" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\", \"0\");\n}", 3, "takes an integer, true or false" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\", 1.5);\n}", 3, "takes an integer, not 1.5" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\", 9223372036854775808);\n}", 3, "out of range" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\", -9223372036854775808);\n}", 0, "" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.heuristic_lm_factor\", \"0.5\");\n}", 3, "takes a number" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.heuristic_lm_factor\", 1e39);\n}", 3, "out of range" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.response_server_str\", 1);\n}", 3, "takes a string literal" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.response_server_str\", \"a\\x00b\");\n}", 3, "may not contain control characters" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.response_server_str\", \"ATS\\r\\nX-Injected: 1\");\n}", 3, "may not contain control characters" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.no_such_string\", \"a\\nb\");\n}", 3, "may not contain control characters" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.response_server_str\", req.header(\"A\"));\n}", 3, "takes a string literal" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\");\n}", 3, "takes 2 argument(s), not 1" },
+        .{ head ++ "burrow.setConfg(\"proxy.config.http.cache.http\", 0);\n}", 3, "unknown function 'burrow.setConfg'" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\", - 1 - 1);\n}", 3, "only allowed as the sign of a number" },
+        .{ head ++ "burrow.setConfig(\"proxy.config.http.cache.http\", --1);\n}", 3, "only allowed as the sign of a number" },
+        .{ head ++ "if (req.header(\"A\").eql(-1)) {}\n}", 3, "expected a string literal" },
+    };
+    for (cases) |c| {
+        if (c[1] == 0) {
+            // The most negative i64 is a valid value.
+            var rules = try loadOk(c[0]);
+            rules.deinit();
+            continue;
+        }
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "setConfig loads a setting the table doesn't have, typed by its literal" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap() void {
+        \\    burrow.setConfig("proxy.config.future.count", -3);
+        \\    burrow.setConfig("proxy.config.future.ratio", 0.25);
+        \\    burrow.setConfig("proxy.config.future.name", "x");
+        \\    burrow.setConfig("proxy.config.future.flag", true);
+        \\    burrow.setConfig("proxy.config.diags.debug.enabled", 1);
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const c = rules.configs;
+    try testing.expectEqual(@as(usize, 5), c.len);
+    for (c) |set| {
+        try testing.expectEqual(@as(?u16, null), set.setting);
+    }
+    try testing.expectEqual(@as(i64, -3), c[0].value.int);
+    try testing.expectEqual(@as(f32, 0.25), c[1].value.float);
+    try testing.expectEqualStrings("x", rules.planFor(.remap).?.strings[c[2].value.string]);
+    try testing.expectEqual(@as(i64, 1), c[3].value.int);
+    try testing.expectEqualStrings("proxy.config.diags.debug.enabled", rules.config_decls[4].name);
+    try testing.expectEqual(@as(usize, 7), rules.config_decls[4].line);
+}
+
+test "URL accessors and setters" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("api/v1/") and req.query().contains("debug=1")) {
+        \\        req.setPath(.{ "/v2/", req.header("X-Rest") });
+        \\        req.setQuery("");
+        \\    } else if (req.scheme().eql("http") and req.port().eql("80")) {
+        \\        req.setHost("origin-b.example");
+        \\        req.setPort(8080);
+        \\        req.setScheme("https");
+        \\    }
+        \\    req.setHeader("X-Url", .{ req.scheme(), "://", req.host(), ":", req.port(), "/", req.path(), "?", req.query() });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const req = &host.messages[@backingInt(Target.client_request)];
+    req.path = "api/v1/users";
+    req.query = "debug=1&x=2";
+    try host.addField(.client_request, "X-Rest", "users");
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.Outcome.completed, result.outcome);
+    try testing.expectEqual(interp.RemapStatus.did_remap, result.remap_status);
+    try testing.expectEqualStrings("v2/users", req.path);
+    try testing.expectEqualStrings("", req.query);
+
+    var other = MockHost.init(testing.allocator);
+    defer other.deinit();
+    _ = runRemap(&rules, &other);
+    var buf: [1][]const u8 = undefined;
+    try testing.expectEqualStrings("https://origin-b.example:8080/?", other.values(.client_request, "X-Url", &buf)[0]);
+}
+
+test "URL setters are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setPath(\"a\");\n}", 3, "only available in remap" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.setHost(\"a\");\n}", 3, "only available in remap" },
+        .{ remap ++ "req.setPath(\"a b\");\n}", 3, "can't be this part of a URL" },
+        .{ remap ++ "req.setPath(\"a?b=1\");\n}", 3, "can't be this part of a URL" },
+        .{ remap ++ "req.setHost(\"\");\n}", 3, "can't be this part of a URL" },
+        .{ remap ++ "req.setHost(\"a.example:8080\");\n}", 3, "can't be this part of a URL" },
+        .{ remap ++ "req.setQuery(\"a#b\");\n}", 3, "can't be this part of a URL" },
+        .{ remap ++ "req.setScheme(\"ftp\");\n}", 3, "setScheme takes \"http\" or \"https\"" },
+        .{ remap ++ "req.setScheme(req.header(\"X\"));\n}", 3, "setScheme takes \"http\" or \"https\"" },
+        .{ remap ++ "req.setPort(0);\n}", 3, "outside 1-65535" },
+        .{ remap ++ "req.setPort(65536);\n}", 3, "outside 1-65535" },
+        .{ remap ++ "req.setPort(0x50);\n}", 3, "plain decimal" },
+        .{ remap ++ "req.setPort(req.header(\"X\"));\n}", 3, "takes a port number" },
+        .{ remap ++ "req.setPath(\"a\", \"b\");\n}", 3, "takes 1 argument(s), not 2" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    if (sreq.query().eql(\"a\")) {}\n}", 3, "only available on the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "redirect in remap and in the response hooks" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.scheme().eql("http")) {
+        \\        req.redirect(308, .{ "https://", req.header("Host"), "/", req.path() });
+        \\    }
+        \\    req.setHeader("X-Not-Redirected", "1");
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (resp.status().eql(404)) {
+        \\        resp.redirect(303, "https://www.example.com/missing");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "a/b";
+    try host.addField(.client_request, "Host", "www.example.com");
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.RemapStatus.did_remap, result.remap_status);
+    try testing.expectEqual(@as(?u16, 308), host.redirect_status);
+    try testing.expectEqualStrings("https://www.example.com/a/b", host.redirect_location.items);
+    var buf: [2][]const u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-Not-Redirected", &buf).len);
+
+    host.messages[@backingInt(Target.client_response)].status = 404;
+    var scratch: [64]u8 = undefined;
+    _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+    try testing.expectEqual(@as(u16, 303), host.messages[@backingInt(Target.client_response)].status);
+    try testing.expectEqualStrings("https://www.example.com/missing", host.values(.client_response, "Location", &buf)[0]);
+}
+
+test "a response redirect built from the request refuses targets naming another site" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub const on_error = .fail_open;
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    resp.redirect(302, .{ "/", req.queryParam("next") });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "next=a/b", "/a/b" },
+        .{ "next=/evil.example/", null },
+        .{ "next=\\evil.example/", null },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].query = c[0];
+        host.messages[@backingInt(Target.client_response)].status = 404;
+        var scratch: [64]u8 = undefined;
+        _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+        var buf: [2][]const u8 = undefined;
+        const location = host.values(.client_response, "Location", &buf);
+        if (c[1]) |expected| {
+            try testing.expectEqual(@as(u16, 302), host.messages[@backingInt(Target.client_response)].status);
+            try testing.expectEqualStrings(expected, location[0]);
+        } else {
+            // Refused before anything changed: no Location, and the status
+            // is still the origin's.
+            try testing.expectEqual(@as(?anyerror, error.InvalidUrlValue), host.last_error);
+            try testing.expectEqual(@as(u16, 404), host.messages[@backingInt(Target.client_response)].status);
+            try testing.expectEqual(@as(usize, 0), location.len);
+        }
+    }
+}
+
+test "redirect is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "req.redirect(303, \"https://a/\");\n}", 3, "301, 302, 307 or 308, not 303" },
+        .{ remap ++ "req.redirect(200, \"https://a/\");\n}", 3, "not 200" },
+        .{ remap ++ "req.redirect(301, \"https://a/ b\");\n}", 3, "or contain spaces" },
+        .{ remap ++ "req.redirect(301, \"\");\n}", 3, "a redirect target can't" },
+        .{ remap ++ "req.redirect(301, \"//evil.example/\");\n}", 3, "start with \"//\"" },
+        .{ remap ++ "req.redirect(301, \"https:evil.example\");\n}", 3, "a scheme without" },
+        .{ remap ++ "req.redirect(301, \"ftp://www.example.com/\");\n}", 3, "a scheme other than http or https" },
+        .{ remap ++ "req.redirect(301, \"https://a.example@evil.example/\");\n}", 3, "a user before the host" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.redirect(302, \"/\\\\evil.example\");\n}", 3, "backslashes" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.redirect(302, \"//evil.example/\");\n}", 3, "start with \"//\"" },
+        .{ remap ++ "req.redirect(\"https://a/\");\n}", 3, "takes 2 argument(s), not 1" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.redirect(304, \"/a\");\n}", 3, "not 304" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.redirect(301, \"/a\");\n}", 3, "redirect() is available on the client request in remap" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.redirect(301, \"/a\");\n}", 3, "redirect() is available on the client request in remap" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "patterns: conditions, captures that outlive URL changes, nesting" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().matches("^v1/(.*)$")) |m| {
+        \\        req.setPath(.{ "v2/", m.group(1) });
+        \\        req.setHeader("X-Old", m.group(1));
+        \\    }
+        \\    if (req.header("User-Agent").matchesNoCase("bot") and !req.method().matches("^P")) {
+        \\        req.setHeader("X-Bot", "1");
+        \\    }
+        \\    if (req.host().matches("^(www)\\.(.*)$")) |h| {
+        \\        if (req.path().matches("^v2/(\\w+)(/x)?")) |p| {
+        \\            req.setHeader("X-Nested", .{ h.group(2), ":", p.group(1), ":", h.group(1), ":", p.group(2) });
+        \\        }
+        \\    } else if (req.host().matches("(.)")) |other| {
+        \\        req.setHeader("X-Other", other.group(0));
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 6), rules.regexes.len);
+
+    var buf: [2][]const u8 = undefined;
+    {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.path = "v1/items/7";
+        req.host = "www.example.com";
+        try host.addField(.client_request, "User-Agent", "GoogleBot/2.1");
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        try testing.expectEqualStrings("v2/items/7", req.path);
+        // The capture is the client's path, though the path changed after it.
+        try testing.expectEqualStrings("items/7", host.values(.client_request, "X-Old", &buf)[0]);
+        try testing.expectEqualStrings("1", host.values(.client_request, "X-Bot", &buf)[0]);
+        // A group that took no part in the match is "".
+        try testing.expectEqualStrings("example.com:items:www:", host.values(.client_request, "X-Nested", &buf)[0]);
+        try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-Other", &buf).len);
+    }
+    {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.path = "v3/a";
+        req.method = "POST";
+        try host.addField(.client_request, "User-Agent", "bot");
+        _ = runRemap(&rules, &host);
+        try testing.expectEqualStrings("v3/a", req.path);
+        try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-Bot", &buf).len);
+        try testing.expectEqualStrings("e", host.values(.client_request, "X-Other", &buf)[0]);
+    }
+}
+
+test "patterns fail the op on backtracking limits and header-breaking captures" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().matches("^(a+)+$")) {
+        \\        req.setHeader("X-Never", "1");
+        \\    }
+        \\    if (req.header("X-In").matches("^(.*)$")) |m| {
+        \\        req.setHeader("X-Copy", m.group(1));
+        \\    }
+        \\    req.setHeader("X-After", "1");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        var long: [64]u8 = @splat('a');
+        long[63] = 'b';
+        host.messages[@backingInt(Target.client_request)].path = &long;
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.failed_closed, result.outcome);
+        try testing.expectEqual(@as(?anyerror, error.RegexMatchFailed), host.last_error);
+        try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-After", &buf).len);
+    }
+    {
+        // "." matches a NUL (whether it matches a CR depends on how PCRE2 was
+        // built), so it reaches the capture, and building a header from it
+        // fails.
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        try host.addField(.client_request, "X-In", "a\x00X-Injected: 1");
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.failed_closed, result.outcome);
+        try testing.expectEqual(@as(?anyerror, error.InvalidHeaderValue), host.last_error);
+        try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-Copy", &buf).len);
+    }
+}
+
+test "patterns and captures are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (req.path().matches(\"a(b\")) {}\n}", 3, "invalid pattern at offset 3: missing closing parenthesis" },
+        .{ head ++ "if (req.path().matches(\"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\")) {}\n}", 3, "at most 9 capture groups" },
+        .{ head ++ "if (req.path().matches(\"a\\\\Cb\")) {}\n}", 3, "invalid pattern" },
+        .{ head ++ "if (req.path().matches(req.host())) {}\n}", 3, "a pattern is a string literal" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |m| {\n        req.setHeader(\"X\", m.group(2));\n    }\n}", 4, "has 1 capture group(s), so group takes 0 to 1" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |m| {\n        req.setHeader(\"X\", m.group(\"1\"));\n    }\n}", 4, "group takes a number from 0 to 1" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |m| {\n        req.setHeader(\"X\", m.text());\n    }\n}", 4, "a capture has only group(n)" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |m| {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 3, "capture 'm' is never used" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |_| {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 3, "drop |_|" },
+        .{ head ++ "if (!req.path().matches(\"(a)\")) |m| {\n        req.setHeader(\"X\", m.group(1));\n    }\n}", 3, "only a single matches(...) test can capture" },
+        .{ head ++ "if (req.path().matches(\"(a)\") or req.path().eql(\"b\")) |m| {\n        req.setHeader(\"X\", m.group(1));\n    }\n}", 3, "only a single matches(...) test can capture" },
+        .{ head ++ "if (req.path().eql(\"a\")) |m| {\n        req.setHeader(\"X\", m.group(1));\n    }\n}", 3, "only matches(...) and matchesNoCase(...) can capture" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |req| {\n        req.setHeader(\"X\", req.group(1));\n    }\n}", 3, "'req' is already declared" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |m| {\n        if (m.group(1).eql(\"a\")) {}\n        req.setHeader(\"X\", m.group(1));\n    }\n}", 4, "'m' holds captures; use m.group(n) as part of a value" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |m| {\n        req.setHeader(\"X\", m.group(1));\n    }\n    req.setHeader(\"Y\", m.group(1));\n}", 6, "'m' is not a parameter of remap" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |*m| {\n        req.setHeader(\"X\", m.group(1));\n    }\n}", 3, "'*' is not allowed" },
+        .{ head ++ "req.setHeader(\"X\", \"a\" | \"b\");\n}", 3, "'|' is only allowed around a capture" },
+        .{ head ++ "req.setHeader(\"X\", \"a\") | 1;\n}", 3, "a capture is written `) |name| {`" },
+        .{ head ++ "if (req.path().matches(\"(a)\")) |a| {\n" ++
+            "        if (req.path().matches(\"(a)\")) |b| {\n" ++
+            "            if (req.path().matches(\"(a)\")) |c| {\n" ++
+            "                if (req.path().matches(\"(a)\")) |d| {\n" ++
+            "                    if (req.path().matches(\"(a)\")) |e| {\n" ++
+            "                        req.setHeader(\"X\", .{ a.group(1), b.group(1), c.group(1), d.group(1), e.group(1) });\n" ++
+            "                    }\n                }\n            }\n        }\n    }\n}", 7, "captures nest at most 4 deep" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+fn v4Client(a: u8, b: u8, c: u8, d: u8, text: []const u8) interp.ClientAddr {
+    var addr: interp.ClientAddr = .{ .v4 = true, .bytes = @splat(0), .text = text };
+    addr.bytes[0..4].* = .{ a, b, c, d };
+    return addr;
+}
+
+test "clientIp: ranges, text tests and values" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.clientIp().inCidr(.{ "10.0.0.0/8", "192.168.201.0/24", "2001:db8::/32", "203.0.113.7" })) {
+        \\        req.setHeader("X-Internal", "1");
+        \\    }
+        \\    if (req.clientIp().inCidr("172.16.0.0/12")) {
+        \\        req.setHeader("X-Private", "1");
+        \\    }
+        \\    if (req.clientIp().startsWith("10.")) {
+        \\        req.setHeader("X-Ten", "1");
+        \\    }
+        \\    req.setHeader("X-Client", .{ "ip=", req.clientIp() });
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    if (req.clientIp().matches("^192\\.168\\.")) {
+        \\        resp.setHeader("X-Lan", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    const Case = struct { addr: ?interp.ClientAddr, internal: bool, private: bool, ten: bool, client: []const u8 };
+    var v6: interp.ClientAddr = .{ .v4 = false, .bytes = @splat(0), .text = "2001:db8::1" };
+    v6.bytes[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
+    v6.bytes[15] = 1;
+    var v6_out = v6;
+    v6_out.bytes[3] = 0xb9;
+    v6_out.text = "2001:db9::1";
+    const cases = [_]Case{
+        .{ .addr = v4Client(10, 1, 2, 3, "10.1.2.3"), .internal = true, .private = false, .ten = true, .client = "ip=10.1.2.3" },
+        .{ .addr = v4Client(192, 168, 201, 9, "192.168.201.9"), .internal = true, .private = false, .ten = false, .client = "ip=192.168.201.9" },
+        .{ .addr = v4Client(192, 168, 202, 9, "192.168.202.9"), .internal = false, .private = false, .ten = false, .client = "ip=192.168.202.9" },
+        .{ .addr = v4Client(172, 31, 255, 255, "172.31.255.255"), .internal = false, .private = true, .ten = false, .client = "ip=172.31.255.255" },
+        .{ .addr = v4Client(172, 32, 0, 0, "172.32.0.0"), .internal = false, .private = false, .ten = false, .client = "ip=172.32.0.0" },
+        .{ .addr = v4Client(203, 0, 113, 7, "203.0.113.7"), .internal = true, .private = false, .ten = false, .client = "ip=203.0.113.7" },
+        .{ .addr = v4Client(203, 0, 113, 8, "203.0.113.8"), .internal = false, .private = false, .ten = false, .client = "ip=203.0.113.8" },
+        .{ .addr = v6, .internal = true, .private = false, .ten = false, .client = "ip=2001:db8::1" },
+        .{ .addr = v6_out, .internal = false, .private = false, .ten = false, .client = "ip=2001:db9::1" },
+        // A transaction with no client address matches no range and builds "".
+        .{ .addr = null, .internal = false, .private = false, .ten = false, .client = "ip=" },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.client_addr = c.addr;
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.internal)), host.values(.client_request, "X-Internal", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.private)), host.values(.client_request, "X-Private", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.ten)), host.values(.client_request, "X-Ten", &buf).len);
+        try testing.expectEqualStrings(c.client, host.values(.client_request, "X-Client", &buf)[0]);
+    }
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.client_addr = v4Client(192, 168, 0, 1, "192.168.0.1");
+    var scratch: [64]u8 = undefined;
+    _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+    try testing.expectEqualStrings("1", host.values(.client_response, "X-Lan", &buf)[0]);
+}
+
+test "clientIp and inCidr are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (req.clientIp().inCidr(\"10.0.0.0/33\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"10.1.0.0/8\")) {}\n}", 3, "'10.1.0.0/8' is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"10.0.0.0/+8\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"10.0.0.0/\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"1.2.3\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"2001:db8::/129\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"2001:db8::1/32\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(\"fe80::1%eth0\")) {}\n}", 3, "is not an address range" },
+        .{ head ++ "if (req.clientIp().inCidr(.{})) {}\n}", 3, "inCidr needs at least one range" },
+        .{ head ++ "if (req.clientIp().inCidr(.{ \"10.0.0.0/8\", req.path() })) {}\n}", 3, "a range is a string literal" },
+        .{ head ++ "if (req.path().inCidr(\"10.0.0.0/8\")) {}\n}", 3, "inCidr() applies to clientIp()" },
+        .{ head ++ "if (req.clientIp().exists()) {}\n}", 3, "exists() applies to header(...)" },
+        .{ head ++ "if (req.clientIp(\"x\").eql(\"1\")) {}\n}", 3, "takes 0 argument(s)" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"X\", resp.clientIp());\n}", 3, "clientIp() is only available on the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "decoded(): conditions and values see the value percent-decoded once" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().decoded().startsWith("private/")) {
+        \\        req.setHeader("X-Private", "1");
+        \\    }
+        \\    if (req.path().startsWith("private/")) {
+        \\        req.setHeader("X-Raw-Private", "1");
+        \\    }
+        \\    if (req.header("X-Name").decoded().containsNoCase("admin")) {
+        \\        req.setHeader("X-Admin", "1");
+        \\    }
+        \\    if (req.query().decoded().matches("^id=([^&]*)")) |m| {
+        \\        req.setHeader("X-Id", m.group(1));
+        \\    }
+        \\    req.setHeader("X-Path", .{ "/", req.path().decoded() });
+        \\    req.setHeader("X-Name-Decoded", req.header("X-Name").decoded());
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const req = &host.messages[@backingInt(Target.client_request)];
+    req.path = "pr%69vate/a%20b%0D%0A";
+    req.query = "id=a%2Fb&x=1";
+    try host.addField(.client_request, "X-Name", "%41dm%69n%2525");
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualStrings("1", host.values(.client_request, "X-Private", &buf)[0]);
+    try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-Raw-Private", &buf).len);
+    try testing.expectEqualStrings("1", host.values(.client_request, "X-Admin", &buf)[0]);
+    // The group comes from the decoded text.
+    try testing.expectEqualStrings("a/b", host.values(.client_request, "X-Id", &buf)[0]);
+    // An escaped CR or LF stays escaped.
+    try testing.expectEqualStrings("/private/a b%0D%0A", host.values(.client_request, "X-Path", &buf)[0]);
+    // Decoded once: %2525 becomes %25, not %.
+    try testing.expectEqualStrings("Admin%25", host.values(.client_request, "X-Name-Decoded", &buf)[0]);
+}
+
+test "decoded() is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (req.method().decoded().eql(\"GET\")) {}\n}", 3, "decoded() applies to header(...), queryParam(...), path(), query() and host()" },
+        .{ head ++ "if (req.scheme().decoded().eql(\"http\")) {}\n}", 3, "decoded() applies to header(...), queryParam(...), path(), query() and host()" },
+        .{ head ++ "if (req.clientIp().decoded().eql(\"x\")) {}\n}", 3, "decoded() applies to header(...), queryParam(...), path(), query() and host()" },
+        .{ head ++ "if (req.header(\"A\").decoded().exists()) {}\n}", 3, "exists() tests a value that decoded() doesn't change" },
+        .{ head ++ "if (req.path().decoded(1).eql(\"x\")) {}\n}", 3, "takes 0 argument(s)" },
+        .{ head ++ "req.setHeader(\"X\", req.port().decoded());\n}", 3, "decoded() applies to header(...), queryParam(...), path(), query() and host()" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "cookies: read across Cookie fields, set, add and remove" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.cookie("beta").eql("1")) {
+        \\        req.setHeader("X-Beta", "1");
+        \\    }
+        \\    if (req.cookie("session").exists()) {
+        \\        req.setHeader("X-Session", req.cookie("session"));
+        \\    }
+        \\    if (!req.cookie("missing").exists()) {
+        \\        req.setHeader("X-Missing", .{ "[", req.cookie("missing"), "]" });
+        \\    }
+        \\    req.rmCookie("tracking");
+        \\    req.setCookie("lang", .{ "x-", req.header("X-Lang") });
+        \\    req.addCookie("beta", "0");
+        \\    req.addCookie("seen", "1");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try host.addField(.client_request, "Cookie", "session=abc; tracking=1; lang=en");
+    // A second Cookie field, as an HTTP/2 client may send.
+    try host.addField(.client_request, "Cookie", "beta=1; tracking=2");
+    try host.addField(.client_request, "X-Lang", "fr");
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualStrings("1", host.values(.client_request, "X-Beta", &buf)[0]);
+    try testing.expectEqualStrings("abc", host.values(.client_request, "X-Session", &buf)[0]);
+    try testing.expectEqualStrings("[]", host.values(.client_request, "X-Missing", &buf)[0]);
+    // One field, every tracking cookie gone, beta kept as it was.
+    const cookies = host.values(.client_request, "Cookie", &buf);
+    try testing.expectEqual(@as(usize, 1), cookies.len);
+    try testing.expectEqualStrings("session=abc; lang=x-fr; beta=1; seen=1", cookies[0]);
+    try testing.expectEqual(@as(usize, 0), host.bad_releases);
+
+    // With no Cookie field, setCookie and addCookie create one.
+    var bare = MockHost.init(testing.allocator);
+    defer bare.deinit();
+    try bare.addField(.client_request, "X-Lang", "de");
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &bare).outcome);
+    try testing.expectEqualStrings("lang=x-de; beta=0; seen=1", bare.values(.client_request, "Cookie", &buf)[0]);
+
+    // A value a client could use to add cookies of its own fails the op.
+    var inject = MockHost.init(testing.allocator);
+    defer inject.deinit();
+    try inject.addField(.client_request, "X-Lang", "fr; admin=1");
+    try testing.expectEqual(interp.Outcome.failed_closed, runRemap(&rules, &inject).outcome);
+    try testing.expectEqual(@as(?anyerror, error.InvalidCookieValue), inject.last_error);
+}
+
+test "removing the last cookie removes the Cookie field" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    sreq.rmCookie("a");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try host.addField(.server_request, "Cookie", "a=1");
+    try host.addField(.server_request, "Cookie", " a=2 ");
+    var scratch: [256]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+    try testing.expectEqual(@as(usize, 0), host.values(.server_request, "Cookie", &buf).len);
+}
+
+test "cookies are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (req.cookie(\"a b\").eql(\"1\")) {}\n}", 3, "'a b' is not a cookie name" },
+        .{ head ++ "if (req.cookie(\"\").eql(\"1\")) {}\n}", 3, "'' is not a cookie name" },
+        .{ head ++ "if (req.cookie(req.path()).eql(\"1\")) {}\n}", 3, "a cookie name is a string literal" },
+        .{ head ++ "req.setCookie(\"a\", \"x;y=1\");\n}", 3, "a cookie value can't contain" },
+        .{ head ++ "req.setCookie(\"a=b\", \"1\");\n}", 3, "'a=b' is not a cookie name" },
+        .{ head ++ "req.rmCookie(\"a\", \"1\");\n}", 3, "takes 1 argument(s)" },
+        .{ head ++ "if (req.cookie(\"a\").decoded().eql(\"1\")) {}\n}", 3, "decoded() applies to" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setCookie(\"a\", \"1\");\n}", 3, "setCookie applies to requests" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    if (resp.cookie(\"a\").exists()) {}\n}", 3, "cookie() is only available on requests" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.rmCookie(\"a\");\n    _ = resp;\n}", 3, "send_response cannot change the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "large Cookie headers: read in place, rewritten up to the cookie buffer" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Last", req.cookie("last"));
+        \\    req.rmCookie("first");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    // first=1; c0=xxxx...; c1=xxxx...; ...; last=end, built to about n bytes.
+    const Header = struct {
+        fn make(allocator: std.mem.Allocator, n: usize) ![]u8 {
+            var list: std.ArrayList(u8) = .empty;
+            errdefer list.deinit(allocator);
+            try list.appendSlice(allocator, "first=1");
+            var i: usize = 0;
+            while (list.items.len < n) : (i += 1) {
+                try list.print(allocator, "; c{d}=", .{i});
+                try list.appendNTimes(allocator, 'x', 100);
+            }
+            try list.appendSlice(allocator, "; last=end");
+            return list.toOwnedSlice(allocator);
+        }
+    };
+
+    const large = try Header.make(testing.allocator, 12 * 1024);
+    defer testing.allocator.free(large);
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try host.addField(.client_request, "Cookie", large);
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualStrings("end", host.values(.client_request, "X-Last", &buf)[0]);
+    const cookies = host.values(.client_request, "Cookie", &buf)[0];
+    try testing.expectEqual(large.len - "first=1; ".len, cookies.len);
+    try testing.expect(std.mem.startsWith(u8, cookies, "c0="));
+
+    const huge = try Header.make(testing.allocator, 24 * 1024);
+    defer testing.allocator.free(huge);
+    var big = MockHost.init(testing.allocator);
+    defer big.deinit();
+    try big.addField(.client_request, "Cookie", huge);
+    try testing.expectEqual(interp.Outcome.failed_closed, runRemap(&rules, &big).outcome);
+    try testing.expectEqual(@as(?anyerror, error.ScratchOverflow), big.last_error);
+    // The read still worked: the failure is the rewrite.
+    try testing.expectEqualStrings("end", big.values(.client_request, "X-Last", &buf)[0]);
+}
+
+test "query parameters: read, decoded, set, removed and kept" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.queryParam("debug").exists()) {
+        \\        req.setHeader("X-Debug", .{ "[", req.queryParam("debug"), "]" });
+        \\    }
+        \\    if (req.queryParam("v").eql("2")) {
+        \\        req.setHost("v2.origin.example");
+        \\    }
+        \\    if (req.queryParam("next").decoded().startsWith("/account")) {
+        \\        req.setHeader("X-Next", req.queryParam("next").decoded());
+        \\    }
+        \\    req.rmQueryParam(.{ "utm_source", "utm_medium", "debug" });
+        \\    req.setQueryParam("lang", req.header("X-Lang"));
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const req = &host.messages[@backingInt(Target.client_request)];
+    // The second v and the encoded name are what a client might send to
+    // get past a rule that reads or removes the first.
+    req.query = "v=2&utm_source=x&%64ebug&next=%2Faccount%2Fpw&lang=en&v=1&utm_medium=y&lang=de";
+    try host.addField(.client_request, "X-Lang", "fr");
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.Outcome.completed, result.outcome);
+    try testing.expectEqual(interp.RemapStatus.did_remap, result.remap_status);
+    try expectHeader(&host, .client_request, "X-Debug", &.{"[]"});
+    try expectHeader(&host, .client_request, "X-Next", &.{"/account/pw"});
+    try testing.expectEqualStrings("v2.origin.example", req.host);
+    try testing.expectEqualStrings("v=2&next=%2Faccount%2Fpw&lang=fr&v=1", req.query);
+    try testing.expectEqual(@as(usize, 0), host.bad_releases);
+
+    // A value a client could use to add parameters of its own fails the op.
+    var inject = MockHost.init(testing.allocator);
+    defer inject.deinit();
+    try inject.addField(.client_request, "X-Lang", "fr&admin=1");
+    try testing.expectEqual(interp.Outcome.failed_closed, runRemap(&rules, &inject).outcome);
+    try testing.expectEqual(@as(?anyerror, error.InvalidQueryValue), inject.last_error);
+}
+
+test "keepQueryParams, and a query left as it was is not a remap" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.keepQueryParams(.{ "id", "page" });
+        \\    req.rmQueryParam("x");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const req = &host.messages[@backingInt(Target.client_request)];
+    req.query = "a=1&id=7&b&page=2&ID=8";
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.RemapStatus.did_remap, result.remap_status);
+    try testing.expectEqualStrings("id=7&page=2", req.query);
+
+    var kept = MockHost.init(testing.allocator);
+    defer kept.deinit();
+    kept.messages[@backingInt(Target.client_request)].query = "id=7";
+    try testing.expectEqual(interp.RemapStatus.no_remap, runRemap(&rules, &kept).remap_status);
+
+    var none = MockHost.init(testing.allocator);
+    defer none.deinit();
+    const none_req = &none.messages[@backingInt(Target.client_request)];
+    none_req.query = "a=1";
+    try testing.expectEqual(interp.RemapStatus.did_remap, runRemap(&rules, &none).remap_status);
+    try testing.expectEqualStrings("", none_req.query);
+}
+
+test "large queries: read in place, changed up to the query buffer" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.queryParam("last").eql("1")) {
+        \\        req.setHeader("X-Last", "1");
+        \\    }
+        \\    req.rmQueryParam("first");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const pad = "p=xxxxxxxxxxxxxxxx";
+    for ([_]struct { usize, interp.Outcome }{ .{ 1500, .completed }, .{ 2000, .failed_closed } }) |c| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        try text.appendSlice(testing.allocator, "first=1");
+        for (0..c[0]) |_| {
+            try text.appendSlice(testing.allocator, "&" ++ pad);
+        }
+        try text.appendSlice(testing.allocator, "&last=1");
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].query = text.items;
+        try testing.expectEqual(c[1], runRemap(&rules, &host).outcome);
+        try expectHeader(&host, .client_request, "X-Last", &.{"1"});
+        if (c[1] == .failed_closed) {
+            try testing.expectEqual(@as(?anyerror, error.ScratchOverflow), host.last_error);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, host.messages[@backingInt(Target.client_request)].query, pad));
+        }
+    }
+}
+
+test "query parameters are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (req.queryParam(\"a b\").eql(\"1\")) {}\n}", 3, "'a b' is not a query parameter name" },
+        .{ head ++ "if (req.queryParam(\"a%20b\").eql(\"1\")) {}\n}", 3, "'a%20b' is not a query parameter name" },
+        .{ head ++ "if (req.queryParam(\"\").eql(\"1\")) {}\n}", 3, "'' is not a query parameter name" },
+        .{ head ++ "if (req.queryParam(req.path()).eql(\"1\")) {}\n}", 3, "a query parameter name is a string literal" },
+        .{ head ++ "if (req.queryParam(\"a\").decoded().exists()) {}\n}", 3, "exists() tests a value that decoded() doesn't change" },
+        .{ head ++ "req.setQueryParam(\"a\", \"1&b=2\");\n}", 3, "a query parameter value can't contain" },
+        .{ head ++ "req.rmQueryParam(.{ \"a\", \"b=1\" });\n}", 3, "'b=1' is not a query parameter name" },
+        .{ head ++ "req.keepQueryParams(.{});\n}", 3, "setQuery(\"\") removes them all" },
+        .{ head ++ "req.rmQueryParam(\"a\", \"b\");\n}", 3, "rmQueryParam takes 1 argument(s)" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_request(sreq: burrow.ServerRequest) void {\n    if (sreq.queryParam(\"a\").exists()) {}\n}", 3, "queryParam() is only available on the client request" },
+        .{ "const burrow = @import(\"burrow\");\npub fn read_request(req: burrow.ClientRequest) void {\n    req.setQueryParam(\"a\", \"1\");\n}", 3, "only available in remap" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "querySuffix appends the query to redirect targets and Location" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("old/")) {
+        \\        req.redirect(301, .{ "https://new.example/", req.path(), req.querySuffix() });
+        \\    }
+        \\    req.redirect(302, .{ "https://edge.example/?src=edge", req.querySuffix(), "#top" });
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    if (resp.status().eql(503)) {
+        \\        resp.redirect(302, .{ "https://backup.example/", req.path(), req.querySuffix() });
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "old/a", "id=7&p=2", "https://new.example/old/a?id=7&p=2" },
+        .{ "old/a", "", "https://new.example/old/a" },
+        .{ "b", "id=7", "https://edge.example/?src=edge&id=7#top" },
+        .{ "b", "", "https://edge.example/?src=edge#top" },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.path = c[0];
+        req.query = c[1];
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqualStrings(c[2], host.redirect_location.items);
+    }
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_response)].status = 503;
+    const req = &host.messages[@backingInt(Target.client_request)];
+    req.path = "a";
+    req.query = "id=7";
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    try expectHeader(&host, .client_response, "Location", &.{"https://backup.example/a?id=7"});
+}
+
+test "querySuffix is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "req.setQuery(.{ \"a=1\", req.querySuffix() });\n}", 3, "querySuffix() is for whole URLs" },
+        .{ head ++ "req.setPath(.{ \"a\", req.querySuffix() });\n}", 3, "querySuffix() is for whole URLs" },
+        .{ head ++ "req.setQueryParam(\"a\", req.querySuffix());\n}", 3, "querySuffix() is for whole URLs" },
+        .{ head ++ "req.setCookie(\"a\", req.querySuffix());\n}", 3, "querySuffix() is for whole URLs" },
+        .{ head ++ "if (req.querySuffix().eql(\"?a\")) {}\n}", 3, "querySuffix() is part of a value; test query() instead" },
+        .{ head ++ "req.setHeader(\"X\", req.querySuffix(1));\n}", 3, "querySuffix takes 0 argument(s)" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setHeader(\"X\", sreq.querySuffix());\n}", 3, "querySuffix() is only available on the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "setUrl replaces the whole client request URL" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("legacy/")) {
+        \\        req.setUrl("https://legacy.origin.example:8443/app?v=1");
+        \\    } else if (req.header("X-Target").exists()) {
+        \\        req.setUrl(req.header("X-Target"));
+        \\    } else {
+        \\        req.setUrl(.{ "http://[2001:db8::1]/v2/", req.path(), req.querySuffix() });
+        \\    }
+        \\    req.setHeader("X-Port", req.port());
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const cases = [_]struct { []const u8, ?[]const u8, [5][]const u8 }{
+        .{ "legacy/x", null, .{ "https", "legacy.origin.example", "8443", "app", "v=1" } },
+        .{ "a", null, .{ "http", "[2001:db8::1]", "80", "v2/a", "id=7" } },
+        .{ "a", "HTTPS://other.example/p", .{ "https", "other.example", "443", "p", "" } },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.path = c[0];
+        req.query = "id=7";
+        req.port = 8080;
+        if (c[1]) |target| {
+            try host.addField(.client_request, "X-Target", target);
+        }
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        try testing.expectEqual(interp.RemapStatus.did_remap, result.remap_status);
+        try testing.expectEqualStrings(c[2][0], req.scheme);
+        try testing.expectEqualStrings(c[2][1], req.host);
+        try expectHeader(&host, .client_request, "X-Port", &.{c[2][2]});
+        try testing.expectEqualStrings(c[2][3], req.path);
+        try testing.expectEqualStrings(c[2][4], req.query);
+    }
+
+    // A target a client could use to reach another host, or to add a
+    // request line, fails the op and leaves the URL as it was.
+    for ([_][]const u8{ "http://u@evil.example/", "http://h/a b", "/relative", "http://h//evil.example/", "http://h/#f" }) |target| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.path = "a";
+        try host.addField(.client_request, "X-Target", target);
+        try testing.expectEqual(interp.Outcome.failed_closed, runRemap(&rules, &host).outcome);
+        try testing.expectEqual(@as(?anyerror, error.InvalidUrlValue), host.last_error);
+        try testing.expectEqualStrings("example.com", req.host);
+        try testing.expectEqualStrings("a", req.path);
+    }
+}
+
+test "setUrl is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "req.setUrl(\"/a/b\");\n}", 3, "setUrl takes an absolute http or https URL" },
+        .{ head ++ "req.setUrl(\"ftp://h/\");\n}", 3, "setUrl takes an absolute http or https URL" },
+        .{ head ++ "req.setUrl(\"http://h/a#top\");\n}", 3, "setUrl takes an absolute http or https URL" },
+        .{ head ++ "req.setUrl(\"http://h:99999/\");\n}", 3, "setUrl takes an absolute http or https URL" },
+        .{ head ++ "req.setUrl(\"http://h/\", \"x\");\n}", 3, "setUrl takes 1 argument(s)" },
+        .{ "const burrow = @import(\"burrow\");\npub fn read_request(req: burrow.ClientRequest) void {\n    req.setUrl(\"http://h/\");\n}", 3, "only available in remap" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setUrl(\"http://h/\");\n}", 3, "only available in remap" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "respond answers in remap, and setBody replaces a generated body" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().eql("health")) {
+        \\        req.respond(200, "ok\n", "text/plain");
+        \\    } else if (req.path().startsWith("gone/")) {
+        \\        req.respond(410, .{ "{\"gone\": \"", req.path(), "\"}\n" }, "application/json");
+        \\    } else if (req.path().eql("default")) {
+        \\        req.respond(403, "", "text/plain");
+        \\    }
+        \\    req.setHeader("X-Not-Answered", "1");
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (resp.status().eql(502)) {
+        \\        resp.setBody("upstream down\n", "text/plain; charset=utf-8");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const cases = [_]struct { []const u8, u16, []const u8, []const u8 }{
+        .{ "health", 200, "ok\n", "text/plain" },
+        .{ "gone/a", 410, "{\"gone\": \"gone/a\"}\n", "application/json" },
+        .{ "default", 403, "", "text/plain" },
+    };
+    var buf: [2][]const u8 = undefined;
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].path = c[0];
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        // Stopping, so a plugin chained after zig_dsl in the same rule
+        // doesn't act on a request that is already answered.
+        try testing.expectEqual(interp.RemapStatus.no_remap_stop, result.remap_status);
+        try testing.expectEqual(@as(?u16, c[1]), host.body_status);
+        try testing.expectEqualStrings(c[2], host.body.items);
+        try testing.expectEqualStrings(c[3], host.content_type.items);
+        // Core answers the client, so no rule after respond runs.
+        try testing.expectEqual(@as(usize, 0), host.values(.client_request, "X-Not-Answered", &buf).len);
+    }
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "other";
+    _ = runRemap(&rules, &host);
+    try testing.expectEqual(@as(?u16, null), host.body_status);
+    try expectHeader(&host, .client_request, "X-Not-Answered", &.{"1"});
+
+    host.messages[@backingInt(Target.client_response)].status = 502;
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqual(@as(?u16, 0), host.body_status);
+    try testing.expectEqualStrings("upstream down\n", host.body.items);
+    try testing.expectEqualStrings("text/plain; charset=utf-8", host.content_type.items);
+}
+
+test "respond and setBody are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const send = head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "req.respond(204, \"x\", \"text/plain\");\n}", 3, "not 204" },
+        .{ remap ++ "req.respond(304, \"x\", \"text/plain\");\n}", 3, "not 304" },
+        .{ remap ++ "req.respond(301, \"x\", \"text/plain\");\n}", 3, "which is redirect(); not 301" },
+        .{ remap ++ "req.respond(199, \"x\", \"text/plain\");\n}", 3, "not 199" },
+        .{ remap ++ "req.respond(403, \"x\", req.header(\"Accept\"));\n}", 3, "a content type is a non-empty string literal" },
+        .{ remap ++ "req.respond(403, \"x\", \"\");\n}", 3, "a content type is a non-empty string literal" },
+        .{ remap ++ "req.respond(403, \"x\", \"text/plain\\r\\nX: y\");\n}", 3, "a content type is a non-empty string literal" },
+        .{ remap ++ "req.respond(403, \"x\");\n}", 3, "respond takes 3 argument(s)" },
+        .{ remap ++ "req.setBody(\"x\", \"text/plain\");\n}", 3, "only available on the response in send_response" },
+        .{ send ++ "resp.respond(403, \"x\", \"text/plain\");\n}", 3, "only available on the client request in remap" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setBody(\"x\", \"text/plain\");\n}", 3, "only available on the response in send_response" },
+        .{ send ++ "resp.setBody(\"x\", \"text/plain\", \"y\");\n}", 3, "setBody takes 2 argument(s)" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "burrow.now() tests the current UTC time, read once per run" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (burrow.now().weekday().in(1, 5) and burrow.now().hour().in(9, 16)) {
+        \\        req.setHeader("X-Hours", "office");
+        \\    } else if (burrow.now().hour().in(22, 23) or burrow.now().hour().in(0, 5)) {
+        \\        req.setHeader("X-Hours", "night");
+        \\    }
+        \\    if (burrow.now().month().eql(12) and burrow.now().day().in(24, 26)) {
+        \\        req.setHeader("X-Holiday", "1");
+        \\    }
+        \\    if (burrow.now().year().eql(2026) and burrow.now().yearDay().eql(339) and !burrow.now().minute().in(30, 59)) {
+        \\        req.setHeader("X-Day", "339");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (burrow.now().hour().eql(23)) {
+        \\        resp.setHeader("X-Late", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const cases = [_]struct { i64, ?[]const u8, bool, bool }{
+        // Saturday 2026-12-05 00:15: a weekend night, the year's 339th day.
+        .{ 1796429700, "night", false, true },
+        // Friday 2026-12-04 09:00 and 16:59, then 17:00.
+        .{ 1796374800, "office", false, false },
+        .{ 1796403540, "office", false, false },
+        .{ 1796403600, null, false, false },
+        // Thursday 2026-12-24 23:59.
+        .{ 1798156740, "night", true, false },
+    };
+    var buf: [2][]const u8 = undefined;
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.now_seconds = c[0];
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        // Every test in the run sees the same instant.
+        try testing.expectEqual(@as(usize, 1), host.now_calls);
+        const hours = host.values(.client_request, "X-Hours", &buf);
+        if (c[1]) |want| {
+            try expectHeader(&host, .client_request, "X-Hours", &.{want});
+        } else {
+            try testing.expectEqual(@as(usize, 0), hours.len);
+        }
+        try testing.expectEqual(@as(usize, @intFromBool(c[2])), host.values(.client_request, "X-Holiday", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c[3])), host.values(.client_request, "X-Day", &buf).len);
+    }
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.now_seconds = 1798156740;
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    try expectHeader(&host, .client_response, "X-Late", &.{"1"});
+}
+
+test "burrow.now() tests are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "if (burrow.now().hour().in(9, 24)) req.setHeader(\"A\", \"1\");\n}", 3, "hour() is 0-23, in UTC; 24 is outside it" },
+        .{ remap ++ "if (burrow.now().month().eql(0)) req.setHeader(\"A\", \"1\");\n}", 3, "month() is 1-12, in UTC; 0 is outside it" },
+        .{ remap ++ "if (burrow.now().yearDay().eql(367)) req.setHeader(\"A\", \"1\");\n}", 3, "yearDay() is 1-366" },
+        .{ remap ++ "if (burrow.now().year().eql(99999)) req.setHeader(\"A\", \"1\");\n}", 3, "year() is 1970-9999" },
+        .{ remap ++ "if (burrow.now().hour().in(22, 6)) req.setHeader(\"A\", \"1\");\n}", 3, "range 22-6 is empty; to wrap around, test in(22, 23) or in(0, 6)" },
+        .{ remap ++ "if (burrow.now().hour().eql(0x9)) req.setHeader(\"A\", \"1\");\n}", 3, "a time is a plain decimal number" },
+        .{ remap ++ "if (burrow.now().hour().eql(req.header(\"H\"))) req.setHeader(\"A\", \"1\");\n}", 3, "expected a number" },
+        .{ remap ++ "if (burrow.now().hour().startsWith(\"1\")) req.setHeader(\"A\", \"1\");\n}", 3, "a time supports in(lo, hi) and eql(n)" },
+        .{ remap ++ "if (burrow.now().second().eql(1)) req.setHeader(\"A\", \"1\");\n}", 3, "burrow.now() has year(), month()" },
+        .{ remap ++ "if (burrow.now(1).hour().eql(1)) req.setHeader(\"A\", \"1\");\n}", 3, "now takes 0 argument(s), not 1" },
+        .{ remap ++ "if (burrow.now().hour(1).eql(1)) req.setHeader(\"A\", \"1\");\n}", 3, "hour takes 0 argument(s), not 1" },
+        .{ remap ++ "req.setHeader(\"A\", burrow.now().hour());\n}", 3, "burrow.now() is only for conditions" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "cacheStatus() in conditions and values after the cache lookup" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setHeader("X-Cache", .{ "cache=", burrow.cacheStatus() });
+        \\    if (burrow.cacheStatus().eql("hit-fresh") or burrow.cacheStatus().eqlNoCase("HIT-STALE")) {
+        \\        resp.setHeader("X-Hit", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const cases = [_]struct { []const u8, bool }{
+        .{ "miss", false },
+        .{ "hit-fresh", true },
+        .{ "hit-stale", true },
+        .{ "none", false },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.cache_status = c[0];
+        var scratch: [64]u8 = undefined;
+        _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+        var buf: [16]u8 = undefined;
+        try expectHeader(&host, .client_response, "X-Cache", &.{try std.fmt.bufPrint(&buf, "cache={s}", .{c[0]})});
+        try expectHeader(&host, .client_response, "X-Hit", if (c[1]) &.{"1"} else &.{});
+    }
+}
+
+test "cacheStatus() is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const send = head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", burrow.cacheStatus());\n}", 3, "comes after remap" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    if (burrow.cacheStatus().eql(\"miss\")) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 3, "comes after remap" },
+        .{ send ++ "if (burrow.cacheStatus().eql(\"hit\")) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", 3, "not \"hit\"" },
+        .{ send ++ "if (burrow.cacheStatus().eql(\"HIT-FRESH\")) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", 3, "not \"HIT-FRESH\"" },
+        .{ send ++ "if (burrow.cacheStatus().exists()) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", 3, "exists() applies to" },
+        .{ send ++ "resp.setHeader(\"X\", burrow.cacheStatus(1));\n}", 3, "takes 0 argument(s), not 1" },
+        .{ send ++ "resp.setHeader(\"X\", burrow.cacheStatus().decoded());\n}", 3, "decoded() applies to" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "counters are declared once and incremented in any hook" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const denied = burrow.counter("rules.denied");
+        \\const seen = burrow.counter("rules.seen");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    seen.increment();
+        \\    if (req.path().startsWith("private/")) {
+        \\        denied.increment();
+        \\        req.respond(403, "denied", "text/plain");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response() void {
+        \\    seen.increment();
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 2), rules.counters.len);
+    try testing.expectEqualStrings("rules.denied", rules.counters[0].name);
+    try testing.expectEqual(@as(usize, 2), rules.counters[0].line);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "private/x";
+    _ = runRemap(&rules, &host);
+    var scratch: [64]u8 = undefined;
+    _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, host.counts[0..2]);
+
+    host.messages[@backingInt(Target.client_request)].path = "public/x";
+    _ = runRemap(&rules, &host);
+    try testing.expectEqualSlices(u32, &.{ 1, 3 }, host.counts[0..2]);
+}
+
+test "counters are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = "pub fn remap() void {\n    c.increment();\n}";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "const c = burrow.counter(\"proxy.process.http.completed_requests\");\n" ++ remap, 2, "not core's \"proxy.\" statistics" },
+        .{ head ++ "const c = burrow.counter(\"\");\n" ++ remap, 2, "a counter's name is 1-255" },
+        .{ head ++ "const c = burrow.counter(\"a b\");\n" ++ remap, 2, "a counter's name is 1-255" },
+        .{ head ++ "const c = burrow.counter(\"a\", \"b\");\n" ++ remap, 2, "burrow.counter takes the statistic's name" },
+        .{ head ++ "const c = burrow.counter(\"a\");\nconst c = burrow.counter(\"b\");\n" ++ remap, 3, "'c' is already declared" },
+        .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap() void {\n    c.add(2);\n}", 4, "a counter only has increment()" },
+        .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap() void {\n    c.increment(2);\n}", 4, "takes 0 argument(s), not 1" },
+        .{ head ++ "pub fn remap() void {\n    burrow.counter(\"a\");\n}", 3, "burrow.counter are declared at the top level" },
+        .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", c);\n}", 4, "" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "a rules file declares at most max_counters counters" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "const burrow = @import(\"burrow\");\n");
+    for (0..plan.max_counters + 1) |i| {
+        try source.print(testing.allocator, "const c{d} = burrow.counter(\"plugin.c{d}\");\n", .{ i, i });
+    }
+    try expectRejected(source.items, plan.max_counters + 2, "at most 64 counters");
+}
+
+test "setNextHopStrategy names each strategy once and null clears it" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("video/")) {
+        \\        req.setNextHopStrategy("video");
+        \\    } else if (req.path().startsWith("legacy/")) {
+        \\        req.setNextHopStrategy(null);
+        \\    } else if (req.path().startsWith("vod/")) {
+        \\        req.setNextHopStrategy("video");
+        \\    } else {
+        \\        req.setNextHopStrategy("web");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 2), rules.strategies.len);
+    try testing.expectEqualStrings("video", rules.strategies[0].name);
+    try testing.expectEqual(@as(usize, 5), rules.strategies[0].line);
+    try testing.expectEqualStrings("web", rules.strategies[1].name);
+
+    const cases = [_]struct { []const u8, ?u16 }{
+        .{ "video/a", 0 },
+        .{ "vod/a", 0 },
+        .{ "legacy/a", null },
+        .{ "other", 1 },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].path = c[0];
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expect(host.strategy_set);
+        try testing.expectEqual(c[1], host.strategy);
+    }
+}
+
+test "setNextHopStrategy is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setNextHopStrategy(req.header(\"X-S\"));\n}", 3, "takes a strategy's name as a string literal, or null" },
+        .{ remap ++ "    req.setNextHopStrategy(\"\");\n}", 3, "a strategy's name is 1-255" },
+        .{ remap ++ "    req.setNextHopStrategy(\"a b\");\n}", 3, "a strategy's name is 1-255" },
+        .{ remap ++ "    req.setNextHopStrategy();\n}", 3, "takes 1 argument(s), not 0" },
+        .{ head ++ "pub fn send_request(req: burrow.ServerRequest) void {\n    req.setNextHopStrategy(\"a\");\n}", 3, "only available on the client request in remap" },
+        .{ head ++ "pub fn send_response(req: burrow.ClientRequest) void {\n    req.setNextHopStrategy(\"a\");\n}", 3, "only available on the client request in remap" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "a rules file names at most max_strategies strategies" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n");
+    for (0..plan.max_strategies + 1) |i| {
+        try source.print(testing.allocator, "    req.setNextHopStrategy(\"s{d}\");\n", .{i});
+    }
+    try source.appendSlice(testing.allocator, "}\n");
+    try expectRejected(source.items, plan.max_strategies + 3, "at most 64 strategies");
+}
+
+test "setCacheKey builds the key from the request, with its query sorted" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("static/")) {
+        \\        req.setCacheKey(.{ "/", req.host(), "/", req.path() });
+        \\    } else {
+        \\        req.setCacheKey(.{ "/", req.host(), "/", req.path(), "?", req.sortedQuery() });
+        \\    }
+        \\    req.setCacheKey("/never");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const Case = struct { description: []const u8, path: []const u8, query: []const u8, key: []const u8 };
+    const cases = [_]Case{
+        .{ .description = "static drops the query", .path = "static/a.css", .query = "v=2", .key = "/origin.example/static/a.css" },
+        .{ .description = "query sorted", .path = "api", .query = "b=2&a=1", .key = "/origin.example/api?a=1&b=2" },
+        .{ .description = "no query", .path = "api", .query = "", .key = "/origin.example/api?" },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.host = "origin.example";
+        req.path = c.path;
+        req.query = c.query;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        testing.expectEqualStrings(c.key, host.cache_key.items) catch |err| {
+            std.debug.print("case: {s}\n", .{c.description});
+            return err;
+        };
+        // Core keeps the first key, so the later call changes nothing.
+        try testing.expectEqual(@as(usize, 2), host.cache_key_calls);
+    }
+}
+
+test "sortedQuery() can normalise the request's own query" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setQuery(req.sortedQuery());
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].query = "z=1&&a=2&m";
+    _ = runRemap(&rules, &host);
+    try testing.expectEqualStrings("a=2&m&z=1", host.messages[@backingInt(Target.client_request)].query);
+}
+
+test "cacheKey() gives the lookup's key in the hooks after it" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setHeader("X-Cache-Key", burrow.cacheKey());
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const cases = [_]struct { ?[]const u8, []const []const u8 }{
+        .{ "http://origin.example/a?b=1", &.{"http://origin.example/a?b=1"} },
+        .{ null, &.{""} },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.lookup_key = c[0];
+        var scratch: [64]u8 = undefined;
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try expectHeader(&host, .client_response, "X-Cache-Key", c[1]);
+    }
+}
+
+test "setCacheKey, cacheKey() and sortedQuery() are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setCacheKey(\"\");\n}", 3, "a cache key is not empty" },
+        .{ remap ++ "    req.setCacheKey(\"/a b\");\n}", 3, "no spaces or control characters" },
+        .{ remap ++ "    req.setCacheKey(.{ \"/a b/\", req.path() });\n}", 3, "no spaces or control characters" },
+        .{ remap ++ "    req.setCacheKey();\n}", 3, "takes 1 argument(s), not 0" },
+        .{ head ++ "pub fn send_request(req: burrow.ServerRequest) void {\n    req.setCacheKey(\"/a\");\n}", 3, "only available on the client request in remap" },
+        .{ remap ++ "    req.setHeader(\"X\", burrow.cacheKey());\n}", 3, "comes after remap" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    if (burrow.cacheKey().eql(\"a\")) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", 3, "can't be tested" },
+        .{ remap ++ "    if (req.sortedQuery().eql(\"a\")) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 3, "test query() or queryParam() instead" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"X\", resp.sortedQuery());\n}", 3, "only available on the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}

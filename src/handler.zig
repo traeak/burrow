@@ -17,6 +17,7 @@ const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
 const stats = @import("stats.zig");
 const Live = @import("live.zig").Live;
+const rules_host = @import("rules_host.zig");
 const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
@@ -253,6 +254,29 @@ const Request = struct {
     method: []const u8,
     /// The rule matched, once it is.
     rule: ?*const remap.Rule = null,
+    /// The rules files the rule runs (none: no hook runs).
+    rule_set: rules_host.Set = .{},
+    /// What the parent is asked for, after the rule's `from`: the client's
+    /// target, or the path and query a rules file set.
+    mapped: Mapped = .{ .suffix = "" },
+    /// The path and query a rules file set, for parent selection; null
+    /// for the client's own.
+    changed_target: ?[]const u8 = null,
+    /// The URL the cache is keyed on (`remap.Rule.cacheUrl`, or a rules
+    /// file's key), set once the rule is matched.
+    cache_url: []const u8 = "",
+    /// For the rules: the cache lookup's outcome (`plan.cache_statuses`),
+    /// and the key it used.
+    cache_status: []const u8 = "none",
+    lookup_key: ?[]const u8 = null,
+    /// Set while the 500 for a failed `send_response` is sent: no rules
+    /// run on it.
+    rules_failed: bool = false,
+    client_ip: ?remap.Ip = null,
+    /// The client request and its URL as the rules see them, made at the
+    /// first hook that runs.
+    rules_req: ?*rules_host.Msg = null,
+    rules_url: ?*rules_host.ClientUrl = null,
     target: []const u8 = "",
     from_uri: []const u8 = "",
     fields: []const Field = &.{},
@@ -291,7 +315,18 @@ const Request = struct {
         const rule = g.rules.find(r.from_uri) orelse return r.sendError(404);
         if (!rule.allowed(client_ip)) return r.sendError(403);
         r.rule = rule;
+        r.client_ip = client_ip;
         if (rule.connection_close) r.keep_alive = false;
+        r.rule_set = g.rule_sets[g.ruleIndex(rule)];
+        r.mapped = .{ .suffix = r.from_uri[rule.from.len..] };
+        var cache_key: ?[]const u8 = null;
+        if (r.rule_set.has(.remap)) {
+            switch (try r.remapHook(rule)) {
+                .go_on => |k| cache_key = k,
+                .answered => return,
+            }
+        }
+        r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
 
         // RFC 9111 §4: unsafe methods are written through, never answered
@@ -299,13 +334,16 @@ const Request = struct {
         if (!rfc.safeMethod(r.method)) return r.writeThrough(rule, cache);
         if (!cacheableMethod(r.method)) {
             r.result = .not_cached;
+            r.cache_status = "skipped";
             return r.sendGot(r.fetchFromParents(rule, null, .{}), null);
         }
 
         if (g.request_cache_control) r.req_cc = try rfc.parseCacheControl(r.arena, r.fields);
         // §5.2.1.7: a stored response, or 504.
         const only_if_cached = if (r.req_cc) |cc| cc.has("only-if-cached") else false;
-        const key = try rule.cacheKey(r.arena, r.method, r.from_uri);
+        const key = try r.cacheKey(r.method);
+        r.lookup_key = r.cache_url;
+        r.cache_status = "miss";
 
         // Memory. An object stored for a request with other Vary field
         // values is passed over (and replaced by the next fetch).
@@ -313,6 +351,7 @@ const Request = struct {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
             const reuse = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
+            r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
             if (reuse == .can) {
                 r.result = .mem_hit;
                 if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
@@ -355,7 +394,7 @@ const Request = struct {
 
         // The cyclone tier.
         if (cache.tier) |tier| {
-            const url = try rule.cacheUrl(r.arena, r.from_uri);
+            const url = r.cache_url;
             switch (try tier.lookup(r.arena, url, r.fields, r.now)) {
                 .hit => |hit| return r.serveTierHit(rule, cache, key, url, hit, only_if_cached),
                 .miss, .unusable => {},
@@ -363,6 +402,7 @@ const Request = struct {
         }
 
         if (only_if_cached) return r.sendError(504);
+        r.cache_status = "miss";
         // Nothing stored will do: a Range request may go to the parent as
         // it is.
         if (rule.range_miss == .forward and r.rangeRequested()) return r.forward(rule);
@@ -393,10 +433,11 @@ const Request = struct {
     /// URI after a non-error response (§4.4).
     fn writeThrough(r: *Request, rule: *const remap.Rule, cache: *const NamedCache) !void {
         const h = r.h;
+        r.cache_status = "skipped";
         const got = r.fetchFromParents(rule, null, .{});
         if (!got.failed and got.status >= 200 and got.status < 400) {
-            cache.mem.remove(try rule.cacheKey(r.arena, "GET", r.from_uri));
-            if (cache.tier != null) h.invalidated.mark(h.gpa, h.io, try rule.cacheUrl(r.arena, r.from_uri), r.now);
+            cache.mem.remove(try r.cacheKey("GET"));
+            if (cache.tier != null) h.invalidated.mark(h.gpa, h.io, r.cache_url, r.now);
         }
         r.result = .write_through;
         return r.sendGot(got, null);
@@ -430,6 +471,7 @@ const Request = struct {
         if (h.invalidated.since(h.io, url)) |t| if (t >= hit.resp_time) {
             reuse = .must_revalidate;
         };
+        r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
         if (reuse == .can) {
             r.result = .tier_hit;
             const obj = try r.keepTier(cache, key, hit, stored, hit.resp_fields, hit.req_time, hit.resp_time);
@@ -520,11 +562,9 @@ const Request = struct {
     fn dropSuperseded(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, obj: *CacheObj) void {
         // A shared response too large to keep is not stored either.
         if ((obj.storable and !obj.windowed()) or serverFailed(obj.origin_code)) return;
+        _ = rule;
         cache.mem.remove(key);
-        if (cache.tier != null) {
-            const url = rule.cacheUrl(r.arena, r.from_uri) catch return;
-            r.h.invalidated.mark(r.h.gpa, r.h.io, url, r.now);
-        }
+        if (cache.tier != null) r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
     }
 
     /// Sends what `keepTier` made: from memory when it read the body,
@@ -630,6 +670,8 @@ const Request = struct {
         resp_time: i64,
         /// No parent answered: `status` is 502, or 504 after timeouts.
         failed: bool = false,
+        /// The parent's status, when `read_response` rules changed it.
+        origin_status: ?u16 = null,
         proxy: []const u8 = "",
         /// The body, still on the parent connection (GET and HEAD); `body`
         /// is empty meanwhile. Holds the rule's throttler until finished.
@@ -757,7 +799,7 @@ const Request = struct {
             .req_fields = r.fields,
             .resp_fields = fields,
             .code = got.status,
-            .origin_code = got.status,
+            .origin_code = got.origin_status orelse got.status,
             .proxy = got.proxy,
             .request_time = got.req_time,
             .response_time = got.resp_time,
@@ -767,7 +809,7 @@ const Request = struct {
         // As `store` decides, at the head. A windowed object is never
         // stored: what it supersedes is dropped (`dropSuperseded`).
         const add = !obj.windowed() and (replaces == .memory or cache.admit(key));
-        if (!add and !obj.windowed() and replaces == .tier) r.h.invalidated.mark(h.gpa, h.io, try replaces.tier.cacheUrl(r.arena, r.from_uri), r.now);
+        if (!add and !obj.windowed() and replaces == .tier) r.h.invalidated.mark(h.gpa, h.io, r.cache_url, r.now);
 
         const job = try h.gpa.create(FillJob);
         errdefer h.gpa.destroy(job);
@@ -920,25 +962,28 @@ const Request = struct {
             if (try r.sendNotModified(s, null)) return;
         }
         var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeadersKeeping(got.fields, null, as_sent));
+        const length: ?u64 = if (got.stream) |b| b.content_length else null;
+        // burrow asks the parent for ranges of it (see above).
+        if (!as_sent and got.status == 200 and got.stream != null and length != null and cacheableMethod(r.method))
+            try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
+        var head: Head = .{ .status = got.status, .headers = headers.items };
+        if (!try r.sendResponseHook(&head, got.failed and got.stream == null)) return r.sendRulesFailure();
         r.responded = true;
-        r.status_sent = got.status;
-        const st = got.status;
+        r.status_sent = head.status;
+        const st = head.status;
         if (st == 304 or st == 204 or (st >= 100 and st < 200))
-            return respondWithoutBody(r.request, st, headers.items, r.keepAlive());
+            return respondWithoutBody(r.request, st, head.headers, r.keepAlive());
         const stream = got.stream orelse {
+            if (head.body) |b| return r.respondWhole(head, b);
             // Read whole already (a bodiless or failed answer).
             var bw = try r.request.respondStreaming(r.body_buffer, .{
                 .content_length = got.body.len,
-                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .keep_alive = r.keepAlive(), .extra_headers = headers.items },
+                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .keep_alive = r.keepAlive(), .extra_headers = head.headers },
             });
             try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
             r.armWrite();
             return bw.end();
         };
-        const length = stream.content_length;
-        // burrow asks the parent for ranges of it (see above).
-        if (!as_sent and st == 200 and length != null and cacheableMethod(r.method))
-            try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
         // Without a length, an HTTP/1.0 client knows the end by the close
         // (it has no chunked coding).
         const http10 = r.request.head.version == .@"HTTP/1.0";
@@ -948,7 +993,7 @@ const Request = struct {
             .respond_options = .{
                 .status = @fromBackingInt(@intCast(st)),
                 .keep_alive = r.keepAlive(),
-                .extra_headers = headers.items,
+                .extra_headers = head.headers,
                 .transfer_encoding = if (length == null and http10) .none else null,
             },
         });
@@ -987,17 +1032,19 @@ const Request = struct {
     /// The stored response for `key` was superseded by one that is not
     /// stored (passed on as it arrived): it must not be served again.
     fn dropStored(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8) void {
+        _ = rule;
         cache.mem.remove(key);
-        if (cache.tier != null) {
-            const url = rule.cacheUrl(r.arena, r.from_uri) catch return;
-            r.h.invalidated.mark(r.h.gpa, r.h.io, url, r.now);
-        }
+        if (cache.tier != null) r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
     }
 
     /// How `fetchFromParents` sends the request.
     const FetchOptions = struct {
         /// As the client sent it: its Range and conditionals go too.
         as_sent: bool = false,
+        /// Bytes of a shared body for a client that fell behind
+        /// (`catchUp`): checked against what was sent as the parent sent
+        /// it, so `read_response` does not run on it.
+        catch_up: bool = false,
     };
 
     /// Tries the rule's parents in turn, up to `retry_num` retries, moving
@@ -1029,26 +1076,46 @@ const Request = struct {
                 fields = http.set(r.arena, fields, v.name, v.value) catch return r.failedGot();
             };
         }
-        const q = std.mem.indexOfScalar(u8, r.target, '?');
-        const path = r.target[0 .. q orelse r.target.len];
-        const query = if (q) |i| r.target[i + 1 ..] else "";
+        // Hashed on the client's path and query, or on those a rules file
+        // set.
+        const sel_target = r.changed_target orelse r.target;
+        const q = std.mem.indexOfScalar(u8, sel_target, '?');
+        const path = sel_target[0 .. q orelse sel_target.len];
+        const query = if (q) |i| sel_target[i + 1 ..] else "";
+        const send_rules = r.rule_set.has(.send_request);
 
         const idempotent = rfc.idempotentMethod(r.method);
         var last: Got = r.failedGot();
         var failures: usize = 0;
         while (failures <= rule.retry_num) : (failures += 1) {
             const to = rule.parent(path, query, failures);
-            const uri = rule.parentUri(r.arena, to, r.from_uri) catch return last;
+            const uri = r.mappedUri(rule, to.url, rule.query_string.remap) catch return last;
             var opts = g.parent_options;
             opts.timeout_ms = to.timeout_ms;
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
+            // Each attempt's request, as the rules leave it.
+            var sent = fields;
+            if (send_rules) {
+                const hooked = r.sendRequestHook(method, uri, fields) catch r.failedSendRequest();
+                switch (hooked) {
+                    .send => |sr| {
+                        sent = sr.fields;
+                        opts.host_field = sr.host;
+                    },
+                    .failed => {
+                        // An earlier answer (a retry code) is not wanted.
+                        if (last.stream) |b| b.destroy(h.pool);
+                        return r.rulesFailedGot();
+                    },
+                }
+            }
             const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
             _ = counters.attempts.fetchAdd(1, .monotonic);
             const out = if (streamed) parent.Body.create(h.pool) catch return last else undefined;
             const resp = (if (streamed)
-                parent.open(h.pool, r.arena, method, uri, fields, r.body, opts, out)
+                parent.open(h.pool, r.arena, method, uri, sent, r.body, opts, out)
             else
-                parent.request(h.pool, r.arena, method, uri, fields, r.body, opts)) catch |err| {
+                parent.request(h.pool, r.arena, method, uri, sent, r.body, opts)) catch |err| {
                 if (streamed) out.destroy(h.pool);
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
@@ -1077,6 +1144,12 @@ const Request = struct {
             };
             if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
         }
+        if (!last.failed and !fo.catch_up and r.rule_set.has(.read_response)) {
+            if (!(r.readResponseHook(&last) catch false)) {
+                if (last.stream) |b| b.destroy(h.pool);
+                return r.rulesFailedGot();
+            }
+        }
         if (last.stream != null) {
             held = true;
             last.throttler = &g.throttlers[ri];
@@ -1086,6 +1159,12 @@ const Request = struct {
 
     fn armWrite(r: *Request) void {
         r.deadline.arm(.write, r.g.client_timeouts.write_ms);
+    }
+
+    /// The answer when `send_request` or `read_response` rules failed
+    /// under `.fail_closed`: nothing from the parent is used.
+    fn rulesFailedGot(r: *Request) Got {
+        return .{ .status = 500, .fields = &.{}, .body = "Internal Server Error", .req_time = r.now, .resp_time = r.now, .failed = true };
     }
 
     fn failedGot(r: *Request) Got {
@@ -1109,7 +1188,7 @@ const Request = struct {
             .req_fields = r.fields,
             .resp_fields = fields,
             .code = got.status,
-            .origin_code = got.status,
+            .origin_code = got.origin_status orelse got.status,
             .proxy = got.proxy,
             .request_time = got.req_time,
             .response_time = got.resp_time,
@@ -1120,7 +1199,7 @@ const Request = struct {
             if (replaces == .memory or cache.admit(key)) {
                 try cache.mem.add(key, obj);
             } else if (replaces == .tier) {
-                r.h.invalidated.mark(r.h.gpa, r.h.io, try replaces.tier.cacheUrl(r.arena, r.from_uri), r.now);
+                r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
             }
         }
         return obj;
@@ -1155,6 +1234,226 @@ const Request = struct {
         errdefer obj.release();
         if (storable) try cache.mem.add(key, obj);
         return obj;
+    }
+
+    // burrow rules (`rules_host`).
+
+    /// What the parent is asked for after the rule's `from`.
+    const Mapped = union(enum) {
+        /// What follows `from` in the client's URL, appended to a parent's.
+        suffix: []const u8,
+        /// The path (with its slash) and query a rules file set, in place
+        /// of a parent URL's whole path.
+        path: []const u8,
+    };
+
+    /// This request's URL at the parent `base` (a `to` URL), without the
+    /// query unless `keep_query`.
+    fn mappedUri(r: *Request, rule: *const remap.Rule, base: []const u8, keep_query: bool) ![]const u8 {
+        _ = rule;
+        var uri = switch (r.mapped) {
+            .suffix => |sfx| try std.mem.concat(r.arena, u8, &.{ base, sfx }),
+            .path => |p| try std.mem.concat(r.arena, u8, &.{ originOf(base), p }),
+        };
+        if (!keep_query) {
+            if (std.mem.indexOfScalar(u8, uri, '?')) |i| uri = uri[0..i];
+        }
+        return uri;
+    }
+
+    /// Go grove's cache key: `METHOD:URL`, HEAD sharing GET's key.
+    fn cacheKey(r: *Request, method: []const u8) ![]const u8 {
+        const m = if (std.mem.eql(u8, method, "HEAD")) "GET" else method;
+        return std.mem.concat(r.arena, u8, &.{ m, ":", r.cache_url });
+    }
+
+    /// The engine's view of this request, with the client request, which
+    /// every hook can read.
+    fn rulesHost(r: *Request) !rules_host.Host {
+        if (r.rules_req == null) {
+            const rule = r.rule.?;
+            const m = try r.arena.create(rules_host.Msg);
+            m.* = try .init(r.arena, r.fields, 0);
+            const u = try r.arena.create(rules_host.ClientUrl);
+            const base = try std.mem.concat(r.arena, u8, &.{ rule.to[0].url, r.from_uri[rule.from.len..] });
+            u.* = rules_host.ClientUrl.parse(base) orelse return error.BadRuleUrl;
+            r.rules_req = m;
+            r.rules_url = u;
+        }
+        var host: rules_host.Host = .{
+            .arena = r.arena,
+            .request_method = r.method,
+            .client_ip = r.client_ip,
+            .now_s = r.now,
+            .cache_status = r.cache_status,
+            .lookup_key = r.lookup_key,
+            .url = r.rules_url,
+        };
+        host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
+        return host;
+    }
+
+    const RemapOutcome = union(enum) {
+        /// On to the cache, with the key the rules set, if any.
+        go_on: ?[]const u8,
+        /// The client has its answer.
+        answered,
+    };
+
+    /// Runs the rule's `remap` rules on the client request: they may
+    /// change its fields, its path and query (what the parents are asked
+    /// for, and the cache key), set the cache key, or answer it.
+    fn remapHook(r: *Request, rule: *const remap.Rule) !RemapOutcome {
+        var host = try r.rulesHost();
+        const req = r.rules_req.?;
+        const url = r.rules_url.?;
+        if (rules_host.run(r.rule_set, .remap, &host) == .failed) {
+            try r.sendError(500);
+            return .answered;
+        }
+        if (req.changed) r.fields = try req.fields(r.arena);
+        if (url.changed) {
+            const target = try url.target(r.arena);
+            const base = rule.to[0].url;
+            const full = try std.mem.concat(r.arena, u8, &.{ originOf(base), target });
+            // Under the first parent's path, a segment at a time: other
+            // parents get the rest after their own.
+            const under = std.mem.startsWith(u8, full, base) and
+                (base.len == full.len or base[base.len - 1] == '/' or full[base.len] == '/' or full[base.len] == '?');
+            r.mapped = if (under) .{ .suffix = full[base.len..] } else .{ .path = target };
+            r.changed_target = target;
+        }
+        if (host.answer) |a| {
+            try r.sendAnswer(a);
+            return .answered;
+        }
+        return .{ .go_on = host.cache_key };
+    }
+
+    const SendRequest = union(enum) {
+        send: struct { fields: []const Field, host: ?[]const u8 },
+        failed,
+    };
+
+    fn failedSendRequest(_: *Request) SendRequest {
+        return .failed;
+    }
+
+    /// Runs the rule's `send_request` rules on one attempt's request to
+    /// the parent at `uri`, `fields` with its Host.
+    fn sendRequestHook(r: *Request, method: []const u8, uri: []const u8, fields: []const Field) !SendRequest {
+        _ = method;
+        var host = try r.rulesHost();
+        const authority = authorityOf(uri);
+        var with_host: std.ArrayList(Field) = try .initCapacity(r.arena, fields.len + 1);
+        with_host.appendAssumeCapacity(.{ .name = "Host", .value = authority });
+        for (fields) |f| if (!std.ascii.eqlIgnoreCase(f.name, "Host")) with_host.appendAssumeCapacity(f);
+        var sreq = try rules_host.Msg.init(r.arena, with_host.items, 0);
+        host.msgs[@backingInt(rules_host.Target.server_request)] = &sreq;
+        if (rules_host.run(r.rule_set, .send_request, &host) == .failed) return .failed;
+        if (!sreq.changed) return .{ .send = .{ .fields = fields, .host = null } };
+        const out = try sreq.fields(r.arena);
+        const host_value = http.get(out, "Host");
+        return .{ .send = .{
+            .fields = out,
+            .host = if (host_value) |v| (if (std.mem.eql(u8, v, authority)) null else v) else null,
+        } };
+    }
+
+    /// Runs the rule's `read_response` rules on the parent's response
+    /// head, before burrow decides whether to store it. False if they
+    /// failed under `.fail_closed`.
+    fn readResponseHook(r: *Request, got: *Got) !bool {
+        var host = try r.rulesHost();
+        var resp = try rules_host.Msg.init(r.arena, got.fields, got.status);
+        host.msgs[@backingInt(rules_host.Target.server_response)] = &resp;
+        if (rules_host.run(r.rule_set, .read_response, &host) == .failed) return false;
+        if (!resp.changed) return true;
+        got.fields = try resp.fields(r.arena);
+        if (resp.status != got.status) {
+            got.origin_status = got.status;
+            got.status = resp.status;
+        }
+        return true;
+    }
+
+    /// A response head on its way to the client.
+    const Head = struct {
+        status: u16,
+        headers: []const std.http.Header,
+        /// From `setBody`, for a response burrow made.
+        body: ?[]const u8 = null,
+    };
+
+    /// Runs the rule's `send_response` rules on `head`. `generated`: burrow
+    /// made the response (an error, a 416, a rules file's answer), so the
+    /// rules may replace its body. False if they failed under
+    /// `.fail_closed`: nothing has been sent, and the client is to get a
+    /// 500 (`sendRulesFailure`).
+    fn sendResponseHook(r: *Request, head: *Head, generated: bool) !bool {
+        if (r.rules_failed or !r.rule_set.has(.send_response)) return true;
+        var host = try r.rulesHost();
+        host.generated = generated;
+        var fields: std.ArrayList(Field) = try .initCapacity(r.arena, head.headers.len);
+        for (head.headers) |hd| fields.appendAssumeCapacity(.{ .name = hd.name, .value = hd.value });
+        var resp = try rules_host.Msg.init(r.arena, fields.items, head.status);
+        host.msgs[@backingInt(rules_host.Target.client_response)] = &resp;
+        if (rules_host.run(r.rule_set, .send_response, &host) == .failed) return false;
+        if (host.body) |b| {
+            // The body and its type replace the response's.
+            _ = resp.setValue(r.arena, "Content-Type", if (b.body.len != 0) b.content_type else null) catch {};
+            head.body = b.body;
+            resp.changed = true;
+        }
+        if (!resp.changed) return true;
+        head.status = resp.status;
+        const out = try resp.fields(r.arena);
+        const headers = try r.arena.alloc(std.http.Header, out.len);
+        for (out, headers) |f, *hd| hd.* = .{ .name = f.name, .value = f.value };
+        head.headers = headers;
+        return true;
+    }
+
+    /// The 500 for rules that failed as the response was about to go: no
+    /// rules run on it.
+    fn sendRulesFailure(r: *Request) !void {
+        r.rules_failed = true;
+        return r.sendError(500);
+    }
+
+    /// A rules file's own answer, in place of the parent's: a redirect
+    /// (RFC 9110 §15.4, with Location, §10.2.2) or `respond`.
+    fn sendAnswer(r: *Request, a: rules_host.Answer) !void {
+        r.result = .answered;
+        var head: Head = switch (a) {
+            .redirect => |rd| .{
+                .status = rd.status,
+                .headers = try r.arena.dupe(std.http.Header, &.{
+                    .{ .name = "Location", .value = rd.location },
+                    .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                }),
+                .body = try std.fmt.allocPrint(r.arena, "Redirecting to {s}\n", .{rd.location}),
+            },
+            .respond => |rs| .{
+                .status = rs.status,
+                .headers = try r.arena.dupe(std.http.Header, &.{.{ .name = "Content-Type", .value = rs.content_type }}),
+                .body = rs.body,
+            },
+        };
+        if (!try r.sendResponseHook(&head, true)) return r.sendRulesFailure();
+        return r.respondWhole(head, head.body orelse "");
+    }
+
+    /// Sends `head` with its whole body (`head.body`, or none).
+    fn respondWhole(r: *Request, head: Head, body: []const u8) !void {
+        r.responded = true;
+        r.status_sent = head.status;
+        const st: std.http.Status = @fromBackingInt(@intCast(head.status));
+        try r.request.respond(body, .{
+            .status = st,
+            .keep_alive = r.keepAlive(),
+            .extra_headers = head.headers,
+        });
     }
 
     // Responding.
@@ -1193,9 +1492,9 @@ const Request = struct {
             try r.sendObj(obj, age);
             return true;
         }
+        _ = rule;
         const tier = cache.tier orelse return false;
-        const url = try rule.cacheUrl(r.arena, r.from_uri);
-        const hit = switch (try tier.lookup(r.arena, url, r.fields, r.now)) {
+        const hit = switch (try tier.lookup(r.arena, r.cache_url, r.fields, r.now)) {
             .hit => |hit| hit,
             .miss, .unusable => return false,
         };
@@ -1211,7 +1510,7 @@ const Request = struct {
             .req_fields = &.{},
             .resp_fields = got.fields,
             .code = got.status,
-            .origin_code = got.status,
+            .origin_code = got.origin_status orelse got.status,
             .request_time = got.req_time,
             .response_time = got.resp_time,
         });
@@ -1223,10 +1522,14 @@ const Request = struct {
     /// answered 304 (RFC 9111 §4.3.2).
     fn sendNotModified(r: *Request, s: rfc.Stored, age: ?i64) !bool {
         if (!rfc.notModified(r.method, r.fields, s)) return false;
-        const headers = try r.responseHeaders(try rfc.notModifiedFields(r.arena, s.fields), age);
+        var head: Head = .{ .status = 304, .headers = try r.responseHeaders(try rfc.notModifiedFields(r.arena, s.fields), age) };
+        if (!try r.sendResponseHook(&head, false)) {
+            try r.sendRulesFailure();
+            return true;
+        }
         r.responded = true;
         r.status_sent = 304;
-        try respondWithoutBody(r.request, 304, headers, r.keepAlive());
+        try respondWithoutBody(r.request, 304, head.headers, r.keepAlive());
         return true;
     }
 
@@ -1263,23 +1566,32 @@ const Request = struct {
     fn sendContent(r: *Request, s: rfc.Stored, reason: []const u8, content: Content, age: ?i64) !void {
         if (try r.sendNotModified(s, age)) return;
         var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeaders(s.fields, age));
-        r.responded = true;
-        r.status_sent = s.code;
-        if (s.code == 304 or s.code == 204 or (s.code >= 100 and s.code < 200))
-            return respondWithoutBody(r.request, s.code, headers.items, r.keepAlive());
+        if (s.code == 304 or s.code == 204 or (s.code >= 100 and s.code < 200)) {
+            var head: Head = .{ .status = s.code, .headers = headers.items };
+            if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
+            r.responded = true;
+            r.status_sent = s.code;
+            return respondWithoutBody(r.request, s.code, head.headers, r.keepAlive());
+        }
         const size = content.size();
         const plan = try rfc.rangePlan(r.arena, r.method, r.fields, s, size);
         // §14.3: a 200 to a GET or HEAD says ranges of it can be asked for.
         if (s.code == 200 and cacheableMethod(r.method)) try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
         switch (plan) {
             .full => {
+                var head: Head = .{ .status = s.code, .headers = headers.items };
+                if (!try r.sendResponseHook(&head, madeHere(s))) return r.sendRulesFailure();
+                // A body from `setBody` (on a response burrow made).
+                if (head.body) |b| return r.respondWhole(head, b);
+                r.responded = true;
+                r.status_sent = head.status;
                 var bw = try r.request.respondStreaming(r.body_buffer, .{
                     .content_length = size,
                     .respond_options = .{
-                        .status = @fromBackingInt(@intCast(s.code)),
-                        .reason = if (reason.len != 0) reason else null,
+                        .status = @fromBackingInt(@intCast(head.status)),
+                        .reason = if (reason.len != 0 and head.status == s.code) reason else null,
                         .keep_alive = r.keepAlive(),
-                        .extra_headers = headers.items,
+                        .extra_headers = head.headers,
                     },
                 });
                 try r.writeContent(&bw, content, .{ .start = 0, .end = size });
@@ -1287,26 +1599,30 @@ const Request = struct {
                 try bw.end();
             },
             .unsatisfiable => {
-                r.h.counters.range(.not_satisfiable);
-                r.status_sent = 416;
-                try r.request.respond("Range Not Satisfiable", .{
-                    .status = .range_not_satisfiable,
-                    .keep_alive = r.keepAlive(),
-                    .extra_headers = &.{
+                var head: Head = .{
+                    .status = 416,
+                    .headers = try r.arena.dupe(std.http.Header, &.{
                         .{ .name = "Content-Range", .value = try rfc.contentRange(r.arena, null, size) },
                         .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
-                    },
-                });
+                    }),
+                    .body = "Range Not Satisfiable",
+                };
+                if (!try r.sendResponseHook(&head, true)) return r.sendRulesFailure();
+                r.h.counters.range(.not_satisfiable);
+                try r.respondWhole(head, head.body orelse "");
             },
             .partial => |ranges| {
-                r.h.counters.range(if (ranges.len == 1) .single else .multipart);
-                r.status_sent = 206;
                 if (ranges.len == 1) {
                     // §15.3.7.1: one part, described by Content-Range.
                     try headers.append(r.arena, .{ .name = "Content-Range", .value = try rfc.contentRange(r.arena, ranges[0], size) });
+                    var head: Head = .{ .status = 206, .headers = headers.items };
+                    if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
+                    r.h.counters.range(.single);
+                    r.responded = true;
+                    r.status_sent = 206;
                     var bw = try r.request.respondStreaming(r.body_buffer, .{
                         .content_length = ranges[0].len(),
-                        .respond_options = .{ .status = .partial_content, .keep_alive = r.keepAlive(), .extra_headers = headers.items },
+                        .respond_options = .{ .status = .partial_content, .keep_alive = r.keepAlive(), .extra_headers = head.headers },
                     });
                     try r.writeContent(&bw, content, ranges[0]);
                     r.armWrite();
@@ -1333,8 +1649,15 @@ const Request = struct {
                 }
                 const tail = try std.fmt.allocPrint(r.arena, "\r\n--{s}--\r\n", .{boundary});
                 total += tail.len;
+                // The rules see the representation's fields; the
+                // multipart Content-Type is burrow's.
+                var head: Head = .{ .status = 206, .headers = headers.items };
+                if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
+                r.h.counters.range(.multipart);
+                r.responded = true;
+                r.status_sent = 206;
                 var out: std.ArrayList(std.http.Header) = .empty;
-                for (headers.items) |hd| if (!std.ascii.eqlIgnoreCase(hd.name, "Content-Type")) try out.append(r.arena, hd);
+                for (head.headers) |hd| if (!std.ascii.eqlIgnoreCase(hd.name, "Content-Type")) try out.append(r.arena, hd);
                 try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
                 var bw = try r.request.respondStreaming(r.body_buffer, .{
                     .content_length = total,
@@ -1471,7 +1794,7 @@ const Request = struct {
         // What was written goes before waiting on the parent.
         r.armWrite();
         try bw.writer.flush();
-        var got = r.fetchFromParents(rule, &vals, .{});
+        var got = r.fetchFromParents(rule, &vals, .{ .catch_up = true });
         defer got.finish(io);
         const body = got.stream orelse return r.cutShort();
         var skip: usize = 0;
@@ -1561,14 +1884,17 @@ const Request = struct {
 
     fn sendError(r: *Request, code: u16) !void {
         const st: std.http.Status = @fromBackingInt(@intCast(code));
-        r.responded = true;
-        r.status_sent = code;
         r.result = .error_response;
-        try r.request.respond(st.phrase() orelse "", .{
-            .status = st,
-            .keep_alive = r.keepAlive(),
-            .extra_headers = &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }},
-        });
+        var head: Head = .{
+            .status = code,
+            .headers = try r.arena.dupe(std.http.Header, &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }}),
+            .body = st.phrase() orelse "",
+        };
+        if (!try r.sendResponseHook(&head, true)) {
+            r.rules_failed = true;
+            head = .{ .status = 500, .headers = head.headers, .body = "Internal Server Error" };
+        }
+        return r.respondWhole(head, head.body orelse "");
     }
 };
 
@@ -1581,6 +1907,8 @@ const Stats = struct {
     hit_ratio: ?f64,
     parent_errors: stats.ErrorCounts,
     parents: []const stats.ParentReport,
+    /// Rules files' counters.
+    counters: []const stats.NamedCount,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -1609,6 +1937,7 @@ const Stats = struct {
             .hit_ratio = rep.hit_ratio,
             .parent_errors = rep.parent_errors,
             .parents = rep.parents,
+            .counters = rep.counters,
             .caches = caches,
         };
     }
@@ -1624,6 +1953,27 @@ fn pathOf(target: []const u8) []const u8 {
         t = if (std.mem.indexOfAny(u8, rest, "/?#")) |j| (if (rest[j] == '/') rest[j..] else "/") else "/";
     };
     return t[0 .. std.mem.indexOfAny(u8, t, "?#") orelse t.len];
+}
+
+/// `scheme://authority` of an absolute URL.
+fn originOf(url: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, url, "://") orelse return url;
+    const rest = url[sep + 3 ..];
+    return url[0 .. sep + 3 + (std.mem.indexOfAny(u8, rest, "/?") orelse rest.len)];
+}
+
+/// The authority (host and port) of an absolute URL.
+fn authorityOf(url: []const u8) []const u8 {
+    const origin = originOf(url);
+    const sep = std.mem.indexOf(u8, origin, "://") orelse return origin;
+    return origin[sep + 3 ..];
+}
+
+/// Whether burrow made the response `s` itself, as when no parent could be
+/// reached: one from a parent always has fields (a Date at least,
+/// `rfc.withDate`).
+fn madeHere(s: rfc.Stored) bool {
+    return s.fields.len == 0;
 }
 
 fn cacheableMethod(m: []const u8) bool {

@@ -62,6 +62,9 @@ pub const Rule = struct {
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
     range_miss: RangeMiss = .full,
+    /// The rule's own rules file (burrow rules), run after the top-level
+    /// one; null for none.
+    rules_file: ?[]const u8 = null,
 
     pub fn allowed(r: *const Rule, ip: Ip) bool {
         return allowedBy(r.allow, r.deny, ip);
@@ -122,6 +125,8 @@ pub const Rule = struct {
 
 pub const Rules = struct {
     rules: []const Rule,
+    /// The rules file every rule runs first; null for none.
+    rules_file: ?[]const u8 = null,
     /// Who may read the stats endpoints.
     stats_allow: []const Cidr = &.{},
     stats_deny: []const Cidr = &.{},
@@ -235,6 +240,7 @@ const RuleFile = struct {
     retry_codes: ?[]const u16 = null,
     cache_name: ?[]const u8 = null,
     range_miss: ?[]const u8 = null,
+    rules_file: ?[]const u8 = null,
 };
 
 const StatsFile = struct {
@@ -250,6 +256,7 @@ const RulesFile = struct {
     header_timeout_ms: ?u32 = null,
     parent_selection: ?[]const u8 = null,
     range_miss: ?[]const u8 = null,
+    rules_file: ?[]const u8 = null,
     stats: StatsFile = .{},
 };
 
@@ -290,7 +297,7 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
     else
         null;
 
-    var out: Rules = .{ .rules = &.{} };
+    var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file) };
     out.stats_allow = try cidrs(arena, j.stats.allow, diag);
     out.stats_deny = try cidrs(arena, j.stats.deny, diag);
 
@@ -345,6 +352,7 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
             .retry_codes = retry_codes orelse tos[0].retry_codes,
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
+            .rules_file = nonEmpty(jr.rules_file),
         };
         if (ps == .consistent_hash) {
             const nodes = try arena.alloc(chash.Ring.Node, tos.len);
@@ -384,6 +392,11 @@ fn proxyHost(url: []const u8) []const u8 {
     }
     if (std.mem.lastIndexOfScalar(u8, s, ':')) |i| return s[0..i];
     return s;
+}
+
+fn nonEmpty(s: ?[]const u8) ?[]const u8 {
+    const v = s orelse return null;
+    return if (v.len == 0) null else v;
 }
 
 fn parseSelection(s: []const u8) ?ParentSelection {

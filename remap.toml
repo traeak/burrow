@@ -4,6 +4,7 @@ timeout_ms = 5000
 retry_codes = [500, 502, 503, 504]
 parent_selection = "consistent-hash"
 # range_miss = "full"  # or "forward": send a Range miss's Range to the parent
+# rules_file = "rules/edge.zig"  # burrow rules every rule runs (docs/rules.md)
 
 [[rules]]
 name = "example"
@@ -12,6 +13,7 @@ query-string = { remap = false, cache = false }
 # For an https:// from: a certificate chosen by SNI (else cert_file's)
 # certificate-file = "/etc/burrow/example.pem"
 # certificate-key-file = "/etc/burrow/example.key"
+# rules_file = "rules/example.zig"  # this rule's own, after the top-level one
 
 [[rules.to]]
 url = "https://www.example.com"

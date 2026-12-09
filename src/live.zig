@@ -16,6 +16,7 @@ const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const stats = @import("stats.zig");
 const tls = @import("tls.zig");
+const rules_host = @import("rules_host.zig");
 
 pub const Live = struct {
     gpa: std.mem.Allocator,
@@ -29,6 +30,10 @@ pub const Live = struct {
     throttlers: []thread.Throttler,
     /// Per rule, per `to`, in the rules' order.
     parents: [][]*stats.Parent,
+    /// The rules files each rule runs, in rule order.
+    rule_sets: []rules_host.Set,
+    /// Every rules file loaded, each once.
+    rule_files: []*rules_host.File,
 
     request_cache_control: bool,
     heuristic: rfc.Heuristic,
@@ -90,6 +95,10 @@ pub const Live = struct {
         const throttlers = try arena.alloc(thread.Throttler, rules.rules.len);
         for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
 
+        var files: std.ArrayList(*rules_host.File) = .empty;
+        errdefer for (files.items) |f| f.destroy(gpa);
+        const rule_sets = try loadRuleSets(gpa, arena, io, &rules, &counters.rules, &files, diag);
+
         const certs = try loadCerts(gpa, arena, &cfg, rules.rules, diag);
         errdefer if (certs) |c| c.deinit();
 
@@ -104,6 +113,8 @@ pub const Live = struct {
             .rules = rules,
             .throttlers = throttlers,
             .parents = parents,
+            .rule_sets = rule_sets,
+            .rule_files = files.items,
             .request_cache_control = cfg.request_cache_control,
             .heuristic = .{
                 .lm_factor = cfg.heuristic_lm_factor,
@@ -137,9 +148,44 @@ pub const Live = struct {
     pub fn release(l: *Live) void {
         if (l.refs.fetchSub(1, .acq_rel) != 1) return;
         if (l.certs) |c| c.deinit();
+        for (l.rule_files) |f| f.destroy(l.gpa);
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
         l.gpa.destroy(l);
+    }
+
+    /// The rules files each rule runs: the top-level one, then its own.
+    /// A file named more than once is loaded once.
+    fn loadRuleSets(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rules: *const remap.Rules, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), diag: *Diagnostic) (Error || error{OutOfMemory})![]rules_host.Set {
+        const sets = try arena.alloc(rules_host.Set, rules.rules.len);
+        const top = if (rules.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, diag) else null;
+        for (rules.rules, sets) |r, *set| {
+            const own = if (r.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, diag) else null;
+            var list: std.ArrayList(*rules_host.File) = .empty;
+            if (top) |f| try list.append(arena, f);
+            if (own) |f| if (f != top) try list.append(arena, f);
+            set.* = .{ .files = list.items };
+        }
+        return sets;
+    }
+
+    fn loadRulesFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []const u8, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), diag: *Diagnostic) (Error || error{OutOfMemory})!*rules_host.File {
+        for (files.items) |f| if (std.mem.eql(u8, f.path, path)) return f;
+        const source = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(rules_host.max_source_len + 1)) catch |err| {
+            diag.set("rules file '{s}': {s}", .{ path, @errorName(err) });
+            return error.InvalidRules;
+        };
+        try files.ensureUnusedCapacity(arena, 1);
+        var rdiag: rules_host.Diagnostic = .{};
+        const f = rules_host.File.load(gpa, path, source, io, registry, &rdiag) catch |err| switch (err) {
+            error.InvalidRules => {
+                diag.set("rules file {s}:{d}:{d}: {s}", .{ path, rdiag.line, rdiag.column, rdiag.message() });
+                return error.InvalidRules;
+            },
+            else => |e| return e,
+        };
+        files.appendAssumeCapacity(f);
+        return f;
     }
 
     /// The default certificate and each rule's own, if HTTPS is

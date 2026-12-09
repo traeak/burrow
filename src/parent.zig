@@ -299,6 +299,9 @@ pub const Options = struct {
     /// whole response head, sending the request included; 0 for no
     /// limit.
     header_timeout_ms: u32 = 0,
+    /// The Host field to send in place of the parent's own name (a rules
+    /// file's `send_request` set it).
+    host_field: ?[]const u8 = null,
 };
 
 pub const Error = error{
@@ -494,7 +497,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
 
     // The request head.
     const w = conn.writer();
-    writeHead(w, method, target, port, protocol, fields, req_body) catch return failure(conn, error.NoResponse);
+    writeHead(w, method, target, port, protocol, opts.host_field, fields, req_body) catch return failure(conn, error.NoResponse);
     if (req_body) |b| w.writeAll(b) catch return failure(conn, error.NoResponse);
     conn.flush() catch return failure(conn, error.NoResponse);
 
@@ -617,23 +620,29 @@ fn splitUri(uri: []const u8) ?Target {
 
 /// The request head; with `body`, its Content-Length (the client's
 /// framing fields are not passed on).
-fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: std.http.Client.Protocol, fields: []const Field, body: ?[]const u8) !void {
+fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: std.http.Client.Protocol, host_field: ?[]const u8, fields: []const Field, body: ?[]const u8) !void {
     const slash = if (t.path[0] == '?') "/" else "";
     try w.print("{s} {s}{s} HTTP/1.1\r\n", .{ method, slash, t.path });
-    // Host: the parent's FQDN, with the port when it is not the default.
-    const bracket = std.mem.indexOfScalar(u8, t.host, ':') != null;
-    try w.writeAll("Host: ");
-    if (bracket) try w.writeByte('[');
-    try w.writeAll(t.host);
-    if (bracket) try w.writeByte(']');
-    if (port != defaultPort(protocol)) try w.print(":{d}", .{port});
-    try w.writeAll("\r\n");
+    if (host_field) |h| {
+        try w.print("Host: {s}\r\n", .{h});
+    } else try writeHost(w, t, port, protocol);
     for (fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
         if (std.mem.indexOfAny(u8, f.name, "\r\n:") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
         try w.print("{s}: {s}\r\n", .{ f.name, f.value });
     }
     if (body) |b| try w.print("Content-Length: {d}\r\n", .{b.len});
+    try w.writeAll("\r\n");
+}
+
+/// Host: the parent's FQDN, with the port when it is not the default.
+fn writeHost(w: *Io.Writer, t: Target, port: u16, protocol: std.http.Client.Protocol) !void {
+    const bracket = std.mem.indexOfScalar(u8, t.host, ':') != null;
+    try w.writeAll("Host: ");
+    if (bracket) try w.writeByte('[');
+    try w.writeAll(t.host);
+    if (bracket) try w.writeByte(']');
+    if (port != defaultPort(protocol)) try w.print(":{d}", .{port});
     try w.writeAll("\r\n");
 }
 

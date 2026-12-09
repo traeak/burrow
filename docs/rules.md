@@ -1,0 +1,688 @@
+# burrow rules
+
+A rules file changes what happens to a request on its way through burrow:
+its headers, the path and query it asks the parent for, the cache key, and
+the response the client gets. It can also answer the request itself, with
+a redirect or a short response. Rules are written in a small language with
+Zig's syntax:
+
+```zig
+const burrow = @import("burrow");
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    resp.rmHeader("X-Powered-By");
+    resp.setHeader("Strict-Transport-Security", "max-age=31536000");
+}
+```
+
+- **Checked at load.** A rules file with any error is rejected whole, with
+  its file, line and column. At startup burrow does not start; on a reload
+  the running rules carry on (see [Errors when loading](#errors-when-loading)).
+- **Bounded per request.** There are no loops, recursion, variables or
+  arithmetic, so a rule's cost is known when it loads.
+- **Nothing is compiled.** The file is valid Zig, so editors, `zig fmt`
+  and `zig ast-check` understand it, but `@import("burrow")` names the
+  language, not a Zig module.
+
+The language is that of the `zig_dsl` Traffic Server plugin, with
+`@import("burrow")` in place of `@import("dsl")`. burrow leaves out what
+has no meaning outside Traffic Server; see
+[What burrow leaves out](#what-burrow-leaves-out).
+
+## Attaching rules files
+
+`rules_file` in `remap.toml` names a rules file, at the top level for every
+rule, or in a rule for that rule alone:
+
+```toml
+rules_file = "rules/edge.zig"            # every rule runs this first
+
+[[rules]]
+name = "api"
+from = "http://api.example.com"
+rules_file = "rules/api.zig"             # then this, for this rule
+[[rules.to]]
+url = "http://10.0.0.5:8080"
+```
+
+- **Order.** A rule runs the top-level file's rules for a hook, then its
+  own. Each file keeps its own `on_error`. An answer (`respond` or a
+  redirect) in `remap` ends the hook: later rules don't run.
+- **Paths** are relative to the directory burrow runs in, as
+  `remap_rules_file` is. A file named by several rules is loaded once.
+- **Reloads.** SIGHUP reads every rules file again, with `remap.toml`.
+- **No rules file, no cost.** A rule without one runs no rules.
+
+## Rules files
+
+A rules file contains, in any order:
+
+- `const burrow = @import("burrow");`, which every file needs.
+- Optionally, `pub const on_error = .fail_closed;` or `.fail_open`. See
+  [When an operation fails](#when-an-operation-fails).
+- Counter declarations, such as `const denied = burrow.counter("rules.denied");`.
+  See [Counters](#counters).
+- One `pub fn` for each hook the rules use, such as
+  `pub fn send_response(resp: burrow.ClientResponse) void { ... }`.
+
+Comments (`//`, `///` and `//!`) can go anywhere.
+
+The limits are:
+
+- a rules file of at most 1 MiB;
+- at most 4,096 operations per hook;
+- nesting at most 48 deep, counting brackets, `else if` chains and runs of
+  `!`;
+- at most 16 parts in a built value, and 8 KiB in all;
+- at most 64 counter declarations;
+- at most 256 query parameters for `sortedQuery()` to order;
+- at most 9 capture groups in a pattern, and captures nested at most 4 deep;
+- a value of at most 4 KiB matched against a pattern;
+- a `Cookie` header, all its fields together, of about 16 KiB that a
+  cookie change can rewrite (see [Cookies](#cookies));
+- a query of at most 32 KiB after a query change (see [Query parameters](#query-parameters)).
+
+## Hooks
+
+Each hook function runs at one point in the request. It names its
+parameters by type, in any order, with any names. A hook can always read the
+client request. Apart from that it can read only the message that hook is
+processing, and only that message can be changed.
+
+| Function | Runs | Parameters |
+|----|----|----|
+| `remap` | Once the rule has matched and the client's address is allowed, before the cache lookup. | `burrow.ClientRequest` (can change it) |
+| `send_request` | Just before each request to a parent: each retry, and burrow's own revalidations and catch-up Range requests. Not on a cache hit. | `burrow.ServerRequest` (can change it), `burrow.ClientRequest` |
+| `read_response` | When the parent's response head arrives, before burrow decides whether to store it. Not on a cache hit. | `burrow.ServerResponse` (can change it), `burrow.ClientRequest` |
+| `send_response` | Just before the response goes to the client: from a parent, from either cache, or made by burrow (an error, a 416, a 304, a rules answer). | `burrow.ClientResponse` (can change it), `burrow.ClientRequest` |
+
+- **Requests that share a fetch.** Requests for the same object at the
+  same time share one parent request (and one response). `send_request`
+  and `read_response` run for the request that made it, with that request
+  as the client request; the others see only its result. Rules in those
+  hooks that depend on the client request should be safe to share, as a
+  cached response is.
+- **`read_response` stores what it sets.** Its changes are stored with the
+  response, and every later hit sends them.
+- **`send_response` sees the head burrow made.** By then burrow has
+  answered the client's conditionals and chosen its ranges, against the
+  stored response, and has added `Age` and `Accept-Ranges`.
+- A request that matches no rule, or whose address the rule refuses, runs
+  no rules. Neither does the stats endpoint.
+
+`read_request` is part of the language, but in burrow nothing runs before a
+rule matches: a rules file that defines it is rejected. Use `remap`.
+
+Only declare the parameters a hook uses. burrow accepts unused parameters,
+but `zig ast-check` reports them as errors.
+
+## Reading values
+
+| Accessor | Value |
+|----|----|
+| `msg.header("Name")` | The value of the first field named `Name` in that message. The name is not case sensitive. Duplicate fields after the first are ignored. |
+| `req.method()` | The client request's method, such as `GET`. |
+| `req.path()` | The client request's URL path, with no leading slash (`a/b` for `/a/b`), as header_rewrite presents it. It is the path the rule maps the request to, at its first parent (see [Changing the path and query](#changing-the-path-and-query)). |
+| `req.host()` | The client request's URL host. It is the host of the rule's first parent (its first `to`), not the one the client asked for. |
+| `req.query()` | The URL query, without the `?`. |
+| `req.queryParam("name")` | The value of the URL query parameter `name`. See [Query parameters](#query-parameters). |
+| `req.querySuffix()` | The URL query with the `?` or `&` that joins it to a URL, or nothing when there is none. Only in whole URLs: redirect targets, `setCacheKey` and header values. See [Redirects](#redirects). |
+| `req.sortedQuery()` | The URL query, without the `?`, with its parameters ordered by name. Only in values. See [Cache key](#cache-key). |
+| `req.scheme()` | The URL scheme of the rule's first parent, such as `http`. |
+| `req.port()` | The URL port in decimal, or the scheme's default port when the URL names none. |
+| `req.cookie("name")` | The value of the cookie `name` in the request's `Cookie` header. See [Cookies](#cookies). |
+| `req.clientIp()` | The address of the client's connection, such as `192.0.2.7` or `2001:db8::1`. An IPv4 client on an IPv6 socket (`::ffff:192.0.2.7`) is given as IPv4. Behind a load balancer it is the load balancer's. |
+| `resp.status()` | The status of the response the hook is processing. Only in `read_response` and `send_response`. Usable only in conditions. |
+
+`method()`, `clientIp()` and the URL parts are only available on the
+client request. `clientIp()` is the same in every hook.
+
+### Cookies
+
+`cookie("name")` reads one cookie of a request's `Cookie` header, and
+`setCookie`, `addCookie` and `rmCookie` change it. They work on the
+client request and, in `send_request`, on the server request:
+
+``` zig
+if (req.cookie("beta").eql("1")) {
+    req.setHeader("X-Beta", "1");
+}
+req.rmCookie("tracking");
+req.setCookie("edge", .{ "v", req.header("X-Version") });
+```
+
+- **Names** are case sensitive, as RFC 6265 says: `cookie("Session")`
+  doesn't read `session`. header_rewrite's `COOKIE` condition ignores
+  case, so check converted names against what clients send.
+- **Missing cookies** are like missing headers: a test on one is false,
+  `exists()` tells whether it is there, and in a value it is empty.
+- **Several fields.** A request may carry more than one `Cookie` field,
+  as HTTP/2 clients may send. A read looks through all of them, in order,
+  and a change rewrites them as one field, with the cookies separated by
+  `;`. Removing the last cookie removes the field.
+- **Values** must be valid cookie values: no spaces, controls, `"`,
+  `,`, `;` or `\`. A literal that breaks this is an error when the
+  rules load. A built value that does, for example one copied from a client
+  header holding `;`, fails the operation, so a client can't add cookies
+  of its own through it.
+- **Size.** Reading has no limit. A change fails the operation when the
+  request's `Cookie` fields total more than about 16 KiB.
+- Response cookies are `Set-Cookie` fields: change them with the header
+  operations.
+
+### Query parameters
+
+`queryParam("name")` reads one parameter of the client request URL's
+query, and in `remap` `setQueryParam`, `rmQueryParam` and
+`keepQueryParams` change the query:
+
+``` zig
+if (req.queryParam("v").eql("2")) {
+    req.setPath(.{ "v2/", req.path() });
+}
+req.rmQueryParam(.{ "utm_source", "utm_medium" });
+req.setQueryParam("lang", req.header("X-Lang"));
+```
+
+`rmQueryParam` and `keepQueryParams` take one name or a tuple of them.
+`keepQueryParams` removes every parameter it doesn't name.
+
+- **Parameters** are separated by `&`. A parameter without `=`, such as
+  `debug` in `?debug&v=2`, exists and has an empty value.
+- **Names** are case sensitive. A request's name is compared once
+  percent-decoded, so `%64ebug` is `debug`; a client can't escape a
+  character to get past a test or a removal. A name in the rules can't
+  contain `%`, spaces, controls, `&`, `=` or `#`, so a parameter
+  whose name decodes to one of those can't be named.
+- **Values** are as the client sent them; add `.decoded()` to decode one,
+  as in `req.queryParam("next").decoded()`.
+- **Duplicates.** A read gives the first parameter of a name, and
+  `setQueryParam` replaces the first and removes the others, or appends
+  one. Origins differ on which duplicate they use, so a rule that tests a
+  parameter and passes the query on can be fooled by a second copy; remove
+  or set the parameter to be sure the origin sees the value tested. Some
+  origins also split parameters on `;`, which burrow doesn't: to them
+  `?x=1;debug=1` holds a `debug` that `rmQueryParam("debug")` and
+  `keepQueryParams` leave in place.
+- **Missing parameters** are like missing headers: a test on one is false,
+  `exists()` tells whether it is there, and in a value it is empty.
+- **Changes** keep the other parameters' bytes and order, and drop empty
+  ones between `&&`. Removing every parameter removes the `?`.
+- **Values set** can't contain spaces, controls, `&` or `#`. A literal
+  that does is an error when the rules load. A built value that does, for
+  example one copied from a client header holding `&`, fails the
+  operation, so a client can't add parameters of its own through it.
+- **Size.** Reading has no limit. A change fails the operation when the
+  changed query would be over 32 KiB.
+
+### Decoded values
+
+`.decoded()` after `header(...)`, `queryParam(...)`, `path()`,
+`query()` or `host()` gives that value percent-decoded once, as
+header_rewrite's `[NORM]` does. It works in conditions and in values, and
+leaves the message unchanged:
+
+``` zig
+// Also catches /pr%69vate/, which the raw path doesn't.
+if (req.path().decoded().startsWith("private/")) {
+    req.redirect(302, "https://www.example.com/");
+}
+req.setHeader("X-Decoded-Path", req.path().decoded());
+```
+
+Test decoded values wherever a client could otherwise escape a character to
+get past a rule. The decoding follows header_rewrite's:
+
+- Decoding happens once, as RFC 3986 section 2.4 requires, so
+  `pr%2569vate` becomes `pr%69vate`, not `private`. A decoded value
+  can therefore still contain `%`; test for it if that matters.
+- Escaped control characters, `%00` to `%1F` and `%7F`, stay encoded,
+  so a decoded value can't carry CR or LF into a header.
+- `%3F` and `%23` stay encoded too, so a decoded path placed in a whole
+  URL can't start its query (`?`) or fragment (`#`). Unlike
+  header_rewrite's `[NORM]`, a decoded query parameter therefore keeps
+  them: `next=%2Fa%3Fb%3D1` decodes to `/a%3Fb=1`.
+- A malformed escape, such as `%4z` or a trailing `%`, is kept as it is.
+- A decoded value used in a condition is limited to 8 KiB, the same as a
+  built value; a longer one fails the operation.
+
+- Decoding can make dot segments: `pub/%2e%2e%2fadmin` decodes to
+  `pub/../admin`, which still starts with `pub/`. Passed to `setPath`,
+it reaches the origin as is, and many origins resolve it to `admin`.
+Test for `..` before using a decoded path that a prefix test let
+through.
+
+In `remap` they show any change the rules already made.
+
+## Conditions
+
+Conditions go in `if` statements, with `else if` and `else`. They
+combine with `and`, `or`, `!` and parentheses, and are evaluated left
+to right, stopping as soon as the result is known.
+
+| Test | True when the value |
+|----|----|
+| `.eql("v")`, `.eqlNoCase("v")` | equals `v` |
+| `.startsWith("v")`, `.startsWithNoCase("v")` | starts with `v` |
+| `.endsWith("v")`, `.endsWithNoCase("v")` | ends with `v` |
+| `.contains("v")`, `.containsNoCase("v")` | contains `v` |
+| `.matches("re")`, `.matchesNoCase("re")` | matches the regular expression `re`. See [Regular expressions](#regular-expressions). |
+| `.exists()` | is present. For a header: the message has the field, even if its value is empty; for a cookie or query parameter, the request has one of that name. Always true for `method()`, `path()` and `host()`. |
+| `req.clientIp().inCidr("10.0.0.0/8")`, `.inCidr(.{ "10.0.0.0/8", "2001:db8::/32" })` | is in one of the ranges. A range without a prefix length, such as `"192.0.2.7"`, is that address alone. Ranges are checked when the rules load: bits past the prefix must be zero, so `10.1.0.0/8` is an error. An IPv4 range never matches an IPv6 client. |
+| `resp.status().eql(404)` | the status is 404 |
+| `resp.status().in(500, 599)` | the status is between 500 and 599, inclusive |
+
+Any test on a missing header is false, so `!req.header("X").eql("a")` is
+true when `X` is missing. The `NoCase` forms compare ASCII letters without
+regard to case.
+
+### Time of day
+
+`burrow.now()` is the current time in UTC, in every hook. Its parts take
+`.in(lo, hi)`, inclusive, and `.eql(n)`:
+
+| Part                  | Values                     |
+|-----------------------|----------------------------|
+| `burrow.now().year()`    | 1970-9999                  |
+| `burrow.now().month()`   | 1-12, 1 is January         |
+| `burrow.now().day()`     | 1-31, the day of the month |
+| `burrow.now().hour()`    | 0-23                       |
+| `burrow.now().minute()`  | 0-59                       |
+| `burrow.now().weekday()` | 0-6, 0 is Sunday           |
+| `burrow.now().yearDay()` | 1-366, 1 is January 1      |
+
+``` zig
+pub fn remap(req: burrow.ClientRequest) void {
+    // Monday to Friday, 09:00 to 16:59 UTC.
+    if (burrow.now().weekday().in(1, 5) and burrow.now().hour().in(9, 16)) {
+        req.setHeader("X-Hours", "office");
+    }
+}
+```
+
+- Times are always UTC, so rules mean the same on every server whatever its
+  time zone, and never shift when daylight saving time starts or ends.
+  Convert local times to UTC when writing a rule.
+- A range can't wrap around: `hour().in(22, 6)` is an error. Write
+  `hour().in(22, 23) or hour().in(0, 6)`.
+- A value outside the part's values is an error when the rules load.
+- The clock is read once per hook, at the first time test, so every test
+  in one hook sees the same instant. Each hook reads it again.
+- A time is only for conditions; it can't be part of a value.
+
+### Cache status
+
+`burrow.cacheStatus()` is the result of burrow's cache lookup for the
+request, as header_rewrite's `%{CACHE}` names it. It works in conditions
+and in values:
+
+| Value | Meaning |
+|----|----|
+| `miss` | Nothing stored would do; the request goes to the parent. |
+| `hit-fresh` | Served from the memory cache or the ATS tier without asking the parent. |
+| `hit-stale` | Stored, but it must be validated with the parent first (or is served stale when the parent fails). |
+| `skipped` | The cache was not used: a method other than GET or HEAD. |
+| `none` | No lookup ran, as when `remap` answered with `respond` or a redirect. |
+
+``` zig
+pub fn send_response(resp: burrow.ClientResponse) void {
+    resp.setHeader("X-Cache", burrow.cacheStatus());
+    if (burrow.cacheStatus().startsWith("hit")) {
+        resp.setHeader("Cache-Status", "edge; hit");
+    }
+}
+```
+
+- **Hooks.** The lookup comes after remap, so `cacheStatus()` is an error
+  in `remap`. It is available in `send_request`, `read_response` and
+  `send_response`.
+- **read_response stores what it sets.** A header set there from
+  `cacheStatus()` is cached with the response, so later hits replay its
+  `miss`. Set such headers in `send_response`.
+- **Typos are errors.** `eql` takes one of the five values; anything
+  else, such as `eql("hit")`, is an error when the rules load. Test a
+  prefix with `startsWith("hit")`. It has no `exists()`.
+
+### Regular expressions
+
+`matches` takes a Perl-compatible regular expression, as header_rewrite
+does, and is true when it matches anywhere in the value; anchor it with `^`
+and `$` to match the whole value. The pattern is a string literal, so a
+backslash is written twice: `"^v(\\d+)/"`. Each pattern is compiled when the
+rules load, and a pattern that doesn't compile is an error there, with its
+position.
+
+To use what a pattern matched, name the match after the condition. Inside
+the body, `m.group(n)` is group `n`, and `m.group(0)` the whole match.
+It can be any part of a value:
+
+``` zig
+if (req.path().matches("^api/v1/(.*)$")) |m| {
+    req.setPath(.{ "api/v2/", m.group(1) });
+}
+```
+
+- Only a single `matches` test can capture: not one under `!`, nor one
+  combined with `and` or `or`. The name is only valid in the body, not
+  in an `else`.
+- The groups are copied when the pattern matches, so they keep what the
+  client sent even after the rules change the message, as `setPath` does
+  above.
+- A group that took no part in the match, such as an optional one, is
+  empty.
+- A capture that is never used is an error, as an unused capture is in Zig.
+
+The value being matched usually comes from the client, so each match is
+bounded, and one that reaches a bound fails the operation, as `on_error`
+says, instead of reading as no match:
+
+- **Length.** A value over 4 KiB is not matched. Even with the other bounds,
+  two adjacent repeats such as `(\w+)(\w+)/` take time that grows with
+  the square of the value's length: a few milliseconds at 4 KiB, half a
+  second at 64 KiB. A test on a value that may be longer, such as a long
+  query or `Cookie` header, fails for those requests; a literal test such
+  as `contains` has no such limit.
+- **Backtracking.** A pattern that nests repetition, such as `^(a+)+$`
+  against a long run of `a` followed by `b`, or that has three or more
+  adjacent repeats, such as `^(\w*?)(\w+)(\w+)$`, can reach PCRE2's
+  match limit of 10,000 steps, after about 5 ms at most on a 4 KiB value.
+  Ordinary patterns, such as `^/api/(\w+)/(.*)$`, stay far below it.
+- **JIT.** Every pattern is compiled to machine code with PCRE2's JIT, so a
+  pattern can't contain `(*NO_JIT)`, and rules files with patterns don't
+  load with a PCRE2 built without JIT.
+- **Bytes.** Patterns match bytes, not UTF-8 characters, and can't switch
+  with `(*UTF)` or `(*UCP)`.
+
+With `on_error = .fail_open`, a failed match skips the rest of the hook's
+rules, so a client that sends a long value gets past any rule after the
+test. Keep enforcing rules ahead of patterns, or use `.fail_closed`.
+
+## Changing messages
+
+These are methods of the message the hook can change:
+
+| Operation | Effect |
+|----|----|
+| `msg.setHeader("Name", value)` | Sets the first `Name` field to `value` and removes the others, or adds the field if there is none. |
+| `msg.addHeader("Name", value)` | Adds a `Name` field, keeping any already there. |
+| `msg.rmHeader("Name")` | Removes every `Name` field. |
+| `req.setCookie("name", value)` | Sets the cookie `name` in the request's `Cookie` header, adding it if there is none. See [Cookies](#cookies). |
+| `req.addCookie("name", value)` | Adds the cookie `name` unless the request already has one. |
+| `req.rmCookie("name")` | Removes every cookie named `name`. |
+| `resp.setStatus(410)` | Sets the response status and its standard reason phrase. Only in `read_response` and `send_response`, and not to or from a status burrow frames itself (see below). |
+| `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |
+| `resp.setBody(body, "text/plain")` | In `send_response`, replaces the body of a response burrow made itself. See [Answering without the parent](#answering-without-the-parent). |
+
+A value is a string literal, an accessor, or a tuple of them, joined in order:
+
+``` zig
+req.setHeader("X-Route", "static");
+resp.setHeader("Access-Control-Allow-Origin", req.header("Origin"));
+sreq.setHeader("X-Original-Request", .{ req.method(), " /", req.path() });
+```
+
+A missing header contributes nothing to a value. Header names may contain
+only token characters, and values may not contain CR, LF or NUL. Both are
+checked when the rules load.
+
+
+### Fields burrow writes itself
+
+Rules can't set, add or remove the fields burrow writes for a message's
+framing and its connections (RFC 9112 §6, RFC 9110 §7.6.1): `Content-Length`,
+`Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`,
+`Trailer` and `Upgrade`. Nor can they change a response's `Content-Range`,
+or, on the response to the client, `Age` and `Accept-Ranges`. A rules file
+that names one of them is rejected when it loads.
+
+Status changes keep a response's framing too: `setStatus` can't give a
+status without a body (1xx, 204, 205, 304) or a 206, which is rejected when the
+rules load, and can't change a response that has one of those statuses,
+which fails the operation (see [When an operation fails](#when-an-operation-fails)).
+
+`Host` is the parent's name in `send_request`, with its port when the
+parent URL has one. Setting it there sends that `Host` instead; burrow
+still connects to the parent.
+
+## Changing the path and query
+
+In `remap`, these change the path and query the parents are asked for:
+
+| Operation | Effect |
+|----|----|
+| `req.setPath(value)` | Sets the path. A leading slash is optional: `"a/b"` and `"/a/b"` both give `/a/b`. |
+| `req.setQuery(value)` | Sets the query, without the `?`. `""` removes it. |
+| `req.setQueryParam("name", value)` | Sets the query parameter `name`. See [Query parameters](#query-parameters). |
+| `req.rmQueryParam("name")` | Removes every query parameter named `name`, or named in a tuple of names. |
+| `req.keepQueryParams(.{ "a", "b" })` | Removes every query parameter not named. |
+
+Values are built as for headers, so a path can extend the current one:
+
+```zig
+req.setPath(.{ "v3/", req.path() });
+```
+
+- **What the rules see.** The URL in `remap` is the one the rule maps the
+  request to at its first parent: that parent's URL followed by what comes
+  after the rule's `from`. For `from = "http://www.example.com"` and a
+  first parent `http://10.0.0.5:8080/base`, a request for `/a?x=1` is
+  `http://10.0.0.5:8080/base/a?x=1`: `req.path()` is `base/a`.
+- **Every parent.** The changed URL is asked of every parent, each with its
+  own URL in place of the first's. When the new path is no longer under
+  the first parent's path (`base/` above, a whole segment at a time), each
+  parent is asked for the new path as it is, on its own host.
+- **The query flags still apply.** With `query-string = { remap = false }`,
+  the default, no query goes to a parent, even one the rules set; with
+  `cache = false`, the default, the cache key has none. Set them to `true`
+  for a rule whose rules change the query.
+- **The cache key** follows the changed URL, unless the rules set one
+  ([Cache key](#cache-key)). Consistent-hash parent selection hashes the
+  changed path and query.
+- **Only in remap.** The other hooks run after the cache lookup.
+- **Checked values.** A value can't contain spaces or control characters. A
+  path can't contain `?` or `#`, nor start with `//`. A query can't
+  contain `#`. A literal is checked when the rules load; a value built
+  from the request is checked as it is built, and a bad one fails the
+  operation as `on_error` says, so a client can't use a header to add a
+  query through `setPath`.
+- **Where a request goes** is the rule's parents in `remap.toml`: `setUrl`,
+  `setHost`, `setScheme` and `setPort` are rejected when the rules load.
+  To send some requests elsewhere, write another rule.
+
+## Cache key
+
+burrow stores a response under its key: the method and the URL at the
+first parent (or the changed URL above), without the query unless
+`query-string = { cache = true }`. The ATS tier is read with the same URL.
+In `remap`, `req.setCacheKey(value)` gives a request another key, so that
+requests whose URLs differ in ways the parent ignores share one stored
+response:
+
+```zig
+if (req.path().startsWith("static/")) {
+    // The parent ignores a static file's query.
+    req.setCacheKey(.{ "http://static.example/", req.path() });
+} else {
+    // "?a=1&b=2" and "?b=2&a=1" are one object.
+    req.setCacheKey(.{ "http://www.example.com/", req.path(), "?", req.sortedQuery() });
+}
+```
+
+`burrow.cacheKey()` is the URL the cache lookup used: the one `setCacheKey`
+set, or the mapped URL. It is available in `send_request`, `read_response`
+and `send_response`, and can be part of a value but not tested; with no
+lookup (a method other than GET or HEAD, or an answer from `remap`) it is
+empty.
+
+- **The first key stays.** A later `setCacheKey`, from the same file or the
+  rule's own, changes nothing.
+- **The key is only a key.** It doesn't change what the parent is asked
+  for; use the path and query setters for that. It must be one line with
+  no spaces, and is checked as a value is.
+- **The ATS tier** is read with the key as its URL, so a key for objects
+  ATS stored must be the URL ATS stored them under.
+- **Changing keys** points requests at new objects; the ones stored under
+  the old keys stay until they expire or are evicted.
+- `HEAD` shares `GET`'s key, as without rules.
+
+## Redirects
+
+`msg.redirect(status, target)` answers with a redirect. The target is
+built like any value:
+
+```zig
+req.redirect(308, .{ "https://www.example.com/", req.path(), req.querySuffix() });
+```
+
+`req.querySuffix()` keeps the client's query, as header_rewrite's `[QSA]`
+does: a request for `/a?id=7` goes to `https://www.example.com/a?id=7`,
+and one for `/a` to `https://www.example.com/a` with no `?`. When the
+target built so far has a `?` already, it joins with `&` instead.
+
+- **In remap,** burrow answers the client with the status (301, 302, 307
+  or 308), a `Location` of the target (RFC 9110 §10.2.2), and a short
+  text body, without a cache lookup or a parent. The rest of the `remap`
+  rules don't run, but `send_response` runs on the answer.
+- **In read_response and send_response,** it sets the status (301, 302,
+  303, 307 or 308) and the `Location` field, as `setStatus` and
+  `setHeader` would. The body stays the parent's. In `read_response` the
+  redirect is stored like any response from the parent.
+- **Targets that lead elsewhere** fail the operation as `on_error` says,
+  in every hook. A target built as `.{ "/", req.queryParam("next") }`
+  would otherwise send browsers to another site for a `next` of
+  `/evil.com` or `\evil.com`. A target fails when it is empty, starts
+  with `//`, has a scheme other than `http` or `https`, has a scheme not
+  followed by `://` and a host, has a user before the host, or contains
+  spaces, control characters or a backslash. `setHeader("Location", ...)`
+  has none of these checks; use `redirect`.
+- **The public host.** Write it out. `req.host()` is the first parent's
+  host, and the `Host` header is whatever the client sent: a redirect built
+  from it is an open redirect.
+
+## Answering without the parent
+
+`req.respond(status, body, content_type)` in `remap` answers the client
+with `status` and `body`, with no cache lookup and no parent. The body is
+built like any value; the content type is a string literal:
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().eql("health")) {
+        req.respond(200, "ok\n", "text/plain");
+    } else if (req.path().startsWith("internal/")) {
+        req.respond(403, "{\"error\": \"forbidden\"}\n", "application/json");
+    }
+}
+```
+
+- **The rest of the `remap` rules don't run,** as after a redirect, but
+  `send_response` still runs on the answer.
+- **The status** is 200-599, except 204, 205 and 304, which have no body
+  (RFC 9110 §15.3.6 for 205), and the redirects, which are `redirect`'s.
+- **The content type** must be written out. Taken from the request, it
+  would let a client choose how its own text is shown.
+- **Client text in the body,** such as the path, is shown as the content
+  type says: in `text/html` it is a cross-site scripting hole. Use
+  `text/plain`, or a literal body.
+- **A body built from the request can fail,** for example when a client
+  sends a path long enough to make it over 8 KiB. With `.fail_open` the
+  `respond` is then skipped with the rest of the hook and the request goes
+  on to the cache and the parent, so a `respond` that refuses access needs
+  a literal body or `.fail_closed`.
+- **HEAD** gets the same status and fields, without the body.
+
+`resp.setBody(body, content_type)` in `send_response` replaces the body of
+a response burrow made itself: a `respond`, a redirect, or one of its own
+errors, such as the 502 when no parent could be reached, or a 416. A
+response from a parent or a cache keeps its body, so the operation does
+nothing there. An empty body removes the body and its `Content-Type`.
+
+## Counters
+
+A counter counts what rules do. Declare it at the top of the file, then
+call `increment()` in any hook:
+
+```zig
+const burrow = @import("burrow");
+const denied = burrow.counter("rules.denied");
+
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("internal/")) {
+        denied.increment();
+        req.respond(403, "forbidden\n", "text/plain");
+    }
+}
+```
+
+The [stats endpoint](../README.md#stats) lists every counter under
+`counters`, by name:
+
+```json
+"counters": [ { "name": "rules.denied", "value": 7 } ]
+```
+
+- **It starts at 0** when burrow starts, and isn't saved across restarts. A
+  reload keeps its value.
+- **Names** are letters, digits and `._-`, at most 255 of them. A name used
+  in several rules files is one counter.
+- **Order.** `respond` and redirects end the `remap` rules, so an
+  `increment()` after one in the same hook doesn't run. Put it first.
+
+## When an operation fails
+
+Operations can fail while rules run, for example when a built value is
+longer than 8 KiB, or a value copied from a message contains CR, LF or
+NUL. `on_error` says what happens then:
+
+`.fail_closed` (the default)
+: The client gets a 500. When `send_request` or `read_response` failed,
+  nothing from the parent is used; when `send_response` failed, the 500
+  goes out without running `send_response` again.
+
+`.fail_open`
+: The rest of that file's rules for the hook are skipped, and the request
+  continues.
+
+A client controls much of what rules build values from, such as the path
+and its own headers, so it can make an operation fail on purpose, for
+example by sending a path longer than 8 KiB. With `.fail_open` that
+skips every later rule in the hook, including a `setHeader` that replaces
+a header the client sent, or an `rmHeader`. Use `.fail_open` only for
+rules that are safe to skip.
+
+Every failure is logged, with the rules file, line and column of the
+operation that failed:
+
+    burrow: rules rules/edge.zig:12:9: ScratchOverflow
+
+## Errors when loading
+
+Every error in a rules file is found when it loads, with its position, for
+example:
+
+    burrow: rules file rules/edge.zig:12:9: send_response cannot change the client request
+
+At startup, a rules file with an error stops burrow. On a reload (SIGHUP),
+the new configuration is rejected, and the running one keeps serving
+requests:
+
+    burrow: reload failed, keeping the running config: rules file rules/edge.zig:3:5: burrow writes Content-Length itself, so rules cannot change it
+
+## What burrow leaves out
+
+The language has these, for Traffic Server; a rules file that uses one is
+rejected when it loads:
+
+- **Calling other plugins** (`burrow.plugin(...)`).
+- **Changing settings** (`burrow.setConfig(...)`).
+- **Next-hop strategies** (`setNextHopStrategy`): a rule's parents are in
+  `remap.toml`.
+- **Changing where a request goes** (`setUrl`, `setHost`, `setScheme`,
+  `setPort`): only the path and query can change.
+- **`read_request`**: use `remap`.
+
+## Examples
+
+`src/rules/examples` has the language's examples. burrow runs all of them
+but `overview.zig` and `plugins.zig` (they call plugins), `settings.zig`
+(`setConfig`) and `urls.zig` (`setUrl`); a test checks which.

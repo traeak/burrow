@@ -29,7 +29,9 @@ stored is served from the spans, chosen among its alternates as ATS would,
 and revalidated with the parent when stale. ATS must not be running on
 those spans. Nothing is written to them; new objects go to memory only.
 
-burrow links the system OpenSSL 3 (libssl and libcrypto) for HTTPS.
+burrow links the system OpenSSL 3 (libssl and libcrypto) for HTTPS, and
+the system PCRE2 (libpcre2-8, with JIT) for the patterns in
+[rules files](#rules).
 
 ```bash
 zig build                          # zig-out/bin/burrow
@@ -71,6 +73,44 @@ seed = "/dev/disk/by-id/ata-EXAMPLE"
 The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query-string.cache` is set), which is what
 ATS keys on after its own remap.
+
+## Rules
+
+A rules file (burrow rules) changes requests and responses on their way
+through: headers to the parent and to the client, the path and query asked
+for, the cache key, and answers burrow gives itself, such as redirects.
+`rules_file` in remap.toml attaches one, at the top level for every rule,
+or in a rule for that rule (run after the top-level one):
+
+```toml
+rules_file = "rules/edge.zig"
+
+[[rules]]
+name = "www"
+from = "http://www.example.com"
+rules_file = "rules/www.zig"
+```
+
+```zig
+const burrow = @import("burrow");
+
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().eql("health")) {
+        req.respond(200, "ok\n", "text/plain");
+    }
+}
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    resp.setHeader("X-Cache", burrow.cacheStatus());
+}
+```
+
+Files are checked whole when they load: one with an error stops burrow at
+startup, and a reload keeps the running rules. Hooks run before the cache
+lookup (`remap`), on each request to a parent (`send_request`), on the
+parent's response before it is stored (`read_response`), and on every
+response to a client (`send_response`). The language, its limits, and
+what burrow leaves out of it are in [docs/rules.md](docs/rules.md).
 
 ## HTTPS
 
@@ -118,7 +158,8 @@ parse, or a rule names a cache that does not exist, burrow logs why and
 keeps running with what it had. Requests already in progress finish with
 the rules and settings they started with; new ones use the new ones.
 
-A reload takes up the remap rules (and the `[stats]` lists), plus these
+A reload takes up the remap rules (and the `[stats]` lists, and the
+rules files they name), plus these
 burrow.toml keys: `remap_rules_file`, `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
 `connection_close`, `parent_request_timeout_ms`,
@@ -428,7 +469,8 @@ allow = ["127.0.0.1/32", "10.0.0.0/8"]
   "requests": {
     "mem_hit": 2, "mem_revalidated": 0, "mem_stale": 0,
     "tier_hit": 0, "tier_revalidated": 0, "tier_refreshed": 0, "tier_stale": 0,
-    "miss": 6, "write_through": 1, "not_cached": 1, "error_response": 1
+    "miss": 6, "write_through": 1, "not_cached": 1, "error_response": 1,
+    "answered": 0
   },
   "status": { "1xx": 0, "2xx": 7, "3xx": 0, "4xx": 1, "5xx": 3 },
   "ranges": { "single": 0, "multipart": 0, "not_satisfiable": 0 },
@@ -441,6 +483,7 @@ allow = ["127.0.0.1/32", "10.0.0.0/8"]
     { "rule": "lab", "url": "http://127.0.0.1:18082", "attempts": 7,
       "responses_5xx": 2, "errors": { "header_timeout": 1, ... } }
   ],
+  "counters": [ { "name": "rules.denied", "value": 3 } ],
   "caches": [
     { "name": "", "bytes": 148, "objects": 1,
       "admission": { "slots": 1024, "used": 2, "threshold": 2,
@@ -461,7 +504,8 @@ requests are not counted.
   nothing usable stored (its failures included); `write_through` for
   unsafe methods, `not_cached` for methods never cached (OPTIONS,
   TRACE), `error_response` for burrow's own errors (no rule, refused,
-  bad request).
+  bad request), `answered` for a rules file's own answer (a redirect or
+  `respond`).
 - **`hit_ratio`**: of the requests a cache lookup answered (hits,
   revalidations, stale, `tier_refreshed` and misses), the share answered
   from a stored response; null before any.
@@ -475,6 +519,8 @@ requests are not counted.
 - **`parents`**: per rule and parent: attempts (retries included),
   responses with a 5xx status (not errors: the parent answered), and
   errors by kind.
+- **`counters`**: the counters rules files declare, by name
+  ([docs/rules.md](docs/rules.md#counters)).
 - **`caches`**: per memory cache (`name` is `""` for the default one,
   else the cyclone cache's name); `admission` is null without an
   admission table. `admitted` and `refused` count the new responses that
@@ -510,7 +556,9 @@ The response is `no-store`; other methods get 405.
 ## Not ported yet
 
 HTTP/2 (`disable_http2` is ignored), plugins (so no event log, and no `/_astats`:
-burrow has its own smaller [stats endpoint](#stats)),
+burrow has its own smaller [stats endpoint](#stats); Go grove's header
+plugins, `modify_headers`, `modify_parent_request_headers` and
+`modify_response_headers_global`, are [rules files](#rules) instead),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
 WebSocket and other `Upgrade` pass-through. `grovetccfg` (Go) does not
 apply to burrow.

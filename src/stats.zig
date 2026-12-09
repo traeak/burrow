@@ -9,7 +9,7 @@ const remap = @import("remap.zig");
 const Counter = std.atomic.Value(u64);
 
 /// How a request was answered, as in the access log.
-pub const Result = enum { none, mem_hit, mem_revalidated, mem_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response, stats };
+pub const Result = enum { none, mem_hit, mem_revalidated, mem_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response, stats, answered };
 
 /// A response to a Range request (RFC 9110 §14).
 pub const RangeResult = enum { single, multipart, not_satisfiable };
@@ -48,8 +48,60 @@ pub const Parent = struct {
     errors: [n_errors]Counter = @splat(.init(0)),
 };
 
+/// The counters rules files declare (`burrow.counter("name")`), by name:
+/// files that name the same one share it, and it counts across reloads.
+/// Never freed before `deinit`.
+pub const RuleCounters = struct {
+    map: std.StringArrayHashMapUnmanaged(*Counter) = .empty,
+    arena: std.heap.ArenaAllocator,
+    mutex: Io.Mutex = .init,
+
+    pub fn init(gpa: std.mem.Allocator) RuleCounters {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(c: *RuleCounters) void {
+        c.arena.deinit();
+    }
+
+    /// The counter named `name`, made at its first use.
+    pub fn get(c: *RuleCounters, io: Io, name: []const u8) !*Counter {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        const a = c.arena.allocator();
+        const gop = try c.map.getOrPut(a, name);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try a.dupe(u8, name);
+            gop.value_ptr.* = try a.create(Counter);
+            gop.value_ptr.*.* = .init(0);
+        }
+        return gop.value_ptr.*;
+    }
+
+    /// Every counter's value, by name, in `arena`.
+    pub fn report(c: *RuleCounters, arena: std.mem.Allocator, io: Io) ![]const NamedCount {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        const out = try arena.alloc(NamedCount, c.map.count());
+        for (c.map.keys(), c.map.values(), out) |k, v, *o| o.* = .{ .name = try arena.dupe(u8, k), .value = v.load(.monotonic) };
+        std.mem.sort(NamedCount, out, {}, NamedCount.less);
+        return out;
+    }
+};
+
+pub const NamedCount = struct {
+    name: []const u8,
+    value: u64,
+
+    fn less(_: void, a: NamedCount, b: NamedCount) bool {
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
+};
+
 pub const Counters = struct {
     started: Io.Clock.Timestamp,
+    /// Rules files' own counters.
+    rules: RuleCounters,
     results: [n_results]Counter = @splat(.init(0)),
     /// 1xx to 5xx, sent to clients.
     status_classes: [5]Counter = @splat(.init(0)),
@@ -63,11 +115,12 @@ pub const Counters = struct {
     mutex: Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, io: Io) Counters {
-        return .{ .started = .now(io, .awake), .parent_arena = .init(gpa) };
+        return .{ .started = .now(io, .awake), .parent_arena = .init(gpa), .rules = .init(gpa) };
     }
 
     pub fn deinit(c: *Counters) void {
         c.parent_arena.deinit();
+        c.rules.deinit();
     }
 
     /// The counters for each rule's parents, in the rules' order, in
@@ -148,6 +201,7 @@ pub const Counters = struct {
             .hit_ratio = if (lookups == 0) null else @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(lookups)),
             .parent_errors = totals,
             .parents = parents.items,
+            .counters = try c.rules.report(arena, io),
         };
     }
 };
@@ -164,6 +218,8 @@ pub const ResultCounts = struct {
     write_through: u64,
     not_cached: u64,
     error_response: u64,
+    /// Answered by a rules file (a redirect or `respond`).
+    answered: u64,
 };
 
 /// Range responses: 206 with one part or multipart/byteranges, and 416.
@@ -200,6 +256,8 @@ pub const Report = struct {
     /// All parents together.
     parent_errors: ErrorCounts,
     parents: []const ParentReport,
+    /// Rules files' counters (`burrow.counter`), by name.
+    counters: []const NamedCount,
 };
 
 test "counts and the hit ratio" {

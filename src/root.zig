@@ -19,6 +19,7 @@ pub const stats = @import("stats.zig");
 pub const live = @import("live.zig");
 pub const signals = @import("signals.zig");
 pub const tls = @import("tls.zig");
+pub const rules_host = @import("rules_host.zig");
 
 test {
     _ = @import("golden_test.zig");

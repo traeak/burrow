@@ -1,0 +1,597 @@
+//! burrow rules in a request: the rules files a remap rule runs (`Set`),
+//! and the host the engine runs them against (`Host`), over a request's
+//! messages as burrow holds them.
+//!
+//! A message a hook can change is copied into a `Msg` first, a list of
+//! entries the engine addresses by index: entries are never moved or
+//! removed while it runs, only marked, so a handle stays valid after a
+//! destroy, as the engine's contract requires. `Msg.fields` gives the
+//! message back as burrow sends it.
+
+const std = @import("std");
+const engine = @import("rules");
+const http = @import("http.zig");
+const remap = @import("remap.zig");
+const stats = @import("stats.zig");
+
+const Field = http.Field;
+const plan = engine.plan;
+const interp = engine.interp;
+const loader = engine.loader;
+pub const Hook = plan.Hook;
+pub const Target = plan.Target;
+
+pub const Diagnostic = loader.Diagnostic;
+pub const max_source_len = loader.max_source_len;
+
+/// Bounds one built value, as in Traffic Server: on the stack, so a
+/// request's rules never allocate for it.
+const scratch_size = 8192;
+
+/// One loaded rules file.
+pub const File = struct {
+    path: []const u8,
+    rules: loader.Rules,
+    /// The statistic behind each of `rules.counters`.
+    counters: []const *std.atomic.Value(u64),
+
+    /// Loads and checks the rules file at `path` (`source` is its text).
+    /// On error.InvalidRules, `diag` says where and why.
+    pub fn load(gpa: std.mem.Allocator, path: []const u8, source: []const u8, io: std.Io, registry: *stats.RuleCounters, diag: *loader.Diagnostic) !*File {
+        var rules = try loader.load(gpa, source, diag);
+        errdefer rules.deinit();
+        try loader.checkBurrow(&rules, diag);
+        const a = rules.arena.allocator();
+        const counters = try a.alloc(*std.atomic.Value(u64), rules.counters.len);
+        for (rules.counters, counters) |decl, *c| c.* = try registry.get(io, decl.name);
+        const f = try gpa.create(File);
+        f.* = .{ .path = try a.dupe(u8, path), .rules = rules, .counters = counters };
+        return f;
+    }
+
+    pub fn destroy(f: *File, gpa: std.mem.Allocator) void {
+        f.rules.deinit();
+        gpa.destroy(f);
+    }
+};
+
+/// The rules files a remap rule runs, in order: remap.toml's top-level
+/// one, then the rule's own.
+pub const Set = struct {
+    files: []const *File = &.{},
+
+    pub fn has(s: Set, hook: Hook) bool {
+        for (s.files) |f| if (f.rules.planFor(hook) != null) return true;
+        return false;
+    }
+};
+
+/// How running a hook's rules ended.
+pub const Outcome = enum {
+    /// Every file's rules ran, or stopped at an answer (`Host.answer`).
+    done,
+    /// An operation failed under `.fail_closed`: the client gets a 500.
+    failed,
+};
+
+/// Runs `hook`'s rules of every file in `set` against `host`, in order.
+/// A file whose rules fail under `.fail_open` skips the rest of its own
+/// rules only. An answer (a redirect or a respond) ends the hook.
+pub fn run(set: Set, hook: Hook, host: *Host) Outcome {
+    // The interpreter only reads scratch bytes it has written.
+    var scratch: [scratch_size]u8 = undefined;
+    for (set.files) |f| {
+        const p = f.rules.planFor(hook) orelse continue;
+        host.file = f;
+        host.positions = f.rules.op_positions[@backingInt(hook)];
+        const result = interp.run(Host, host, p, &scratch);
+        if (result.outcome == .failed_closed) return .failed;
+        if (host.answer != null) break;
+    }
+    return .done;
+}
+
+/// One message's fields, as a hook changes them.
+pub const Msg = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    /// A response's status.
+    status: u16 = 0,
+    /// Whether the rules changed a field.
+    changed: bool = false,
+
+    const Entry = struct {
+        name: []const u8,
+        value: []const u8,
+        /// Appended to the message; a created field is not part of it
+        /// until then.
+        linked: bool,
+        destroyed: bool = false,
+    };
+
+    pub fn init(arena: std.mem.Allocator, from: []const Field, status: u16) !Msg {
+        var m: Msg = .{ .status = status };
+        try m.entries.ensureTotalCapacity(arena, from.len + 4);
+        for (from) |f| m.entries.appendAssumeCapacity(.{ .name = f.name, .value = f.value, .linked = true });
+        return m;
+    }
+
+    /// Sets the first field named `name` to `value`, removing the others;
+    /// with null, removes them all.
+    pub fn setValue(m: *Msg, arena: std.mem.Allocator, name: []const u8, value: ?[]const u8) !void {
+        var set = value == null;
+        for (m.entries.items) |*e| {
+            if (!e.linked or e.destroyed or !std.ascii.eqlIgnoreCase(e.name, name)) continue;
+            if (set) {
+                e.destroyed = true;
+            } else {
+                e.value = value.?;
+                set = true;
+            }
+        }
+        if (!set) try m.entries.append(arena, .{ .name = name, .value = value.?, .linked = true });
+        m.changed = true;
+    }
+
+    /// The fields as the rules left them, in order.
+    pub fn fields(m: *const Msg, arena: std.mem.Allocator) ![]const Field {
+        var out: std.ArrayList(Field) = try .initCapacity(arena, m.entries.items.len);
+        for (m.entries.items) |e| if (e.linked and !e.destroyed) out.appendAssumeCapacity(.{ .name = e.name, .value = e.value });
+        return out.items;
+    }
+};
+
+/// The client request's URL, as the rules see it: the URL the rule maps
+/// the request to, for its first parent (`remap.Rule.to`).
+pub const ClientUrl = struct {
+    scheme: []const u8,
+    /// As in the URL: an IPv6 address keeps its brackets.
+    host: []const u8,
+    /// The port the URL names; 0 for the scheme's default.
+    port: u16,
+    /// Without the leading slash, as Traffic Server gives it.
+    path: []const u8,
+    query: []const u8,
+    /// Whether the rules changed the path or the query.
+    changed: bool = false,
+
+    /// Splits an absolute URL (`scheme://authority/path?query`); null if
+    /// it is not one.
+    pub fn parse(url: []const u8) ?ClientUrl {
+        const sep = std.mem.indexOf(u8, url, "://") orelse return null;
+        const rest = url[sep + 3 ..];
+        const auth_end = std.mem.indexOfAny(u8, rest, "/?") orelse rest.len;
+        const authority = rest[0..auth_end];
+        var host = authority;
+        var port: u16 = 0;
+        const close = if (authority.len > 0 and authority[0] == '[') std.mem.indexOfScalar(u8, authority, ']') orelse return null else 0;
+        if (std.mem.lastIndexOfScalar(u8, authority, ':')) |c| if (c > close) {
+            host = authority[0..c];
+            port = std.fmt.parseInt(u16, authority[c + 1 ..], 10) catch return null;
+        };
+        const after = rest[auth_end..];
+        const q = std.mem.indexOfScalar(u8, after, '?');
+        const path = after[0 .. q orelse after.len];
+        return .{
+            .scheme = url[0..sep],
+            .host = host,
+            .port = port,
+            .path = if (path.len > 0 and path[0] == '/') path[1..] else path,
+            .query = if (q) |i| after[i + 1 ..] else "",
+        };
+    }
+
+    /// The path with its leading slash, and the query after a `?` if
+    /// there is one: the URL's request target.
+    pub fn target(u: ClientUrl, arena: std.mem.Allocator) ![]const u8 {
+        return std.mem.concat(arena, u8, &.{ "/", u.path, if (u.query.len != 0) "?" else "", u.query });
+    }
+};
+
+/// What the rules answered the client with in place of the parent.
+pub const Answer = union(enum) {
+    redirect: struct { status: u16, location: []const u8 },
+    respond: struct { status: u16, body: []const u8, content_type: []const u8 },
+};
+
+/// The engine's view of one request. Fields that do not apply to a hook
+/// are left at their defaults: the plans' validation keeps the rules to
+/// the messages their hook has.
+pub const Host = struct {
+    arena: std.mem.Allocator,
+    /// The messages the hook can read or change, indexed by Target.
+    msgs: [4]?*Msg = @splat(null),
+    url: ?*ClientUrl = null,
+    request_method: []const u8 = "",
+    client_ip: ?remap.Ip = null,
+    /// Seconds since 1970.
+    now_s: i64,
+    /// One of `plan.cache_statuses`.
+    cache_status: []const u8 = "none",
+    /// The key the cache lookup used, if there was one.
+    lookup_key: ?[]const u8 = null,
+    /// Whether the response was made by burrow, not a parent or a cache,
+    /// so `setBody` may replace its body.
+    generated: bool = false,
+
+    /// Set by the rules.
+    cache_key: ?[]const u8 = null,
+    answer: ?Answer = null,
+    body: ?struct { body: []const u8, content_type: []const u8 } = null,
+    failed: bool = false,
+
+    /// The file running, for messages.
+    file: ?*const File = null,
+    positions: []const loader.Position = &.{},
+    client_text: [64]u8 = undefined,
+
+    pub const Error = error{HostFailure};
+    pub const Hdr = Target;
+    pub const Field = u32;
+    pub const Url = void;
+
+    fn msg(h: *Host, hdr: Hdr) Error!*Msg {
+        return h.msgs[@backingInt(hdr)] orelse error.HostFailure;
+    }
+
+    fn entry(h: *Host, hdr: Hdr, field: u32) Error!*Msg.Entry {
+        const m = try h.msg(hdr);
+        if (field >= m.entries.items.len) return error.HostFailure;
+        const e = &m.entries.items[field];
+        if (e.destroyed) return error.HostFailure;
+        return e;
+    }
+
+    fn findFrom(h: *Host, hdr: Hdr, name: []const u8, start: usize) Error!?u32 {
+        const m = try h.msg(hdr);
+        for (m.entries.items[start..], start..) |e, i| {
+            if (e.linked and !e.destroyed and std.ascii.eqlIgnoreCase(e.name, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn dupe(h: *Host, bytes: []const u8) Error![]const u8 {
+        return h.arena.dupe(u8, bytes) catch error.HostFailure;
+    }
+
+    pub fn hdrGet(h: *Host, target: Target) Error!Hdr {
+        _ = try h.msg(target);
+        return target;
+    }
+
+    pub fn hdrRelease(_: *Host, _: Hdr) void {}
+
+    pub fn fieldFind(h: *Host, hdr: Hdr, name: []const u8) Error!?u32 {
+        return h.findFrom(hdr, name, 0);
+    }
+
+    pub fn fieldNextDup(h: *Host, hdr: Hdr, field: u32) Error!?u32 {
+        const e = try h.entry(hdr, field);
+        return h.findFrom(hdr, e.name, field + 1);
+    }
+
+    pub fn fieldRelease(_: *Host, _: Hdr, _: u32) void {}
+
+    pub fn fieldValue(h: *Host, hdr: Hdr, field: u32) Error![]const u8 {
+        return (try h.entry(hdr, field)).value;
+    }
+
+    pub fn fieldCreate(h: *Host, hdr: Hdr, name: []const u8) Error!u32 {
+        const m = try h.msg(hdr);
+        const owned = try h.dupe(name);
+        m.entries.append(h.arena, .{ .name = owned, .value = "", .linked = false }) catch return error.HostFailure;
+        return @intCast(m.entries.items.len - 1);
+    }
+
+    pub fn fieldSetValue(h: *Host, hdr: Hdr, field: u32, value: []const u8) Error!void {
+        const e = try h.entry(hdr, field);
+        e.value = try h.dupe(value);
+        (try h.msg(hdr)).changed = true;
+    }
+
+    pub fn fieldAppend(h: *Host, hdr: Hdr, field: u32) Error!void {
+        const e = try h.entry(hdr, field);
+        e.linked = true;
+        (try h.msg(hdr)).changed = true;
+    }
+
+    pub fn fieldDestroy(h: *Host, hdr: Hdr, field: u32) Error!void {
+        const e = try h.entry(hdr, field);
+        e.destroyed = true;
+        (try h.msg(hdr)).changed = true;
+    }
+
+    pub fn urlGet(h: *Host, hdr: Hdr) Error!void {
+        if (hdr != .client_request or h.url == null) return error.HostFailure;
+    }
+
+    pub fn urlRelease(_: *Host, _: Hdr, _: void) void {}
+
+    pub fn urlHost(h: *Host, _: Hdr, _: void) Error![]const u8 {
+        return h.url.?.host;
+    }
+
+    pub fn urlPath(h: *Host, _: Hdr, _: void) Error![]const u8 {
+        return h.url.?.path;
+    }
+
+    pub fn urlQuery(h: *Host, _: Hdr, _: void) Error![]const u8 {
+        return h.url.?.query;
+    }
+
+    pub fn urlScheme(h: *Host, _: Hdr, _: void) Error![]const u8 {
+        return h.url.?.scheme;
+    }
+
+    pub fn urlPort(h: *Host, _: Hdr, _: void) Error!u16 {
+        const u = h.url.?;
+        if (u.port != 0) return u.port;
+        return if (std.ascii.eqlIgnoreCase(u.scheme, "https")) 443 else 80;
+    }
+
+    /// Only the path and the query: a rule's requests go to its parents
+    /// (`loader.checkBurrow` refuses the other setters).
+    pub fn urlSet(h: *Host, _: Hdr, _: void, part: plan.UrlPart, value: []const u8) Error!void {
+        const u = h.url.?;
+        switch (part) {
+            .path => u.path = try h.dupe(value),
+            .query => u.query = try h.dupe(value),
+            .host, .scheme, .port => return error.HostFailure,
+        }
+        u.changed = true;
+    }
+
+    pub fn urlSetPort(_: *Host, _: Hdr, _: void, _: u16) Error!void {
+        return error.HostFailure;
+    }
+
+    pub fn redirect(h: *Host, code: u16, location: []const u8) Error!void {
+        h.answer = .{ .redirect = .{ .status = code, .location = try h.dupe(location) } };
+    }
+
+    /// In remap (`status` set), answers in place of the parent; in
+    /// send_response, replaces the body of a response burrow made.
+    pub fn setBody(h: *Host, code: u16, body: []const u8, content_type: []const u8) Error!void {
+        if (code != 0) {
+            h.answer = .{ .respond = .{ .status = code, .body = try h.dupe(body), .content_type = try h.dupe(content_type) } };
+            return;
+        }
+        // A response from a parent or a cache keeps its body.
+        if (!h.generated) return;
+        h.body = .{ .body = try h.dupe(body), .content_type = try h.dupe(content_type) };
+    }
+
+    pub fn clientAddr(h: *Host) Error!?interp.ClientAddr {
+        const ip = h.client_ip orelse return null;
+        var addr: interp.ClientAddr = .{ .v4 = false, .bytes = ip.bytes, .text = "" };
+        const mapped = std.mem.eql(u8, ip.bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
+        var w: std.Io.Writer = .fixed(&h.client_text);
+        if (mapped) {
+            addr.v4 = true;
+            @memcpy(addr.bytes[0..4], ip.bytes[12..16]);
+            const a = std.Io.net.Ip4Address{ .bytes = ip.bytes[12..16].*, .port = 0 };
+            w.print("{f}", .{a}) catch return error.HostFailure;
+            // Ip4Address formats with its port.
+            if (std.mem.lastIndexOfScalar(u8, w.buffered(), ':')) |c| w.end = c;
+        } else {
+            const a = std.Io.net.Ip6Address{ .bytes = ip.bytes, .port = 0 };
+            w.print("{f}", .{a}) catch return error.HostFailure;
+            // As "[addr]:port": the address alone.
+            const text = w.buffered();
+            if (text.len > 0 and text[0] == '[') {
+                const close = std.mem.indexOfScalar(u8, text, ']') orelse return error.HostFailure;
+                std.mem.copyForwards(u8, h.client_text[0..], text[1..close]);
+                w.end = close - 1;
+            }
+        }
+        addr.text = w.buffered();
+        return addr;
+    }
+
+    pub fn now(h: *Host) Error!i64 {
+        return h.now_s;
+    }
+
+    pub fn cacheStatus(h: *Host) Error![]const u8 {
+        return h.cache_status;
+    }
+
+    pub fn increment(h: *Host, index: u16) Error!void {
+        const f = h.file orelse return error.HostFailure;
+        if (index >= f.counters.len) return error.HostFailure;
+        _ = f.counters[index].fetchAdd(1, .monotonic);
+    }
+
+    pub fn setStrategy(_: *Host, _: ?u16) Error!void {
+        return error.HostFailure;
+    }
+
+    /// The first key set stays, as in Traffic Server.
+    pub fn setCacheKey(h: *Host, key: []const u8) Error!void {
+        if (h.cache_key != null) return;
+        h.cache_key = try h.dupe(key);
+    }
+
+    pub fn cacheKey(h: *Host, dst: []u8) Error!?usize {
+        const key = h.lookup_key orelse return null;
+        if (key.len > dst.len) return error.HostFailure;
+        @memcpy(dst[0..key.len], key);
+        return key.len;
+    }
+
+    pub fn method(h: *Host, hdr: Hdr) Error![]const u8 {
+        if (hdr != .client_request and hdr != .server_request) return error.HostFailure;
+        return h.request_method;
+    }
+
+    pub fn status(h: *Host, hdr: Hdr) Error!u16 {
+        const m = try h.msg(hdr);
+        if (m.status == 0) return error.HostFailure;
+        return m.status;
+    }
+
+    /// A response with no body (1xx, 204, 205, 304) keeps its status, as does
+    /// a 206: burrow has framed it as one already. `loader.checkBurrow`
+    /// refuses those statuses as new ones.
+    pub fn setStatus(h: *Host, hdr: Hdr, code: u16) Error!void {
+        const m = try h.msg(hdr);
+        if (m.status == 0 or framed(m.status) or framed(code)) return error.HostFailure;
+        m.status = code;
+        m.changed = true;
+    }
+
+    pub fn callPlugin(_: *Host, _: u16) Error!interp.PluginResult {
+        return error.HostFailure;
+    }
+
+    pub fn setConfig(_: *Host, _: u16, _: interp.ConfigArg) Error!void {
+        return error.HostFailure;
+    }
+
+    pub fn failTransaction(h: *Host) void {
+        h.failed = true;
+    }
+
+    pub fn recordError(h: *Host, err: anyerror, op_index: usize) void {
+        const path = if (h.file) |f| f.path else "rules";
+        if (op_index < h.positions.len) {
+            const at = h.positions[op_index];
+            std.debug.print("burrow: rules {s}:{d}:{d}: {s}\n", .{ path, at.line, at.column, @errorName(err) });
+        } else {
+            std.debug.print("burrow: rules {s}: {s}\n", .{ path, @errorName(err) });
+        }
+    }
+};
+
+/// Statuses whose framing burrow decides: no body (1xx, 204, 304, and 205,
+/// RFC 9110 §15.3.6), or ranges of one (206).
+fn framed(code: u16) bool {
+    return code < 200 or code == 204 or code == 205 or code == 206 or code == 304;
+}
+
+test "Url.parse" {
+    const u = ClientUrl.parse("http://origin.example:8080/base/a?x=1").?;
+    try std.testing.expectEqualStrings("http", u.scheme);
+    try std.testing.expectEqualStrings("origin.example", u.host);
+    try std.testing.expectEqual(@as(u16, 8080), u.port);
+    try std.testing.expectEqualStrings("base/a", u.path);
+    try std.testing.expectEqualStrings("x=1", u.query);
+    const v = ClientUrl.parse("https://[::1]/").?;
+    try std.testing.expectEqualStrings("[::1]", v.host);
+    try std.testing.expectEqual(@as(u16, 0), v.port);
+    try std.testing.expectEqualStrings("", v.path);
+    const w = ClientUrl.parse("http://h?q").?;
+    try std.testing.expectEqualStrings("", w.path);
+    try std.testing.expectEqualStrings("q", w.query);
+    try std.testing.expect(ClientUrl.parse("nothing") == null);
+}
+
+test "a hook's rules change a message" {
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, "t.zig",
+        \\const burrow = @import("burrow");
+        \\const seen = burrow.counter("rules.seen");
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    resp.rmHeader("Server");
+        \\    resp.setHeader("X-Path", req.path());
+        \\    resp.addHeader("Via", "burrow");
+        \\    if (resp.status().in(500, 599)) {
+        \\        resp.setHeader("Cache-Control", "no-store");
+        \\        resp.setStatus(503);
+        \\    }
+        \\    seen.increment();
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer f.destroy(a);
+    var req = try Msg.init(arena, &.{.{ .name = "Host", .value = "h" }}, 0);
+    var resp = try Msg.init(arena, &.{ .{ .name = "Server", .value = "x" }, .{ .name = "Via", .value = "a" }, .{ .name = "server", .value = "y" } }, 502);
+    var url = ClientUrl.parse("http://o/a/b?q").?;
+    var host: Host = .{ .arena = arena, .now_s = 0, .url = &url };
+    host.msgs[@backingInt(Target.client_request)] = &req;
+    host.msgs[@backingInt(Target.client_response)] = &resp;
+    try std.testing.expectEqual(Outcome.done, run(.{ .files = &.{f} }, .send_response, &host));
+    const out = try resp.fields(arena);
+    try std.testing.expectEqual(@as(usize, 4), out.len);
+    try std.testing.expectEqualStrings("Via", out[0].name);
+    try std.testing.expectEqualStrings("X-Path", out[1].name);
+    try std.testing.expectEqualStrings("a/b", out[1].value);
+    try std.testing.expectEqualStrings("Via", out[2].name);
+    try std.testing.expectEqualStrings("burrow", out[2].value);
+    try std.testing.expectEqualStrings("Cache-Control", out[3].name);
+    try std.testing.expectEqual(@as(u16, 503), resp.status);
+    try std.testing.expectEqual(@as(u64, 1), (try registry.get(std.testing.io, "rules.seen")).load(.monotonic));
+}
+
+test "burrow refuses what it cannot run" {
+    const a = std.testing.allocator;
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHost(\"x\");\n}", .msg = "only the path and query" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setUrl(\"http://x/\");\n}", .msg = "only the path and query" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"Content-Length\", \"1\");\n}", .msg = "writes Content-Length itself" },
+        .{ .src = "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.rmHeader(\"connection\");\n}", .msg = "writes connection itself" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.rmHeader(\"Age\");\n}", .msg = "writes Age itself" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setStatus(304);\n}", .msg = "has no body" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setStatus(205);\n}", .msg = "has no body" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setStatus(206);\n}", .msg = "ranges burrow chose" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.respond(205, \"x\", \"text/plain\");\n}", .msg = "205 has no body" },
+        .{ .src = "pub fn read_request(req: burrow.ClientRequest) void {\n    req.rmHeader(\"x\");\n}", .msg = "use remap" },
+        .{ .src = "const p = burrow.plugin(\"x.so\", .{});\n", .msg = "cannot call plugins" },
+    };
+    for (cases) |c| {
+        var diag: loader.Diagnostic = .{};
+        const src = try std.mem.concat(a, u8, &.{ "const burrow = @import(\"burrow\");\n", c.src });
+        defer a.free(src);
+        try std.testing.expectError(error.InvalidRules, File.load(a, "t.zig", src, std.testing.io, &registry, &diag));
+        if (std.mem.indexOf(u8, diag.message(), c.msg) == null) {
+            std.debug.print("expected '{s}' in '{s}'\n", .{ c.msg, diag.message() });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "the examples burrow can run load, and the others say why not" {
+    // The examples are the language's, from Traffic Server, which can do
+    // more: the loader's own tests use them all.
+    const a = std.testing.allocator;
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    const examples = [_]struct { name: []const u8, source: []const u8, refused: ?[]const u8 = null }{
+        .{ .name = "best_effort", .source = @embedFile("rules/examples/best_effort.zig") },
+        .{ .name = "cache_report", .source = @embedFile("rules/examples/cache_report.zig") },
+        .{ .name = "client_ip", .source = @embedFile("rules/examples/client_ip.zig") },
+        .{ .name = "cors", .source = @embedFile("rules/examples/cors.zig") },
+        .{ .name = "debug", .source = @embedFile("rules/examples/debug.zig") },
+        .{ .name = "hello", .source = @embedFile("rules/examples/hello.zig") },
+        .{ .name = "origin_errors", .source = @embedFile("rules/examples/origin_errors.zig") },
+        .{ .name = "origin_request", .source = @embedFile("rules/examples/origin_request.zig") },
+        .{ .name = "overview", .source = @embedFile("rules/examples/overview.zig"), .refused = "cannot call plugins" },
+        .{ .name = "patterns", .source = @embedFile("rules/examples/patterns.zig") },
+        .{ .name = "plugins", .source = @embedFile("rules/examples/plugins.zig"), .refused = "cannot call plugins" },
+        .{ .name = "redirects", .source = @embedFile("rules/examples/redirects.zig") },
+        .{ .name = "security_headers", .source = @embedFile("rules/examples/security_headers.zig") },
+        .{ .name = "settings", .source = @embedFile("rules/examples/settings.zig"), .refused = "no settings setConfig" },
+        .{ .name = "tenants", .source = @embedFile("rules/examples/tenants.zig") },
+        .{ .name = "urls", .source = @embedFile("rules/examples/urls.zig"), .refused = "only the path and query" },
+    };
+    for (examples) |e| {
+        var diag: loader.Diagnostic = .{};
+        if (File.load(a, e.name, e.source, std.testing.io, &registry, &diag)) |f| {
+            f.destroy(a);
+            try std.testing.expect(e.refused == null);
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidRules, err);
+            const want = e.refused orelse {
+                std.debug.print("{s}: {d}:{d}: {s}\n", .{ e.name, diag.line, diag.column, diag.message() });
+                return error.TestUnexpectedResult;
+            };
+            try std.testing.expect(std.mem.indexOf(u8, diag.message(), want) != null);
+        }
+    }
+}
