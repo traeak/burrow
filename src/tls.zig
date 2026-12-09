@@ -1,6 +1,6 @@
 //! HTTPS serving on the system OpenSSL (libssl 3).
 //!
-//! `Certs` holds the certificates: config.toml's `cert_file`/`key_file`
+//! `Certs` holds the certificates: burrow.zon's `cert_file`/`key_file`
 //! (the default) and each remap rule's own, chosen by the name the client
 //! asks for (SNI). `Conn` is one TLS connection: the ciphertext goes
 //! through the connection's `std.Io` socket reader and writer (a custom

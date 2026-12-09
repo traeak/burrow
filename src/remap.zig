@@ -2,7 +2,7 @@
 //! prefix matching from client URL to parent URL, the cache key, parent
 //! selection, retries and client IP filtering.
 //!
-//! The rules file is TOML (`remap.toml`). Plugin settings are not read yet.
+//! The rules file is ZON (`remap.zon`). Plugin settings are not read yet.
 
 const std = @import("std");
 const chash = @import("chash.zig");
@@ -57,7 +57,7 @@ pub const Rule = struct {
     allow: []const Cidr = &.{},
     deny: []const Cidr = &.{},
     retry_codes: []const u16,
-    /// For consistent-hash parent selection.
+    /// For `.consistent_hash` parent selection.
     ring: ?chash.Ring = null,
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
@@ -224,22 +224,22 @@ const ToFile = struct {
 const RuleFile = struct {
     name: []const u8 = "",
     from: []const u8,
-    @"certificate-file": []const u8 = "",
-    @"certificate-key-file": []const u8 = "",
-    @"connection-close": bool = false,
-    @"query-string": QueryString = .{},
+    certificate_file: []const u8 = "",
+    certificate_key_file: []const u8 = "",
+    connection_close: bool = false,
+    query_string: QueryString = .{},
     concurrent_rule_requests: u32 = 0,
     retry_num: ?u32 = null,
     dscp: u8 = 0,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
-    parent_selection: ?[]const u8 = null,
+    parent_selection: ?ParentSelection = null,
     to: []const ToFile = &.{},
     allow: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
     retry_codes: ?[]const u16 = null,
     cache_name: ?[]const u8 = null,
-    range_miss: ?[]const u8 = null,
+    range_miss: ?RangeMiss = null,
     rules_file: ?[]const u8 = null,
 };
 
@@ -254,20 +254,23 @@ const RulesFile = struct {
     retry_codes: ?[]const u16 = null,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
-    parent_selection: ?[]const u8 = null,
-    range_miss: ?[]const u8 = null,
+    parent_selection: ?ParentSelection = null,
+    range_miss: ?RangeMiss = null,
     rules_file: ?[]const u8 = null,
     stats: StatsFile = .{},
 };
 
 pub const LoadError = error{InvalidRules};
 
-/// Why loading failed, for the message.
+/// Why loading failed, for the message: where, when the file isn't valid
+/// ZON for the rules (`line` 0 otherwise), and what.
 pub const Diagnostic = struct {
+    line: u32 = 0,
+    column: u32 = 0,
     message: []const u8 = "",
 };
 
-/// Loads and checks the TOML rules file. Everything
+/// Loads and checks the ZON rules file. Everything
 /// but the hash rings lives in `arena`; rings are allocated with `gpa`
 /// (see `Rules.deinit`).
 pub fn load(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Rules {
@@ -279,7 +282,7 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
     var cdiag: config.Diagnostic = .{};
     const j = config.parse(RulesFile, arena, bytes, &cdiag) catch |err| switch (err) {
         error.InvalidConfig => {
-            diag.message = cdiag.message;
+            diag.* = .{ .line = cdiag.line, .column = cdiag.column, .message = cdiag.message };
             return error.InvalidRules;
         },
         else => return err,
@@ -292,10 +295,6 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
     }.f;
 
     if (j.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "retry code invalid: {d}", .{c});
-    const global_ps: ?ParentSelection = if (j.parent_selection) |s|
-        parseSelection(s) orelse return fail(diag, arena, "parent selection invalid: '{s}'", .{s})
-    else
-        null;
 
     var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file) };
     out.stats_allow = try cidrs(arena, j.stats.allow, diag);
@@ -307,15 +306,10 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
     for (j.rules, rules) |jr, *r| {
         const retry_codes = jr.retry_codes orelse j.retry_codes;
         if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
-        const ps = if (jr.parent_selection) |s|
-            parseSelection(s) orelse return fail(diag, arena, "rule {s}: parent selection invalid: '{s}'", .{ jr.name, s })
-        else
-            global_ps orelse return fail(diag, arena, "rule {s}: no parent_selection - must be set at rules or rule level", .{jr.name});
+        const ps = jr.parent_selection orelse j.parent_selection orelse
+            return fail(diag, arena, "rule {s}: no parent_selection - must be set at the top level or in the rule", .{jr.name});
         if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
-        const range_miss: RangeMiss = if (jr.range_miss orelse j.range_miss) |rm|
-            std.meta.stringToEnum(RangeMiss, rm) orelse return fail(diag, arena, "rule {s}: range_miss invalid: '{s}' (full or forward)", .{ jr.name, rm })
-        else
-            .full;
+        const range_miss = jr.range_miss orelse j.range_miss orelse .full;
         const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
         const rule_header_timeout = jr.header_timeout_ms orelse j.header_timeout_ms;
         const rule_retry_num = jr.retry_num orelse j.retry_num;
@@ -323,11 +317,11 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
         const tos = try arena.alloc(To, jr.to.len);
         for (jr.to, tos) |jt, *t| {
             const retry_num = jt.retry_num orelse rule_retry_num orelse
-                return fail(diag, arena, "to {s}: no retry_num - must be set at rules, rule, or to level", .{jt.url});
+                return fail(diag, arena, "to {s}: no retry_num - must be set at the top level, in the rule, or in the to", .{jt.url});
             const timeout = jt.timeout_ms orelse rule_timeout orelse
-                return fail(diag, arena, "to {s}: no timeout_ms - must be set at rules, rule, or to level", .{jt.url});
+                return fail(diag, arena, "to {s}: no timeout_ms - must be set at the top level, in the rule, or in the to", .{jt.url});
             const codes = jt.retry_codes orelse retry_codes orelse
-                return fail(diag, arena, "to {s}: no retry_codes - must be set at rules, rule, or to level", .{jt.url});
+                return fail(diag, arena, "to {s}: no retry_codes - must be set at the top level, in the rule, or in the to", .{jt.url});
             if (jt.retry_codes) |cs| for (cs) |c| if (!validCode(c)) return fail(diag, arena, "to {s}: retry code invalid: {d}", .{ jt.url, c });
             t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = jt.proxy_url, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
         }
@@ -335,10 +329,10 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
         r.* = .{
             .name = jr.name,
             .from = jr.from,
-            .certificate_file = jr.@"certificate-file",
-            .certificate_key_file = jr.@"certificate-key-file",
-            .connection_close = jr.@"connection-close",
-            .query_string = jr.@"query-string",
+            .certificate_file = jr.certificate_file,
+            .certificate_key_file = jr.certificate_key_file,
+            .connection_close = jr.connection_close,
+            .query_string = jr.query_string,
             .concurrent_rule_requests = jr.concurrent_rule_requests,
             // Go grove leaves these nil when unset and fails at request
             // time; the to-level checks above already guarantee values.
@@ -399,12 +393,6 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-fn parseSelection(s: []const u8) ?ParentSelection {
-    if (std.ascii.eqlIgnoreCase(s, "consistent-hash")) return .consistent_hash;
-    if (std.ascii.eqlIgnoreCase(s, "round-robin")) return .round_robin;
-    return null;
-}
-
 fn validCode(c: u16) bool {
     return c >= 100 and c <= 599;
 }
@@ -429,30 +417,28 @@ test "rules" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     var rs = parse(testing.allocator, a.allocator(),
-        \\retry_num = 2
-        \\timeout_ms = 5000
-        \\retry_codes = [500, 502]
-        \\parent_selection = "consistent-hash"
-        \\
-        \\[stats]
-        \\allow = ["127.0.0.1/32"]
-        \\
-        \\[[rules]]
-        \\name = "r"
-        \\from = "http://localhost:8080"
-        \\allow = ["10.0.0.0/8", "::1/128"]
-        \\query-string = { remap = false, cache = true }
-        \\connection-close = true
-        \\
-        \\[[rules.to]]
-        \\url = "https://www.example.com"
-        \\
-        \\[[rules.to]]
-        \\url = "https://b.example.com"
-        \\weight = 0.5
-        \\retry_codes = [503]
+        \\.{
+        \\    .retry_num = 2,
+        \\    .timeout_ms = 5000,
+        \\    .retry_codes = .{ 500, 502 },
+        \\    .parent_selection = .consistent_hash,
+        \\    .stats = .{ .allow = .{"127.0.0.1/32"} },
+        \\    .rules = .{
+        \\        .{
+        \\            .name = "r",
+        \\            .from = "http://localhost:8080",
+        \\            .allow = .{ "10.0.0.0/8", "::1/128" },
+        \\            .query_string = .{ .remap = false, .cache = true },
+        \\            .connection_close = true,
+        \\            .to = .{
+        \\                .{ .url = "https://www.example.com" },
+        \\                .{ .url = "https://b.example.com", .weight = 0.5, .retry_codes = .{503} },
+        \\            },
+        \\        },
+        \\    },
+        \\}
     , &diag) catch |err| {
-        std.debug.print("{s}\n", .{diag.message});
+        std.debug.print("{d}:{d}: {s}\n", .{ diag.line, diag.column, diag.message });
         return err;
     };
     defer rs.deinit(testing.allocator);
@@ -474,12 +460,26 @@ test "a rule without parent selection is refused" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
-        \\[[rules]]
-        \\from = "http://a"
-        \\[[rules.to]]
-        \\url = "http://b"
+        \\.{ .rules = .{.{ .from = "http://a", .to = .{.{ .url = "http://b" }} }} }
     , &diag));
     try testing.expect(std.mem.indexOf(u8, diag.message, "parent_selection") != null);
+}
+
+test "a misspelt key or value says where" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
+        \\.{
+        \\    .parent_selection = .consistent_hash,
+        \\    .rules = .{.{ .from = "http://a", .range_miss = .sometimes, .to = .{.{ .url = "http://b" }} }},
+        \\}
+    , &diag));
+    try testing.expectEqual(@as(u32, 3), diag.line);
+    try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
+        \\.{ .rules = .{.{ .from = "http://a", .query-string = .{} }} }
+    , &diag));
+    try testing.expectEqual(@as(u32, 1), diag.line);
 }
 
 test "parent hashing decodes the path" {
@@ -487,13 +487,16 @@ test "parent hashing decodes the path" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     var rs = try parse(testing.allocator, a.allocator(),
-        \\retry_num = 0
-        \\timeout_ms = 1
-        \\retry_codes = []
-        \\parent_selection = "consistent-hash"
-        \\[[rules]]
-        \\from = "http://a"
-        \\to = [ { url = "http://p1" }, { url = "http://p2" }, { url = "http://p3" } ]
+        \\.{
+        \\    .retry_num = 0,
+        \\    .timeout_ms = 1,
+        \\    .retry_codes = .{},
+        \\    .parent_selection = .consistent_hash,
+        \\    .rules = .{.{
+        \\        .from = "http://a",
+        \\        .to = .{ .{ .url = "http://p1" }, .{ .url = "http://p2" }, .{ .url = "http://p3" } },
+        \\    }},
+        \\}
     , &diag);
     defer rs.deinit(testing.allocator);
     const r = &rs.rules[0];
@@ -518,22 +521,22 @@ test "header_timeout_ms: the most specific level wins" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     var rules = try parse(std.testing.allocator, a.allocator(),
-        \\retry_num = 0
-        \\timeout_ms = 5000
-        \\header_timeout_ms = 100
-        \\retry_codes = []
-        \\parent_selection = "consistent-hash"
-        \\[[rules]]
-        \\from = "http://a"
-        \\header_timeout_ms = 200
-        \\to = [ { url = "http://p1" }, { url = "http://p2", header_timeout_ms = 300 } ]
-        \\[[rules]]
-        \\from = "http://b"
-        \\to = [ { url = "http://p3" } ]
-        \\[[rules]]
-        \\from = "http://c"
-        \\header_timeout_ms = 0
-        \\to = [ { url = "http://p4" } ]
+        \\.{
+        \\    .retry_num = 0,
+        \\    .timeout_ms = 5000,
+        \\    .header_timeout_ms = 100,
+        \\    .retry_codes = .{},
+        \\    .parent_selection = .consistent_hash,
+        \\    .rules = .{
+        \\        .{
+        \\            .from = "http://a",
+        \\            .header_timeout_ms = 200,
+        \\            .to = .{ .{ .url = "http://p1" }, .{ .url = "http://p2", .header_timeout_ms = 300 } },
+        \\        },
+        \\        .{ .from = "http://b", .to = .{.{ .url = "http://p3" }} },
+        \\        .{ .from = "http://c", .header_timeout_ms = 0, .to = .{.{ .url = "http://p4" }} },
+        \\    },
+        \\}
     , &diag);
     defer rules.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?u32, 200), rules.rules[0].to[0].header_timeout_ms);
@@ -548,37 +551,19 @@ test "range_miss: the rule's, else the top level's, else full" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     var rs = try parse(testing.allocator, a.allocator(),
-        \\retry_num = 0
-        \\timeout_ms = 1
-        \\retry_codes = []
-        \\parent_selection = "round-robin"
-        \\range_miss = "forward"
-        \\[[rules]]
-        \\name = "top"
-        \\from = "http://a"
-        \\[[rules.to]]
-        \\url = "http://p"
-        \\[[rules]]
-        \\name = "own"
-        \\from = "http://b"
-        \\range_miss = "full"
-        \\[[rules.to]]
-        \\url = "http://p"
+        \\.{
+        \\    .retry_num = 0,
+        \\    .timeout_ms = 1,
+        \\    .retry_codes = .{},
+        \\    .parent_selection = .round_robin,
+        \\    .range_miss = .forward,
+        \\    .rules = .{
+        \\        .{ .name = "top", .from = "http://a", .to = .{.{ .url = "http://p" }} },
+        \\        .{ .name = "own", .from = "http://b", .range_miss = .full, .to = .{.{ .url = "http://p" }} },
+        \\    },
+        \\}
     , &diag);
     defer rs.deinit(testing.allocator);
     try testing.expectEqual(RangeMiss.forward, rs.rules[0].range_miss);
     try testing.expectEqual(RangeMiss.full, rs.rules[1].range_miss);
-    try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
-        \\retry_num = 0
-        \\timeout_ms = 1
-        \\retry_codes = []
-        \\parent_selection = "round-robin"
-        \\[[rules]]
-        \\name = "bad"
-        \\from = "http://a"
-        \\range_miss = "sometimes"
-        \\[[rules.to]]
-        \\url = "http://p"
-    , &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.message, "range_miss") != null);
 }

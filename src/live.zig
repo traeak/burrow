@@ -43,7 +43,7 @@ pub const Live = struct {
     client_timeouts: watchdog.Timeouts,
     max_object_bytes: u64,
     share_window_bytes: u64,
-    /// The certificates for HTTPS: set when config.toml has `cert_file`
+    /// The certificates for HTTPS: set when burrow.zon has `cert_file`
     /// and `key_file`. Read again on every reload.
     certs: ?*tls.Certs,
 
@@ -71,7 +71,10 @@ pub const Live = struct {
 
         var cdiag: config.Diagnostic = .{};
         const cfg = config.load(arena, io, cfg_path, &cdiag) catch |err| {
-            diag.set("config '{s}': {s}", .{ cfg_path, if (err == error.InvalidConfig) cdiag.message else @errorName(err) });
+            if (err == error.InvalidConfig and cdiag.line != 0)
+                diag.set("config {s}:{d}:{d}: {s}", .{ cfg_path, cdiag.line, cdiag.column, cdiag.message })
+            else
+                diag.set("config '{s}': {s}", .{ cfg_path, if (err == error.InvalidConfig) cdiag.message else @errorName(err) });
             return error.InvalidConfig;
         };
         if (cfg.share_window_bytes < 16 * 1024) {
@@ -80,7 +83,10 @@ pub const Live = struct {
         }
         var rdiag: remap.Diagnostic = .{};
         var rules = remap.load(gpa, arena, io, cfg.remap_rules_file, &rdiag) catch |err| {
-            diag.set("remap rules '{s}': {s}", .{ cfg.remap_rules_file, if (err == error.InvalidRules) rdiag.message else @errorName(err) });
+            if (err == error.InvalidRules and rdiag.line != 0)
+                diag.set("remap rules {s}:{d}:{d}: {s}", .{ cfg.remap_rules_file, rdiag.line, rdiag.column, rdiag.message })
+            else
+                diag.set("remap rules '{s}': {s}", .{ cfg.remap_rules_file, if (err == error.InvalidRules) rdiag.message else @errorName(err) });
             return error.InvalidRules;
         };
         errdefer rules.deinit(gpa);
@@ -200,7 +206,7 @@ pub const Live = struct {
         for (rules) |r| {
             if (r.certificate_file.len == 0 and r.certificate_key_file.len == 0) continue;
             if (r.certificate_file.len == 0 or r.certificate_key_file.len == 0) {
-                diag.set("rule {s}: certificate-file and certificate-key-file go together", .{r.name});
+                diag.set("rule {s}: certificate_file and certificate_key_file go together", .{r.name});
                 return error.InvalidRules;
             }
             try named.append(arena, .{ .cert_file = r.certificate_file, .key_file = r.certificate_key_file });
@@ -280,20 +286,18 @@ test "restart-only changes are named; reloadable ones are not" {
     defer a.deinit();
     var d: config.Diagnostic = .{};
     const old = try config.parse(config.Config, a.allocator(),
-        \\port = 8080
-        \\client_idle_timeout_ms = 1000
-        \\[cyclone]
-        \\records = ["a=1"]
-        \\[[cyclone.spans]]
-        \\path = "/dev/sdb"
+        \\.{
+        \\    .port = 8080,
+        \\    .client_idle_timeout_ms = 1000,
+        \\    .cyclone = .{ .records = .{"a=1"}, .spans = .{.{ .path = "/dev/sdb" }} },
+        \\}
     , &d);
     const new = try config.parse(config.Config, a.allocator(),
-        \\port = 8081
-        \\client_idle_timeout_ms = 2000
-        \\[cyclone]
-        \\records = ["a=1"]
-        \\[[cyclone.spans]]
-        \\path = "/dev/sdc"
+        \\.{
+        \\    .port = 8081,
+        \\    .client_idle_timeout_ms = 2000,
+        \\    .cyclone = .{ .records = .{"a=1"}, .spans = .{.{ .path = "/dev/sdc" }} },
+        \\}
     , &d);
     var names: std.ArrayList([]const u8) = .empty;
     const Ctx = struct {

@@ -176,7 +176,7 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
     }
     if (rules.strategies.len != 0) {
         const st = rules.strategies[0];
-        diag.set(st.line, st.column, "burrow has no next-hop strategies; a rule's parents are in remap.toml", .{});
+        diag.set(st.line, st.column, "burrow has no next-hop strategies; a rule's parents are in remap.zon", .{});
         return error.InvalidRules;
     }
     for (rules.plans, rules.op_positions) |maybe_plan, positions| {
@@ -185,13 +185,13 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
             const at: Position = if (i < positions.len) positions[i] else .{};
             switch (op) {
                 .replace_url, .set_port => {
-                    diag.set(at.line, at.column, "a rule's requests go to its parents in remap.toml, so only the path and query can change", .{});
+                    diag.set(at.line, at.column, "a rule's requests go to its parents in remap.zon, so only the path and query can change", .{});
                     return error.InvalidRules;
                 },
                 .set_url => |u| switch (u.part) {
                     .path, .query => {},
                     .host, .scheme, .port => {
-                        diag.set(at.line, at.column, "a rule's requests go to its parents in remap.toml, so only the path and query can change", .{});
+                        diag.set(at.line, at.column, "a rule's requests go to its parents in remap.zon, so only the path and query can change", .{});
                         return error.InvalidRules;
                     },
                 },

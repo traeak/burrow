@@ -1,10 +1,11 @@
 //! The burrow config file, plus a `cyclone` section for the ATS disk cache
 //! tier.
 //!
-//! The file is TOML. Unknown keys are ignored.
+//! The file is ZON (Zig Object Notation): one struct literal whose fields
+//! are `Config`'s. A key it doesn't know, or a value of the wrong type, is
+//! an error with its line and column.
 
 const std = @import("std");
-const toml = @import("toml");
 
 const gib = 1024 * 1024 * 1024;
 const mib = 1024 * 1024;
@@ -37,9 +38,9 @@ pub const Config = struct {
     /// Seconds a key may go unseen before its count is forgotten (0: never).
     ram_admission_window_s: u32 = 3600,
     /// The path of the stats endpoint (JSON), on any host; "" for none.
-    /// Who may read it: remap.toml's [stats] allow and deny.
+    /// Who may read it: remap.zon's `stats` allow and deny.
     stats_path: []const u8 = "",
-    remap_rules_file: []const u8 = "remap.config",
+    remap_rules_file: []const u8 = "remap.zon",
     /// Requests in flight to one remap rule's parents; a rule's own
     /// `concurrent_rule_requests` overrides it.
     concurrent_rule_requests: u32 = 100000,
@@ -67,7 +68,7 @@ pub const Config = struct {
     parent_request_idle_connection_timeout_ms: u32 = 30_000,
     /// Time from having a parent connection (new or pooled) to the whole
     /// response head, sending the request included; 0 for no limit beyond
-    /// `timeout_ms`. remap.toml's `header_timeout_ms` (top level, rule or
+    /// `timeout_ms`. remap.zon's `header_timeout_ms` (top level, rule or
     /// to) overrides it.
     parent_response_header_timeout_ms: u32 = 0,
     /// Client timeouts (0 for none). Idle: waiting for the next request on
@@ -135,58 +136,65 @@ pub const Cyclone = struct {
     };
 };
 
-/// Loads the TOML file `path`. Strings point into memory owned by `arena`.
+/// Loads the ZON file `path`. Strings point into memory owned by `arena`.
 pub fn load(arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * mib));
     return parse(Config, arena, bytes, diag);
 }
 
-/// Where a config file failed to parse.
+/// Why a config file failed to load: where, when the file itself is wrong
+/// (`line` 0 otherwise), and what.
 pub const Diagnostic = struct {
+    line: u32 = 0,
+    column: u32 = 0,
     message: []const u8 = "",
 };
 
-/// Parses `bytes` into `T`, ignoring unknown keys. The result lives in
-/// `arena`.
+/// Parses `bytes`, ZON, into `T`. Keys `T` doesn't have are errors; ones
+/// left out take `T`'s defaults. The result lives in `arena`.
 pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !T {
-    var p = toml.Parser(T).init(arena);
-    defer p.deinit();
-    // The parse result's own arena is a child of `arena`: never freed
-    // separately, so the strings stay valid.
-    const parsed = p.parseString(bytes) catch |err| {
-        diag.message = if (p.error_info) |info| switch (info) {
-            .parse => |pos| try std.fmt.allocPrint(arena, "{s} at line {d}, column {d}", .{ @errorName(err), pos.line, pos.pos }),
-            .struct_mapping => |path| try std.fmt.allocPrint(arena, "{s} at {s}", .{ @errorName(err), try std.mem.join(arena, ".", path) }),
-            .unknown_fields => try std.fmt.allocPrint(arena, "{s}", .{@errorName(err)}),
-        } else try std.fmt.allocPrint(arena, "{s}", .{@errorName(err)});
-        return error.InvalidConfig;
+    const source = try arena.dupeSentinel(u8, bytes, 0);
+    var zd: std.zon.parse.Diagnostics = undefined;
+    return std.zon.parse.fromSlice(T, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = source,
+        .diagnostics = &zd,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => {
+            if (zd.errors.len == 0) {
+                diag.message = "not valid ZON";
+            } else {
+                const e = zd.errors[0];
+                diag.* = .{ .line = @intCast(e.loc.line + 1), .column = @intCast(e.loc.column + 1), .message = e.msg };
+            }
+            return error.InvalidConfig;
+        },
     };
-    return parsed.value;
 }
 
-test "a TOML config loads, with defaults" {
+test "a ZON config loads, with defaults" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     var diag: Diagnostic = .{};
     const cfg = try parse(Config, a.allocator(),
-        \\request_cache_control = false
-        \\port = 8080
-        \\cache_size_bytes = 50000
-        \\remap_rules_file = "./remap.toml"
-        \\plugins = ["ats_log", "http_stats"]
-        \\some_future_key = 1
-        \\
-        \\[cyclone]
-        \\volumes = [1]
-        \\records = ["proxy.config.http.normalize_ae=2"]
-        \\
-        \\[[cyclone.spans]]
-        \\path = "/dev/sdb"
-        \\
-        \\[[cyclone.spans]]
-        \\path = "/x"
-        \\seed = "/dev/sdc"
-        \\skip = 8192
+        \\.{
+        \\    .request_cache_control = false,
+        \\    .port = 8080,
+        \\    .cache_size_bytes = 50000,
+        \\    .remap_rules_file = "./remap.zon",
+        \\    .plugins = .{ "ats_log", "http_stats" },
+        \\    // A comment.
+        \\    .cyclone = .{
+        \\        .volumes = .{1},
+        \\        .records = .{"proxy.config.http.normalize_ae=2"},
+        \\        .spans = .{
+        \\            .{ .path = "/dev/sdb" },
+        \\            .{ .path = "/x", .seed = "/dev/sdc", .skip = 8192 },
+        \\        },
+        \\    },
+        \\}
     , &diag);
     try std.testing.expect(!cfg.request_cache_control);
     try std.testing.expectEqual(@as(u16, 8080), cfg.port);
@@ -203,10 +211,13 @@ test "a TOML config loads, with defaults" {
     try std.testing.expect(cy.load_directories);
 }
 
-test "a TOML error says where" {
+test "a ZON error says where" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     var diag: Diagnostic = .{};
-    try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), "port = \"x\"\n", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message, "port") != null);
+    try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), ".{\n    .port = \"x\",\n}", &diag));
+    try std.testing.expectEqual(@as(u32, 2), diag.line);
+    try std.testing.expectEqual(@as(u32, 13), diag.column);
+    try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), ".{ .prot = 80 }", &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "prot") != null);
 }

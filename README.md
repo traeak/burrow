@@ -37,26 +37,32 @@ the system PCRE2 (libpcre2-8, with JIT) for the patterns in
 zig build                          # zig-out/bin/burrow
 zig build -Doptimize=ReleaseFast
 zig build test                     # unit tests
-./zig-out/bin/burrow -cfg conf/burrow.toml [--access-log]
+./zig-out/bin/burrow -cfg conf/burrow.zon [--access-log]
 ```
 
-Configuration is TOML: `conf/burrow.toml` and `remap.toml` are examples
-(the JSON files beside them are Go grove's). The ATS tier is the
-`cyclone` table:
+Configuration is ZON (Zig Object Notation, the syntax of `build.zig.zon`):
+`conf/burrow.zon` and `remap.zon` are examples (the JSON files beside
+them are Go grove's). Each file is one `.{ ... }` with a field for each
+setting; one left out takes its default. Lists are `.{ a, b }`, choices
+are enum literals such as `.consistent_hash`, and `//` starts a comment.
+A field burrow doesn't know, or a value of the wrong type, is an error
+with its line and column:
 
-```toml
-[cyclone]
-avg_obj_size = 8000
-volumes = [1]
-records = ["proxy.config.http.cache.ignore_accept_encoding_mismatch=2"]
-promote_max_bytes = 1048576
+    burrow: config conf/burrow.zon:12:6: unexpected field 'prot'
 
-[[cyclone.spans]]
-path = "/dev/sdb"
+The ATS tier is the `cyclone` field:
 
-[[cyclone.spans]]
-path = "/dev/sdc"
-seed = "/dev/disk/by-id/ata-EXAMPLE"
+```zig
+.cyclone = .{
+    .avg_obj_size = 8000,
+    .volumes = .{1},
+    .records = .{"proxy.config.http.cache.ignore_accept_encoding_mismatch=2"},
+    .promote_max_bytes = 1048576,
+    .spans = .{
+        .{ .path = "/dev/sdb" },
+        .{ .path = "/dev/sdc", .seed = "/dev/disk/by-id/ata-EXAMPLE" },
+    },
+},
 ```
 
 | Key | Description |
@@ -71,7 +77,7 @@ seed = "/dev/disk/by-id/ata-EXAMPLE"
 | `load_directories` | Keep stripe directories in memory (default true). |
 
 The cache key is the remapped URL (the first parent's URL plus the request
-path, with the query string if `query-string.cache` is set), which is what
+path, with the query string if `query_string.cache` is set), which is what
 ATS keys on after its own remap.
 
 ## Rules
@@ -79,16 +85,19 @@ ATS keys on after its own remap.
 A rules file (burrow rules) changes requests and responses on their way
 through: headers to the parent and to the client, the path and query asked
 for, the cache key, and answers burrow gives itself, such as redirects.
-`rules_file` in remap.toml attaches one, at the top level for every rule,
+`rules_file` in remap.zon attaches one, at the top level for every rule,
 or in a rule for that rule (run after the top-level one):
 
-```toml
-rules_file = "rules/edge.zig"
-
-[[rules]]
-name = "www"
-from = "http://www.example.com"
-rules_file = "rules/www.zig"
+```zig
+.rules_file = "rules/edge.zig",
+.rules = .{
+    .{
+        .name = "www",
+        .from = "http://www.example.com",
+        .rules_file = "rules/www.zig",
+        .to = .{.{ .url = "http://10.0.0.5" }},
+    },
+},
 ```
 
 ```zig
@@ -114,16 +123,16 @@ what burrow leaves out of it are in [docs/rules.md](docs/rules.md).
 
 ## HTTPS
 
-With `cert_file` and `key_file` in burrow.toml (PEM; both or neither),
+With `cert_file` and `key_file` in burrow.zon (PEM; both or neither),
 burrow also serves HTTPS on `https_port` (default 443; 0 turns it off),
 with the same rules: a rule's `from` names the scheme it matches
 (`https://host:port`). TLS 1.2 and 1.3; no renegotiation; HTTP/1.1 only
 (no ALPN, so no HTTP/2).
 
-```toml
-https_port = 443
-cert_file = "/etc/burrow/default.pem"   # the chain: certificate, then intermediates
-key_file = "/etc/burrow/default.key"
+```zig
+.https_port = 443,
+.cert_file = "/etc/burrow/default.pem", // the chain: certificate, then intermediates
+.key_file = "/etc/burrow/default.key",
 ```
 
 Keys must not be encrypted (burrow does not ask for a passphrase).
@@ -134,12 +143,14 @@ for (SNI): the first rule's certificate that covers the name (as
 included) is used, else the default one, also for a client that sends
 no name.
 
-```toml
-[[rules]]
-name = "media"
-from = "https://media.example.com"
-certificate-file = "/etc/burrow/media.pem"
-certificate-key-file = "/etc/burrow/media.key"
+```zig
+.{
+    .name = "media",
+    .from = "https://media.example.com",
+    .certificate_file = "/etc/burrow/media.pem",
+    .certificate_key_file = "/etc/burrow/media.key",
+    .to = .{.{ .url = "http://10.0.0.6" }},
+},
 ```
 
 The handshake counts against `client_header_timeout_ms`, from the
@@ -153,14 +164,14 @@ HTTPS on or off, or changing `https_port`, takes a restart.
 
 ## Reload and shutdown
 
-`SIGHUP` reads burrow.toml and the remap rules again. If either fails to
+`SIGHUP` reads burrow.zon and the remap rules again. If either fails to
 parse, or a rule names a cache that does not exist, burrow logs why and
 keeps running with what it had. Requests already in progress finish with
 the rules and settings they started with; new ones use the new ones.
 
-A reload takes up the remap rules (and the `[stats]` lists, and the
+A reload takes up the remap rules (and the `stats` lists, and the
 rules files they name), plus these
-burrow.toml keys: `remap_rules_file`, `request_cache_control`,
+burrow.zon keys: `remap_rules_file`, `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
 `connection_close`, `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
@@ -196,11 +207,11 @@ Parent timeouts:
 
 | Key | Where | Description |
 | --- | --- | --- |
-| `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
-| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last byte of a body read whole before it is sent (up to 256 KiB, or chunked). A body sent as it arrives ([Large responses](#large-responses)) has `timeout_ms` to its response head and then for each read to make progress, with no bound on the whole (a slow parent that keeps sending, or slow clients, may make it take longer). The most specific level wins. |
-| `parent_response_header_timeout_ms` | burrow.toml (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
-| `header_timeout_ms` | remap.toml: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
-| `parent_request_idle_connection_timeout_ms` | burrow.toml (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
+| `parent_request_timeout_ms` | burrow.zon (default 30000) | Time to connect to a parent, TLS handshake included. |
+| `timeout_ms` | remap.zon: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last byte of a body read whole before it is sent (up to 256 KiB, or chunked). A body sent as it arrives ([Large responses](#large-responses)) has `timeout_ms` to its response head and then for each read to make progress, with no bound on the whole (a slow parent that keeps sending, or slow clients, may make it take longer). The most specific level wins. |
+| `parent_response_header_timeout_ms` | burrow.zon (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
+| `header_timeout_ms` | remap.zon: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
+| `parent_request_idle_connection_timeout_ms` | burrow.zon (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
 
 Before a pooled connection is reused, burrow checks that the parent has
 not closed it meanwhile (a non-blocking peek at the socket, on Linux), so
@@ -222,7 +233,7 @@ connection dropped, and the next parent is tried (up to `retry_num` retries). If
 timed out the client gets 504 (502 when they refused or failed), or a stale
 cached copy where RFC 9111 allows serving stale.
 
-Client timeouts, all in burrow.toml (0 for none):
+Client timeouts, all in burrow.zon (0 for none):
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -313,9 +324,9 @@ fragment holding the range's first byte, so a range near the end of a
 large object does not read what comes before it.
 
 What a Range request does on a miss is the rule's `range_miss`
-(remap.toml, at the top level or in a rule):
+(remap.zon, at the top level or in a rule):
 
-- **`full`** (the default): fetch the whole object, filling the cache
+- **`.full`** (the default): fetch the whole object, filling the cache
   as usual, and send the client its ranges of it. If the response head
   shows an object larger than `max_object_bytes` (see
   [Large responses](#large-responses)), that request is dropped and the
@@ -324,7 +335,7 @@ What a Range request does on a miss is the rule's `range_miss`
   its ranges from that instead. A chunked response that grows past the
   limit has no length to take ranges of: the client gets all of it, as
   a 200.
-- **`forward`**: send the client's Range, If-Range and conditionals to
+- **`.forward`**: send the client's Range, If-Range and conditionals to
   the parent and pass its answer (206, multipart, 416, 304 or 200) on as
   it arrives, never stored. A later request without Range fills the
   cache as usual.
@@ -358,7 +369,7 @@ burrow does not).
 
 ### Large responses
 
-A GET or HEAD response that fits in `max_object_bytes` (burrow.toml,
+A GET or HEAD response that fits in `max_object_bytes` (burrow.zon,
 default 32 MiB; never more than the memory cache) is kept whole, and
 stored if it may be. A storable 200 with a Content-Length over 256 KiB
 is sent as it arrives, while it is read: one task reads it from the
@@ -378,7 +389,7 @@ at least a second before its Date), it is **shared**: one task reads
 it from the parent, and the request that fetched it, those collapsed
 onto that fetch, and any that come while its first byte is still held,
 are sent it from a window holding the last `share_window_bytes`
-(burrow.toml, default 4 MiB) read. Memory use is one window per such
+(burrow.zon, default 4 MiB) read. Memory use is one window per such
 response, however large it is and however many clients it has.
 
 - **Pace:** the reading keeps at most an eighth of the window ahead of
@@ -452,15 +463,14 @@ lookup index, in each memory cache.
 
 ## Stats
 
-With `stats_path` set in burrow.toml (say `"/_stats"`; default `""`,
+With `stats_path` set in burrow.zon (say `"/_stats"`; default `""`,
 none), a GET or HEAD for that path, on any Host and with any query,
-answers JSON instead of being proxied. remap.toml's `[stats]` lists say
+answers JSON instead of being proxied. remap.zon's `stats` lists say
 who may read it (403 otherwise); with no `allow` list, anyone may, so set
 one:
 
-```toml
-[stats]
-allow = ["127.0.0.1/32", "10.0.0.0/8"]
+```zig
+.stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
 ```
 
 ```json
@@ -535,7 +545,7 @@ The response is `no-store`; other methods get 405.
 - **The caching rules follow RFC 9111** (above), not go-rfc's.
 - **HEAD misses are fetched as GET**, and the client's own conditionals and
   Range are not sent to the parent for GET or HEAD (unless
-  `range_miss = "forward"`).
+  `.range_miss = .forward`).
 - **Large bodies are streamed**, not held in memory whole (Go grove reads
   every body whole), and shared through a window by the requests for
   them; a body cut short is never stored.
@@ -543,12 +553,17 @@ The response is `no-store`; other methods get 405.
 - **Retries go to another parent.** Go grove takes the next point on the
   ring, which with 1024 points per parent is usually the same parent. The
   first choice is unchanged (checked against Go's own chash).
-- **Config is TOML only.** `rfc_compliant` is now `request_cache_control`.
+- **Config is ZON only.** `rfc_compliant` is now `request_cache_control`;
+  remap keys with hyphens use underscores (`query_string`,
+  `certificate_file`, `certificate_key_file`, `connection_close`), and
+  `parent_selection` and `range_miss` are enum literals
+  (`.consistent_hash`, `.round_robin`; `.full`, `.forward`). Unknown keys
+  are errors.
 - Memory eviction happens as objects are added, not in a background task.
 - **HTTPS without a matching name gets the default certificate**
   (`cert_file`); Go grove serves the first rule's. TLS 1.2 is the
   minimum, and `cert_file` without `key_file` (or a rule's
-  `certificate-file` without its key) is an error, not ignored.
+  `certificate_file` without its key) is an error, not ignored.
 - **A reload never changes caches or listeners**; Go grove rebinds a
   changed port. A restart applies those. SIGTERM drains connections
   instead of exiting at once.

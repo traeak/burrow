@@ -8,8 +8,8 @@ const burrow = @import("burrow");
 const usage =
     \\usage: burrow -cfg FILE [--access-log]
     \\
-    \\An HTTP caching proxy (RFC 9111). FILE is the TOML config (see README.md);
-    \\its "cyclone" section serves objects from an ATS disk cache, read-only.
+    \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
+    \\its .cyclone field serves objects from an ATS disk cache, read-only.
     \\ATS must not be running on those spans.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
@@ -48,7 +48,10 @@ pub fn main(init: std.process.Init) !void {
     }
     var cdiag: burrow.config.Diagnostic = .{};
     const cfg = burrow.config.load(arena, io, cfg_path orelse fatal("no -cfg given\n\n{s}", .{usage}), &cdiag) catch |err| switch (err) {
-        error.InvalidConfig => fatal("config '{s}': {s}", .{ cfg_path.?, cdiag.message }),
+        error.InvalidConfig => if (cdiag.line != 0)
+            fatal("config {s}:{d}:{d}: {s}", .{ cfg_path.?, cdiag.line, cdiag.column, cdiag.message })
+        else
+            fatal("config '{s}': {s}", .{ cfg_path.?, cdiag.message }),
         else => fatal("config '{s}': {s}", .{ cfg_path.?, @errorName(err) }),
     };
 

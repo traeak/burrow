@@ -55,7 +55,7 @@ pub const File = struct {
     }
 };
 
-/// The rules files a remap rule runs, in order: remap.toml's top-level
+/// The rules files a remap rule runs, in order: remap.zon's top-level
 /// one, then the rule's own.
 pub const Set = struct {
     files: []const *File = &.{},

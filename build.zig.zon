@@ -34,10 +34,6 @@
     .dependencies = .{
         // The ATS disk cache reader, as a sibling checkout.
         .cyclone = .{ .path = "../cyclone" },
-        .toml = .{
-            .url = "git+https://github.com/sam701/zig-toml#9a208ed4793f7eed243194aa8e189265dd9e8f74",
-            .hash = "toml-0.3.0-bV14BZeoAQAoEGgc6JzRDesbSETw5kcVEABQdwZzha8J",
-        },
     },
     // Specifies the set of files and directories that are included in this package.
     // Only files and directories listed here are included in the `hash` that

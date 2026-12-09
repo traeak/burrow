@@ -31,18 +31,19 @@ has no meaning outside Traffic Server; see
 
 ## Attaching rules files
 
-`rules_file` in `remap.toml` names a rules file, at the top level for every
+`rules_file` in `remap.zon` names a rules file, at the top level for every
 rule, or in a rule for that rule alone:
 
-```toml
-rules_file = "rules/edge.zig"            # every rule runs this first
-
-[[rules]]
-name = "api"
-from = "http://api.example.com"
-rules_file = "rules/api.zig"             # then this, for this rule
-[[rules.to]]
-url = "http://10.0.0.5:8080"
+```zig
+.rules_file = "rules/edge.zig", // every rule runs this first
+.rules = .{
+    .{
+        .name = "api",
+        .from = "http://api.example.com",
+        .rules_file = "rules/api.zig", // then this, for this rule
+        .to = .{.{ .url = "http://10.0.0.5:8080" }},
+    },
+},
 ```
 
 - **Order.** A rule runs the top-level file's rules for a hook, then its
@@ -50,7 +51,7 @@ url = "http://10.0.0.5:8080"
   redirect) in `remap` ends the hook: later rules don't run.
 - **Paths** are relative to the directory burrow runs in, as
   `remap_rules_file` is. A file named by several rules is loaded once.
-- **Reloads.** SIGHUP reads every rules file again, with `remap.toml`.
+- **Reloads.** SIGHUP reads every rules file again, with `remap.zon`.
 - **No rules file, no cost.** A rule without one runs no rules.
 
 ## Rules files
@@ -471,7 +472,7 @@ req.setPath(.{ "v3/", req.path() });
   own URL in place of the first's. When the new path is no longer under
   the first parent's path (`base/` above, a whole segment at a time), each
   parent is asked for the new path as it is, on its own host.
-- **The query flags still apply.** With `query-string = { remap = false }`,
+- **The query flags still apply.** With `.query_string = .{ .remap = false }`,
   the default, no query goes to a parent, even one the rules set; with
   `cache = false`, the default, the cache key has none. Set them to `true`
   for a rule whose rules change the query.
@@ -485,7 +486,7 @@ req.setPath(.{ "v3/", req.path() });
   from the request is checked as it is built, and a bad one fails the
   operation as `on_error` says, so a client can't use a header to add a
   query through `setPath`.
-- **Where a request goes** is the rule's parents in `remap.toml`: `setUrl`,
+- **Where a request goes** is the rule's parents in `remap.zon`: `setUrl`,
   `setHost`, `setScheme` and `setPort` are rejected when the rules load.
   To send some requests elsewhere, write another rule.
 
@@ -493,7 +494,7 @@ req.setPath(.{ "v3/", req.path() });
 
 burrow stores a response under its key: the method and the URL at the
 first parent (or the changed URL above), without the query unless
-`query-string = { cache = true }`. The ATS tier is read with the same URL.
+`.query_string = .{ .cache = true }`. The ATS tier is read with the same URL.
 In `remap`, `req.setCacheKey(value)` gives a request another key, so that
 requests whose URLs differ in ways the parent ignores share one stored
 response:
@@ -676,7 +677,7 @@ rejected when it loads:
 - **Calling other plugins** (`burrow.plugin(...)`).
 - **Changing settings** (`burrow.setConfig(...)`).
 - **Next-hop strategies** (`setNextHopStrategy`): a rule's parents are in
-  `remap.toml`.
+  `remap.zon`.
 - **Changing where a request goes** (`setUrl`, `setHost`, `setScheme`,
   `setPort`): only the path and query can change.
 - **`read_request`**: use `remap`.

@@ -6,8 +6,6 @@ pub fn build(b: *std.Build) void {
 
     // cyclone reads the ATS disk cache; burrow uses it as a read-only tier.
     const cyclone = b.dependency("cyclone", .{ .target = target, .optimize = optimize }).module("cyclone");
-    // Config files are TOML.
-    const toml = b.dependency("toml", .{ .target = target, .optimize = optimize }).module("toml");
 
     // burrow rules: the engine keeps its safety checks in every build, so
     // a bug in it is a clean abort rather than memory corruption.
@@ -29,7 +27,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "cyclone", .module = cyclone },
-            .{ .name = "toml", .module = toml },
             .{ .name = "rules", .module = rules },
         },
         // HTTPS serving: the system OpenSSL (libssl 3).
