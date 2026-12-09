@@ -109,6 +109,9 @@ processing, and only that message can be changed.
 - **`send_response` sees the head burrow made.** By then burrow has
   answered the client's conditionals and chosen its ranges, against the
   stored response, and has added `Age` and `Accept-Ranges`.
+- **`X-Request-Id`** is on every client request: the client's, or the id
+  burrow gave the request (see the README's access log). Requests to
+  parents carry it; `send_request` can change it there.
 - A request that matches no rule, or whose address the rule refuses, runs
   no rules. Neither does the stats endpoint.
 

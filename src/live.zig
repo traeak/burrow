@@ -17,6 +17,7 @@ const watchdog = @import("watchdog.zig");
 const stats = @import("stats.zig");
 const tls = @import("tls.zig");
 const rules_host = @import("rules_host.zig");
+const access_log = @import("access_log.zig");
 
 pub const Live = struct {
     gpa: std.mem.Allocator,
@@ -46,6 +47,10 @@ pub const Live = struct {
     /// The certificates for HTTPS: set when burrow.zon has `cert_file`
     /// and `key_file`. Read again on every reload.
     certs: ?*tls.Certs,
+    /// Where request lines go; null for no access log. Opened again on
+    /// every reload, which takes up a rotated file, and closed when the
+    /// last request using this version ends.
+    access_log: ?access_log.Sink,
 
     pub const Error = error{ InvalidConfig, InvalidRules, UnknownCache, InvalidCertificate };
 
@@ -108,6 +113,16 @@ pub const Live = struct {
         const certs = try loadCerts(gpa, arena, &cfg, rules.rules, diag);
         errdefer if (certs) |c| c.deinit();
 
+        var why: []const u8 = "";
+        var log_sink = access_log.Sink.open(arena, cfg.access_log, &why) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.set("config '{s}': {s}", .{ cfg_path, why });
+                return error.InvalidConfig;
+            },
+        };
+        errdefer if (log_sink) |*s| s.close();
+
         const parents = try counters.parentsFor(arena, io, rules.rules);
         // Nothing more is allocated in the arena: its state can move into
         // the result.
@@ -136,6 +151,7 @@ pub const Live = struct {
             .max_object_bytes = cfg.max_object_bytes,
             .share_window_bytes = cfg.share_window_bytes,
             .certs = certs,
+            .access_log = log_sink,
             .client_timeouts = .{
                 .idle_ms = cfg.client_idle_timeout_ms,
                 .header_ms = cfg.client_header_timeout_ms,
@@ -154,6 +170,7 @@ pub const Live = struct {
     pub fn release(l: *Live) void {
         if (l.refs.fetchSub(1, .acq_rel) != 1) return;
         if (l.certs) |c| c.deinit();
+        if (l.access_log) |*s| s.close();
         for (l.rule_files) |f| f.destroy(l.gpa);
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
@@ -246,6 +263,7 @@ const reloadable = [_][]const u8{
     "share_window_bytes",
     "cert_file",
     "key_file",
+    "access_log",
 };
 
 /// Calls `f(ctx, name)` for each key that differs between `running` and

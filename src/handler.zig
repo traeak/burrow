@@ -20,6 +20,8 @@ const stats = @import("stats.zig");
 const Live = @import("live.zig").Live;
 const rules_host = @import("rules_host.zig");
 const dscp = @import("dscp.zig");
+const access_log = @import("access_log.zig");
+const Counted = @import("counted.zig").Counted;
 const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
@@ -158,7 +160,19 @@ pub const Handler = struct {
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
     counters: *stats.Counters,
-    access_log: bool = false,
+    /// Request ids, for the access log and `X-Request-Id`.
+    ids: access_log.Ids = .{ .prefix = 0 },
+
+    /// One client connection, as its requests see it.
+    pub const Client = struct {
+        address: Io.net.IpAddress,
+        ip: remap.Ip,
+        secure: bool,
+        /// Its DSCP mark.
+        mark: *dscp.Mark,
+        /// Everything written to it, counted.
+        counted: *const Counted,
+    };
 
     /// The current rules and settings, with a reference for the caller.
     pub fn acquire(h: *Handler) *Live {
@@ -195,8 +209,13 @@ pub const Handler = struct {
 
     /// Serves `request`, read from a client at `client_ip` over `scheme`
     /// ("http" or "https"). Returns whether the connection may be reused.
-    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, scheme: []const u8, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline, mark: *dscp.Mark) !bool {
+    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, client: *const Client, body_buffer: []u8, deadline: *Deadline) !bool {
         const start = Io.Clock.awake.now(h.io);
+        const arrived_ms = Io.Clock.real.now(h.io).toMilliseconds();
+        const sent_before = client.counted.count();
+        const scheme: []const u8 = if (client.secure) "https" else "http";
+        const client_ip = client.ip;
+        const mark = client.mark;
         // One version of the rules and settings for the whole request.
         const g = h.acquire();
         defer g.release();
@@ -210,11 +229,24 @@ pub const Handler = struct {
             .body_buffer = body_buffer,
             .deadline = deadline,
             .mark = mark,
+            .request_id = "",
             .keep_alive = request.head.keep_alive and !g.connection_close and !h.isDraining(),
         };
         // Every request with a response, early refusals (400, 408, 413)
         // included.
         defer if (ctx.responded) h.counters.request(ctx.result, ctx.status_sent);
+        // The access log line, once the response has ended, however it did.
+        var failure: ?anyerror = null;
+        defer if (g.access_log) |*sink| ctx.logLine(sink, client, arrived_ms, start, client.counted.count() - sent_before, failure);
+        return serveRest(&ctx, h, g, arena, request, scheme, client_ip, mark, body_buffer, deadline, &failure) catch |err| {
+            failure = err;
+            return err;
+        };
+    }
+
+    /// The rest of `serve`, with the request made: its result is what
+    /// the access log records as the failure, if any.
+    fn serveRest(r: *Request, h: *Handler, g: *Live, arena: std.mem.Allocator, request: *std.http.Server.Request, scheme: []const u8, client_ip: remap.Ip, mark: *dscp.Mark, body_buffer: []u8, deadline: *Deadline, failure: *?anyerror) !bool {
         // Copy the request fields: the head's bytes are invalidated once a
         // response starts.
         var fields: std.ArrayList(Field) = .empty;
@@ -223,16 +255,26 @@ pub const Handler = struct {
         while (it.next()) |f| {
             const copy: Field = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
             if (std.ascii.eqlIgnoreCase(f.name, "Host") and host.len == 0) host = copy.value;
+            if (std.ascii.eqlIgnoreCase(f.name, "X-Request-Id")) {
+                // The client's first id, if it is one that can be
+                // logged and passed on; any other is dropped.
+                if (r.request_id.len == 0 and access_log.usableRequestId(copy.value)) r.request_id = copy.value;
+                continue;
+            }
             try fields.append(arena, copy);
         }
-        ctx.fields = fields.items;
+        // One id for the request, given to its parents: the client's, or
+        // a new one.
+        if (r.request_id.len == 0) r.request_id = h.ids.take(try arena.create([access_log.Ids.len]u8));
+        try fields.append(arena, .{ .name = "X-Request-Id", .value = r.request_id });
+        r.fields = fields.items;
         const target = try arena.dupe(u8, request.head.target);
-        ctx.target = target;
-        ctx.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
+        r.target = target;
+        r.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
         // The connection keeps its mark between requests: each response
         // starts from its own rule's, or none (no rule, the stats).
         mark.set(if (g.stats_path.len == 0 or !std.mem.eql(u8, pathOf(target), g.stats_path))
-            if (g.rules.find(ctx.from_uri)) |rule| rule.dscp else 0
+            if (g.rules.find(r.from_uri)) |rule| rule.dscp else 0
         else
             0);
 
@@ -241,7 +283,7 @@ pub const Handler = struct {
         if (request.head.content_length != null or request.head.transfer_encoding != .none) {
             deadline.arm(.write, g.client_timeouts.write_ms); // a 100-continue
             const reader = request.readerExpectContinue(body_buffer) catch {
-                ctx.keep_alive = false;
+                r.keep_alive = false;
                 return false;
             };
             var body: Io.Writer.Allocating = .init(arena);
@@ -251,15 +293,15 @@ pub const Handler = struct {
                     error.EndOfStream => break,
                     error.WriteFailed => return error.OutOfMemory,
                     error.ReadFailed => {
-                        ctx.keep_alive = false;
+                        r.keep_alive = false;
                         // RFC 9110 §15.5.9; the send side is still open.
-                        if (deadline.fired() == .body) try ctx.sendError(408);
+                        if (deadline.fired() == .body) try r.sendError(408);
                         return false;
                     },
                 };
                 if (body.written().len > h.max_request_body) {
-                    ctx.keep_alive = false;
-                    try ctx.sendError(413);
+                    r.keep_alive = false;
+                    try r.sendError(413);
                     return false;
                 }
             }
@@ -273,26 +315,23 @@ pub const Handler = struct {
             else
                 deadline.fired() == .body;
             if (incomplete) {
-                ctx.keep_alive = false;
-                try ctx.sendError(if (deadline.fired() == .body) 408 else 400);
+                r.keep_alive = false;
+                try r.sendError(if (deadline.fired() == .body) 408 else 400);
                 return false;
             }
-            ctx.body = body.written();
+            r.body = body.written();
         }
         // Writing is what is left to wait on, but for the parent.
         deadline.arm(.write, g.client_timeouts.write_ms);
 
-        ctx.run(client_ip) catch |err| {
-            if (!ctx.responded) {
-                std.debug.print("burrow: {s} {s}: {s}\n", .{ ctx.method, ctx.from_uri, @errorName(err) });
-                try ctx.sendError(500);
+        r.run(client_ip) catch |err| {
+            if (!r.responded) {
+                std.debug.print("burrow: {s} {s}: {s}\n", .{ r.method, r.from_uri, @errorName(err) });
+                failure.* = err;
+                try r.sendError(500);
             } else return err;
         };
-        if (h.access_log) {
-            const us = start.durationTo(Io.Clock.awake.now(h.io)).toMicroseconds();
-            std.debug.print("{s} {s} {d} {s} {d}us\n", .{ ctx.method, ctx.from_uri, ctx.status_sent, @tagName(ctx.result), us });
-        }
-        return ctx.keepAlive();
+        return r.keepAlive();
     }
 };
 
@@ -343,6 +382,15 @@ const Request = struct {
     deadline: *Deadline,
     /// The client connection's DSCP mark.
     mark: *dscp.Mark,
+    /// `X-Request-Id`: the client's, or one burrow made.
+    request_id: []const u8,
+    /// For the access log: the last parent asked, its status, the time to
+    /// its response, and the attempts made, all fetches together.
+    log_parent: ?[]const u8 = null,
+    log_parent_status: ?u16 = null,
+    log_parent_us: ?u64 = null,
+    log_attempts: u32 = 0,
+    log_range: ?stats.RangeResult = null,
     keep_alive: bool,
     responded: bool = false,
     status_sent: u16 = 0,
@@ -355,6 +403,51 @@ const Request = struct {
     fn keepAlive(r: *Request) bool {
         if (r.h.isDraining()) r.keep_alive = false;
         return r.keep_alive;
+    }
+
+    fn noteRange(r: *Request, kind: stats.RangeResult) void {
+        r.h.counters.range(kind);
+        r.log_range = kind;
+    }
+
+    /// Writes the request's access log line. `bytes` is what was written
+    /// to the client for it, head included.
+    fn logLine(r: *Request, sink: *const access_log.Sink, client: *const Handler.Client, arrived_ms: i64, start: Io.Timestamp, bytes: u64, failure: ?anyerror) void {
+        const host = for (r.fields) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "Host")) break f.value;
+        } else "";
+        const q = std.mem.indexOfScalar(u8, r.target, '?');
+        const buf = r.arena.alloc(u8, access_log.max_line_len) catch return;
+        var w: Io.Writer = .fixed(buf);
+        access_log.format(&w, sink, .{
+            .ts_ms = arrived_ms,
+            .id = r.request_id,
+            .client = client.address,
+            .tls = client.secure,
+            .method = r.method,
+            .host = host,
+            .path = r.target[0 .. q orelse r.target.len],
+            .query = if (q) |i| r.target[i + 1 ..] else "",
+            .status = if (r.responded) r.status_sent else 0,
+            .result = @tagName(r.result),
+            .rule = if (r.rule) |rule| rule.name else null,
+            .parent = r.log_parent,
+            .parent_status = r.log_parent_status,
+            .attempts = r.log_attempts,
+            .bytes = bytes,
+            .range = if (r.log_range) |k| @tagName(k) else null,
+            .dscp = r.mark.current,
+            .parent_us = r.log_parent_us,
+            .us = @intCast(start.durationTo(Io.Clock.awake.now(r.h.io)).toMicroseconds()),
+            .err = if (failure) |e| @errorName(e) else null,
+            .fields = r.fields,
+        }) catch {
+            // Only with more logged headers than the line has room for:
+            // it is cut there, and still ends.
+            buf[buf.len - 1] = '\n';
+            w.end = buf.len;
+        };
+        sink.write(w.buffered());
     }
 
     fn run(r: *Request, client_ip: remap.Ip) !void {
@@ -1170,6 +1263,11 @@ const Request = struct {
             }
             const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
             _ = counters.attempts.fetchAdd(1, .monotonic);
+            r.log_parent = to.url;
+            r.log_attempts += 1;
+            r.log_parent_status = null;
+            r.log_parent_us = null;
+            const asked = Io.Clock.awake.now(h.io);
             const out = if (streamed) parent.Body.create(h.pool) catch return last else undefined;
             const resp = (if (streamed)
                 parent.open(h.pool, r.arena, method, uri, sent, r.body, opts, out)
@@ -1190,6 +1288,8 @@ const Request = struct {
                 if (!idempotent and !unsent) break;
                 continue;
             };
+            r.log_parent_status = resp.status;
+            r.log_parent_us = @intCast(asked.durationTo(Io.Clock.awake.now(h.io)).toMicroseconds());
             if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
             // An earlier answer (a retry code) is not wanted.
             if (last.stream) |b| b.destroy(h.pool);
@@ -1668,7 +1768,7 @@ const Request = struct {
                     .body = "Range Not Satisfiable",
                 };
                 if (!try r.sendResponseHook(&head, true)) return r.sendRulesFailure();
-                r.h.counters.range(.not_satisfiable);
+                r.noteRange(.not_satisfiable);
                 try r.respondWhole(head, head.body orelse "");
             },
             .partial => |ranges| {
@@ -1677,7 +1777,7 @@ const Request = struct {
                     try headers.append(r.arena, .{ .name = "Content-Range", .value = try rfc.contentRange(r.arena, ranges[0], size) });
                     var head: Head = .{ .status = 206, .headers = headers.items };
                     if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
-                    r.h.counters.range(.single);
+                    r.noteRange(.single);
                     r.responded = true;
                     r.status_sent = 206;
                     var bw = try r.request.respondStreaming(r.body_buffer, .{
@@ -1713,7 +1813,7 @@ const Request = struct {
                 // multipart Content-Type is burrow's.
                 var head: Head = .{ .status = 206, .headers = headers.items };
                 if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
-                r.h.counters.range(.multipart);
+                r.noteRange(.multipart);
                 r.responded = true;
                 r.status_sent = 206;
                 var out: std.ArrayList(std.http.Header) = .empty;

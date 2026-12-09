@@ -6,6 +6,7 @@
 //! an error with its line and column.
 
 const std = @import("std");
+const access_log = @import("access_log.zig");
 
 const gib = 1024 * 1024 * 1024;
 const mib = 1024 * 1024;
@@ -50,11 +51,9 @@ pub const Config = struct {
     /// Send `Connection: close` with every response (to drain a cache).
     connection_close: bool = false,
 
-    log_location_error: []const u8 = "stderr",
-    log_location_warning: []const u8 = "stdout",
-    log_location_info: []const u8 = "null",
-    log_location_debug: []const u8 = "null",
-    log_location_event: []const u8 = "stdout",
+    /// One logfmt line per request (see README.md); burrow's own messages
+    /// go to stderr.
+    access_log: access_log.Options = .{},
 
     plugins: []const []const u8 = &.{},
 

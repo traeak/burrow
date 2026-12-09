@@ -34,6 +34,13 @@
     //     .checkpoint_interval_s = 60,
     // },
 
+    // One logfmt line per request (README.md, "Access log"). SIGHUP opens
+    // the file again, for rotation.
+    // .access_log = .{
+    //     .path = "/var/log/burrow/access.log", // or "stdout"; "" for none
+    //     .headers = .{ "User-Agent", "Referer" },
+    // },
+
     // The ATS disk cache, read-only, behind the memory cache. ATS must not be
     // running on these spans.
     // .cyclone = .{

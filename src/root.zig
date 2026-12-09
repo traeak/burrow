@@ -21,6 +21,8 @@ pub const signals = @import("signals.zig");
 pub const tls = @import("tls.zig");
 pub const rules_host = @import("rules_host.zig");
 pub const dscp = @import("dscp.zig");
+pub const access_log = @import("access_log.zig");
+pub const counted = @import("counted.zig");
 pub const disk = @import("disk/disk.zig");
 pub const disk_tier = @import("disk_tier.zig");
 

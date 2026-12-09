@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const Handler = @import("handler.zig").Handler;
+const Counted = @import("counted.zig").Counted;
 const dscp = @import("dscp.zig");
 const remap = @import("remap.zig");
 const watchdog = @import("watchdog.zig");
@@ -180,16 +181,18 @@ pub const Server = struct {
 pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, deadline: *Deadline, first_head_by: ?i64) void {
     const gpa = h.gpa;
     var t = h.timeouts();
-    const tls_len: usize = if (secure) 2 * tls_buffer_len else 0;
+    // For TLS: the ciphertext both ways, and the plaintext written.
+    const tls_len: usize = if (secure) 2 * tls_buffer_len + write_buffer_len else 0;
     const buffers = gpa.alloc(u8, read_buffer_len + write_buffer_len + body_buffer_len + tls_len) catch return;
     defer gpa.free(buffers);
     const read_buffer = buffers[0..read_buffer_len];
     const write_buffer = buffers[read_buffer_len..][0..write_buffer_len];
     const body_buffer = buffers[read_buffer_len + write_buffer_len ..][0..body_buffer_len];
     const tls_buffers = buffers[read_buffer_len + write_buffer_len + body_buffer_len ..];
-    // The socket; for TLS, the ciphertext.
+    // The socket; for TLS, the ciphertext. Plain, what is written is
+    // buffered by `counted` below, so the socket writer has no buffer.
     var raw_in = stream.reader(io, if (secure) tls_buffers[0..tls_buffer_len] else read_buffer);
-    var raw_out = stream.writer(io, if (secure) tls_buffers[tls_buffer_len..] else write_buffer);
+    var raw_out = stream.writer(io, if (secure) tls_buffers[tls_buffer_len..][0..tls_buffer_len] else &.{});
     var in: *Io.Reader = &raw_in.interface;
     var out: *Io.Writer = &raw_out.interface;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -216,7 +219,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         const g = h.acquire();
         defer g.release();
         const certs = g.certs orelse return;
-        conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, write_buffer) catch return;
+        conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, tls_buffers[2 * tls_buffer_len ..]) catch return;
         secured = true;
         conn.handshake() catch {
             clean = false;
@@ -225,7 +228,18 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         in = &conn.reader;
         out = &conn.writer;
     }
+    // Everything written to the client passes through here, counted for
+    // the access log.
+    var counted: Counted = .init(out, write_buffer);
+    out = &counted.writer;
     var server: std.http.Server = .init(in, out);
+    const client: Handler.Client = .{
+        .address = stream.socket.address,
+        .ip = client_ip,
+        .secure = secure,
+        .mark = &mark,
+        .counted = &counted,
+    };
 
     var first = true;
     while (true) {
@@ -264,7 +278,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             }
             return;
         };
-        const keep_alive = h.serve(arena_state.allocator(), &request, if (secure) "https" else "http", client_ip, body_buffer, deadline, &mark) catch {
+        const keep_alive = h.serve(arena_state.allocator(), &request, &client, body_buffer, deadline) catch {
             clean = false;
             return;
         };

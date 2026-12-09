@@ -6,7 +6,7 @@ const Io = std.Io;
 const burrow = @import("burrow");
 
 const usage =
-    \\usage: burrow -cfg FILE [--access-log]
+    \\usage: burrow -cfg FILE
     \\       burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
@@ -39,7 +39,6 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "-format-disk")) return formatDisk(io, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
-    var access_log = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -47,8 +46,6 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i == args.len) fatal("-cfg needs a file", .{});
             cfg_path = args[i];
-        } else if (std.mem.eql(u8, a, "--access-log")) {
-            access_log = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             std.debug.print("{s}", .{usage});
             return;
@@ -164,8 +161,8 @@ pub fn main(init: std.process.Init) !void {
         .caches = caches.items,
         .getter = .init(gpa, io),
         .pool = &pool,
-        .access_log = access_log,
         .counters = &counters,
+        .ids = .init(io),
     };
     defer handler.live.release();
     defer handler.getter.deinit();

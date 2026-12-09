@@ -40,7 +40,7 @@ the system PCRE2 (libpcre2-8, with JIT) for the patterns in
 zig build                          # zig-out/bin/burrow
 zig build -Doptimize=ReleaseFast
 zig build test                     # unit tests
-./zig-out/bin/burrow -cfg conf/burrow.zon [--access-log]
+./zig-out/bin/burrow -cfg conf/burrow.zon
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
 ```
@@ -200,7 +200,8 @@ the rules and settings they started with; new ones use the new ones.
 
 A reload takes up the remap rules (and the `stats` lists, and the
 rules files they name), plus these
-burrow.zon keys: `remap_rules_file`, `request_cache_control`,
+burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
+again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
 `connection_close`, `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
@@ -490,6 +491,61 @@ lookup index, in each memory cache.
 | `ram_admission_threshold` | 2 | Misses before a key's response is kept. |
 | `ram_admission_window_s` | 3600 | Seconds unseen before a key's count is forgotten (0: never). |
 
+## Access log
+
+With `access_log` in burrow.zon, burrow writes one line per request, once
+its response has ended (a request refused before its head was read whole,
+with a 400, 408 or 431, has none), in [logfmt](https://brandur.org/logfmt): `key=value`
+pairs, in a fixed order.
+
+```zig
+.access_log = .{
+    .path = "/var/log/burrow/access.log", // or "stdout" or "stderr"; "" (the default) for none
+    .query = true, // log the query (it can hold tokens)
+    .headers = .{ "User-Agent", "Referer" }, // request fields to log
+},
+```
+
+```
+ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false method=GET host=www.example.com path=/a query="x=1" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 attempts=1 bytes=5388 dscp=10 parent_ms=1.145 ms=1.825 user_agent=curl/8.9
+```
+
+| Key | Value |
+| --- | --- |
+| `ts` | When the request arrived, UTC (RFC 3339, milliseconds). |
+| `id` | The request's id, also sent to the parent as `X-Request-Id` (see below). |
+| `client` | The client's address and port; IPv4 clients show as `[::ffff:a.b.c.d]`. |
+| `tls` | Whether it came over HTTPS. |
+| `method`, `host`, `path`, `query` | As the client sent them; `query` is left out without one, or with `.query = false`. |
+| `status` | The status sent; left out if no response was. |
+| `result` | How it was answered, as in the [stats](#stats) `requests`: `mem_hit`, `miss`, `disk_revalidated`, `answered` (by a rules file), `error_response`, ... |
+| `rule` | The remap rule; left out when none matched. |
+| `parent`, `parent_status`, `attempts`, `parent_ms` | The last parent asked, its status (left out if it didn't answer), the attempts made (retries included, and revalidations or catch-up requests), and the milliseconds from asking it to its response head (or its whole response, for a body read whole). Left out when no parent was asked, as for a hit or a request that shared another's fetch. |
+| `bytes` | Everything written to the client for the request, the head included (before TLS). |
+| `range` | `single`, `multipart` or `not_satisfiable`, for a Range request answered with ranges. |
+| `dscp` | The [DSCP](docs/rules.md#marking-packets) the response carried, if not 0. |
+| `ms` | Milliseconds from the request's arrival to its response's end. |
+| `error` | Why the response ended early, such as `WriteFailed` when the client stopped reading. |
+| others | The `headers` asked for, under their names in lower case with `-` as `_` (`user_agent`); left out when the request has none. A name whose key is one of the above (`Host`) is refused. |
+
+- **Values** with a space, `=`, `"`, a backslash, a control character or
+  a byte over 0x7e are quoted, with `\"`, `\\`, `\n`, `\r`, `\t` and
+  `\xNN` escapes, so a client can't forge a line. A value over 512 bytes
+  is cut, ending in `...`, so the other keys always fit.
+- **Writing.** Each line is one appending write, so lines from requests
+  in parallel never interleave. A failed write is reported once on
+  stderr, and those lines are lost.
+- **Rotation.** A reload (`SIGHUP`) opens the file again: rename it, then
+  send `SIGHUP` (logrotate's `postrotate`). Requests already running
+  finish their lines in the old file.
+- **Request ids.** A request keeps the client's `X-Request-Id` when it is
+  1-128 visible ASCII characters without quotes or backslashes; otherwise
+  burrow makes one (a random prefix chosen at startup, then a count). The
+  parent gets it as `X-Request-Id`, and rules files see it on the client
+  request.
+
+burrow's own messages (startup, reloads, errors) go to stderr.
+
 ## Stats
 
 With `stats_path` set in burrow.zon (say `"/_stats"`; default `""`,
@@ -545,7 +601,7 @@ differences by the difference in `uptime_s`. The stats endpoint's own
 requests are not counted.
 
 - **`requests`**: every request that got a response, by how it was
-  answered (the access log's result column): from memory, the disk tier
+  answered (the access log's `result`): from memory, the disk tier
   or the cyclone tier,
   fresh (`*_hit`), after a 304 (`*_revalidated`), stale because the
   parents failed (`*_stale`); `tier_refreshed` when validating a tier
@@ -623,11 +679,12 @@ The response is `no-store`; other methods get 405.
 
 ## Not ported yet
 
-HTTP/2 (`disable_http2` is ignored), plugins (so no event log, and no `/_astats`:
-burrow has its own smaller [stats endpoint](#stats); Go grove's header
+HTTP/2 (`disable_http2` is ignored), plugins (so no `/_astats`: burrow
+has its own smaller [stats endpoint](#stats); Go grove's `ats_log` event
+log is burrow's own [access log](#access-log); its header
 plugins, `modify_headers`, `modify_parent_request_headers` and
 `modify_response_headers_global`, are [rules files](#rules) instead),
-`log_location_*` (messages go to stderr), per-parent `proxy_url`,
+per-parent `proxy_url`,
 WebSocket and other `Upgrade` pass-through. `grovetccfg` (Go) does not
 apply to burrow.
 
