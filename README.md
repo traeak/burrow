@@ -681,12 +681,24 @@ The response is `no-store`; other methods get 405.
 
 ## Not ported yet
 
-HTTP/2 (`disable_http2` is ignored), plugins (so no `/_astats`: burrow
-has its own smaller [stats endpoint](#stats); Go grove's `ats_log` event
-log is burrow's own [access log](#access-log); its header
-plugins, `modify_headers`, `modify_parent_request_headers` and
-`modify_response_headers_global`, are [rules files](#rules) instead),
-per-parent `proxy_url`,
-WebSocket and other `Upgrade` pass-through. `grovetccfg` (Go) does not
-apply to burrow.
+- **HTTP/2**: burrow speaks HTTP/1.1 to clients and parents.
+- **Per-parent `proxy_url`**: read in `remap.zon`, but only as the name a
+  parent is chosen by; requests go to the parent directly.
+- **WebSocket** and other `Upgrade` pass-through.
+- **Go grove's cache inspector** (`http_cacheinspector`), a page listing
+  what the cache holds.
+
+burrow has no plugins. What grove's do is built in:
+
+- `http_stats` and `record_stats`: the [stats endpoint](#stats), smaller
+  than `/_astats`.
+- `ats_log`: the [access log](#access-log).
+- `modify_headers`, `modify_parent_request_headers` and
+  `modify_response_headers_global`: [rules files](#rules).
+- `if_modified_since` and `range_req_handler`: conditional and Range
+  requests are answered from the cache.
+
+`http_memstats` and `http_callgc` are about Go's runtime, and
+`grovetccfg` (Go) does not apply to burrow. Go grove's `plugins` and
+`disable_http2` config keys are gone, so a config with them doesn't load.
 

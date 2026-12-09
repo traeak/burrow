@@ -26,7 +26,6 @@ pub const Config = struct {
     heuristic_no_last_modified_s: u32 = 0,
     port: u16 = 80,
     https_port: u16 = 443,
-    disable_http2: bool = false,
     /// The memory cache, in bytes (a soft limit).
     cache_size_bytes: u64 = gib,
     /// The memory caches' admission filter (one per memory cache): a
@@ -54,8 +53,6 @@ pub const Config = struct {
     /// One logfmt line per request (see README.md); burrow's own messages
     /// go to stderr.
     access_log: access_log.Options = .{},
-
-    plugins: []const []const u8 = &.{},
 
     /// Time to connect to a parent, TLS handshake included.
     parent_request_timeout_ms: u32 = 30 * 1000,
@@ -205,7 +202,6 @@ test "a ZON config loads, with defaults" {
         \\    .port = 8080,
         \\    .cache_size_bytes = 50000,
         \\    .remap_rules_file = "./remap.zon",
-        \\    .plugins = .{ "ats_log", "http_stats" },
         \\    .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 },
         \\    // A comment.
         \\    .cyclone = .{
@@ -222,7 +218,6 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(@as(u16, 8080), cfg.port);
     try std.testing.expectEqual(@as(u64, 50000), cfg.cache_size_bytes);
     try std.testing.expectEqual(@as(u32, 30000), cfg.parent_request_timeout_ms);
-    try std.testing.expectEqualStrings("http_stats", cfg.plugins[1]);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     try std.testing.expectEqual(@as(u64, 1048576), cfg.disk.?.queue_bytes);
     try std.testing.expectEqual(@as(u32, 60), cfg.disk.?.checkpoint_interval_s);
