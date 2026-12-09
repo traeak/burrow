@@ -95,11 +95,21 @@ pub const NamedCache = struct {
     /// memory can hold it, queues it for the disk tier. The disk first: a
     /// disk hit read before is then not promoted over it (`promote`).
     fn keep(c: *const NamedCache, key: []const u8, obj: *CacheObj) !void {
+        return c.keepAs(key, obj, false);
+    }
+
+    /// As `keep`, for an object freshened by a 304 (the body it had, new
+    /// fields): the disk tier writes only the new metadata.
+    fn freshen(c: *const NamedCache, key: []const u8, obj: *CacheObj) !void {
+        return c.keepAs(key, obj, true);
+    }
+
+    fn keepAs(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
         if (c.disk) |d| {
             if (!obj.storable or obj.tier_body or !obj.complete() or obj.size > c.mem.max_bytes) {
                 // Not written: what the disk has for the key is out of date.
                 d.drop(key);
-            } else d.keep(key, obj);
+            } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
         }
         try c.mem.add(key, obj);
     }
@@ -1281,7 +1291,7 @@ const Request = struct {
             .tier_stamp = old.tier_stamp,
         });
         errdefer obj.release();
-        if (storable) try cache.keep(key, obj);
+        if (storable) try cache.freshen(key, obj);
         return obj;
     }
 

@@ -532,7 +532,8 @@ one:
                 "read_failures": 0, "queued": 1, "queued_bytes": 0,
                 "written": 1, "dropped": 0, "canceled": 0,
                 "write_errors": 0, "checkpoint_errors": 0,
-                "forced_checkpoints": 0, "removed": 0,
+                "forced_checkpoints": 0, "removed": 0, "updates": 0,
+                "updates_whole": 0, "tombstones": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
                               "stop": "older_record", ... } } }
   ]
@@ -576,7 +577,10 @@ requests are not counted.
   queue), `read_failures` records that failed a check or were
   overwritten while read, `dropped` objects not written for a full
   queue, `canceled` writes a newer store or an invalidation made
-  pointless, and `recovery` what opening the store found. `admitted` and `refused` count the new responses that
+  pointless, `updates` freshened objects written as new metadata over
+  the stored body (`updates_whole` written whole instead, their body
+  gone), `tombstones` invalidations written to last through a crash,
+  and `recovery` what opening the store found. `admitted` and `refused` count the new responses that
   were and were not kept in memory; `used` is the slots holding a key. A
   high `refused` with a low hit rate means the threshold is too strict,
   or the table too small to remember keys between their misses.

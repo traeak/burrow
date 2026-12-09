@@ -81,8 +81,9 @@ header   magic, version, kind (object | update | tombstone | pad),
          store id, seq (u64, +1 per record, never reused),
          key length, metadata length, body length,
          body reference (update only: the seq and offset of the record
-         whose body it uses), header CRC (CRC-32C of header, key and
-         metadata), body CRC
+         whose body it uses, and where that body starts; its body
+         length and CRC are the body's), header CRC (CRC-32C of header,
+         key and metadata), body CRC
 key      the cache key string (burrow's `rule.cacheKey`)
 metadata burrow's stored fields: code, origin code, request and response
          times, storable, the request fields (for Vary), the stored
@@ -136,12 +137,27 @@ client never gets other bytes than the object's, after a power cut too.
 
 - **A 304 that freshens a stored object** writes an `update` record: the
   key, the new metadata, and a reference to the record holding the body.
-  It is valid while that record is live. The body is not rewritten.
+  It is valid while that record is live: evicting the body's record
+  drops the entry (the index entry and checkpoint entries carry the
+  body's seq and offset, and the write order holds the body's record
+  for it). The body is not rewritten. An update of an update refers to
+  the same body. The writer checks the reference is still live and the
+  body's length and CRC are the freshened object's; otherwise it writes
+  the object whole. Replay files an update only over the body the key's
+  entry has at that point (from the checkpoint or a replayed record): a
+  checkpoint taken between the freshen, which takes the key's entry,
+  and the update's write knows nothing of the body's record, and an
+  update filed over it would outlive its body. The key is then a miss
+  after the crash.
 - **An invalidation** (an unsafe request's target, a superseded or
-  no-longer-storable object: today's `cache.mem.remove`) drops the index
-  entry at once and queues a `tombstone` record. Tombstones are never
-  dropped from the queue. One lost in a crash brings the object back
-  after a restart (see the open questions).
+  no-longer-storable object, a store dropped for a full queue) drops the
+  index entry at once and queues a `tombstone` record when the store
+  could bring the key back: it had an entry, or a write of the key was
+  canceled (which may already be on disk). Tombstones are queued
+  whatever the queue holds (a block each) and not after shutdown began,
+  whose checkpoint records the key gone. Replay applies them. One lost
+  in a crash (queued, not yet written) brings the object back after a
+  restart, subject to freshness and revalidation.
 
 ## Checkpoints and recovery
 
@@ -325,16 +341,47 @@ derivation, directory layout and the port of ATS's recovery.
      empty store all 40 come from the origin.
 
    Still open:
-   - Invalidations do not survive a crash: replay files every record
-     written since the last checkpoint, those dropped since and canceled
-     writes included (the checkpoint at a clean stop excludes them).
-     Tombstones (step 4) close that; until then an invalidated object can
-     come back after a crash, subject to freshness and revalidation.
    - A checkpoint copies the index under the lock lookups and stores
      take: about 18 ms at 1 M entries and 280 ms at 16 M (a 1 TB store of
      64 KiB objects; ReleaseFast), every `checkpoint_interval_s`. Copying
      in slices, or keeping the write order as the checkpoint's source,
      would bound the pause.
    - Block devices.
-4. Updates and tombstones.
+4. Updates and tombstones. Done: `Store.putUpdate` (with `refOf`, which
+   finds the body an entry has) and `Store.putTombstone`; replay files
+   updates as the writer does (only while their body's record is live)
+   and applies tombstones; `DiskTier.freshen` (from the handler's
+   `storeFreshened`) and tombstones queued by `drop` and by a store
+   dropped for a full queue.
+   Tests:
+   - in `store.zig`: the crash test now mixes updates (12 in 100 steps)
+     and tombstones (8 in 100) into its stores, and its twin checks each
+     key's status code as well as its body (100 seeds were run once);
+     an update serves new metadata over the old body, takes one block,
+     and goes when the body's record is evicted (control: kept, the
+     entry outlives its body); an update replayed over a body no
+     checkpoint knows (a checkpoint between the freshen and the write)
+     is not filed (control: filed anyway, it outlives its body); a tombstone keeps a key gone after a crash
+     (control: replay passing over tombstones brings it back). Controls
+     in the crash test: without tombstones on replay, or keeping orphaned
+     updates, the twin disagrees. An index entry claiming an update over
+     an object's record is refused.
+   - in `disk_tier.zig`: a drop lasts through a crash (no checkpoint
+     after it), and a drop of a key never stored writes nothing (control:
+     no tombstone, the object is served again); a freshened object is
+     written as an update of one block and read back after a crash, and
+     one whose body is not the stored one is written whole (control:
+     without the body check, the old body is served under the new
+     fields).
+   - `tools/check-disk.sh`: a POST's invalidation outlasts a SIGKILL
+     with no checkpoint after it; the freshened stale object is written
+     as an update. Control (by mutation: tombstones counted, not
+     written): the invalidated object comes back from disk after the
+     SIGKILL.
+   The two-thread test's control now tries up to 20 runs (was 5): 24
+   runs under load never read a wrong body, but its control needs a
+   second or third run now and then to catch the writer's bytes.
+   The crash test's twin needed two allowances, both the store being
+   right: a write that crashed after wrapping leaves its pad, which
+   replay keeps; and a head at the log's end is its start.
 5. Rewriting hot hits, if wanted.

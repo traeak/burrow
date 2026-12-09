@@ -205,9 +205,11 @@ pub const header_len = 96;
 
 pub const Kind = enum(u8) {
     object = 1,
-    /// New metadata for a body held by an earlier record (step 4).
+    /// New metadata for a body held by an earlier record of the key (a
+    /// 304's freshened fields): `body_*` say where it is.
     update = 2,
-    /// The key is no longer cached (step 4).
+    /// The key is no longer cached: an invalidation, replayed after a
+    /// crash as it was applied before.
     tombstone = 3,
     /// The rest of the log, skipped: the next record is at `log_start`.
     pad = 4,
@@ -220,10 +222,14 @@ pub const Header = struct {
     seq: u64,
     key_len: u32,
     meta_len: u32,
+    /// The body's length and CRC; for an `update`, those of the body it
+    /// refers to, which it does not hold.
     body_len: u64,
-    /// For `update`: the record holding the body.
+    /// For `update`: the record holding the body (its seq and offset), and
+    /// where in the store the body starts.
     body_seq: u64 = 0,
     body_off: u64 = 0,
+    body_at: u64 = 0,
     header_crc: u32 = 0,
     body_crc: u32 = 0,
 
@@ -232,9 +238,10 @@ pub const Header = struct {
         return header_len + @as(u64, h.key_len) + h.meta_len;
     }
 
-    /// The whole record, padded to a block.
+    /// The whole record, padded to a block (an update holds no body).
     pub fn recordLen(h: Header) u64 {
-        return alignUp(h.prefixLen() + h.body_len, block);
+        const body = if (h.kind == .update) 0 else h.body_len;
+        return alignUp(h.prefixLen() + body, block);
     }
 
     pub fn encode(h: Header, out: *[header_len]u8) void {
@@ -251,6 +258,7 @@ pub const Header = struct {
         put(u64, out, 56, h.body_off);
         put(u32, out, 64, h.header_crc);
         put(u32, out, 68, h.body_crc);
+        put(u64, out, 72, h.body_at);
     }
 
     pub const DecodeError = error{ NotARecord, UnknownVersion };
@@ -269,6 +277,7 @@ pub const Header = struct {
             .body_off = get(u64, b, 56),
             .header_crc = get(u32, b, 64),
             .body_crc = get(u32, b, 68),
+            .body_at = get(u64, b, 72),
         };
     }
 };
@@ -288,13 +297,17 @@ pub fn headerCrc(h: Header, key: []const u8, meta: []const u8) u32 {
 }
 
 /// Lays out a whole record (header, key, metadata, body, zero padding)
-/// with both CRCs set. Allocates `h.recordLen()` bytes, block aligned.
+/// with both CRCs set. Allocates `h.recordLen()` bytes, block aligned. An
+/// update or a tombstone has no body: its `body_len` and `body_crc` are
+/// kept as given.
 pub fn buildRecord(gpa: std.mem.Allocator, h_in: Header, key: []const u8, meta: []const u8, body: []const u8) ![]align(block) u8 {
     var h = h_in;
     h.key_len = @intCast(key.len);
     h.meta_len = @intCast(meta.len);
-    h.body_len = body.len;
-    h.body_crc = Crc.hash(body);
+    if (h.kind != .update) {
+        h.body_len = body.len;
+        h.body_crc = Crc.hash(body);
+    }
     h.header_crc = headerCrc(h, key, meta);
     const buf = try gpa.alignedAlloc(u8, .fromByteUnits(block), @intCast(h.recordLen()));
     @memset(buf, 0);
@@ -304,7 +317,7 @@ pub fn buildRecord(gpa: std.mem.Allocator, h_in: Header, key: []const u8, meta: 
     at += key.len;
     @memcpy(buf[at..][0..meta.len], meta);
     at += meta.len;
-    @memcpy(buf[at..][0..body.len], body);
+    if (h.kind != .update) @memcpy(buf[at..][0..body.len], body);
     return buf;
 }
 

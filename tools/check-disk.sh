@@ -2,8 +2,9 @@
 # End-to-end check of burrow's disk tier (docs/disk.md): objects stored
 # through burrow come back from disk, byte for byte and without the
 # origin, after burrow is killed (SIGKILL) and after a clean stop; an
-# invalidation reaches the origin; a stale object from disk is revalidated
-# with a 304, and its freshened copy read back after a restart. Negative
+# invalidation reaches the origin, and still does after a SIGKILL (its
+# tombstone replayed); a stale object from disk is revalidated with a
+# 304, written as an update, and read back after a restart. Negative
 # control: restarted on an empty store, the same check fails.
 #
 # usage: tools/check-disk.sh   (after `zig build`; needs python3 and curl)
@@ -45,7 +46,7 @@ cat > "$T/remap.zon" <<ZON
     },
 }
 ZON
-write_config() { # store
+write_config() { # store [checkpoint interval]
     cat > "$T/burrow.zon" <<ZON
 .{
     .port = $bport,
@@ -54,7 +55,7 @@ write_config() { # store
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",
     .remap_rules_file = "$T/remap.zon",
-    .disk = .{ .path = "$1", .checkpoint_interval_s = 1 },
+    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1} },
 }
 ZON
 }
@@ -152,6 +153,27 @@ curl -sf -o /dev/null "http://127.0.0.1:$bport/o/5"
 [ "$(origin_gets)" -eq $((n + 1)) ] || { echo "FAIL: /o/5 was served after a POST invalidated it" >&2; exit 1; }
 echo "ok: a POST invalidates the disk copy"
 
+# An invalidation outlasts a SIGKILL: no checkpoint after it (interval 0),
+# so only its tombstone keeps /o/6 gone.
+stop
+write_config "$T/store" 0
+start
+curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/6"
+i=0
+until [ "$(stat tombstones)" -ge 1 ]; do
+    i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: no tombstone written" >&2; exit 1; }
+    sleep 0.1
+done
+kill -9 "$burrow_pid"
+wait "$burrow_pid" 2>/dev/null || true
+burrow_pid=
+write_config "$T/store"
+start
+before=$(origin_gets)
+curl -sf -o /dev/null "http://127.0.0.1:$bport/o/6"
+[ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: /o/6 came back from disk after a SIGKILL" >&2; exit 1; }
+echo "ok: an invalidation outlasts a SIGKILL"
+
 # A clean stop: checkpointed, nothing to replay.
 kill -TERM "$burrow_pid"
 wait "$burrow_pid" 2>/dev/null || true
@@ -174,6 +196,7 @@ fetch_stale
 [ "$(stat requests.disk_revalidated)" -eq 1 ] || { echo "FAIL: /s/1 was not revalidated from disk" >&2; exit 1; }
 [ "$(grep -c '^GET /s/1 304$' "$T/origin.log")" -eq 1 ] || { echo "FAIL: expected one 304 for /s/1" >&2; exit 1; }
 wait_written 1
+[ "$(stat updates)" -eq 1 ] || { echo "FAIL: the freshened /s/1 was not written as an update" >&2; exit 1; }
 stop
 start
 sleep 3
