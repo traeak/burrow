@@ -1268,22 +1268,11 @@ const Request = struct {
             opts.timeout_ms = to.timeout_ms;
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
             if (to.proxy) |*p| opts.proxy = p;
-            // Each attempt's request, as the rules leave it.
-            var sent = fields;
-            if (send_rules) {
-                const hooked = r.sendRequestHook(method, uri, fields) catch r.failedSendRequest();
-                switch (hooked) {
-                    .send => |sr| {
-                        sent = sr.fields;
-                        opts.host_field = sr.host;
-                    },
-                    .failed => {
-                        // An earlier answer (a retry code) is not wanted.
-                        if (last.stream) |b| b.destroy(h.pool);
-                        return r.rulesFailedGot();
-                    },
-                }
-            }
+            // Each exchange's request, as the rules leave it: they run
+            // once the connection is chosen, for `serverTxnCount()`.
+            var send_ctx: SendRules = .{ .r = r, .uri = uri, .fields = fields };
+            const before_send: parent.BeforeSend = .{ .ctx = &send_ctx, .edit = SendRules.edit };
+            if (send_rules) opts.before_send = &before_send;
             const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
             _ = counters.attempts.fetchAdd(1, .monotonic);
             r.log_parent = to.url;
@@ -1293,10 +1282,15 @@ const Request = struct {
             const asked = Io.Clock.awake.now(h.io);
             const out = if (streamed) parent.Body.create(h.pool) catch return last else undefined;
             const resp = (if (streamed)
-                parent.open(h.pool, r.arena, method, uri, sent, r.body, opts, out)
+                parent.open(h.pool, r.arena, method, uri, fields, r.body, opts, out)
             else
-                parent.request(h.pool, r.arena, method, uri, sent, r.body, opts)) catch |err| {
+                parent.request(h.pool, r.arena, method, uri, fields, r.body, opts)) catch |err| {
                 if (streamed) out.destroy(h.pool);
+                if (err == error.SendRulesFailed) {
+                    // An earlier answer (a retry code) is not wanted.
+                    if (last.stream) |b| b.destroy(h.pool);
+                    return r.rulesFailedGot();
+                }
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
@@ -1528,11 +1522,29 @@ const Request = struct {
         return .failed;
     }
 
-    /// Runs the rule's `send_request` rules on one attempt's request to
-    /// the parent at `uri`, `fields` with its Host.
-    fn sendRequestHook(r: *Request, method: []const u8, uri: []const u8, fields: []const Field) !SendRequest {
-        _ = method;
+    /// One attempt's `send_request` rules, run by `parent` on each
+    /// exchange's request.
+    const SendRules = struct {
+        r: *Request,
+        uri: []const u8,
+        fields: []const Field,
+
+        fn edit(ctx: *anyopaque, conn_uses: u32) error{SendRulesFailed}!parent.BeforeSend.Edited {
+            const s: *SendRules = @ptrCast(@alignCast(ctx));
+            const hooked = s.r.sendRequestHook(s.uri, s.fields, conn_uses) catch s.r.failedSendRequest();
+            return switch (hooked) {
+                .send => |sr| .{ .fields = sr.fields, .host_field = sr.host },
+                .failed => error.SendRulesFailed,
+            };
+        }
+    };
+
+    /// Runs the rule's `send_request` rules on one exchange's request to
+    /// the parent at `uri`, `fields` with its Host, on a connection that
+    /// carried `conn_uses` exchanges before.
+    fn sendRequestHook(r: *Request, uri: []const u8, fields: []const Field, conn_uses: u32) !SendRequest {
         var host = try r.rulesHost();
+        host.server_txn_count = conn_uses;
         const authority = authorityOf(uri);
         var with_host: std.ArrayList(Field) = try .initCapacity(r.arena, fields.len + 1);
         with_host.appendAssumeCapacity(.{ .name = "Host", .value = authority });
@@ -1865,7 +1877,13 @@ const Request = struct {
         }
     }
 
-    /// Writes bytes `range` of `content`, in chunks, each within the write
+    /// Bodies in memory are written `send_part` bytes at a time, each part
+    /// within the write timeout. A part larger than the body writer's and
+    /// the connection's buffers (64 KiB each) goes out as it is, by
+    /// writev: one that fits in them is copied into each first.
+    const send_part = 128 * 1024;
+
+    /// Writes bytes `range` of `content`, in parts, each within the write
     /// timeout: a slow client that keeps reading is not cut off. Tier
     /// content is read from the fragment that holds the range's start.
     fn writeContent(r: *Request, bw: *std.http.BodyWriter, content: Content, range: rfc.ByteRange) !void {
@@ -1874,7 +1892,7 @@ const Request = struct {
             .memory => |body| {
                 var rest = body[@intCast(range.start)..@intCast(range.end)];
                 while (rest.len > 0) {
-                    const n = @min(rest.len, 64 * 1024);
+                    const n = @min(rest.len, send_part);
                     r.armWrite();
                     try bw.writer.writeAll(rest[0..n]);
                     rest = rest[n..];
@@ -1896,7 +1914,7 @@ const Request = struct {
                     };
                     const upto = @min(there, end);
                     while (pos < upto) {
-                        const n = @min(upto - pos, 64 * 1024);
+                        const n = @min(upto - pos, send_part);
                         r.armWrite();
                         try bw.writer.writeAll(f.buf[pos..][0..n]);
                         pos += n;

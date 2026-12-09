@@ -454,6 +454,21 @@ pub const Options = struct {
     /// The forward proxy to send the request through (`proxy_url`): for an
     /// http parent the request itself, for an https one a CONNECT tunnel.
     proxy: ?*const Proxy = null,
+    /// Edits each exchange's request once its connection is chosen, so it
+    /// can depend on that connection; it replaces the fields and
+    /// `host_field`.
+    before_send: ?*const BeforeSend = null,
+};
+
+/// A rules file's `send_request`, run on each exchange's request.
+pub const BeforeSend = struct {
+    ctx: *anyopaque,
+    /// Given the exchanges the connection carried before this one, the
+    /// fields to send and the Host field to use, or a failure that ends
+    /// the request without sending it.
+    edit: *const fn (ctx: *anyopaque, conn_uses: u32) error{SendRulesFailed}!Edited,
+
+    pub const Edited = struct { fields: []const Field, host_field: ?[]const u8 };
 };
 
 /// A forward proxy a parent is asked through: burrow connects to it and
@@ -541,6 +556,8 @@ pub const Error = error{
     HeaderTimeout,
     /// The request's task was canceled (by the watcher, on a timeout).
     Canceled,
+    /// `before_send` failed: nothing was sent.
+    SendRulesFailed,
     /// The proxy answered 407: it wants credentials `proxy_url` didn't
     /// have, or refused them.
     ProxyAuthRequired,
@@ -734,7 +751,15 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
 
     // The request head.
     const w = conn.writer();
-    writeHead(w, method, target, port, protocol, opts.host_field, fields, req_body, forward_proxy) catch return failure(conn, error.NoResponse);
+    var send_fields = fields;
+    var host_field = opts.host_field;
+    if (opts.before_send) |bs| {
+        // The connection is closed: it carried no exchange.
+        const edited = try bs.edit(bs.ctx, conn_uses);
+        send_fields = edited.fields;
+        host_field = edited.host_field;
+    }
+    writeHead(w, method, target, port, protocol, host_field, send_fields, req_body, forward_proxy) catch return failure(conn, error.NoResponse);
     if (req_body) |b| w.writeAll(b) catch return failure(conn, error.NoResponse);
     conn.flush() catch return failure(conn, error.NoResponse);
 
@@ -1301,6 +1326,44 @@ test "a response says how many exchanges its connection carried before it" {
         try std.testing.expectEqualStrings("ok", resp.body);
         try std.testing.expectEqual(@as(u32, @intCast(i)), resp.conn_uses);
     }
+}
+
+test "before_send sees the connection's count, and its failure sends nothing" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(replyKeptOpen, .{ io, &listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 3 });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+
+    const Seen = struct {
+        uses: [3]?u32 = @splat(null),
+        n: usize = 0,
+        fail: bool = false,
+
+        fn edit(ctx: *anyopaque, conn_uses: u32) error{SendRulesFailed}!BeforeSend.Edited {
+            const seen: *@This() = @ptrCast(@alignCast(ctx));
+            seen.uses[seen.n] = conn_uses;
+            seen.n += 1;
+            if (seen.fail) return error.SendRulesFailed;
+            return .{ .fields = &.{}, .host_field = null };
+        }
+    };
+    var seen: Seen = .{};
+    const before_send: BeforeSend = .{ .ctx = &seen, .edit = Seen.edit };
+    const opts: Options = .{ .before_send = &before_send };
+    for (0..2) |_| _ = try request(&pool, arena.allocator(), "GET", uri, &.{}, null, opts);
+    seen.fail = true;
+    try std.testing.expectError(error.SendRulesFailed, request(&pool, arena.allocator(), "GET", uri, &.{}, null, opts));
+    try std.testing.expectEqual([3]?u32{ 0, 1, 2 }, seen.uses);
 }
 
 test "a body shorter than its Content-Length fails (RFC 9112 §8)" {

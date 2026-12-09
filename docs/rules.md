@@ -363,7 +363,7 @@ otherwise.
 | `burrow.processId()` | A random UUID burrow made when it started. | Values |
 | `burrow.uniqueId()` | `processId()`, `-` and `txnId()`: an id no other request shares, even across restarts. It is not the `X-Request-Id` burrow sends the parent. | Values |
 | `burrow.txnCount()` | How many requests the client connection has carried, this one included: 1 for the first. | Values, `in` and `eql` |
-| `burrow.serverTxnCount()` | How many requests the connection to the parent carried before this one: 0 on a new connection. Only in `read_response`; in `send_request`, where the connection is not chosen yet, it is missing: no range holds and a value has nothing. | Values, `in` and `eql` |
+| `burrow.serverTxnCount()` | How many requests the connection to the parent carried before this one: 0 on a new connection. Only in `send_request` and `read_response`, which have one. | Values, `in` and `eql` |
 | `burrow.random(n)` | A random number from 0 to `n - 1`, drawn again each time it is read. `n` is 1 to 65535. | Values, `in` and `eql` |
 
 ``` zig
@@ -375,9 +375,9 @@ pub fn remap(req: burrow.ClientRequest) void {
     }
 }
 
-pub fn read_response(resp: burrow.ServerResponse) void {
+pub fn send_request(sreq: burrow.ServerRequest) void {
     if (burrow.serverTxnCount().in(1, 65535)) {
-        resp.setHeader("X-Reused-Connection", "1");
+        sreq.setHeader("X-Reused-Connection", "1");
     }
 }
 ```
@@ -390,6 +390,10 @@ pub fn read_response(resp: burrow.ServerResponse) void {
   in a value are two numbers. To put one draw in several values, keep it
   in a state with `roll.set(burrow.random(100))` and use `roll`; a state
   is text, so it is tested with `eql` and the other text tests, not `in`.
+- **send_request runs once the connection is chosen**, so it sees that
+  connection's count. A GET or HEAD that burrow sends again on another
+  connection, because a reused one closed before answering, runs
+  `send_request` again, with its counters and draws.
 - **Ids are for values.** Ranges of ids mean nothing, so testing
   `txnId()`, `sessionId()`, `processId()` or `uniqueId()` is an error.
 
