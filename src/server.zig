@@ -1,6 +1,6 @@
-//! The HTTP/1.1 listener: one task per connection (on `Io.Threaded`, an
-//! OS thread), keep-alive, and a limit on connections served at once.
-//! Modelled on cyclone-d's.
+//! The HTTP/1.1 listeners, plain and TLS: one task per connection (on
+//! `Io.Threaded`, an OS thread), keep-alive, and a limit on connections
+//! served at once (both listeners together). Modelled on cyclone-d's.
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,20 +9,26 @@ const Handler = @import("handler.zig").Handler;
 const remap = @import("remap.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
+const tls = @import("tls.zig");
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
 const body_buffer_len = 64 * 1024;
+/// Each way, for TLS's ciphertext: a record and its header.
+const tls_buffer_len = 17 * 1024 + 512;
 
 pub const Server = struct {
     handler: *Handler,
     listener: net.Server,
+    /// HTTPS, if served: certificates from the current `Live`.
+    tls_listener: ?net.Server = null,
     max_connections: u32,
     active: std.atomic.Value(u32) = .init(0),
     watchdog: watchdog.Watchdog,
     conns: Io.Group = .init,
     wd_future: ?Io.Future(void) = null,
     accept_future: ?Io.Future(void) = null,
+    tls_accept_future: ?Io.Future(void) = null,
     stopping: std.atomic.Value(bool) = .init(false),
 
     /// Starts the watchdog and the accept loop, and returns. Fails only if
@@ -34,7 +40,8 @@ pub const Server = struct {
             s.wd_future.?.cancel(io);
             s.wd_future = null;
         }
-        s.accept_future = try io.concurrent(acceptLoop, .{ s, io });
+        s.accept_future = try io.concurrent(acceptLoop, .{ s, io, false });
+        if (s.tls_listener != null) s.tls_accept_future = try io.concurrent(acceptLoop, .{ s, io, true });
     }
 
     /// How a shutdown ended.
@@ -58,15 +65,8 @@ pub const Server = struct {
         s.handler.draining.store(true, .release);
         s.watchdog.draining.store(true, .release);
         s.stopping.store(true, .release);
-        // Shutting the listener down wakes the accept (Linux: EINVAL,
-        // `SocketNotListening`); elsewhere, cancel it.
-        const ls: net.Stream = .{ .socket = s.listener.socket };
-        const shut = if (ls.shutdown(io, .both)) |_| listener_shut_down_works else |_| false;
-        if (s.accept_future) |*f| {
-            if (shut) f.await(io) else f.cancel(io);
-            s.accept_future = null;
-        }
-        s.listener.deinit(io);
+        stopListening(io, &s.listener, &s.accept_future);
+        if (s.tls_listener) |*l| stopListening(io, l, &s.tls_accept_future);
 
         const deadline = watchdog.nowMs(io) + timeout_ms;
         var result: Drained = .clean;
@@ -104,15 +104,29 @@ pub const Server = struct {
     /// Whether shutting down a listening socket wakes a blocked accept.
     const listener_shut_down_works = @import("builtin").os.tag == .linux;
 
+    /// Ends `future`'s accept loop on `listener`, and closes it.
+    fn stopListening(io: Io, listener: *net.Server, future: *?Io.Future(void)) void {
+        // Shutting the listener down wakes the accept (Linux: EINVAL,
+        // `SocketNotListening`); elsewhere, cancel it.
+        const ls: net.Stream = .{ .socket = listener.socket };
+        const shut = if (ls.shutdown(io, .both)) |_| listener_shut_down_works else |_| false;
+        if (future.*) |*f| {
+            if (shut) f.await(io) else f.cancel(io);
+            future.* = null;
+        }
+        listener.deinit(io);
+    }
+
     /// Accepts until the listener is shut down (or fails for good).
-    fn acceptLoop(s: *Server, io: Io) void {
+    fn acceptLoop(s: *Server, io: Io, secure: bool) void {
+        const listener = if (secure) &s.tls_listener.? else &s.listener;
         while (true) {
             // Beyond the limit, accepting waits.
             while (s.active.load(.acquire) >= s.max_connections) {
                 if (s.stopping.load(.acquire)) return;
                 io.sleep(.fromMilliseconds(5), .awake) catch return;
             }
-            const stream = s.listener.accept(io) catch |err| switch (err) {
+            const stream = listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return,
                 error.ConnectionAborted => continue,
                 else => {
@@ -129,12 +143,12 @@ pub const Server = struct {
             _ = s.active.fetchAdd(1, .acq_rel);
             // When no task can start, serve on this one: accepting waits
             // meanwhile.
-            if (s.conns.concurrent(io, serveCounted, .{ s, io, stream })) continue else |_| {}
-            serveCounted(s, io, stream);
+            if (s.conns.concurrent(io, serveCounted, .{ s, io, stream, secure })) continue else |_| {}
+            serveCounted(s, io, stream, secure);
         }
     }
 
-    fn serveCounted(s: *Server, io: Io, stream: net.Stream) void {
+    fn serveCounted(s: *Server, io: Io, stream: net.Stream, secure: bool) void {
         defer _ = s.active.fetchSub(1, .acq_rel);
         defer stream.close(io);
         var deadline: Deadline = .init(io, stream);
@@ -148,27 +162,63 @@ pub const Server = struct {
         // Not before registering: a shutdown that started meanwhile would
         // not see this connection.
         if (s.handler.isDraining()) return;
-        serveConnection(s.handler, io, stream, &deadline, if (header_ms == 0) null else accepted + header_ms);
+        serveConnection(s.handler, io, stream, secure, &deadline, if (header_ms == 0) null else accepted + header_ms);
     }
 };
 
 /// Serves one connection until the client closes it, an error ends it, a
-/// client timeout passes, or a shutdown starts. `first_head_by` is when
-/// the first request's head must have arrived (awake clock, ms), if ever;
-/// `deadline` is armed `first` until then.
-pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, deadline: *Deadline, first_head_by: ?i64) void {
+/// client timeout passes, or a shutdown starts. `secure`: TLS, with the
+/// current certificates. `first_head_by` is when the first request's
+/// head must have arrived (awake clock, ms), if ever; `deadline` is armed
+/// `first` until then, and covers a TLS handshake too.
+pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, deadline: *Deadline, first_head_by: ?i64) void {
     const gpa = h.gpa;
     var t = h.timeouts();
-    const buffers = gpa.alloc(u8, read_buffer_len + write_buffer_len + body_buffer_len) catch return;
+    const tls_len: usize = if (secure) 2 * tls_buffer_len else 0;
+    const buffers = gpa.alloc(u8, read_buffer_len + write_buffer_len + body_buffer_len + tls_len) catch return;
     defer gpa.free(buffers);
-    var in = stream.reader(io, buffers[0..read_buffer_len]);
-    var out = stream.writer(io, buffers[read_buffer_len..][0..write_buffer_len]);
-    const body_buffer = buffers[read_buffer_len + write_buffer_len ..];
-    var server: std.http.Server = .init(&in.interface, &out.interface);
+    const read_buffer = buffers[0..read_buffer_len];
+    const write_buffer = buffers[read_buffer_len..][0..write_buffer_len];
+    const body_buffer = buffers[read_buffer_len + write_buffer_len ..][0..body_buffer_len];
+    const tls_buffers = buffers[read_buffer_len + write_buffer_len + body_buffer_len ..];
+    // The socket; for TLS, the ciphertext.
+    var raw_in = stream.reader(io, if (secure) tls_buffers[0..tls_buffer_len] else read_buffer);
+    var raw_out = stream.writer(io, if (secure) tls_buffers[tls_buffer_len..] else write_buffer);
+    var in: *Io.Reader = &raw_in.interface;
+    var out: *Io.Writer = &raw_out.interface;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const client_ip: remap.Ip = .fromAddress(stream.socket.address);
-    defer lingeringClose(io, stream, &in.interface, deadline, t.linger_ms);
+
+    // Closing runs in this order: TLS's close_notify (unless a response
+    // was cut short: its absence is then the client's sign of it), the
+    // lingering close on the socket, then the TLS state is freed.
+    var conn: tls.Conn = undefined;
+    var secured = false;
+    var clean = true;
+    defer if (secured) conn.deinit();
+    defer lingeringClose(io, stream, &raw_in.interface, deadline, t.linger_ms);
+    defer if (secured and clean) {
+        // close_notify must not wait on a client that stopped reading.
+        deadline.arm(.write, t.write_ms);
+        conn.close();
+    };
+    if (secure) {
+        // The certificates are held for the handshake, which is the only
+        // time they are chosen; the connection keeps the one it uses.
+        const g = h.acquire();
+        defer g.release();
+        const certs = g.certs orelse return;
+        conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, write_buffer) catch return;
+        secured = true;
+        conn.handshake() catch {
+            clean = false;
+            return;
+        };
+        in = &conn.reader;
+        out = &conn.writer;
+    }
+    var server: std.http.Server = .init(in, out);
 
     var first = true;
     while (true) {
@@ -178,13 +228,13 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, deadline: *Deadl
         // accept, and covers the wait for its first byte. A shutdown ends
         // either wait (the watchdog shuts the socket down).
         if (first) {
-            _ = in.interface.peek(1) catch return;
+            _ = in.peek(1) catch return;
             if (first_head_by) |at| deadline.armAt(.header, at) else deadline.arm(.header, 0);
         } else {
             if (h.isDraining()) return;
             t = h.timeouts();
             deadline.arm(.idle, t.idle_ms);
-            _ = in.interface.peek(1) catch return;
+            _ = in.peek(1) catch return;
             deadline.arm(.header, t.header_ms);
         }
         first = false;
@@ -202,12 +252,15 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, deadline: *Deadl
             };
             if (status) |st| {
                 deadline.arm(.write, t.write_ms);
-                out.interface.print("HTTP/1.1 {s}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", .{st}) catch {};
-                out.interface.flush() catch {};
+                out.print("HTTP/1.1 {s}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", .{st}) catch {};
+                out.flush() catch {};
             }
             return;
         };
-        const keep_alive = h.serve(arena_state.allocator(), &request, client_ip, body_buffer, deadline) catch return;
+        const keep_alive = h.serve(arena_state.allocator(), &request, if (secure) "https" else "http", client_ip, body_buffer, deadline) catch {
+            clean = false;
+            return;
+        };
         if (!keep_alive) return;
     }
 }

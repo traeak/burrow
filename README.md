@@ -29,6 +29,8 @@ stored is served from the spans, chosen among its alternates as ATS would,
 and revalidated with the parent when stale. ATS must not be running on
 those spans. Nothing is written to them; new objects go to memory only.
 
+burrow links the system OpenSSL 3 (libssl and libcrypto) for HTTPS.
+
 ```bash
 zig build                          # zig-out/bin/burrow
 zig build -Doptimize=ReleaseFast
@@ -70,6 +72,45 @@ The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query-string.cache` is set), which is what
 ATS keys on after its own remap.
 
+## HTTPS
+
+With `cert_file` and `key_file` in burrow.toml (PEM; both or neither),
+burrow also serves HTTPS on `https_port` (default 443; 0 turns it off),
+with the same rules: a rule's `from` names the scheme it matches
+(`https://host:port`). TLS 1.2 and 1.3; no renegotiation; HTTP/1.1 only
+(no ALPN, so no HTTP/2).
+
+```toml
+https_port = 443
+cert_file = "/etc/burrow/default.pem"   # the chain: certificate, then intermediates
+key_file = "/etc/burrow/default.key"
+```
+
+Keys must not be encrypted (burrow does not ask for a passphrase).
+
+A rule can have its own certificate, chosen by the name the client asks
+for (SNI): the first rule's certificate that covers the name (as
+`X509_check_host` decides: its subject alternative names, wildcards
+included) is used, else the default one, also for a client that sends
+no name.
+
+```toml
+[[rules]]
+name = "media"
+from = "https://media.example.com"
+certificate-file = "/etc/burrow/media.pem"
+certificate-key-file = "/etc/burrow/media.key"
+```
+
+The handshake counts against `client_header_timeout_ms`, from the
+accept. A connection ends with close_notify (RFC 9112 §9.8), except
+after an error, such as a response cut short: its absence then tells the
+client so. A reload reads every
+certificate again, so a renewed one takes effect on SIGHUP; a certificate
+that does not load, or a key that does not match, keeps the running
+config. Connections keep the certificate they started with. Turning
+HTTPS on or off, or changing `https_port`, takes a restart.
+
 ## Reload and shutdown
 
 `SIGHUP` reads burrow.toml and the remap rules again. If either fails to
@@ -82,7 +123,8 @@ burrow.toml keys: `remap_rules_file`, `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
 `connection_close`, `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
-`shutdown_timeout_ms` and `max_object_bytes`. Any other key that
+`shutdown_timeout_ms`, `max_object_bytes`, and `cert_file` and
+`key_file` (with the certificates themselves). Any other key that
 changed (the port, cache sizes,
 admission, `cyclone`, `max_connections`, the parent connection pool) is
 named in the log as needing a restart, and keeps its running value. The
@@ -411,13 +453,17 @@ The response is `no-store`; other methods get 405.
   first choice is unchanged (checked against Go's own chash).
 - **Config is TOML only.** `rfc_compliant` is now `request_cache_control`.
 - Memory eviction happens as objects are added, not in a background task.
+- **HTTPS without a matching name gets the default certificate**
+  (`cert_file`); Go grove serves the first rule's. TLS 1.2 is the
+  minimum, and `cert_file` without `key_file` (or a rule's
+  `certificate-file` without its key) is an error, not ignored.
 - **A reload never changes caches or listeners**; Go grove rebinds a
   changed port. A restart applies those. SIGTERM drains connections
   instead of exiting at once.
 
 ## Not ported yet
 
-HTTPS serving, HTTP/2, plugins (so no event log, and no `/_astats`:
+HTTP/2 (`disable_http2` is ignored), plugins (so no event log, and no `/_astats`:
 burrow has its own smaller [stats endpoint](#stats)),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
 WebSocket and other `Upgrade` pass-through. Collapsed requests for a

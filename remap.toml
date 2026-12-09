@@ -9,6 +9,9 @@ parent_selection = "consistent-hash"
 name = "example"
 from = "http://localhost:8080"
 query-string = { remap = false, cache = false }
+# For an https:// from: a certificate chosen by SNI (else cert_file's)
+# certificate-file = "/etc/burrow/example.pem"
+# certificate-key-file = "/etc/burrow/example.key"
 
 [[rules.to]]
 url = "https://www.example.com"

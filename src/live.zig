@@ -15,6 +15,7 @@ const parent = @import("parent.zig");
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const stats = @import("stats.zig");
+const tls = @import("tls.zig");
 
 pub const Live = struct {
     gpa: std.mem.Allocator,
@@ -36,8 +37,11 @@ pub const Live = struct {
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
     max_object_bytes: u64,
+    /// The certificates for HTTPS: set when config.toml has `cert_file`
+    /// and `key_file`. Read again on every reload.
+    certs: ?*tls.Certs,
 
-    pub const Error = error{ InvalidConfig, InvalidRules, UnknownCache };
+    pub const Error = error{ InvalidConfig, InvalidRules, UnknownCache, InvalidCertificate };
 
     /// Why `load` failed, in the returned `Live`'s place.
     pub const Diagnostic = struct {
@@ -81,6 +85,9 @@ pub const Live = struct {
         const throttlers = try arena.alloc(thread.Throttler, rules.rules.len);
         for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
 
+        const certs = try loadCerts(gpa, arena, &cfg, rules.rules, diag);
+        errdefer if (certs) |c| c.deinit();
+
         const parents = try counters.parentsFor(arena, io, rules.rules);
         // Nothing more is allocated in the arena: its state can move into
         // the result.
@@ -105,6 +112,7 @@ pub const Live = struct {
             },
             .stats_path = cfg.stats_path,
             .max_object_bytes = cfg.max_object_bytes,
+            .certs = certs,
             .client_timeouts = .{
                 .idle_ms = cfg.client_idle_timeout_ms,
                 .header_ms = cfg.client_header_timeout_ms,
@@ -122,9 +130,35 @@ pub const Live = struct {
 
     pub fn release(l: *Live) void {
         if (l.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (l.certs) |c| c.deinit();
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
         l.gpa.destroy(l);
+    }
+
+    /// The default certificate and each rule's own, if HTTPS is
+    /// configured (both `cert_file` and `key_file`); a rule's own need
+    /// both files too.
+    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: *const config.Config, rules: []const remap.Rule, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
+        if ((cfg.cert_file.len == 0) != (cfg.key_file.len == 0)) {
+            diag.set("config: cert_file and key_file go together; HTTPS needs both", .{});
+            return error.InvalidConfig;
+        }
+        var named: std.ArrayList(tls.Pair) = .empty;
+        for (rules) |r| {
+            if (r.certificate_file.len == 0 and r.certificate_key_file.len == 0) continue;
+            if (r.certificate_file.len == 0 or r.certificate_key_file.len == 0) {
+                diag.set("rule {s}: certificate-file and certificate-key-file go together", .{r.name});
+                return error.InvalidRules;
+            }
+            try named.append(arena, .{ .cert_file = r.certificate_file, .key_file = r.certificate_key_file });
+        }
+        if (cfg.cert_file.len == 0) return null;
+        var tdiag: tls.Diagnostic = .{};
+        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, &tdiag) catch |err| {
+            if (err == error.InvalidCertificate) diag.set("{s}", .{tdiag.message});
+            return err;
+        };
     }
 
     /// The index of `rule`, one of `l.rules.rules`.
@@ -151,6 +185,8 @@ const reloadable = [_][]const u8{
     "client_write_timeout_ms",
     "shutdown_timeout_ms",
     "max_object_bytes",
+    "cert_file",
+    "key_file",
 };
 
 /// Calls `f(ctx, name)` for each key that differs between `running` and

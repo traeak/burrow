@@ -17,7 +17,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cyclone", .module = cyclone },
             .{ .name = "toml", .module = toml },
         },
+        // HTTPS serving: the system OpenSSL (libssl 3).
+        .link_libc = true,
     });
+    mod.linkSystemLibrary("ssl", .{ .use_pkg_config = .no });
+    mod.linkSystemLibrary("crypto", .{ .use_pkg_config = .no });
 
     const exe = b.addExecutable(.{
         .name = "burrow",

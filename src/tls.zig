@@ -1,0 +1,596 @@
+//! HTTPS serving on the system OpenSSL (libssl 3).
+//!
+//! `Certs` holds the certificates: config.toml's `cert_file`/`key_file`
+//! (the default) and each remap rule's own, chosen by the name the client
+//! asks for (SNI). `Conn` is one TLS connection: the ciphertext goes
+//! through the connection's `std.Io` socket reader and writer (a custom
+//! BIO), so client timeouts and shutdown work as for plain HTTP, and the
+//! plaintext is an `Io.Reader` and `Io.Writer` for `std.http.Server`.
+//!
+//! Only TLS 1.2 and 1.3; no renegotiation; no ALPN (HTTP/1.1 only).
+
+const std = @import("std");
+const Io = std.Io;
+
+// The few OpenSSL calls burrow makes, declared by hand: several are
+// macros over `SSL_CTX_ctrl`, whose numbers come from the 3.x headers.
+const SSL_CTX = opaque {};
+const SSL = opaque {};
+const SSL_METHOD = opaque {};
+const BIO = opaque {};
+const BIO_METHOD = opaque {};
+const X509 = opaque {};
+
+extern fn TLS_server_method() ?*const SSL_METHOD;
+extern fn SSL_CTX_new(method: ?*const SSL_METHOD) ?*SSL_CTX;
+extern fn SSL_CTX_free(ctx: *SSL_CTX) void;
+extern fn SSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+extern fn SSL_CTX_callback_ctrl(ctx: *SSL_CTX, cmd: c_int, fp: ?*const fn () callconv(.c) void) c_long;
+extern fn SSL_CTX_set_options(ctx: *SSL_CTX, op: u64) u64;
+extern fn SSL_CTX_use_certificate_chain_file(ctx: *SSL_CTX, file: [*:0]const u8) c_int;
+extern fn SSL_CTX_use_PrivateKey_file(ctx: *SSL_CTX, file: [*:0]const u8, type: c_int) c_int;
+extern fn SSL_CTX_check_private_key(ctx: *const SSL_CTX) c_int;
+extern fn SSL_CTX_get0_certificate(ctx: *const SSL_CTX) ?*X509;
+extern fn SSL_new(ctx: *SSL_CTX) ?*SSL;
+extern fn SSL_free(ssl: *SSL) void;
+extern fn SSL_set_bio(ssl: *SSL, rbio: *BIO, wbio: *BIO) void;
+extern fn SSL_accept(ssl: *SSL) c_int;
+extern fn SSL_read_ex(ssl: *SSL, buf: [*]u8, num: usize, readbytes: *usize) c_int;
+extern fn SSL_write_ex(ssl: *SSL, buf: [*]const u8, num: usize, written: *usize) c_int;
+extern fn SSL_shutdown(ssl: *SSL) c_int;
+extern fn SSL_get_error(ssl: *const SSL, ret: c_int) c_int;
+extern fn SSL_get_servername(ssl: *const SSL, type: c_int) ?[*:0]const u8;
+extern fn SSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
+extern fn SSL_get_version(ssl: *const SSL) [*:0]const u8;
+extern fn X509_check_host(x: *X509, chk: [*]const u8, chklen: usize, flags: c_uint, peername: ?*?[*:0]u8) c_int;
+extern fn ERR_clear_error() void;
+extern fn ERR_get_error() c_ulong;
+extern fn ERR_error_string_n(e: c_ulong, buf: [*]u8, len: usize) void;
+extern fn BIO_get_new_index() c_int;
+extern fn BIO_meth_new(type: c_int, name: [*:0]const u8) ?*BIO_METHOD;
+extern fn BIO_meth_set_write(m: *BIO_METHOD, f: *const fn (*BIO, [*]const u8, c_int) callconv(.c) c_int) c_int;
+extern fn BIO_meth_set_read(m: *BIO_METHOD, f: *const fn (*BIO, [*]u8, c_int) callconv(.c) c_int) c_int;
+extern fn BIO_meth_set_destroy(m: *BIO_METHOD, f: *const fn (*BIO) callconv(.c) c_int) c_int;
+extern fn SSL_CTX_set_default_passwd_cb(ctx: *SSL_CTX, cb: ?*const fn ([*]u8, c_int, c_int, ?*anyopaque) callconv(.c) c_int) void;
+extern fn BIO_meth_set_ctrl(m: *BIO_METHOD, f: *const fn (*BIO, c_int, c_long, ?*anyopaque) callconv(.c) c_long) c_int;
+extern fn BIO_new(m: *const BIO_METHOD) ?*BIO;
+extern fn BIO_up_ref(b: *BIO) c_int;
+extern fn BIO_free(b: *BIO) c_int;
+extern fn BIO_set_data(b: *BIO, ptr: ?*anyopaque) void;
+extern fn BIO_get_data(b: *BIO) ?*anyopaque;
+extern fn BIO_set_init(b: *BIO, init: c_int) void;
+extern fn BIO_set_flags(b: *BIO, flags: c_int) void;
+extern fn BIO_clear_flags(b: *BIO, flags: c_int) void;
+
+const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB = 53;
+const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG = 54;
+const SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
+const TLS1_2_VERSION = 0x0303;
+const TLSEXT_NAMETYPE_host_name = 0;
+const SSL_TLSEXT_ERR_OK = 0;
+const SSL_FILETYPE_PEM = 1;
+const SSL_ERROR_ZERO_RETURN = 6;
+const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
+const SSL_OP_CIPHER_SERVER_PREFERENCE: u64 = 1 << 22;
+const SSL_OP_NO_RENEGOTIATION: u64 = 1 << 30;
+const BIO_TYPE_SOURCE_SINK = 0x0400;
+const BIO_CTRL_EOF = 2;
+const BIO_CTRL_FLUSH = 11;
+const BIO_FLAGS_READ = 0x01;
+const BIO_FLAGS_WRITE = 0x02;
+const BIO_FLAGS_IO_SPECIAL = 0x04;
+const BIO_FLAGS_SHOULD_RETRY = 0x08;
+
+/// The BIO method every connection uses; made once (`init`) and never
+/// freed, as connections may outlive any one set of certificates.
+var bio_method: ?*BIO_METHOD = null;
+
+/// Connections' BIOs not yet freed (a leak shows here).
+var bios_live: std.atomic.Value(usize) = .init(0);
+
+/// Makes the BIO method. Call once, before any `Conn` (not thread-safe).
+pub fn init() error{TlsInit}!void {
+    if (bio_method != null) return;
+    const m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "burrow-io") orelse return error.TlsInit;
+    if (BIO_meth_set_read(m, Conn.bioRead) != 1 or
+        BIO_meth_set_write(m, Conn.bioWrite) != 1 or
+        BIO_meth_set_ctrl(m, Conn.bioCtrl) != 1 or
+        BIO_meth_set_destroy(m, Conn.bioDestroy) != 1) return error.TlsInit;
+    bio_method = m;
+}
+
+/// Why loading certificates failed.
+pub const Diagnostic = struct {
+    buf: [512]u8 = undefined,
+    message: []const u8 = "",
+
+    fn set(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        d.message = std.fmt.bufPrint(&d.buf, fmt, args) catch d.buf[0..];
+    }
+
+    /// `fmt` followed by OpenSSL's reason for the last failure.
+    fn setSsl(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        var reason: [256]u8 = undefined;
+        const e = ERR_get_error();
+        ERR_clear_error();
+        if (e == 0) return d.set(fmt, args);
+        ERR_error_string_n(e, &reason, reason.len);
+        const r = std.mem.sliceTo(&reason, 0);
+        var head: [256]u8 = undefined;
+        const h = std.fmt.bufPrint(&head, fmt, args) catch head[0..];
+        d.set("{s}: {s}", .{ h, r });
+    }
+};
+
+/// A certificate and its key, as files.
+pub const Pair = struct { cert_file: []const u8, key_file: []const u8 };
+
+/// The server's certificates: one default, and others chosen by the
+/// client's server name.
+pub const Certs = struct {
+    default: *SSL_CTX,
+    /// In the order given; the first whose certificate names the
+    /// client's server name is used.
+    named: []*SSL_CTX,
+    gpa: std.mem.Allocator,
+
+    pub const Error = error{ InvalidCertificate, OutOfMemory };
+
+    /// Loads `default` and each of `named` (a pair given twice is loaded
+    /// once). The result must not move: OpenSSL keeps a pointer to it.
+    pub fn load(gpa: std.mem.Allocator, default: Pair, named: []const Pair, diag: *Diagnostic) Error!*Certs {
+        ERR_clear_error();
+        const c = try gpa.create(Certs);
+        errdefer gpa.destroy(c);
+        const d = try newCtx(gpa, default, diag);
+        errdefer SSL_CTX_free(d);
+        var list: std.ArrayList(*SSL_CTX) = .empty;
+        errdefer {
+            for (list.items) |x| SSL_CTX_free(x);
+            list.deinit(gpa);
+        }
+        for (named, 0..) |p, i| {
+            const seen = for (named[0..i]) |q| {
+                if (std.mem.eql(u8, p.cert_file, q.cert_file) and std.mem.eql(u8, p.key_file, q.key_file)) break true;
+            } else false;
+            if (seen) continue;
+            try list.ensureUnusedCapacity(gpa, 1);
+            list.appendAssumeCapacity(try newCtx(gpa, p, diag));
+        }
+        c.* = .{ .default = d, .named = try list.toOwnedSlice(gpa), .gpa = gpa };
+        _ = SSL_CTX_callback_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, @ptrCast(&serverName));
+        _ = SSL_CTX_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, c);
+        return c;
+    }
+
+    /// Connections already made keep the certificates they use.
+    pub fn deinit(c: *Certs) void {
+        for (c.named) |x| SSL_CTX_free(x);
+        c.gpa.free(c.named);
+        SSL_CTX_free(c.default);
+        c.gpa.destroy(c);
+    }
+
+    fn newCtx(gpa: std.mem.Allocator, p: Pair, diag: *Diagnostic) Error!*SSL_CTX {
+        const cert = try gpa.dupeSentinel(u8, p.cert_file, 0);
+        defer gpa.free(cert);
+        const key = try gpa.dupeSentinel(u8, p.key_file, 0);
+        defer gpa.free(key);
+        const ctx = SSL_CTX_new(TLS_server_method()) orelse return error.OutOfMemory;
+        errdefer SSL_CTX_free(ctx);
+        // An encrypted key is an error, not a prompt on the terminal.
+        SSL_CTX_set_default_passwd_cb(ctx, noPassword);
+        if (SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, null) != 1) {
+            diag.setSsl("setting the minimum TLS version", .{});
+            return error.InvalidCertificate;
+        }
+        // An EOF without close_notify reads as the end of the stream:
+        // HTTP's own framing shows whether a request was cut short.
+        _ = SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_IGNORE_UNEXPECTED_EOF | SSL_OP_CIPHER_SERVER_PREFERENCE);
+        // The chain, so intermediates are sent too.
+        if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
+            diag.setSsl("certificate '{s}'", .{p.cert_file});
+            return error.InvalidCertificate;
+        }
+        if (SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
+            diag.setSsl("key '{s}'", .{p.key_file});
+            return error.InvalidCertificate;
+        }
+        if (SSL_CTX_check_private_key(ctx) != 1) {
+            diag.setSsl("key '{s}' does not match certificate '{s}'", .{ p.key_file, p.cert_file });
+            return error.InvalidCertificate;
+        }
+        return ctx;
+    }
+
+    fn noPassword(buf: [*]u8, size: c_int, rwflag: c_int, arg: ?*anyopaque) callconv(.c) c_int {
+        _ = .{ buf, size, rwflag, arg };
+        return 0;
+    }
+
+    /// The servername callback: switches to the first named certificate
+    /// that covers the name the client asked for (RFC 6066 §3).
+    fn serverName(ssl: *SSL, alert: *c_int, arg: ?*anyopaque) callconv(.c) c_int {
+        _ = alert;
+        const c: *Certs = @ptrCast(@alignCast(arg orelse return SSL_TLSEXT_ERR_OK));
+        const name = std.mem.span(SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) orelse return SSL_TLSEXT_ERR_OK);
+        for (c.named) |ctx| {
+            const x = SSL_CTX_get0_certificate(ctx) orelse continue;
+            if (X509_check_host(x, name.ptr, name.len, 0, null) == 1) {
+                _ = SSL_set_SSL_CTX(ssl, ctx);
+                break;
+            }
+        }
+        return SSL_TLSEXT_ERR_OK;
+    }
+};
+
+/// One TLS connection over a socket's reader and writer. Must not move
+/// once `init` has run.
+pub const Conn = struct {
+    ssl: *SSL,
+    /// The socket: ciphertext.
+    in: *Io.Reader,
+    out: *Io.Writer,
+    /// The socket's end was read.
+    eof: bool = false,
+    /// A read or write failed: no close_notify may follow (OpenSSL).
+    failed: bool = false,
+    /// Plaintext, for HTTP.
+    reader: Io.Reader,
+    writer: Io.Writer,
+
+    /// Starts a connection with `certs`' default certificate. `rbuf` and
+    /// `wbuf` buffer the plaintext.
+    pub fn init(c: *Conn, certs: *const Certs, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{OutOfMemory}!void {
+        const ssl = SSL_new(certs.default) orelse return error.OutOfMemory;
+        errdefer SSL_free(ssl);
+        const bio = BIO_new(bio_method.?) orelse return error.OutOfMemory;
+        _ = bios_live.fetchAdd(1, .monotonic);
+        BIO_set_data(bio, c);
+        BIO_set_init(bio, 1);
+        // One BIO both ways: SSL_set_bio takes the one reference.
+        SSL_set_bio(ssl, bio, bio);
+        c.* = .{
+            .ssl = ssl,
+            .in = in,
+            .out = out,
+            .reader = .{
+                .buffer = rbuf,
+                .seek = 0,
+                .end = 0,
+                .vtable = &.{ .stream = stream, .readVec = readVec },
+            },
+            .writer = .{
+                .buffer = wbuf,
+                .vtable = &.{ .drain = drain, .flush = flush },
+            },
+        };
+    }
+
+    pub fn deinit(c: *Conn) void {
+        SSL_free(c.ssl);
+    }
+
+    /// The TLS handshake. Nothing can be answered when it fails.
+    pub fn handshake(c: *Conn) error{Handshake}!void {
+        ERR_clear_error();
+        if (SSL_accept(c.ssl) != 1) {
+            ERR_clear_error();
+            c.failed = true;
+            return error.Handshake;
+        }
+    }
+
+    /// The negotiated version, e.g. "TLSv1.3".
+    pub fn version(c: *const Conn) []const u8 {
+        return std.mem.span(SSL_get_version(c.ssl));
+    }
+
+    /// Sends close_notify (RFC 8446 §6.1), after what was written.
+    pub fn close(c: *Conn) void {
+        if (c.failed) return;
+        flush(&c.writer) catch return;
+        ERR_clear_error();
+        _ = SSL_shutdown(c.ssl);
+        ERR_clear_error();
+    }
+
+    fn readSome(c: *Conn, dest: []u8) Io.Reader.Error!usize {
+        ERR_clear_error();
+        var got: usize = 0;
+        const rc = SSL_read_ex(c.ssl, dest.ptr, dest.len, &got);
+        if (rc == 1) return got;
+        const e = SSL_get_error(c.ssl, rc);
+        ERR_clear_error();
+        // close_notify, or (SSL_OP_IGNORE_UNEXPECTED_EOF) the socket's end.
+        if (e == SSL_ERROR_ZERO_RETURN) return error.EndOfStream;
+        c.failed = true;
+        return error.ReadFailed;
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const c: *Conn = @alignCast(@fieldParentPtr("reader", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        const n = try c.readSome(dest);
+        w.advance(n);
+        return n;
+    }
+
+    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const c: *Conn = @alignCast(@fieldParentPtr("reader", r));
+        var iovecs: [8][]u8 = undefined;
+        const dest_n, const data_size = try r.writableVector(&iovecs, data);
+        if (dest_n == 0) return 0;
+        const n = try c.readSome(iovecs[0]);
+        if (n > data_size) {
+            r.end += n - data_size;
+            return data_size;
+        }
+        return n;
+    }
+
+    fn writeAll(c: *Conn, bytes: []const u8) Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        ERR_clear_error();
+        var written: usize = 0;
+        if (SSL_write_ex(c.ssl, bytes.ptr, bytes.len, &written) != 1) {
+            ERR_clear_error();
+            c.failed = true;
+            return error.WriteFailed;
+        }
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const c: *Conn = @alignCast(@fieldParentPtr("writer", w));
+        const buffered = w.buffered();
+        try c.writeAll(buffered);
+        var n: usize = buffered.len;
+        for (data[0 .. data.len - 1]) |d| {
+            try c.writeAll(d);
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        if (last.len == 1 and splat > 1) {
+            // A repeated byte: in blocks, not a record per byte.
+            var block: [4096]u8 = @splat(last[0]);
+            var left = splat;
+            while (left > 0) {
+                const k = @min(left, block.len);
+                try c.writeAll(block[0..k]);
+                left -= k;
+            }
+            n += splat;
+        } else for (0..splat) |_| {
+            try c.writeAll(last);
+            n += last.len;
+        }
+        return w.consume(n);
+    }
+
+    fn flush(w: *Io.Writer) Io.Writer.Error!void {
+        const c: *Conn = @alignCast(@fieldParentPtr("writer", w));
+        try c.writeAll(w.buffered());
+        w.end = 0;
+    }
+
+    // The BIO: OpenSSL's ciphertext through the socket's reader and
+    // writer. A read returns what is there (at least a byte); a write is
+    // sent at once.
+
+    fn bioRead(b: *BIO, buf: [*]u8, len: c_int) callconv(.c) c_int {
+        const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return -1));
+        BIO_clear_flags(b, BIO_FLAGS_READ | BIO_FLAGS_WRITE | BIO_FLAGS_IO_SPECIAL | BIO_FLAGS_SHOULD_RETRY);
+        if (len <= 0) return 0;
+        c.in.fill(1) catch |err| switch (err) {
+            error.EndOfStream => {
+                c.eof = true;
+                return 0;
+            },
+            error.ReadFailed => return -1,
+        };
+        const avail = c.in.buffered();
+        const k = @min(avail.len, @as(usize, @intCast(len)));
+        @memcpy(buf[0..k], avail[0..k]);
+        c.in.toss(k);
+        return @intCast(k);
+    }
+
+    fn bioWrite(b: *BIO, buf: [*]const u8, len: c_int) callconv(.c) c_int {
+        const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return -1));
+        BIO_clear_flags(b, BIO_FLAGS_READ | BIO_FLAGS_WRITE | BIO_FLAGS_IO_SPECIAL | BIO_FLAGS_SHOULD_RETRY);
+        if (len <= 0) return 0;
+        c.out.writeAll(buf[0..@intCast(len)]) catch return -1;
+        c.out.flush() catch return -1;
+        return len;
+    }
+
+    fn bioDestroy(b: *BIO) callconv(.c) c_int {
+        _ = b;
+        _ = bios_live.fetchSub(1, .monotonic);
+        return 1;
+    }
+
+    fn bioCtrl(b: *BIO, cmd: c_int, larg: c_long, parg: ?*anyopaque) callconv(.c) c_long {
+        _ = larg;
+        _ = parg;
+        const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return 0));
+        return switch (cmd) {
+            BIO_CTRL_FLUSH => if (c.out.flush()) 1 else |_| 0,
+            BIO_CTRL_EOF => @intFromBool(c.eof),
+            else => 0,
+        };
+    }
+};
+
+const test_default_pem = @embedFile("testdata/tls/default.pem");
+const test_default_key = @embedFile("testdata/tls/default.key");
+const test_named_pem = @embedFile("testdata/tls/named.pem");
+const test_named_key = @embedFile("testdata/tls/named.key");
+
+/// The test certificates, written to a test directory; paths relative to
+/// the working directory.
+const TestCerts = struct {
+    tmp: std.testing.TmpDir,
+    buf: [4][128]u8 = undefined,
+    default: Pair = undefined,
+    named: Pair = undefined,
+
+    fn make(t: *TestCerts) !void {
+        const io = std.testing.io;
+        t.tmp = std.testing.tmpDir(.{});
+        const files = [_]struct { []const u8, []const u8 }{
+            .{ "default.pem", test_default_pem }, .{ "default.key", test_default_key },
+            .{ "named.pem", test_named_pem },     .{ "named.key", test_named_key },
+        };
+        var paths: [4][]const u8 = undefined;
+        for (files, 0..) |f, i| {
+            try t.tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+            paths[i] = try std.fmt.bufPrint(&t.buf[i], ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, f[0] });
+        }
+        t.default = .{ .cert_file = paths[0], .key_file = paths[1] };
+        t.named = .{ .cert_file = paths[2], .key_file = paths[3] };
+    }
+};
+
+test "certificates load; a key that does not match is refused" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, &diag);
+    try std.testing.expectEqual(@as(usize, 1), c.named.len);
+    c.deinit();
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "key values mismatch") != null);
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = "/nonexistent.pem", .key_file = t.default.key_file }, &.{}, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "/nonexistent.pem") != null);
+}
+
+fn testServe(io: Io, listener: *Io.net.Server, certs: *const Certs) !void {
+    const s = try listener.accept(io);
+    defer s.close(io);
+    var raw_rbuf: [16 * 1024]u8 = undefined;
+    var raw_wbuf: [16 * 1024]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var c: Conn = undefined;
+    try c.init(certs, &raw_in.interface, &raw_out.interface, &rbuf, &wbuf);
+    defer c.deinit();
+    try c.handshake();
+    const line = try c.reader.takeDelimiterInclusive('\n');
+    try c.writer.print("you said {s}", .{line});
+    // A long run of one byte, as a HEAD response's elided body is not,
+    // but a splat is.
+    try c.writer.splatByteAll('z', 10_000);
+    c.close();
+}
+
+test "a TLS connection carries data both ways" {
+    try init();
+    const io = std.testing.io;
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, &diag);
+    defer certs.deinit();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(testServe, .{ io, &listener, certs });
+    defer _ = server.cancel(io) catch {};
+
+    const s = try Io.net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream });
+    defer s.close(io);
+    var raw_rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var raw_wbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var wbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    var client = try std.crypto.tls.Client.init(&raw_in.interface, &raw_out.interface, .{
+        .host = .no_verification,
+        .ca = .no_verification,
+        .read_buffer = &rbuf,
+        .write_buffer = &wbuf,
+        .entropy = &entropy,
+        .realtime_now = Io.Clock.real.now(io),
+    });
+    try client.writer.writeAll("hello\n");
+    try client.writer.flush();
+    try raw_out.interface.flush();
+    var got: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer got.deinit();
+    _ = try client.reader.streamRemaining(&got.writer);
+    try std.testing.expect(client.eof()); // close_notify came
+    try std.testing.expectStringStartsWith(got.written(), "you said hello\n");
+    try std.testing.expectEqual(@as(usize, "you said hello\n".len + 10_000), got.written().len);
+    try server.await(io);
+    // The connection's BIO went with it.
+    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+}
+
+fn testHandshakeOnly(io: Io, listener: *Io.net.Server, certs: *const Certs) !void {
+    const s = try listener.accept(io);
+    defer s.close(io);
+    var raw_rbuf: [16 * 1024]u8 = undefined;
+    var raw_wbuf: [16 * 1024]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var c: Conn = undefined;
+    try c.init(certs, &raw_in.interface, &raw_out.interface, &.{}, &.{});
+    defer c.deinit();
+    c.handshake() catch {};
+}
+
+/// Whether a client asking for `name`, trusting only the certificate
+/// served (it is self-signed), finds it names `name`.
+fn testServedFor(certs: *const Certs, name: []const u8) !bool {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(testHandshakeOnly, .{ io, &listener, certs });
+    defer server.await(io) catch {};
+    const s = try Io.net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream });
+    defer s.close(io);
+    const T = std.crypto.tls.Client;
+    var raw_rbuf: [T.min_buffer_len]u8 = undefined;
+    var raw_wbuf: [T.min_buffer_len]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var rbuf: [T.min_buffer_len]u8 = undefined;
+    var wbuf: [T.min_buffer_len]u8 = undefined;
+    var entropy: [T.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    _ = T.init(&raw_in.interface, &raw_out.interface, .{
+        .host = .{ .explicit = name },
+        .ca = .self_signed,
+        .read_buffer = &rbuf,
+        .write_buffer = &wbuf,
+        .entropy = &entropy,
+        .realtime_now = Io.Clock.real.now(io),
+    }) catch return false;
+    return true;
+}
+
+test "the certificate for the name asked for, else the default" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, &diag);
+    defer certs.deinit();
+    try std.testing.expect(try testServedFor(certs, "named.test"));
+    try std.testing.expect(try testServedFor(certs, "localhost"));
+    // Another name gets the default, which does not name it.
+    try std.testing.expect(!try testServedFor(certs, "other.test"));
+    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+}

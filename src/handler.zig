@@ -106,7 +106,6 @@ pub const Handler = struct {
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
     counters: *stats.Counters,
-    scheme: []const u8 = "http",
     access_log: bool = false,
 
     /// The current rules and settings, with a reference for the caller.
@@ -142,9 +141,9 @@ pub const Handler = struct {
         return null;
     }
 
-    /// Serves `request`, read from a client at `client_ip`. Returns whether
-    /// the connection may be reused.
-    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline) !bool {
+    /// Serves `request`, read from a client at `client_ip` over `scheme`
+    /// ("http" or "https"). Returns whether the connection may be reused.
+    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, scheme: []const u8, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline) !bool {
         const start = Io.Clock.awake.now(h.io);
         // One version of the rules and settings for the whole request.
         const g = h.acquire();
@@ -176,7 +175,7 @@ pub const Handler = struct {
         ctx.fields = fields.items;
         const target = try arena.dupe(u8, request.head.target);
         ctx.target = target;
-        ctx.from_uri = try std.mem.concat(arena, u8, &.{ h.scheme, "://", host, target });
+        ctx.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
 
         // The request body, forwarded to the parent: read in chunks, each
         // within the body timeout.

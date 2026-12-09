@@ -2,6 +2,10 @@
 # Honour clients' Cache-Control request directives (RFC 9111 §5.2.1).
 request_cache_control = false
 port = 8080
+# HTTPS, with both of these (PEM; the chain, then the key):
+# https_port = 443
+# cert_file = "/etc/burrow/default.pem"
+# key_file = "/etc/burrow/default.key"
 cache_size_bytes = 50000
 # ram_admission_slots = 0        # memory admission table size (0: admit everything)
 # ram_admission_threshold = 2    # misses before a response is kept in memory

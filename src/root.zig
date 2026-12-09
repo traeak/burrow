@@ -18,6 +18,7 @@ pub const udi = @import("udi.zig");
 pub const stats = @import("stats.zig");
 pub const live = @import("live.zig");
 pub const signals = @import("signals.zig");
+pub const tls = @import("tls.zig");
 
 test {
     _ = @import("golden_test.zig");

@@ -51,7 +51,6 @@ pub fn main(init: std.process.Init) !void {
         error.InvalidConfig => fatal("config '{s}': {s}", .{ cfg_path.?, cdiag.message }),
         else => fatal("config '{s}': {s}", .{ cfg_path.?, @errorName(err) }),
     };
-    if (cfg.https_port != 0 and cfg.cert_file.len != 0) std.debug.print("burrow: HTTPS is not supported yet; serving HTTP only\n", .{});
 
     // The default memory cache, and the cyclone tier behind the cache it
     // names. These are set up once: changing them takes a restart.
@@ -130,11 +129,23 @@ pub fn main(init: std.process.Init) !void {
     burrow.signals.install();
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
     const listener = addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
-    std.debug.print("burrow: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+    // HTTPS: with cert_file and key_file (checked by `Live.load`).
+    var tls_listener: ?Io.net.Server = null;
+    if (cfg.https_port != 0 and live.certs != null) {
+        burrow.tls.init() catch fatal("cannot set up TLS", .{});
+        const tls_addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.https_port) };
+        tls_listener = tls_addr.listen(io, .{ .reuse_address = true }) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
+    }
+    if (tls_listener != null) {
+        std.debug.print("burrow: listening on port {d} and {d} (HTTPS), {d} remap rule(s){s}\n", .{ cfg.port, cfg.https_port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+    } else {
+        std.debug.print("burrow: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+    }
 
     var server: burrow.server.Server = .{
         .handler = &handler,
         .listener = listener,
+        .tls_listener = tls_listener,
         .max_connections = cfg.max_connections,
         .watchdog = .{ .io = io },
     };
@@ -144,7 +155,7 @@ pub fn main(init: std.process.Init) !void {
 
     while (burrow.signals.stops() == 0) {
         io.sleep(.fromMilliseconds(100), .awake) catch break;
-        if (burrow.signals.takeReload()) reload(&handler, io, cfg_path.?, &cfg, cache_names, &counters);
+        if (burrow.signals.takeReload()) reload(&handler, io, cfg_path.?, &cfg, cache_names, &counters, tls_listener != null);
     }
 
     const timeout_ms = handler.live.cfg.shutdown_timeout_ms;
@@ -164,19 +175,25 @@ pub fn main(init: std.process.Init) !void {
 
 /// SIGHUP: reads the config file and the remap rules again. If either is
 /// invalid, the running ones stay. Settings that take a restart are named.
-fn reload(h: *burrow.handler.Handler, io: Io, cfg_path: []const u8, running: *const burrow.config.Config, cache_names: []const []const u8, counters: *burrow.stats.Counters) void {
+fn reload(h: *burrow.handler.Handler, io: Io, cfg_path: []const u8, running: *const burrow.config.Config, cache_names: []const []const u8, counters: *burrow.stats.Counters, serving_https: bool) void {
     var diag: burrow.live.Live.Diagnostic = .{};
     const new = burrow.live.Live.load(h.gpa, io, cfg_path, cache_names, counters, &diag) catch |err| {
         const why = if (err == error.OutOfMemory) "out of memory" else diag.message;
         std.debug.print("burrow: reload failed, keeping the running config: {s}\n", .{why});
         return;
     };
+    if (serving_https and new.certs == null) {
+        new.release();
+        std.debug.print("burrow: reload failed, keeping the running config: HTTPS is being served, so cert_file and key_file are needed (a restart turns HTTPS off)\n", .{});
+        return;
+    }
     const Warn = struct {
         fn f(_: void, name: []const u8) void {
             std.debug.print("burrow: reload: '{s}' changed; restart to apply it\n", .{name});
         }
     };
     burrow.live.restartOnlyChanges(running, &new.cfg, {}, Warn.f);
+    if (!serving_https and new.certs != null) std.debug.print("burrow: reload: cert_file and key_file set; restart to serve HTTPS\n", .{});
     const n = new.rules.rules.len;
     h.swap(new);
     std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{n});
