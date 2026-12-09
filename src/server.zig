@@ -151,6 +151,11 @@ pub const Server = struct {
     fn serveCounted(s: *Server, io: Io, stream: net.Stream, secure: bool) void {
         defer _ = s.active.fetchSub(1, .acq_rel);
         defer stream.close(io);
+        // Responses are written as their bodies arrive: what is written
+        // goes at once, not held for an ACK (Nagle's algorithm) that a
+        // client delays (delayed ACK).
+        const one: c_int = 1;
+        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
         var deadline: Deadline = .init(io, stream);
         // The first request's head timeout runs from the accept.
         const accepted = watchdog.nowMs(io);

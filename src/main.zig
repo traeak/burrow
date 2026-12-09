@@ -160,7 +160,16 @@ pub fn main(init: std.process.Init) !void {
 
     const timeout_ms = handler.live.cfg.shutdown_timeout_ms;
     std.debug.print("burrow: shutting down: {d} connection(s) open; waiting up to {d} ms for requests in progress\n", .{ server.activeConnections(), timeout_ms });
-    switch (server.drain(io, timeout_ms, burrow.signals.stopAgain)) {
+    const drained = server.drain(io, timeout_ms, burrow.signals.stopAgain);
+    // Bodies still being read into memory, for no one now. Requests
+    // still sending one end with it: a moment for them to close.
+    handler.fills.cancel(io);
+    if (drained != .clean) {
+        const until = burrow.watchdog.nowMs(io) + 1000;
+        while (server.activeConnections() != 0 and burrow.watchdog.nowMs(io) < until)
+            io.sleep(.fromMilliseconds(20), .awake) catch break;
+    }
+    switch (drained) {
         .clean => std.debug.print("burrow: stopped\n", .{}),
         .timed_out, .aborted => |why| {
             if (server.activeConnections() == 0) {

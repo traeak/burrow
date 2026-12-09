@@ -6,6 +6,7 @@
 //! that is still being sent.
 
 const std = @import("std");
+const Io = std.Io;
 const http = @import("http.zig");
 const rfc = @import("rfc.zig");
 const Field = http.Field;
@@ -43,6 +44,69 @@ pub const CacheObj = struct {
     /// (all there is of a `tier_body` object).
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
+    /// Set while the body is still arriving (`createFilling`): only its
+    /// first `Fill.wait` bytes are there yet.
+    fill: ?*Fill = null,
+
+    /// A body being filled by one task while others read what has come.
+    pub const Fill = struct {
+        io: Io,
+        buf: []u8,
+        mutex: Io.Mutex = .init,
+        cond: Io.Condition = .init,
+        filled: usize = 0,
+        state: State = .filling,
+        /// For `failed`: the status a client that has had nothing yet
+        /// is given (502, or 504 if the parent stopped sending).
+        fail_code: u16 = 502,
+
+        pub const State = enum { filling, done, failed };
+
+        /// The filler: `n` more bytes are in `buf`.
+        pub fn add(f: *Fill, n: usize) void {
+            f.mutex.lockUncancelable(f.io);
+            defer f.mutex.unlock(f.io);
+            f.filled += n;
+            f.cond.broadcast(f.io);
+        }
+
+        /// The filler: the body is whole, or will not be.
+        pub fn end(f: *Fill, ok: bool, fail_code: u16) void {
+            f.mutex.lockUncancelable(f.io);
+            defer f.mutex.unlock(f.io);
+            std.debug.assert(f.state == .filling);
+            if (ok) std.debug.assert(f.filled == f.buf.len);
+            f.state = if (ok) .done else .failed;
+            f.fail_code = fail_code;
+            f.cond.broadcast(f.io);
+        }
+
+        /// Waits until more than `have` bytes are there (or all are), and
+        /// returns how many are. Fails once the fill has failed.
+        pub fn wait(f: *Fill, have: usize) error{FillFailed}!usize {
+            f.mutex.lockUncancelable(f.io);
+            defer f.mutex.unlock(f.io);
+            while (true) {
+                if (f.state == .failed) return error.FillFailed;
+                if (f.filled > have or f.filled == f.buf.len) return f.filled;
+                f.cond.waitUncancelable(f.io, &f.mutex);
+            }
+        }
+
+        /// The state, once the first byte is there or the fill has ended.
+        pub fn started(f: *Fill) State {
+            f.mutex.lockUncancelable(f.io);
+            defer f.mutex.unlock(f.io);
+            while (f.state == .filling and f.filled == 0 and f.buf.len != 0) f.cond.waitUncancelable(f.io, &f.mutex);
+            return f.state;
+        }
+
+        pub fn failed(f: *Fill) bool {
+            f.mutex.lockUncancelable(f.io);
+            defer f.mutex.unlock(f.io);
+            return f.state == .failed;
+        }
+    };
 
     pub const Init = struct {
         body: []const u8,
@@ -83,6 +147,32 @@ pub const CacheObj = struct {
             .size = in.body.len + fieldBytes(resp),
         };
         return obj;
+    }
+
+    /// Like `create`, with a body of `len` bytes still to come: write them
+    /// into `obj.fill.?.buf`, saying so with `Fill.add`, then `Fill.end`.
+    /// `in.body` is not used.
+    pub fn createFilling(gpa: std.mem.Allocator, io: Io, in: Init, len: usize) !*CacheObj {
+        var init = in;
+        init.body = "";
+        const obj = try create(gpa, init);
+        errdefer obj.release();
+        const a = obj.arena.allocator();
+        const buf = try a.alloc(u8, len);
+        const f = try a.create(Fill);
+        f.* = .{ .io = io, .buf = buf };
+        obj.body = buf;
+        obj.size += len;
+        obj.fill = f;
+        return obj;
+    }
+
+    /// Whether the whole body is there.
+    pub fn complete(obj: *const CacheObj) bool {
+        const f = obj.fill orelse return true;
+        f.mutex.lockUncancelable(f.io);
+        defer f.mutex.unlock(f.io);
+        return f.state == .done;
     }
 
     /// The object as RFC 9111's rules see it.
@@ -127,4 +217,37 @@ test "create, retain, release" {
     _ = obj.retain();
     obj.release();
     obj.release();
+}
+
+test "a filling body: readers see bytes in order, and a failure wakes them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const obj = try CacheObj.createFilling(gpa, io, .{ .body = "", .req_fields = &.{}, .resp_fields = &.{}, .code = 200, .origin_code = 200, .request_time = 0, .response_time = 0 }, 6);
+    defer obj.release();
+    const f = obj.fill.?;
+    try std.testing.expect(!obj.complete());
+    @memcpy(f.buf[0..3], "abc");
+    f.add(3);
+    try std.testing.expectEqual(@as(usize, 3), try f.wait(0));
+    try std.testing.expectEqual(CacheObj.Fill.State.filling, f.started());
+    const Reader = struct {
+        fn run(fl: *CacheObj.Fill) error{FillFailed}!usize {
+            return fl.wait(3);
+        }
+    };
+    var later = try io.concurrent(Reader.run, .{f});
+    @memcpy(f.buf[3..6], "def");
+    f.add(3);
+    try std.testing.expectEqual(@as(usize, 6), try later.await(io));
+    f.end(true, 0);
+    try std.testing.expect(obj.complete());
+    try std.testing.expectEqualStrings("abcdef", obj.body);
+
+    const o2 = try CacheObj.createFilling(gpa, io, .{ .body = "", .req_fields = &.{}, .resp_fields = &.{}, .code = 200, .origin_code = 200, .request_time = 0, .response_time = 0 }, 6);
+    defer o2.release();
+    var waiting = try io.concurrent(Reader.run, .{o2.fill.?});
+    o2.fill.?.end(false, 504);
+    try std.testing.expectError(error.FillFailed, waiting.await(io));
+    try std.testing.expectEqual(CacheObj.Fill.State.failed, o2.fill.?.started());
+    try std.testing.expectEqual(@as(u16, 504), o2.fill.?.fail_code);
 }

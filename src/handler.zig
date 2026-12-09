@@ -101,6 +101,9 @@ pub const Handler = struct {
     draining: std.atomic.Value(bool) = .init(false),
     /// Bounds reads of parent bodies passed on as they arrive.
     watchdog: ?*watchdog.Watchdog = null,
+    /// Bodies being read into memory on their own (`Request.FillJob`):
+    /// canceled at shutdown.
+    fills: Io.Group = .init,
     /// URLs invalidated by unsafe requests, for the read-only tier.
     invalidated: Invalidations = .{},
     /// The largest request body forwarded; a larger one gets 413.
@@ -244,7 +247,7 @@ const Result = stats.Result;
 const Request = struct {
     h: *Handler,
     /// The rules and settings this request uses throughout.
-    g: *const Live,
+    g: *Live,
     arena: std.mem.Allocator,
     request: *std.http.Server.Request,
     method: []const u8,
@@ -331,11 +334,16 @@ const Request = struct {
                 },
             };
             defer fresh.release();
+            const fill_failed = r.fillFailure(fresh);
             // §4.2.4, §4.3.3: stale when the parent cannot be reached or
             // fails, unless that is forbidden.
-            if (reuse == .must_revalidate_can_stale and serverFailed(fresh.origin_code)) {
+            if (reuse == .must_revalidate_can_stale and (serverFailed(fresh.origin_code) or fill_failed != null)) {
                 r.result = .mem_stale;
                 if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
+            }
+            if (fill_failed) |code| {
+                r.result = .miss;
+                return r.sendError(code);
             }
             r.result = if (fresh.origin_code == 304) .mem_revalidated else .miss;
             if (try r.sendStored(rule, cache, fresh, null)) return;
@@ -361,6 +369,7 @@ const Request = struct {
             .relay => |rl| return r.sendRelay(rule, rl, false),
         };
         defer obj.release();
+        if (r.fillFailure(obj)) |code| return r.sendError(code);
         _ = try r.sendStored(rule, cache, obj, null);
     }
 
@@ -453,6 +462,13 @@ const Request = struct {
             },
         };
         defer obj.release();
+        if (r.fillFailure(obj)) |code| {
+            if (reuse == .must_revalidate_can_stale) {
+                r.result = .tier_stale;
+                return r.sendTier(cache.tier.?, hit, stored, rfc.currentAge(stored, r.now));
+            }
+            return r.sendError(code);
+        }
         r.dropSuperseded(rule, cache, key, obj);
         r.result = .tier_refreshed;
         _ = try r.sendStored(rule, cache, obj, null);
@@ -584,6 +600,7 @@ const Request = struct {
         /// reach the parent, and only for the same Vary field values.
         fn canUse(f: *Fetch, obj: *CacheObj) bool {
             if (!obj.storable and !noParent(obj.origin_code)) return false;
+            if (obj.fill) |fl| if (fl.failed()) return false;
             return rfc.varyMatches(f.r.fields, obj.req_fields, obj.resp_fields);
         }
 
@@ -612,6 +629,8 @@ const Request = struct {
         /// The body, still on the parent connection (GET and HEAD); `body`
         /// is empty meanwhile. Holds the rule's throttler until finished.
         stream: ?*parent.Body = null,
+        /// The pool `stream` came from (and is freed to).
+        pool: ?*parent.Pool = null,
         throttler: ?*thread.Throttler = null,
         /// The parent's counters, for a failure while reading the body.
         counters: ?*stats.Parent = null,
@@ -619,7 +638,7 @@ const Request = struct {
         /// Closes the body (the connection is reused only if it was read
         /// to its end) and lets the rule's next request go.
         fn finish(got: *Got, io: Io) void {
-            if (got.stream) |b| b.close();
+            if (got.stream) |b| b.destroy(got.pool.?);
             got.stream = null;
             if (got.throttler) |t| t.release(io);
             got.throttler = null;
@@ -657,14 +676,22 @@ const Request = struct {
             if (lease) |l| l.release();
             return .{ .relay = .{ .got = got.* } };
         };
+        // A storable 200 of known length, not small: sent to the client
+        // (and to collapsed requests) as it arrives, while it is read and
+        // then stored.
+        if (storable and got.status == 200) if (body.content_length) |n| if (n > fill_min_bytes) {
+            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease) };
+        };
         // Read the body as it comes, with no client deadline; all of it
         // within the parent's `timeout_ms`, as a body read whole always
         // was (nothing but the parent sets the pace here).
         r.deadline.disarm();
         defer r.armWrite();
         if (body.read_timeout_ms != 0) body.read_until_ms = watchdog.nowMs(io) + body.read_timeout_ms;
-        defer body.read_until_ms = null;
-        const part = body.readUpTo(r.arena, @intCast(cap)) catch |err| switch (err) {
+        const read = body.readUpTo(r.arena, @intCast(cap));
+        // Not after: the body may be passed on, or freed.
+        body.read_until_ms = null;
+        const part = read catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 got.bodyFailed(err);
@@ -682,6 +709,133 @@ const Request = struct {
         got.body = part.data;
         got.finish(io);
         return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
+    }
+
+    /// Bodies up to this size are read whole before anything is sent.
+    const fill_min_bytes = 256 * 1024;
+
+    /// Makes the object for `got` (a storable 200 whose body of `len`
+    /// bytes is still on the parent connection), gives it to collapsed
+    /// requests at once (`lease`), and fills it: whether it will be stored
+    /// is decided now. The fill takes over `got`'s body and throttler.
+    fn startFill(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, len: usize, replaces: Replaces, lease: ?*thread.Getter.Lease) !*CacheObj {
+        const h = r.h;
+        const fields = try storedFields(r.arena, got.fields);
+        const obj = try CacheObj.createFilling(h.gpa, h.io, .{
+            .body = "",
+            .req_fields = r.fields,
+            .resp_fields = fields,
+            .code = got.status,
+            .origin_code = got.status,
+            .proxy = got.proxy,
+            .request_time = got.req_time,
+            .response_time = got.resp_time,
+            .storable = true,
+        }, len);
+        errdefer obj.release();
+        // As `store` decides, at the head.
+        const add = replaces == .memory or cache.admit(key);
+        if (!add and replaces == .tier) r.h.invalidated.mark(h.gpa, h.io, try replaces.tier.cacheUrl(r.arena, r.from_uri), r.now);
+
+        const job = try h.gpa.create(FillJob);
+        errdefer h.gpa.destroy(job);
+        const key_copy = try h.gpa.dupe(u8, key);
+        errdefer h.gpa.free(key_copy);
+        const url_copy = try h.gpa.dupe(u8, r.from_uri);
+        errdefer h.gpa.free(url_copy);
+        job.* = .{
+            .h = h,
+            .live = r.g.retain(),
+            .obj = obj.retain(),
+            .body = got.stream.?,
+            .pool = got.pool.?,
+            .throttler = got.throttler,
+            .counters = got.counters,
+            .cache = cache,
+            .key = key_copy,
+            .url = url_copy,
+            .add = add,
+            .hold = if (lease) |l| l.publish(obj) else null,
+        };
+        got.stream = null;
+        got.throttler = null;
+        // On its own task, so no client (the author's included) sets the
+        // parent's pace; where no task can start, here, and the client
+        // gets the body once it has all come.
+        h.fills.concurrent(h.io, FillJob.run, .{job}) catch job.run();
+        return obj;
+    }
+
+    /// Reads a body into its object (`CacheObj.Fill`), then stores the
+    /// object if it was so decided; on its own, outliving the request
+    /// that started it.
+    const FillJob = struct {
+        h: *Handler,
+        /// Holds the throttler's generation.
+        live: *Live,
+        obj: *CacheObj,
+        body: *parent.Body,
+        pool: *parent.Pool,
+        throttler: ?*thread.Throttler,
+        counters: ?*stats.Parent,
+        cache: *const NamedCache,
+        key: []u8,
+        url: []u8,
+        add: bool,
+        /// The flight collapsed requests join, open until the fill ends.
+        hold: ?thread.Getter.Hold,
+
+        fn run(j: *FillJob) void {
+            const io = j.h.io;
+            const f = j.obj.fill.?;
+            const b = j.body;
+            // All of it within the parent's `timeout_ms`, as a body read
+            // whole always was.
+            if (b.read_timeout_ms != 0) b.read_until_ms = watchdog.nowMs(io) + b.read_timeout_ms;
+            var failure: ?anyerror = null;
+            var filled: usize = 0;
+            while (filled < f.buf.len) {
+                const n = b.read(f.buf[filled..]) catch |err| {
+                    failure = err;
+                    break;
+                };
+                if (n == 0) {
+                    failure = error.ParentFailed;
+                    break;
+                }
+                filled += n;
+                f.add(n);
+            }
+            b.read_until_ms = null;
+            b.destroy(j.pool);
+            if (j.throttler) |t| t.release(io);
+            if (failure) |err| {
+                if (j.counters) |c| _ = c.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
+                std.debug.print("burrow: parent body for {s}: {s}\n", .{ j.url, @errorName(err) });
+                f.end(false, if (err == error.Timeout) code_gateway_timeout else code_connect_failure);
+            } else {
+                f.end(true, 0);
+                // Stored before the flight closes: no newcomer misses it.
+                if (j.add) j.cache.mem.add(j.key, j.obj) catch {};
+            }
+            if (j.hold) |hd| hd.end();
+            j.obj.release();
+            j.live.release();
+            j.h.gpa.free(j.key);
+            j.h.gpa.free(j.url);
+            j.h.gpa.destroy(j);
+        }
+    };
+
+    /// For an object still being filled: waits for its first byte (or
+    /// the end of the fill), and gives the status to send instead if the
+    /// fill failed first. A parent that stops after its head gives a 504,
+    /// as when the body was read whole.
+    fn fillFailure(r: *Request, obj: *CacheObj) ?u16 {
+        const f = obj.fill orelse return null;
+        r.deadline.disarm();
+        defer r.armWrite();
+        return if (f.started() == .failed) f.fail_code else null;
     }
 
     /// Passes a parent response on as it arrives: `rl.prefix`, then the
@@ -838,11 +992,12 @@ const Request = struct {
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
             const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
             _ = counters.attempts.fetchAdd(1, .monotonic);
-            const out = r.arena.create(parent.Body) catch return last;
+            const out = if (streamed) parent.Body.create(h.pool) catch return last else undefined;
             const resp = (if (streamed)
                 parent.open(h.pool, r.arena, method, uri, fields, r.body, opts, out)
             else
                 parent.request(h.pool, r.arena, method, uri, fields, r.body, opts)) catch |err| {
+                if (streamed) out.destroy(h.pool);
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // When every parent timed out, the client is told so.
@@ -859,11 +1014,13 @@ const Request = struct {
             };
             if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
             // An earlier answer (a retry code) is not wanted.
-            if (last.stream) |b| b.close();
-            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "", .stream = resp.stream, .counters = counters };
+            if (last.stream) |b| b.destroy(h.pool);
+            // A response with no body has no stream.
+            if (streamed and resp.stream == null) out.destroy(h.pool);
+            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "", .stream = resp.stream, .pool = h.pool, .counters = counters };
             if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, to.timeout_ms);
             last.fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch {
-                if (last.stream) |b| b.close();
+                if (last.stream) |b| b.destroy(h.pool);
                 return r.failedGot();
             };
             if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
@@ -1022,6 +1179,7 @@ const Request = struct {
     }
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
+        if (obj.fill != null and !obj.complete()) return r.sendContent(obj.stored(), "", .{ .filling = obj }, age);
         return r.sendContent(obj.stored(), "", .{ .memory = obj.body }, age);
     }
 
@@ -1033,11 +1191,14 @@ const Request = struct {
     /// Where a response's content comes from.
     const Content = union(enum) {
         memory: []const u8,
+        /// A body still arriving (`CacheObj.Fill`).
+        filling: *CacheObj,
         tier: struct { tier: *Tier, hit: Tier.Hit },
 
         fn size(c: Content) u64 {
             return switch (c) {
                 .memory => |b| b.len,
+                .filling => |o| o.body.len,
                 .tier => |t| t.hit.size,
             };
         }
@@ -1152,6 +1313,32 @@ const Request = struct {
                     r.armWrite();
                     try bw.writer.writeAll(rest[0..n]);
                     rest = rest[n..];
+                }
+            },
+            .filling => |obj| {
+                // Each part as it arrives: waiting on the parent, not the
+                // client. If the fill fails, the response is cut short
+                // and the connection closed (RFC 9112 §8).
+                const f = obj.fill.?;
+                const end: usize = @intCast(range.end);
+                var pos: usize = @intCast(range.start);
+                while (pos < end) {
+                    r.deadline.disarm();
+                    const there = f.wait(pos) catch {
+                        r.keep_alive = false;
+                        r.armWrite();
+                        return error.ParentBodyFailed;
+                    };
+                    const upto = @min(there, end);
+                    while (pos < upto) {
+                        const n = @min(upto - pos, 64 * 1024);
+                        r.armWrite();
+                        try bw.writer.writeAll(f.buf[pos..][0..n]);
+                        pos += n;
+                    }
+                    // What is written is sent before waiting again.
+                    r.armWrite();
+                    try bw.writer.flush();
                 }
             },
             .tier => |t| {

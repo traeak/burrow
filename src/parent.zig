@@ -128,6 +128,22 @@ pub const Body = struct {
 
     /// Releases the connection: back to the pool if the body was read to
     /// its end and the parent keeps it alive, else closed.
+    /// A body to give `open`, from the pool's allocator: it can outlive
+    /// the request that opened it. Free it with `destroy`.
+    pub fn create(pool: *Pool) error{OutOfMemory}!*Body {
+        const b = try pool.gpa.create(Body);
+        b.open = false;
+        b.wd = null;
+        b.deadline = null;
+        return b;
+    }
+
+    /// Closes the body (if open) and frees it.
+    pub fn destroy(b: *Body, pool: *Pool) void {
+        b.close();
+        pool.gpa.destroy(b);
+    }
+
     pub fn close(b: *Body) void {
         if (!b.open) return;
         b.open = false;

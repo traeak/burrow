@@ -41,6 +41,42 @@ pub const Getter = struct {
             defer g.mutex.unlock(g.io);
             g.finish(f, null);
         }
+
+        /// Gives the waiters `obj` now (a reference of its own is taken),
+        /// while keeping the flight open: a newcomer gets `obj` too, at
+        /// once, until the returned hold is ended. For an object still
+        /// being filled, ended when the fill is. The author's `get`
+        /// returns as usual.
+        pub fn publish(l: *Lease, obj: *CacheObj) ?Hold {
+            const f = l.flight orelse return null;
+            l.flight = null;
+            const g = l.g;
+            g.mutex.lockUncancelable(g.io);
+            defer g.mutex.unlock(g.io);
+            f.result = obj.retain();
+            f.done = true;
+            g.cond.broadcast(g.io);
+            return .{ .g = g, .flight = f };
+        }
+    };
+
+    /// A published flight still open (`Lease.publish`).
+    pub const Hold = struct {
+        g: *Getter,
+        flight: *Flight,
+
+        /// Closes the flight: a newcomer starts its own.
+        pub fn end(h: Hold) void {
+            const g = h.g;
+            const f = h.flight;
+            g.mutex.lockUncancelable(g.io);
+            defer g.mutex.unlock(g.io);
+            if (g.flights.get(f.key)) |cur| if (cur == f) {
+                _ = g.flights.remove(f.key);
+            };
+            f.holders -= 1;
+            if (f.holders == 0) g.destroy(f);
+        }
     };
 
     pub fn init(gpa: std.mem.Allocator, io: Io) Getter {
@@ -228,5 +264,58 @@ test "an author that lets its flight go early frees its waiters" {
     try std.testing.expect(b.fetched.isSet());
     a.proceed.set(io);
     fa.await(io);
+    try std.testing.expectEqual(@as(usize, 0), g.flights.count());
+}
+
+fn testObj() !*CacheObj {
+    return CacheObj.create(std.testing.allocator, .{
+        .body = "x",
+        .req_fields = &.{},
+        .resp_fields = &.{},
+        .code = 200,
+        .origin_code = 200,
+        .request_time = 0,
+        .response_time = 0,
+        .storable = true,
+    });
+}
+
+test "a published flight gives its object to waiters and newcomers until ended" {
+    const io = std.testing.io;
+    var g: Getter = .init(std.testing.allocator, io);
+    defer g.deinit();
+    const Ctx = struct {
+        obj: ?*CacheObj = null,
+        hold: ?Getter.Hold = null,
+        calls: u32 = 0,
+        fn author(c: *@This(), lease: *Getter.Lease) ?*CacheObj {
+            c.calls += 1;
+            const o = testObj() catch return null;
+            c.hold = lease.publish(o);
+            return o;
+        }
+        fn other(c: *@This(), _: *Getter.Lease) ?*CacheObj {
+            c.calls += 1;
+            return null;
+        }
+        fn canUse(_: *@This(), _: *CacheObj) bool {
+            return true;
+        }
+    };
+    var a: Ctx = .{};
+    const got_a = g.get("k", &a, Ctx.author, Ctx.canUse).?;
+    defer got_a.release();
+    try std.testing.expect(a.hold != null);
+    // Still open: a newcomer gets the object without fetching.
+    var b: Ctx = .{};
+    const got_b = g.get("k", &b, Ctx.other, Ctx.canUse).?;
+    got_b.release();
+    try std.testing.expectEqual(got_a, got_b);
+    try std.testing.expectEqual(@as(u32, 0), b.calls);
+    a.hold.?.end();
+    // Ended: a newcomer fetches.
+    var c: Ctx = .{};
+    try std.testing.expect(g.get("k", &c, Ctx.other, Ctx.canUse) == null);
+    try std.testing.expectEqual(@as(u32, 1), c.calls);
     try std.testing.expectEqual(@as(usize, 0), g.flights.count());
 }

@@ -155,7 +155,7 @@ Parent timeouts:
 | Key | Where | Description |
 | --- | --- | --- |
 | `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
-| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte; except for a body too large to store ([Large responses](#large-responses)), passed on as it arrives, which has `timeout_ms` to its response head and then for each read to make progress (a slow client may make it take longer in all). The most specific level wins. |
+| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte (a body sent while it is read is still read within it; a slow client may take longer to receive it); except for a body too large to store ([Large responses](#large-responses)), passed on as it arrives, which has `timeout_ms` to its response head and then for each read to make progress (a slow client may make it take longer in all). The most specific level wins. |
 | `parent_response_header_timeout_ms` | burrow.toml (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
 | `header_timeout_ms` | remap.toml: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
 | `parent_request_idle_connection_timeout_ms` | burrow.toml (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
@@ -314,23 +314,32 @@ burrow does not).
 
 ### Large responses
 
-A GET or HEAD response is read whole, and stored if it may be, when it
-fits in `max_object_bytes` (burrow.toml, default 32 MiB; never more than
-the memory cache): the client gets it once it has all arrived. A larger
-one (by its Content-Length, or a chunked one that grows past the limit)
-is passed to the client as it arrives and not stored, so memory use does
-not grow with it. Requests collapsed onto its fetch are let go at the
-response head (or when it grows past the limit) and each fetches for
-itself; so are those collapsed onto a response that may not be stored
-(`private`, say), which before waited for it to end.
+A GET or HEAD response that fits in `max_object_bytes` (burrow.toml,
+default 32 MiB; never more than the memory cache) is kept whole, and
+stored if it may be. A storable 200 with a Content-Length over 256 KiB
+is sent as it arrives, while it is read: one task reads it from the
+parent, at the parent's pace, and every client that asked for it
+(collapsed requests, and any that ask while it is still arriving) is
+sent what has come, each at its own pace, ranges included. Once it has
+all come it is stored. Nothing is sent to a client before the first
+byte of the body, so a parent that stops after its head still gives a
+504 (or the stale response, where that is allowed). Smaller, chunked
+and non-storable responses are read whole first, then sent.
 
-If the parent fails partway through a response being passed on, the
-client connection is closed with the response short (RFC 9112 §8: a
-Content-Length not reached, or no last chunk), never ended as if
-complete. A response read whole that is cut short is a 502, or a 504 if
-the parent stopped sending for `timeout_ms`; it is never stored. Without
-a Content-Length, an HTTP/1.0 client gets the body delimited by the
-connection's close.
+A larger one (by its Content-Length, or a chunked one that grows past
+the limit) is passed to the client as it arrives and not stored, so
+memory use does not grow with it. Requests collapsed onto its fetch are
+let go at the response head (or when it grows past the limit) and each
+fetches for itself; so are those collapsed onto a response that may not
+be stored (`private`, say).
+
+If the parent fails partway through a body being sent, every client
+being sent it has its connection closed with the response short (RFC
+9112 §8: a Content-Length not reached, or no last chunk), never ended
+as if complete, and nothing is stored; the next request fetches again.
+A response read whole that is cut short is a 502, or a 504 if the
+parent stopped sending for `timeout_ms`. Without a Content-Length, an
+HTTP/1.0 client gets the body delimited by the connection's close.
 
 ### Memory admission
 
@@ -468,6 +477,6 @@ burrow has its own smaller [stats endpoint](#stats)),
 `log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
 WebSocket and other `Upgrade` pass-through. Collapsed requests for a
 response too large to store each fetch for themselves rather than read
-it while it arrives (as ATS's read-while-writer does). `grovetccfg` (Go)
+it while it arrives (as ATS's read-while-writer does for every size). `grovetccfg` (Go)
 does not apply to burrow.
 
