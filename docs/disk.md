@@ -131,23 +131,51 @@ only cut the response short, and the record is dropped from the index.
 
 ## Checkpoints and recovery
 
-A checkpoint is the index, in write order (seq, offset, key hash, length,
-body reference), plus the head, the next seq and a CRC. It is written to
-A and B alternately, copied under the lock and written without it (the
-order cyclone-d's periodic sync uses): every `checkpoint_interval` seconds
-(60 by default), on shutdown, and before the head would pass the last
-checkpoint's head, because a checkpoint a lap old has had its replay start
-overwritten.
+A checkpoint is the index, in write order (key hash, seq, offset, length,
+body reference: 56 bytes an entry), plus the head, the next seq, a
+generation and CRCs of its header and entries. Formatting writes an empty
+one (generation 1) in A. Each one after goes to the slot the newest is not
+in, so a torn checkpoint leaves the one before it. It is copied under the
+lock; then, without it, the file is synced (the records it names are on
+disk before it is), the copy written, and synced again (the order
+cyclone-d's periodic sync uses). It is written every
+`checkpoint_interval` seconds (60 by default; step 3), at shutdown, and
+by the writer before its head would reach the last whole checkpoint's
+head a lap on: replay starts there, so what was written there must still
+be.
 
-On start: the newest checkpoint whose CRC and store id check, then the
-records after its head, each accepted only if its magic, store id and CRCs
-check (the body's too, which replay reads) and its seq is the next one
-expected. Each applies as the writer applies it: insert, update or
-tombstone, the space it covers evicting what it overwrites. Replay stops
-at the first record that fails, which is where the previous lap's records
-begin. With no usable checkpoint, every record header in the log is read
-(slow, but correct), and the longest unbroken run of seqs ending at the
-highest is replayed.
+On start: the newest checkpoint whose CRCs, store id and entries check
+(entries in write order, in the log, before its next seq), then the
+records after its head. A record is taken only if its magic, store id and
+CRCs check (the body's too, which replay reads) and its seq is the next
+one; it applies as the writer applied it, evicting what it overwrote.
+A header's lengths are not trusted before its CRC is checked: key and
+metadata together are at most 1 MiB (`max_prefix`; the writer refuses
+more), the body is read only for the record replay expects next.
+Replay stops at the first record that is not taken, which is where the
+log ends (a record of the previous lap, zeros on the first), or at a
+torn write. A torn record whose header checks has its length dropped from
+the index; one whose header does not, its first block. Records past it
+may still be on disk (a power cut keeps writes out of order), so their
+seqs are never used again: recovery moves the next seq on by a lap's
+worth of records (a record is at least a block) and writes a checkpoint
+before anything else is written. Without that, a record written later in
+the lost record's place could be followed, at the next replay, by one
+kept from before, which would pass for the next.
+
+With neither checkpoint usable (outside damage: a torn checkpoint always
+leaves the other), the store starts over, empty, under a new store id, so
+nothing in its log passes for its own again. That replaces the scan of
+every record header the draft had: this is a cache.
+
+What this does not catch: after a power cut, a write lost at the stop
+point may have left later blocks of itself on disk, over the bodies of
+records past the stop that are still indexed. Their headers check, so
+they are dropped only when a read reaches the end of the body and its
+CRC: a response already started is cut short after some wrong bytes.
+Reading the whole body and checking it before sending (bodies are at most
+`max_object_bytes`, and a hit is promoted to memory anyway) closes that;
+step 3 decides.
 
 ## Eviction
 
@@ -185,7 +213,7 @@ derivation, directory layout and the port of ATS's recovery.
 
 1. ~~Format, superblock, record encoding, index, writer and reader~~
    done, in `src/disk/` (`format.zig`, `meta.zig`, `store.zig`); no burrow
-   integration yet, and a store opened again starts empty until step 2.
+   integration yet.
    Unit tests:
    - formatting refuses a file with anything in its first 1 MiB (file
      systems keep superblocks there: btrfs's is at 64 KiB), and a
@@ -212,7 +240,43 @@ derivation, directory layout and the port of ATS's recovery.
    fails the planted-entry test; writing the wrap's pad block when the
    last record ended at the log's end (a bug found that way) writes past
    the store and fails the model test.
-2. Checkpoints and recovery, with the crash faults.
+2. ~~Checkpoints and recovery, with the crash faults~~ done, in
+   `store.zig` (`checkpoint`, `recover`, `replay`); the crash faults are
+   hooks (`Hooks.crash`): a torn record header (its first 40 bytes), a
+   torn body (header, key, metadata and half the body), a checkpoint
+   copied but not written, half a checkpoint written, and a record filed
+   but never written (a lost write). Unit tests:
+   - a store that crashes and a twin that never does are given the same
+     stores (1200 steps, four seeds, at least ten crashes each), with
+     checkpoints, clean restarts, crashes between operations and crashes
+     armed at random at each fault point. After every restart the two
+     have the same head and the same records for the same keys (less
+     those dropped where replay stopped at a torn record; a clean restart
+     drops nothing new), and every entry kept reads back whole as the
+     key's newest body;
+   - with nothing else checkpointing and crashes a lap or more apart
+     (two seeds, 2000 steps), the writer's own checkpoints keep the two
+     agreeing: at least ten forced, and replays longer than half a lap;
+   - a lost write followed by a kept one, then the lost record's place
+     written again by a newer store of the key and a second crash: the
+     newer store is what is read, not the kept one;
+   - with neither checkpoint usable, the store starts over, empty, under
+     a new id, and opens again from the checkpoint it wrote.
+
+   Negative controls, each failing the twin comparison: without the CRCs
+   on replay, a torn record is taken; without the seq check, replay runs
+   on into the previous lap; without the checkpoint's checks, a torn one
+   is loaded; without the checkpoint before the head passes the last
+   one's, replay finds its start overwritten; without the seq gap, the
+   kept record comes back over the newer store. Mutations run by hand,
+   each alone, failing the twin test: replay not evicting what a record
+   overwrote; nothing dropped where replay stops at a torn record; every
+   checkpoint written to the same slot; no forced checkpoint (the
+   forced-checkpoint test).
+
+   Not covered by these tests: the syncs. A crash here is a process
+   dying, so what was written stays in the page cache; a power cut, which
+   the syncs are for, is not simulated.
 3. burrow integration: config (`[disk]`), lookup order, promotion, stats,
    the queue.
 4. Updates and tombstones.

@@ -17,9 +17,9 @@ pub const super_magic = "BURROWD1";
 pub const super_version: u32 = 1;
 const super_used = 100;
 
-/// Bytes a checkpoint spends on each index entry (step 2 writes them).
-pub const checkpoint_entry_len: u64 = 48;
-const checkpoint_header_len: u64 = 64;
+/// Bytes a checkpoint spends on its header and on each index entry.
+pub const checkpoint_header_len = 64;
+pub const checkpoint_entry_len = 56;
 
 pub const Superblock = struct {
     store_id: StoreId,
@@ -104,6 +104,96 @@ pub const Superblock = struct {
 
     pub fn logLen(sb: Superblock) u64 {
         return sb.log_end - sb.log_start;
+    }
+};
+
+// ---------------------------------------------------------------- checkpoints
+
+pub const checkpoint_magic = "BCkp";
+pub const checkpoint_version: u16 = 1;
+
+/// A checkpoint's header, at the start of its region (A or B); `count`
+/// entries follow it, in write order.
+pub const Checkpoint = struct {
+    store_id: StoreId,
+    /// +1 per checkpoint; the newest one that checks is used.
+    gen: u64,
+    /// Where the next record was to go when the index was copied, and its
+    /// seq: replay starts there.
+    head: u64,
+    next_seq: u64,
+    count: u64,
+    /// CRC-32C of the entries.
+    entries_crc: u32,
+
+    pub const DecodeError = error{ NotACheckpoint, UnknownVersion, BadCheckpoint };
+
+    pub fn encode(c: Checkpoint, out: *[checkpoint_header_len]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..4], checkpoint_magic);
+        put(u16, out, 4, checkpoint_version);
+        @memcpy(out[8..24], &c.store_id);
+        put(u64, out, 24, c.gen);
+        put(u64, out, 32, c.head);
+        put(u64, out, 40, c.next_seq);
+        put(u64, out, 48, c.count);
+        put(u32, out, 56, c.entries_crc);
+        put(u32, out, 60, Crc.hash(out[0..60]));
+    }
+
+    pub fn decode(b: *const [checkpoint_header_len]u8) DecodeError!Checkpoint {
+        if (!std.mem.eql(u8, b[0..4], checkpoint_magic)) return error.NotACheckpoint;
+        if (get(u32, b, 60) != Crc.hash(b[0..60])) return error.BadCheckpoint;
+        if (get(u16, b, 4) != checkpoint_version) return error.UnknownVersion;
+        return .{
+            .store_id = b[8..24].*,
+            .gen = get(u64, b, 24),
+            .head = get(u64, b, 32),
+            .next_seq = get(u64, b, 40),
+            .count = get(u64, b, 48),
+            .entries_crc = get(u32, b, 56),
+        };
+    }
+
+    /// The header and `count` entries.
+    pub fn usedLen(count: u64) u64 {
+        return checkpoint_header_len + count * checkpoint_entry_len;
+    }
+
+    /// What is written: `usedLen`, padded to a block.
+    pub fn len(count: u64) u64 {
+        return alignUp(usedLen(count), block);
+    }
+};
+
+/// An index entry in a checkpoint.
+pub const CheckpointEntry = struct {
+    hash: u128,
+    seq: u64,
+    off: u64,
+    len: u64,
+    /// For an update (step 4): the record holding the body.
+    body_seq: u64 = 0,
+    body_off: u64 = 0,
+
+    pub fn encode(e: CheckpointEntry, out: *[checkpoint_entry_len]u8) void {
+        put(u128, out, 0, e.hash);
+        put(u64, out, 16, e.seq);
+        put(u64, out, 24, e.off);
+        put(u64, out, 32, e.len);
+        put(u64, out, 40, e.body_seq);
+        put(u64, out, 48, e.body_off);
+    }
+
+    pub fn decode(b: *const [checkpoint_entry_len]u8) CheckpointEntry {
+        return .{
+            .hash = get(u128, b, 0),
+            .seq = get(u64, b, 16),
+            .off = get(u64, b, 24),
+            .len = get(u64, b, 32),
+            .body_seq = get(u64, b, 40),
+            .body_off = get(u64, b, 48),
+        };
     }
 };
 
@@ -262,6 +352,20 @@ test "superblock round trip, and what it refuses" {
     b[0] = 'X';
     try testing.expectError(error.NotABurrowStore, Superblock.decode(&b));
     try testing.expectError(error.TooSmall, Superblock.layout(id, 128 << 10, 16 << 10));
+}
+
+test "checkpoint header and entries round trip" {
+    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .count = 3, .entries_crc = 0xabcd };
+    var b: [checkpoint_header_len]u8 = undefined;
+    c.encode(&b);
+    try testing.expectEqual(c, try Checkpoint.decode(&b));
+    b[30] ^= 1;
+    try testing.expectError(error.BadCheckpoint, Checkpoint.decode(&b));
+    const e: CheckpointEntry = .{ .hash = 0x0123456789abcdef_fedcba9876543210, .seq = 3, .off = 8192, .len = 4096 };
+    var eb: [checkpoint_entry_len]u8 = undefined;
+    e.encode(&eb);
+    try testing.expectEqual(e, CheckpointEntry.decode(&eb));
+    try testing.expectEqual(block, Checkpoint.len(3));
 }
 
 test "a record checks itself" {
