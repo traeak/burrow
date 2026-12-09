@@ -41,8 +41,8 @@ zig build test                     # unit tests
 ```
 
 Configuration is ZON (Zig Object Notation, the syntax of `build.zig.zon`):
-`conf/burrow.zon` and `remap.zon` are examples (the JSON files beside
-them are Go grove's). Each file is one `.{ ... }` with a field for each
+`conf/burrow.zon` and `conf/remap.zon` are examples, with the rules
+files `conf/rules/` holds. Each file is one `.{ ... }` with a field for each
 setting; one left out takes its default. Lists are `.{ a, b }`, choices
 are enum literals such as `.consistent_hash`, and `//` starts a comment.
 A field burrow doesn't know, or a value of the wrong type, is an error
@@ -567,6 +567,12 @@ The response is `no-store`; other methods get 405.
 - **A reload never changes caches or listeners**; Go grove rebinds a
   changed port. A restart applies those. SIGTERM drains connections
   instead of exiting at once.
+- **A rule's `dscp` is a DSCP, 0-63**, put in the upper six bits of the
+  TOS byte or Traffic Class (RFC 2474): Go grove writes the value as the
+  whole byte, so its 10 marks AF11's packets as 0x0a, not 0x28. Every
+  response takes its own rule's mark, 0 included, where Go grove left a
+  kept-alive connection marked; and rules files can change it per
+  request ([docs/rules.md](docs/rules.md#marking-packets)).
 
 ## Not ported yet
 
@@ -574,7 +580,7 @@ HTTP/2 (`disable_http2` is ignored), plugins (so no event log, and no `/_astats`
 burrow has its own smaller [stats endpoint](#stats); Go grove's header
 plugins, `modify_headers`, `modify_parent_request_headers` and
 `modify_response_headers_global`, are [rules files](#rules) instead),
-`log_location_*` (messages go to stderr), per-parent `proxy_url`, DSCP,
+`log_location_*` (messages go to stderr), per-parent `proxy_url`,
 WebSocket and other `Upgrade` pass-through. `grovetccfg` (Go) does not
 apply to burrow.
 

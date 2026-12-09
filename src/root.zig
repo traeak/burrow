@@ -20,6 +20,7 @@ pub const live = @import("live.zig");
 pub const signals = @import("signals.zig");
 pub const tls = @import("tls.zig");
 pub const rules_host = @import("rules_host.zig");
+pub const dscp = @import("dscp.zig");
 pub const disk = @import("disk/disk.zig");
 
 test {

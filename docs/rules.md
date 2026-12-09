@@ -26,8 +26,9 @@ pub fn send_response(resp: burrow.ClientResponse) void {
 
 The language is that of the `zig_dsl` Traffic Server plugin, with
 `@import("burrow")` in place of `@import("dsl")`. burrow leaves out what
-has no meaning outside Traffic Server; see
-[What burrow leaves out](#what-burrow-leaves-out).
+has no meaning outside Traffic Server (see
+[What burrow leaves out](#what-burrow-leaves-out)), and adds `setDscp`
+([Marking packets](#marking-packets)), which the plugin doesn't have.
 
 ## Attaching rules files
 
@@ -413,6 +414,7 @@ These are methods of the message the hook can change:
 | `resp.setStatus(410)` | Sets the response status and its standard reason phrase. Only in `read_response` and `send_response`, and not to or from a status burrow frames itself (see below). |
 | `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |
 | `resp.setBody(body, "text/plain")` | In `send_response`, replaces the body of a response burrow made itself. See [Answering without the parent](#answering-without-the-parent). |
+| `req.setDscp(34)`, `resp.setDscp(34)` | Marks the packets of the response to the client with a DSCP. See [Marking packets](#marking-packets). |
 
 A value is a string literal, an accessor, or a tuple of them, joined in order:
 
@@ -597,6 +599,45 @@ a response burrow made itself: a `respond`, a redirect, or one of its own
 errors, such as the 502 when no parent could be reached, or a 416. A
 response from a parent or a cache keeps its body, so the operation does
 nothing there. An empty body removes the body and its `Content-Type`.
+
+## Marking packets
+
+`setDscp(n)` marks the packets of the response to the client with the
+DSCP `n` (RFC 2474), for routers that queue by class. It is set on the
+client connection: the upper six bits of IPv4's TOS byte, or of IPv6's
+Traffic Class (ECN's two bits stay 0).
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("live/")) {
+        req.setDscp(46); // EF: expedited forwarding
+    }
+}
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    if (resp.status().in(500, 599)) {
+        resp.setDscp(0); // errors go best effort
+    }
+}
+```
+
+- **The rule's `dscp` is the default.** A rule in `remap.zon` can set
+  `dscp` (default 0); every response of that rule starts with it, and
+  `setDscp` changes it for one request. The last one set before the
+  response goes out wins, unlike the cache key, where the first stays.
+- **In `remap` and `send_response` only,** on the client request and the
+  client response. `send_request` and `read_response` can serve several
+  clients sharing one fetch, so they can't mark one client's connection.
+- **The value** is a plain decimal 0-63, checked when the rules load.
+  Common ones: 0 best effort, 8 CS1 (bulk), 10 AF11, 18 AF21, 26 AF31,
+  34 AF41 (video), 46 EF.
+- **Before an answer.** `respond` and redirects end the `remap` rules, so
+  a `setDscp` after one in the same hook doesn't run. Put it first.
+- **Each request starts again.** A connection kept open between requests
+  takes each response's own mark: its rule's, or 0 for a request no rule
+  matches and for the stats endpoint.
+- **A failure doesn't fail the request.** If the system refuses the mark,
+  burrow logs it once and responses go out unmarked.
 
 ## Counters
 

@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const Handler = @import("handler.zig").Handler;
+const dscp = @import("dscp.zig");
 const remap = @import("remap.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
@@ -194,6 +195,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const client_ip: remap.Ip = .fromAddress(stream.socket.address);
+    var mark: dscp.Mark = .{ .handle = stream.socket.handle };
 
     // Closing runs in this order: TLS's close_notify (unless a response
     // was cut short: its absence is then the client's sign of it), the
@@ -262,7 +264,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             }
             return;
         };
-        const keep_alive = h.serve(arena_state.allocator(), &request, if (secure) "https" else "http", client_ip, body_buffer, deadline) catch {
+        const keep_alive = h.serve(arena_state.allocator(), &request, if (secure) "https" else "http", client_ip, body_buffer, deadline, &mark) catch {
             clean = false;
             return;
         };

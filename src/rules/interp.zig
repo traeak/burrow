@@ -44,6 +44,7 @@
 //!   increment(index) Error!void              (adds 1 to the indexth counter)
 //!   setStrategy(?index) Error!void           (the indexth strategy, or null to clear)
 //!   setCacheKey(key) Error!void              (core keeps the first key set)
+//!   setDscp(u6) Error!void                   (marks the response to the client)
 //!   cacheKey(dst) Error!?usize               (copies the lookup's key into dst; null if none)
 //!   method(Hdr) Error![]const u8
 //!   status(Hdr) Error!u16                    setStatus(Hdr, u16) Error!void
@@ -244,6 +245,7 @@ fn Context(comptime Host: type) type {
                     .set_config => |n| try self.setConfig(n),
                     .increment => |n| try self.host.increment(n),
                     .set_strategy => |n| try self.host.setStrategy(n),
+                    .set_dscp => |v| try self.host.setDscp(v),
                     .set_cache_key => |v| {
                         const key = try self.buildValue(v);
                         if (!plan_mod.cacheKeyAllowed(key)) {

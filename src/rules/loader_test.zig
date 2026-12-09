@@ -2082,3 +2082,54 @@ test "setCacheKey, cacheKey() and sortedQuery() are checked when the rules load"
         try expectRejected(c[0], c[1], c[2]);
     }
 }
+
+test "setDscp marks the client connection in remap and send_response" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setDscp(10);
+        \\    if (req.path().startsWith("video/")) {
+        \\        req.setDscp(34);
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (resp.status().in(500, 599)) {
+        \\        resp.setDscp(0);
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "video/a.mp4";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualSlices(u6, &.{ 10, 34 }, host.dscps.items);
+
+    var resp_host = MockHost.init(testing.allocator);
+    defer resp_host.deinit();
+    resp_host.messages[@backingInt(Target.client_response)].status = 503;
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqualSlices(u6, &.{0}, resp_host.dscps.items);
+}
+
+test "setDscp is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setDscp(64);\n}", 3, "outside 0-63" },
+        .{ remap ++ "    req.setDscp(0x0a);\n}", 3, "plain decimal" },
+        .{ remap ++ "    req.setDscp(req.path());\n}", 3, "takes a number" },
+        .{ remap ++ "    req.setDscp();\n}", 3, "takes 1 argument(s), not 0" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setDscp(10);\n}", 3, "only available in remap and send_response" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setDscp(10);\n}", 3, "only available in remap and send_response" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.setDscp(10);\n    resp.setHeader(\"X\", \"1\");\n}", 3, "setDscp is on the client response" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}

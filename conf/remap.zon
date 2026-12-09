@@ -1,0 +1,67 @@
+// Remap rules for burrow (an example; see README.md). Each rule maps a
+// client URL prefix (`from`) to its parents (`to`). The first rule whose
+// `from` prefixes the request wins. Paths are relative to the directory
+// burrow runs in.
+.{
+    // Defaults for every rule; a rule or a `to` can override each one.
+    .retry_num = 2, // other parents to try after the first fails
+    .retry_codes = .{ 500, 502, 503, 504 }, // parent statuses that count as failures
+    .timeout_ms = 5000, // one parent request
+    .header_timeout_ms = 2000, // connection in hand to the whole response head
+    .parent_selection = .consistent_hash, // or .round_robin (always the first parent)
+    .range_miss = .full, // or .forward: pass a Range miss straight to the parent
+
+    // burrow rules every rule runs first (docs/rules.md).
+    .rules_file = "conf/rules/edge.zig",
+
+    // Who may read the stats endpoint (burrow.zon's stats_path).
+    .stats = .{
+        .allow = .{ "127.0.0.1/32", "10.0.0.0/8" },
+    },
+
+    .rules = .{
+        // A website over HTTPS, served from two weighted parents.
+        .{
+            .name = "www",
+            .from = "https://www.example.com",
+            .certificate_file = "/etc/burrow/www.pem",
+            .certificate_key_file = "/etc/burrow/www.key",
+            .query_string = .{ .remap = true, .cache = true },
+            .rules_file = "conf/rules/www.zig", // after conf/rules/edge.zig
+            .to = .{
+                .{ .url = "http://10.0.0.5:8080", .weight = 2.0 },
+                .{ .url = "http://10.0.0.6:8080" },
+            },
+        },
+
+        // Large media files: ranges sent to the parent, more requests in
+        // flight, a longer timeout on the slower parent, and packets
+        // marked AF41 (DSCP 34) for the network's video class.
+        .{
+            .name = "media",
+            .from = "http://media.example.com",
+            .dscp = 34,
+            .range_miss = .forward,
+            .concurrent_rule_requests = 500,
+            .to = .{
+                .{ .url = "http://10.0.1.5" },
+                .{ .url = "http://10.0.1.6", .timeout_ms = 30000 },
+            },
+        },
+
+        // An internal API: only internal clients, query passed on but kept
+        // out of the cache key, no retries on 503.
+        .{
+            .name = "api",
+            .from = "http://api.example.com/v1",
+            .allow = .{"10.0.0.0/8"},
+            .deny = .{"10.9.0.0/16"},
+            .query_string = .{ .remap = true, .cache = false },
+            .retry_codes = .{ 500, 502, 504 },
+            .parent_selection = .round_robin,
+            .to = .{
+                .{ .url = "http://10.0.2.5:9000/api/v1" },
+            },
+        },
+    },
+}

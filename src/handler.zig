@@ -18,6 +18,7 @@ const udi = @import("udi.zig");
 const stats = @import("stats.zig");
 const Live = @import("live.zig").Live;
 const rules_host = @import("rules_host.zig");
+const dscp = @import("dscp.zig");
 const Deadline = watchdog.Deadline;
 
 /// The status sent when no parent could be reached.
@@ -147,7 +148,7 @@ pub const Handler = struct {
 
     /// Serves `request`, read from a client at `client_ip` over `scheme`
     /// ("http" or "https"). Returns whether the connection may be reused.
-    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, scheme: []const u8, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline) !bool {
+    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, scheme: []const u8, client_ip: remap.Ip, body_buffer: []u8, deadline: *Deadline, mark: *dscp.Mark) !bool {
         const start = Io.Clock.awake.now(h.io);
         // One version of the rules and settings for the whole request.
         const g = h.acquire();
@@ -161,6 +162,7 @@ pub const Handler = struct {
             .now = Io.Clock.real.now(h.io).toSeconds(),
             .body_buffer = body_buffer,
             .deadline = deadline,
+            .mark = mark,
             .keep_alive = request.head.keep_alive and !g.connection_close and !h.isDraining(),
         };
         // Every request with a response, early refusals (400, 408, 413)
@@ -180,6 +182,12 @@ pub const Handler = struct {
         const target = try arena.dupe(u8, request.head.target);
         ctx.target = target;
         ctx.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
+        // The connection keeps its mark between requests: each response
+        // starts from its own rule's, or none (no rule, the stats).
+        mark.set(if (g.stats_path.len == 0 or !std.mem.eql(u8, pathOf(target), g.stats_path))
+            if (g.rules.find(ctx.from_uri)) |rule| rule.dscp else 0
+        else
+            0);
 
         // The request body, forwarded to the parent: read in chunks, each
         // within the body timeout.
@@ -286,6 +294,8 @@ const Request = struct {
     now: i64,
     body_buffer: []u8,
     deadline: *Deadline,
+    /// The client connection's DSCP mark.
+    mark: *dscp.Mark,
     keep_alive: bool,
     responded: bool = false,
     status_sent: u16 = 0,
@@ -1288,6 +1298,7 @@ const Request = struct {
             .cache_status = r.cache_status,
             .lookup_key = r.lookup_key,
             .url = r.rules_url,
+            .mark = r.mark,
         };
         host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
         return host;

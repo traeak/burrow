@@ -867,6 +867,20 @@ const Lowerer = struct {
         return code;
     }
 
+    /// A DSCP (RFC 2474): a plain decimal 0-63.
+    fn dscpValue(self: *Lowerer, node: Node.Index) Error!u6 {
+        if (self.tree.nodeTag(node) != .number_literal) {
+            return self.failNode(node, "setDscp takes a number, 0-63", .{});
+        }
+        const text = self.tokenText(self.tree.nodeMainToken(node));
+        for (text) |ch| {
+            if (!std.ascii.isDigit(ch)) {
+                return self.failNode(node, "a DSCP is a plain decimal number, 0-63", .{});
+            }
+        }
+        return std.fmt.parseInt(u6, text, 10) catch self.failNode(node, "DSCP {s} is outside 0-63", .{text});
+    }
+
     fn lowerHook(self: *Lowerer, decl: Node.Index) Error!void {
         var buf: [1]Node.Index = undefined;
         const proto = self.tree.fullFnProto(&buf, decl).?;
@@ -1572,6 +1586,17 @@ const Lowerer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "setDscp")) {
+            try self.expectArgs(method_token, args, 1);
+            const want = plan.dscpTarget(self.hook) orelse
+                return self.fail(method_token, "setDscp marks the connection to the client, so it is only available in remap and send_response", .{});
+            if (target != want) {
+                return self.fail(method_token, "in {s}, setDscp is on the {s}", .{ @tagName(self.hook), targetName(want) });
+            }
+            _ = try self.emit(.{ .set_dscp = try self.dscpValue(args[0]) }, token);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "redirect")) {
             try self.expectArgs(method_token, args, 2);
             return self.lowerRedirect(target, method_token, args[0], args[1], token);
@@ -1685,7 +1710,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setDscp, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2016,6 +2041,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",
+        error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",
         error.TooManyParts => "a value joins too many parts",
         error.TargetNotReadable => "this hook cannot read that message",
         error.TargetNotWritable => "this hook cannot change that message",

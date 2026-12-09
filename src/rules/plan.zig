@@ -608,6 +608,10 @@ pub const Op = union(enum) {
     /// parent.config applies. In remap only: parent selection reads it
     /// before any later hook.
     set_strategy: ?u16,
+    /// Marks the packets of the response to the client with this DSCP
+    /// (RFC 2474), in remap and send_response only. The last mark set
+    /// before the response goes out wins.
+    set_dscp: u6,
     /// Sets the key the cache looks the transaction up and stores it under,
     /// in place of its URL; in remap only, as the lookup follows. Core keeps
     /// the first key a transaction sets. A built value failing
@@ -700,6 +704,7 @@ pub const ValidationError = error{
     StrategyNotAllowed,
     CacheKeyNotAllowed,
     InvalidCacheKey,
+    DscpNotAllowed,
     TargetNotReadable,
     TargetNotWritable,
     StatusNotAvailable,
@@ -757,6 +762,22 @@ pub fn canWrite(hook: Hook, target: Target) bool {
         .send_request => target == .server_request,
         .read_response => target == .server_response,
         .send_response => target == .client_response,
+    };
+}
+
+/// Whether a hook can mark the client connection: before the response to
+/// the client goes out, and for that client alone. send_request and
+/// read_response can run for several clients sharing one fetch.
+pub fn dscpAvailable(hook: Hook) bool {
+    return hook == .remap or hook == .send_response;
+}
+
+/// The message setDscp is called on in a hook that has it.
+pub fn dscpTarget(hook: Hook) ?Target {
+    return switch (hook) {
+        .remap => .client_request,
+        .send_response => .client_response,
+        else => null,
     };
 }
 
@@ -914,6 +935,9 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                     return error.StrategyOutOfRange;
                 }
             }
+        },
+        .set_dscp => if (!dscpAvailable(plan.hook)) {
+            return error.DscpNotAllowed;
         },
         .set_cache_key => |v| {
             if (plan.hook != .remap) {

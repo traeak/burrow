@@ -12,6 +12,7 @@ const std = @import("std");
 const engine = @import("rules");
 const http = @import("http.zig");
 const remap = @import("remap.zig");
+const dscp = @import("dscp.zig");
 const stats = @import("stats.zig");
 
 const Field = http.Field;
@@ -213,6 +214,9 @@ pub const Host = struct {
     /// so `setBody` may replace its body.
     generated: bool = false,
 
+    /// The client connection's mark, for `setDscp`.
+    mark: ?*dscp.Mark = null,
+
     /// Set by the rules.
     cache_key: ?[]const u8 = null,
     answer: ?Answer = null,
@@ -403,6 +407,13 @@ pub const Host = struct {
 
     pub fn setStrategy(_: *Host, _: ?u16) Error!void {
         return error.HostFailure;
+    }
+
+    /// Applied at once: the hooks that have it (remap, send_response) run
+    /// before the response to the client goes out.
+    pub fn setDscp(h: *Host, value: u6) Error!void {
+        const m = h.mark orelse return error.HostFailure;
+        m.set(value);
     }
 
     /// The first key set stays, as in Traffic Server.

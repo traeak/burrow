@@ -100,6 +100,8 @@ strategy_set: bool = false,
 /// first. cache_key_calls counts every call.
 cache_key: std.ArrayList(u8) = .empty,
 cache_key_calls: usize = 0,
+/// Every DSCP setDscp set, in order.
+dscps: std.ArrayList(u6) = .empty,
 /// What cacheKey() returns: the key the cache lookup used, or null.
 lookup_key: ?[]const u8 = null,
 
@@ -133,6 +135,7 @@ pub fn deinit(self: *MockHost) void {
         msg.entries.deinit(self.gpa);
     }
     self.open_handles.deinit(self.gpa);
+    self.dscps.deinit(self.gpa);
     self.cache_key.deinit(self.gpa);
     self.plugins_called.deinit(self.gpa);
     self.configs_set.deinit(self.gpa);
@@ -391,6 +394,11 @@ pub fn setStrategy(self: *MockHost, index: ?u16) Error!void {
     try self.tick();
     self.strategy = index;
     self.strategy_set = true;
+}
+
+pub fn setDscp(self: *MockHost, value: u6) Error!void {
+    try self.tick();
+    self.dscps.append(self.gpa, value) catch return error.HostFailure;
 }
 
 pub fn setCacheKey(self: *MockHost, key: []const u8) Error!void {

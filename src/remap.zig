@@ -50,7 +50,9 @@ pub const Rule = struct {
     /// 0: the global limit.
     concurrent_rule_requests: u32 = 0,
     retry_num: u32,
-    dscp: u8 = 0,
+    /// The DSCP (0-63) the rule's responses to clients carry; rules files
+    /// can change it per request.
+    dscp: u6 = 0,
     timeout_ms: u32,
     parent_selection: ParentSelection,
     to: []const To,
@@ -230,7 +232,7 @@ const RuleFile = struct {
     query_string: QueryString = .{},
     concurrent_rule_requests: u32 = 0,
     retry_num: ?u32 = null,
-    dscp: u8 = 0,
+    dscp: u6 = 0,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
