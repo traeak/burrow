@@ -25,6 +25,9 @@ pub const Response = struct {
     /// From `open`: the body, still to read, unless the response has none
     /// (HEAD, 204, 304). The caller must `close` it.
     stream: ?*Body = null,
+    /// The exchanges the connection carried before this one: 0 for a new
+    /// connection.
+    conn_uses: u32 = 0,
 };
 
 /// A response body still on the parent connection. Lives at a fixed
@@ -168,9 +171,10 @@ pub const Pool = struct {
     /// 0 for no limit.
     idle_timeout_ms: u32 = 30_000,
     mutex: Io.Mutex = .init,
-    /// When each pooled connection was last released. A connection found
-    /// in the pool without an entry counts as expired.
-    released: std.AutoHashMapUnmanaged(*Connection, i64) = .empty,
+    /// When each pooled connection was last released, and the exchanges
+    /// it has carried. A connection found in the pool without an entry
+    /// counts as expired.
+    released: std.AutoHashMapUnmanaged(*Connection, Idle) = .empty,
     last_sweep: i64 = 0,
     /// For https parents; without it, an https parent fails.
     tls_client: ?*const tls.Client = null,
@@ -180,6 +184,21 @@ pub const Pool = struct {
     tls_idle_len: usize = 0,
 
     const Connection = std.http.Client.Connection;
+    const Idle = struct { at_ms: i64, uses: u32 };
+
+    /// The exchanges `link` carried before the one about to start: 0 for
+    /// a new connection.
+    fn earlierUses(p: *Pool, link: Link) u32 {
+        switch (link) {
+            .tls => |t| return t.uses,
+            .plain => |c| {
+                const io = p.client.io;
+                p.mutex.lockUncancelable(io);
+                defer p.mutex.unlock(io);
+                return if (p.released.get(c)) |idle| idle.uses else 0;
+            },
+        }
+    }
 
     pub fn deinit(p: *Pool) void {
         p.released.deinit(p.gpa);
@@ -265,6 +284,7 @@ pub const Pool = struct {
         const io = p.client.io;
         if (!reusable or t.conn.failed) return p.destroyTls(t);
         t.released_ms = nowMs(io);
+        t.uses +|= 1;
         var evicted: ?*TlsLink = null;
         p.mutex.lockUncancelable(io);
         p.tls_idle.append(&t.node);
@@ -310,7 +330,8 @@ pub const Pool = struct {
             p.forget(conn);
         } else {
             p.mutex.lockUncancelable(io);
-            p.released.put(p.gpa, conn, nowMs(io)) catch {
+            const uses = if (p.released.get(conn)) |idle| idle.uses else 0;
+            p.released.put(p.gpa, conn, .{ .at_ms = nowMs(io), .uses = uses +| 1 }) catch {
                 conn.closing = true; // untracked would count as expired anyway
             };
             p.mutex.unlock(io);
@@ -324,7 +345,7 @@ pub const Pool = struct {
         p.mutex.lockUncancelable(io);
         const since = p.released.get(conn);
         p.mutex.unlock(io);
-        const t = since orelse return false;
+        const t = (since orelse return false).at_ms;
         if (p.idle_timeout_ms != 0 and nowMs(io) - t > p.idle_timeout_ms) return false;
         return parentKeptOpen(conn);
     }
@@ -369,7 +390,7 @@ pub const Pool = struct {
             it = node.next;
             const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             const t = p.released.get(conn);
-            const expired = t == null or (p.idle_timeout_ms != 0 and now_ms - t.? > p.idle_timeout_ms);
+            const expired = t == null or (p.idle_timeout_ms != 0 and now_ms - t.?.at_ms > p.idle_timeout_ms);
             if (expired) {
                 pool.free.remove(node);
                 pool.free_len -= 1;
@@ -702,6 +723,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
             } };
         },
     };
+    const conn_uses = pool.earlierUses(conn);
     // The proxy that sees the request itself: a tunnel's sees only CONNECT.
     const forward_proxy = if (protocol == .plain) proxy else null;
     if (progress) |p| p.setConnected(io);
@@ -746,7 +768,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     if (bodiless) {
         reader.state = .ready;
         reusable = head.keep_alive;
-        return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time };
+        return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses };
     }
     // Every field set, the rest to their defaults; the reader (which
     // holds the head's state) carried over.
@@ -765,7 +787,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     out.open = true;
     handed = true;
     switch (mode) {
-        .open => return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .stream = out },
+        .open => return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses, .stream = out },
         .whole => {
             defer out.close();
             const got = out.readUpTo(arena, opts.max_body) catch |err| return switch (err) {
@@ -774,7 +796,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
                 else => error.ParentFailed,
             };
             if (!got.full) return error.BodyTooLong;
-            return .{ .status = head.status, .fields = head.fields, .body = got.data, .req_time = req_time, .resp_time = resp_time };
+            return .{ .status = head.status, .fields = head.fields, .body = got.data, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses };
         },
     }
 }
@@ -848,6 +870,8 @@ const TlsLink = struct {
     port: u16,
     key_buf: [512]u8 = undefined,
     released_ms: i64 = 0,
+    /// The exchanges it has carried.
+    uses: u32 = 0,
     node: std.DoublyLinkedList.Node = .{},
     // A TLS record whole; the response head; the request head.
     sock_rbuf: [17 * 1024]u8 = undefined,
@@ -1236,6 +1260,47 @@ test "Proxy.parse" {
     try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://proxy:0"));
     try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://proxy?x"));
     try std.testing.expectError(error.ProxySchemeUnsupported, Proxy.parse(a, "https://proxy"));
+}
+
+/// Accepts one connection on `listener` and answers `n` requests on it,
+/// each with `reply`.
+fn replyKeptOpen(io: Io, listener: *Io.net.Server, reply: []const u8, n: usize) void {
+    const conn = listener.accept(io) catch return;
+    defer conn.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = conn.reader(io, &rbuf);
+    var wbuf: [256]u8 = undefined;
+    var w = conn.writer(io, &wbuf);
+    for (0..n) |_| {
+        while (true) {
+            const line = r.interface.takeDelimiterInclusive('\n') catch return;
+            if (std.mem.eql(u8, line, "\r\n")) break;
+        }
+        w.interface.writeAll(reply) catch return;
+        w.interface.flush() catch return;
+    }
+}
+
+test "a response says how many exchanges its connection carried before it" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(replyKeptOpen, .{ io, &listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 3 });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    for (0..3) |i| {
+        const resp = try request(&pool, arena.allocator(), "GET", uri, &.{}, null, .{});
+        try std.testing.expectEqualStrings("ok", resp.body);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), resp.conn_uses);
+    }
 }
 
 test "a body shorter than its Content-Length fails (RFC 9112 §8)" {

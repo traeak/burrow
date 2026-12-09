@@ -47,6 +47,8 @@
 //!   setDscp(u6) Error!void                   (marks the response to the client)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
+//!   txnNumber(plan.TxnNumber) Error!?u64     (null when the transaction has none)
+//!   processId() Error![]const u8             random(n) Error!u16 (0 to n - 1)
 //!   cacheKey(dst) Error!?usize               (copies the lookup's key into dst; null if none)
 //!   method(Hdr) Error![]const u8
 //!   status(Hdr) Error!u16                    setStatus(Hdr, u16) Error!void
@@ -234,6 +236,10 @@ fn Context(comptime Host: type) type {
                     .time_in => |t| {
                         const value = (try self.now()).get(t.field);
                         self.flag = (t.lo <= value and value <= t.hi) != t.negate;
+                    },
+                    .number_in => |n| {
+                        const hit = if (try self.number(n.number)) |value| n.lo <= value and value <= n.hi else false;
+                        self.flag = hit != n.negate;
                     },
                     .jump => |t| try self.jumpTo(pc, t),
                     .jump_if_true => |t| if (self.flag) try self.jumpTo(pc, t),
@@ -681,9 +687,32 @@ fn Context(comptime Host: type) type {
                     .state => |i| if (try self.host.stateGet(i)) |stored| {
                         try self.appendFromMessage(&len, stored);
                     },
+                    .number => |n| if (try self.number(n)) |got| {
+                        try self.appendDecimal(&len, got);
+                    },
+                    .process_id => try self.append(&len, try self.host.processId()),
+                    .unique_id => {
+                        try self.append(&len, try self.host.processId());
+                        try self.append(&len, "-");
+                        try self.appendDecimal(&len, (try self.host.txnNumber(.txn_id)) orelse return error.HostFailure);
+                    },
                 }
             }
             return self.scratch[0..len];
+        }
+
+        /// A number's value now, or null when the transaction has none.
+        fn number(self: *Self, n: plan_mod.Number) Error!?u64 {
+            return switch (n) {
+                .txn => |t| try self.host.txnNumber(t),
+                .random => |limit| if (limit == 0) error.InvalidPlan else try self.host.random(limit),
+            };
+        }
+
+        fn appendDecimal(self: *Self, len: *usize, value: u64) Error!void {
+            var buf: [20]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+            try self.append(len, text);
         }
 
         /// Appends bytes read from a message. Core's parser normally keeps

@@ -486,6 +486,9 @@ const Accessor = union(enum) {
     sorted_query,
     cache_key,
     state: u16,
+    number: plan.Number,
+    process_id,
+    unique_id,
 };
 
 /// Jump ops whose target is the position of a later op, filled in once
@@ -1225,6 +1228,9 @@ const Lowerer = struct {
             }
             return self.fail(method_token, "status() supports in(lo, hi) and eql(code)", .{});
         }
+        if (accessor == .number) {
+            return self.lowerNumberTest(accessor.number, method_token, args);
+        }
 
         const subject: plan.Subject = switch (accessor) {
             .header => |h| if (decode) .{ .header_decoded = .{ .target = h.target, .name = h.name } } else .{ .header = .{ .target = h.target, .name = h.name } },
@@ -1239,6 +1245,8 @@ const Lowerer = struct {
             .status => return self.fail(method_token, "status() supports in(lo, hi) and eql(code)", .{}),
             .cache_status => .cache_status,
             .state => |i| .{ .state = i },
+            .number => unreachable,
+            .process_id, .unique_id => return self.fail(method_token, "{s} is part of a value, such as a header's, and can't be tested", .{if (accessor == .process_id) "burrow.processId()" else "burrow.uniqueId()"}),
         };
         if (accessor == .cache_status and (std.mem.eql(u8, method, "eql") or std.mem.eql(u8, method, "eqlNoCase"))) {
             try self.expectArgs(method_token, args, 1);
@@ -1346,6 +1354,81 @@ const Lowerer = struct {
             return .{ .time_in = .{ .field = field, .lo = lo, .hi = hi } };
         }
         return self.fail(method_token, "a time supports in(lo, hi) and eql(n)", .{});
+    }
+
+    /// Lowers burrow.txnId(), burrow.sessionId(), burrow.processId(), burrow.uniqueId(),
+    /// burrow.txnCount(), burrow.serverTxnCount() and burrow.random(n); null for any
+    /// other call.
+    fn lowerDslNumber(self: *Lowerer, fn_expr: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!?Accessor {
+        const ids = [_]struct { []const u8, Accessor }{
+            .{ "txnId", .{ .number = .{ .txn = .txn_id } } },
+            .{ "sessionId", .{ .number = .{ .txn = .session_id } } },
+            .{ "txnCount", .{ .number = .{ .txn = .txn_count } } },
+            .{ "serverTxnCount", .{ .number = .{ .txn = .server_txn_count } } },
+            .{ "processId", .process_id },
+            .{ "uniqueId", .unique_id },
+        };
+        for (ids) |id| {
+            if (self.isDslMember(fn_expr, id[0])) {
+                try self.expectArgs(method_token, args, 0);
+                if (id[1] == .number and !plan.numberAvailable(self.hook, id[1].number)) {
+                    return self.fail(method_token, "burrow.serverTxnCount() counts the origin connection's transactions, which only send_request and read_response have", .{});
+                }
+                return id[1];
+            }
+        }
+        if (self.isDslMember(fn_expr, "random")) {
+            try self.expectArgs(method_token, args, 1);
+            const n = try self.numberBound(args[0], "burrow.random(n)");
+            if (n == 0) {
+                return self.failNode(args[0], "burrow.random(n) draws from 0 to n - 1, so n is at least 1", .{});
+            }
+            return .{ .number = .{ .random = n } };
+        }
+        return null;
+    }
+
+    /// Lowers in(lo, hi) and eql(n) on a number. A transaction's ids are
+    /// for values: no range of them means anything.
+    fn lowerNumberTest(self: *Lowerer, number: plan.Number, method_token: TokenIndex, args: []const Node.Index) Error!Op {
+        if (number == .txn and (number.txn == .txn_id or number.txn == .session_id)) {
+            return self.fail(method_token, "{s} is part of a value, such as a header's, and can't be tested", .{if (number.txn == .txn_id) "burrow.txnId()" else "burrow.sessionId()"});
+        }
+        const method = self.tokenText(method_token);
+        var lo: u16 = undefined;
+        var hi: u16 = undefined;
+        if (std.mem.eql(u8, method, "eql")) {
+            try self.expectArgs(method_token, args, 1);
+            lo = try self.numberBound(args[0], "a number");
+            hi = lo;
+        } else if (std.mem.eql(u8, method, "in")) {
+            try self.expectArgs(method_token, args, 2);
+            lo = try self.numberBound(args[0], "a number");
+            hi = try self.numberBound(args[1], "a number");
+            if (hi < lo) {
+                return self.failNode(args[0], "range {d}-{d} is empty", .{ lo, hi });
+            }
+        } else {
+            return self.fail(method_token, "a number supports in(lo, hi) and eql(n)", .{});
+        }
+        if (number == .random and number.random <= hi) {
+            return self.failNode(args[args.len - 1], "burrow.random({d}) is 0-{d}, so {d} is outside it", .{ number.random, number.random - 1, hi });
+        }
+        return .{ .number_in = .{ .number = number, .lo = lo, .hi = hi } };
+    }
+
+    /// A plain decimal literal of 0-65535, for what.
+    fn numberBound(self: *Lowerer, node: Node.Index, what: []const u8) Error!u16 {
+        if (self.tree.nodeTag(node) != .number_literal) {
+            return self.failNode(node, "{s} takes a plain decimal number", .{what});
+        }
+        const text = self.tokenText(self.tree.nodeMainToken(node));
+        for (text) |ch| {
+            if (!std.ascii.isDigit(ch)) {
+                return self.failNode(node, "{s} takes a plain decimal number", .{what});
+            }
+        }
+        return std.fmt.parseInt(u16, text, 10) catch self.failNode(node, "{s} is at most 65535, not {s}", .{ what, text });
     }
 
     /// A value a time field can hold, as a plain decimal literal.
@@ -1545,6 +1628,9 @@ const Lowerer = struct {
                 return self.fail(method_token, "cacheKey() is the key the cache lookup used, which comes after remap; use it in send_request, read_response or send_response", .{});
             }
             return .cache_key;
+        }
+        if (try self.lowerDslNumber(call.ast.fn_expr, method_token, args)) |accessor| {
+            return accessor;
         }
         const target = try self.message(recv);
         const method = self.tokenText(method_token);
@@ -2003,6 +2089,9 @@ const Lowerer = struct {
             .sorted_query => .sorted_query,
             .cache_key => .cache_key,
             .state => |i| .{ .state = i },
+            .number => |n| .{ .number = n },
+            .process_id => .process_id,
+            .unique_id => .unique_id,
         };
     }
 
@@ -2120,6 +2209,8 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidHeaderValue => "header value may not contain CR, LF or NUL",
         error.InvalidStatusRange => "status range is empty",
         error.InvalidTimeRange => "time range is empty or outside the field's values",
+        error.InvalidNumberRange => "number range is empty or outside burrow.random(n)'s values",
+        error.NumberNotAvailable => "burrow.serverTxnCount() is only available in send_request and read_response",
         error.InvalidStatus => "status code is outside 100-599",
         error.ConfigOutOfRange => "internal error: setting out of range",
         error.ConfigTypeMismatch => "the value does not match the setting's type",

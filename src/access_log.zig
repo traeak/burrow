@@ -271,6 +271,17 @@ pub const Ids = struct {
     }
 };
 
+/// A random (version 4) UUID, as RFC 9562 §5.4 lays it out.
+pub fn uuid4(io: Io) [36]u8 {
+    var b: [16]u8 = undefined;
+    io.random(&b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    var out: [36]u8 = undefined;
+    _ = std.fmt.bufPrint(&out, "{x}-{x}-{x}-{x}-{x}", .{ b[0..4], b[4..6], b[6..8], b[8..10], b[10..16] }) catch unreachable;
+    return out;
+}
+
 /// Whether a client's `X-Request-Id` is kept as the request's id: 1-128
 /// visible ASCII characters with no quotes or backslashes, so it is safe
 /// in a log line and a header.
@@ -364,6 +375,18 @@ test "request ids" {
     try testing.expect(!usableRequestId(""));
     const long: [129]u8 = @splat('x');
     try testing.expect(!usableRequestId(&long));
+}
+
+test "a process id is a version 4 UUID" {
+    const id = uuid4(testing.io);
+    try testing.expectEqual(@as(usize, 36), id.len);
+    for (id, 0..) |c, i| switch (i) {
+        8, 13, 18, 23 => try testing.expectEqual(@as(u8, '-'), c),
+        else => try testing.expect(std.ascii.isHex(c) and !std.ascii.isUpper(c)),
+    };
+    try testing.expectEqual(@as(u8, '4'), id[14]);
+    try testing.expect(std.mem.indexOfScalar(u8, "89ab", id[19]) != null);
+    try testing.expect(!std.mem.eql(u8, &id, &uuid4(testing.io)));
 }
 
 test "a file sink appends whole lines" {

@@ -108,6 +108,15 @@ state_copies: std.ArrayList([]u8) = .empty,
 dscps: std.ArrayList(u6) = .empty,
 /// What cacheKey() returns: the key the cache lookup used, or null.
 lookup_key: ?[]const u8 = null,
+/// What txnNumber() returns, by plan.TxnNumber; null for one the
+/// transaction lacks.
+txn_numbers: [4]?u64 = .{ 7, 3, 1, 0 },
+/// What processId() returns.
+process_id: []const u8 = "8f0e7a52-5d1c-4a8e-9b1a-2c3d4e5f6a7b",
+/// What random() returns, in order, each reduced below its n; 0 once they
+/// run out.
+random_values: []const u16 = &.{},
+random_calls: usize = 0,
 
 /// The last redirect, with its location copied.
 redirect_status: ?u16 = null,
@@ -400,6 +409,25 @@ pub fn setStrategy(self: *MockHost, index: ?u16) Error!void {
     try self.tick();
     self.strategy = index;
     self.strategy_set = true;
+}
+
+pub fn txnNumber(self: *MockHost, which: plan.TxnNumber) Error!?u64 {
+    try self.tick();
+    return self.txn_numbers[@backingInt(which)];
+}
+
+pub fn processId(self: *MockHost) Error![]const u8 {
+    try self.tick();
+    return self.process_id;
+}
+
+pub fn random(self: *MockHost, n: u16) Error!u16 {
+    try self.tick();
+    defer self.random_calls += 1;
+    if (self.random_values.len <= self.random_calls) {
+        return 0;
+    }
+    return self.random_values[self.random_calls] % n;
 }
 
 pub fn stateGet(self: *MockHost, index: u16) Error!?[]const u8 {

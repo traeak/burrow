@@ -170,6 +170,7 @@ pub fn main(init: std.process.Init) !void {
         .pool = &pool,
         .counters = &counters,
         .ids = .init(io),
+        .process_id = burrow.access_log.uuid4(io),
     };
     defer handler.live.release();
     defer handler.getter.deinit();

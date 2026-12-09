@@ -473,6 +473,13 @@ pub const Part = union(enum) {
     /// The nth state the rule set declared (n < Plan.state_count), or
     /// nothing when the request hasn't set it.
     state: u16,
+    /// A number about the transaction, in decimal; see Number.
+    number: Number,
+    /// The UUID traffic_server made when it started.
+    process_id,
+    /// process_id, "-" and the transaction's id: core's unique id for the
+    /// transaction, as its logs show it.
+    unique_id,
 };
 
 /// A value built by concatenating Plan.parts[start .. start + len].
@@ -546,6 +553,39 @@ pub fn cacheStatusAvailable(hook: Hook) bool {
     return hook == .send_request or hook == .read_response or hook == .send_response;
 }
 
+/// A count or id about the transaction and its connections, which core
+/// keeps.
+pub const TxnNumber = enum(u8) {
+    /// Core's id for the transaction, unique while traffic_server runs.
+    txn_id,
+    /// Core's id for the client connection.
+    session_id,
+    /// How many transactions the client connection has carried, this one
+    /// included.
+    txn_count,
+    /// How many transactions the connection to the origin carried before
+    /// this one: 0 on a new connection. Only send_request and
+    /// read_response have one.
+    server_txn_count,
+};
+
+/// A number rules can test with in(lo, hi) or use in a value.
+pub const Number = union(enum) {
+    txn: TxnNumber,
+    /// A random number from 0 to n - 1, drawn again each time it is read;
+    /// 1 <= n.
+    random: u16,
+};
+
+/// Whether a hook can read number: the origin connection's count only
+/// where the transaction has one.
+pub fn numberAvailable(hook: Hook, number: Number) bool {
+    return switch (number) {
+        .txn => |t| t != .server_txn_count or hook == .send_request or hook == .read_response,
+        .random => true,
+    };
+}
+
 pub const Op = union(enum) {
     /// flag = match(subject) != negate
     cond: struct { subject: Subject, match: Match, negate: bool = false, capture: CaptureId = no_capture },
@@ -554,6 +594,9 @@ pub const Op = union(enum) {
     /// flag = (lo <= field of the current UTC time <= hi) != negate. Every
     /// time test in one run sees the same instant.
     time_in: struct { field: TimeField, lo: u16, hi: u16, negate: bool = false },
+    /// flag = (lo <= number <= hi) != negate. A number the transaction
+    /// lacks is in no range.
+    number_in: struct { number: Number, lo: u16, hi: u16, negate: bool = false },
     jump: u16,
     jump_if_true: u16,
     jump_if_false: u16,
@@ -743,6 +786,8 @@ pub const ValidationError = error{
     InvalidHeaderValue,
     InvalidStatusRange,
     InvalidTimeRange,
+    InvalidNumberRange,
+    NumberNotAvailable,
     InvalidStatus,
     ConfigOutOfRange,
     ConfigTypeMismatch,
@@ -894,6 +939,15 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
             }
             if (s.hi < s.lo) {
                 return error.InvalidStatusRange;
+            }
+        },
+        .number_in => |n| {
+            try validateNumber(plan, n.number);
+            if (n.hi < n.lo) {
+                return error.InvalidNumberRange;
+            }
+            if (n.number == .random and n.number.random <= n.hi) {
+                return error.InvalidNumberRange;
             }
         },
         .time_in => |t| {
@@ -1151,6 +1205,16 @@ fn validateSubject(plan: Plan, subject: Subject) ValidationError!void {
     }
 }
 
+/// A number the hook can read, and a random one with a range to draw from.
+fn validateNumber(plan: Plan, number: Number) ValidationError!void {
+    if (!numberAvailable(plan.hook, number)) {
+        return error.NumberNotAvailable;
+    }
+    if (number == .random and number.random == 0) {
+        return error.InvalidNumberRange;
+    }
+}
+
 fn validateWrite(plan: Plan, target: Target, name: StrId, value: Value) ValidationError!void {
     if (!canWrite(plan.hook, target)) {
         return error.TargetNotWritable;
@@ -1192,6 +1256,8 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         .state => |i| if (plan.state_count <= i) {
             return error.StateOutOfRange;
         },
+        .number => |n| try validateNumber(plan, n),
+        .process_id, .unique_id => {},
     }
 }
 
@@ -1593,6 +1659,41 @@ test "validate bounds increment by the counters declared" {
         try validate(.{ .hook = hook, .ops = &ops, .strings = &.{}, .parts = &.{}, .counter_count = 2 }, &diag);
     }
     try expectInvalid(error.CounterOutOfRange, .{ .hook = .remap, .ops = &ops, .strings = &.{}, .parts = &.{}, .counter_count = 1 }, 1);
+}
+
+test "validate checks number ranges and where the origin count is read" {
+    var diag: Diagnostic = .{};
+    const parts = [_]Part{ .{ .number = .{ .txn = .txn_id } }, .process_id, .unique_id, .{ .number = .{ .random = 10 } } };
+    const ops = [_]Op{
+        .{ .number_in = .{ .number = .{ .random = 100 }, .lo = 0, .hi = 99 } },
+        .{ .number_in = .{ .number = .{ .txn = .txn_count }, .lo = 1, .hi = 1 } },
+        .{ .set_header = .{ .target = .client_request, .name = 0, .value = .{ .start = 0, .len = 4 } } },
+    };
+    const strings = [_][]const u8{"X"};
+    for ([_]Hook{ .remap, .send_request, .read_response, .send_response }) |hook| {
+        const target: Target = switch (hook) {
+            .remap, .read_request => .client_request,
+            .send_request => .server_request,
+            .read_response => .server_response,
+            .send_response => .client_response,
+        };
+        var hook_ops = ops;
+        hook_ops[2].set_header.target = target;
+        try validate(.{ .hook = hook, .ops = &hook_ops, .strings = &strings, .parts = &parts }, &diag);
+    }
+
+    const server_count = [_]Op{.{ .number_in = .{ .number = .{ .txn = .server_txn_count }, .lo = 0, .hi = 0 } }};
+    try validate(.{ .hook = .send_request, .ops = &server_count, .strings = &.{}, .parts = &.{} }, &diag);
+    try validate(.{ .hook = .read_response, .ops = &server_count, .strings = &.{}, .parts = &.{} }, &diag);
+    try expectInvalid(error.NumberNotAvailable, .{ .hook = .remap, .ops = &server_count, .strings = &.{}, .parts = &.{} }, 0);
+    try expectInvalid(error.NumberNotAvailable, .{ .hook = .send_response, .ops = &server_count, .strings = &.{}, .parts = &.{} }, 0);
+
+    const past_n = [_]Op{.{ .number_in = .{ .number = .{ .random = 10 }, .lo = 0, .hi = 10 } }};
+    try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &past_n, .strings = &.{}, .parts = &.{} }, 0);
+    const empty = [_]Op{.{ .number_in = .{ .number = .{ .txn = .txn_count }, .lo = 2, .hi = 1 } }};
+    try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &empty, .strings = &.{}, .parts = &.{} }, 0);
+    const zero = [_]Op{.{ .number_in = .{ .number = .{ .random = 0 }, .lo = 0, .hi = 0 } }};
+    try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &zero, .strings = &.{}, .parts = &.{} }, 0);
 }
 
 test "validate bounds states by the states declared, in any hook" {

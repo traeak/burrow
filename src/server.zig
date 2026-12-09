@@ -233,12 +233,13 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
     var counted: Counted = .init(out, write_buffer);
     out = &counted.writer;
     var server: std.http.Server = .init(in, out);
-    const client: Handler.Client = .{
+    var client: Handler.Client = .{
         .address = stream.socket.address,
         .ip = client_ip,
         .secure = secure,
         .mark = &mark,
         .counted = &counted,
+        .session_id = h.next_session_id.fetchAdd(1, .monotonic),
     };
 
     var first = true;
@@ -278,6 +279,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             }
             return;
         };
+        client.requests += 1;
         const keep_alive = h.serve(arena_state.allocator(), &request, &client, body_buffer, deadline) catch {
             clean = false;
             return;

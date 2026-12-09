@@ -241,6 +241,17 @@ pub const Host = struct {
     mark: ?*dscp.Mark = null,
     /// The request's states.
     states: ?*States = null,
+    /// For `burrow.random`; without it, drawing fails.
+    io: ?std.Io = null,
+    /// burrow's id for the request and for its client connection, the
+    /// requests that connection has carried (this one included), and, in
+    /// `read_response`, those the parent connection carried before it.
+    txn_id: u64 = 0,
+    session_id: u64 = 0,
+    txn_count: u64 = 0,
+    server_txn_count: ?u64 = null,
+    /// The UUID burrow made when it started.
+    process_id: []const u8 = "",
 
     /// Set by the rules.
     cache_key: ?[]const u8 = null,
@@ -428,6 +439,28 @@ pub const Host = struct {
         const f = h.file orelse return error.HostFailure;
         if (index >= f.counters.len) return error.HostFailure;
         _ = f.counters[index].fetchAdd(1, .monotonic);
+    }
+
+    pub fn txnNumber(h: *Host, which: plan.TxnNumber) Error!?u64 {
+        return switch (which) {
+            .txn_id => h.txn_id,
+            .session_id => h.session_id,
+            .txn_count => h.txn_count,
+            .server_txn_count => h.server_txn_count,
+        };
+    }
+
+    pub fn processId(h: *Host) Error![]const u8 {
+        return h.process_id;
+    }
+
+    /// From 0 to n - 1. A u64 reduced modulo n: the bias is under n / 2^64.
+    pub fn random(h: *Host, n: u16) Error!u16 {
+        const io = h.io orelse return error.HostFailure;
+        if (n == 0) return error.HostFailure;
+        var b: [8]u8 = undefined;
+        io.random(&b);
+        return @intCast(std.mem.readInt(u64, &b, .little) % n);
     }
 
     pub fn setStrategy(_: *Host, _: ?u16) Error!void {
@@ -642,6 +675,62 @@ test "rules files share a request's states across hooks" {
         }
         try std.testing.expectEqualStrings(case[1], tier.?);
         try std.testing.expectEqual(case[2], no_store);
+    }
+}
+
+test "rules read burrow's ids and counts, and draw numbers" {
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, "ids.zig",
+        \\const burrow = @import("burrow");
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setHeader("X-Ids", .{ burrow.txnId(), "/", burrow.sessionId(), "/", burrow.txnCount() });
+        \\    resp.setHeader("X-Unique", burrow.uniqueId());
+        \\    resp.setHeader("X-Roll", burrow.random(1));
+        \\    if (burrow.txnCount().in(2, 3) and burrow.random(4).in(0, 3)) {
+        \\        resp.setHeader("X-Again", "yes");
+        \\    }
+        \\}
+        \\pub fn read_response(resp: burrow.ServerResponse) void {
+        \\    if (burrow.serverTxnCount().eql(0)) {
+        \\        resp.setHeader("X-New-Conn", "yes");
+        \\    }
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer f.destroy(a);
+    const set: Set = .{ .files = &.{f} };
+
+    var resp = try Msg.init(arena, &.{}, 200);
+    var host: Host = .{
+        .arena = arena,
+        .now_s = 0,
+        .io = std.testing.io,
+        .txn_id = 41,
+        .session_id = 9,
+        .txn_count = 2,
+        .process_id = "8f0e7a52-5d1c-4a8e-9b1a-2c3d4e5f6a7b",
+    };
+    host.msgs[@backingInt(Target.client_response)] = &resp;
+    try std.testing.expectEqual(Outcome.done, run(set, .send_response, &host));
+    const out = try resp.fields(arena);
+    try std.testing.expectEqual(@as(usize, 4), out.len);
+    try std.testing.expectEqualStrings("41/9/2", out[0].value);
+    try std.testing.expectEqualStrings("8f0e7a52-5d1c-4a8e-9b1a-2c3d4e5f6a7b-41", out[1].value);
+    try std.testing.expectEqualStrings("0", out[2].value);
+    try std.testing.expectEqualStrings("X-Again", out[3].name);
+
+    // A parent connection's count is known only once a parent answered.
+    for ([_]struct { ?u64, bool }{ .{ 0, true }, .{ 3, false }, .{ null, false } }) |case| {
+        var sresp = try Msg.init(arena, &.{}, 200);
+        var h2: Host = .{ .arena = arena, .now_s = 0, .server_txn_count = case[0] };
+        h2.msgs[@backingInt(Target.server_response)] = &sresp;
+        try std.testing.expectEqual(Outcome.done, run(set, .read_response, &h2));
+        try std.testing.expectEqual(case[1], (try sresp.fields(arena)).len == 1);
     }
 }
 

@@ -1971,6 +1971,113 @@ test "states are checked when the rules load" {
     }
 }
 
+test "transaction ids and counts are used in values" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Txn", burrow.txnId());
+        \\    req.setHeader("X-Session", .{ "s", burrow.sessionId() });
+        \\    req.setHeader("X-Count", burrow.txnCount());
+        \\    req.setHeader("X-Process", burrow.processId());
+        \\    req.setHeader("X-Request-Id", burrow.uniqueId());
+        \\    req.setHeader("X-Roll", burrow.random(6));
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.txn_numbers = .{ 18446744073709551615, 42, 3, null };
+    host.random_values = &.{9};
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try expectHeader(&host, .client_request, "X-Txn", &.{"18446744073709551615"});
+    try expectHeader(&host, .client_request, "X-Session", &.{"s42"});
+    try expectHeader(&host, .client_request, "X-Count", &.{"3"});
+    try expectHeader(&host, .client_request, "X-Process", &.{host.process_id});
+    try expectHeader(&host, .client_request, "X-Request-Id", &.{"8f0e7a52-5d1c-4a8e-9b1a-2c3d4e5f6a7b-18446744073709551615"});
+    try expectHeader(&host, .client_request, "X-Roll", &.{"3"});
+}
+
+test "random numbers and counts are tested with in and eql" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (burrow.random(100).in(0, 9)) {
+        \\        req.setHeader("X-Sampled", "1");
+        \\    }
+        \\    if (burrow.txnCount().eql(1)) {
+        \\        req.setHeader("X-First", "1");
+        \\    }
+        \\    if (!burrow.txnCount().in(1, 1)) {
+        \\        req.setHeader("X-Reused", "1");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    if (burrow.serverTxnCount().in(1, 65535)) {
+        \\        sreq.setHeader("X-Origin-Reused", burrow.serverTxnCount());
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    // Each case: the draw, the client connection's count, and what remap sets.
+    const Case = struct { draw: u16, count: u64, sampled: bool, first: bool };
+    for ([_]Case{
+        .{ .draw = 0, .count = 1, .sampled = true, .first = true },
+        .{ .draw = 9, .count = 2, .sampled = true, .first = false },
+        .{ .draw = 10, .count = 1, .sampled = false, .first = true },
+        .{ .draw = 105, .count = 5, .sampled = true, .first = false },
+    }) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.random_values = &.{c.draw};
+        host.txn_numbers[@backingInt(plan.TxnNumber.txn_count)] = c.count;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try expectHeader(&host, .client_request, "X-Sampled", if (c.sampled) &.{"1"} else &.{});
+        try expectHeader(&host, .client_request, "X-First", if (c.first) &.{"1"} else &.{});
+        try expectHeader(&host, .client_request, "X-Reused", if (c.first) &.{} else &.{"1"});
+    }
+
+    // The origin connection's count, and none when there is no connection.
+    for ([_]struct { ?u64, []const []const u8 }{ .{ 4, &.{"4"} }, .{ 0, &.{} }, .{ null, &.{} } }) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.txn_numbers[@backingInt(plan.TxnNumber.server_txn_count)] = c[0];
+        var scratch: [256]u8 = undefined;
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+        try expectHeader(&host, .server_request, "X-Origin-Reused", c[1]);
+    }
+}
+
+test "ids, counts and random numbers are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
+    const tail = "\n}";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "    if (burrow.random(0).in(0, 0)) {}" ++ tail, 3, "n is at least 1" },
+        .{ head ++ "    if (burrow.random(10).in(0, 10)) {}" ++ tail, 3, "burrow.random(10) is 0-9, so 10 is outside it" },
+        .{ head ++ "    if (burrow.random(10).eql(10)) {}" ++ tail, 3, "burrow.random(10) is 0-9" },
+        .{ head ++ "    if (burrow.random(70000).in(0, 1)) {}" ++ tail, 3, "at most 65535" },
+        .{ head ++ "    if (burrow.random(\"10\").in(0, 1)) {}" ++ tail, 3, "takes a plain decimal number" },
+        .{ head ++ "    if (burrow.random().in(0, 1)) {}" ++ tail, 3, "takes 1 argument(s), not 0" },
+        .{ head ++ "    if (burrow.txnCount().in(3, 1)) {}" ++ tail, 3, "range 3-1 is empty" },
+        .{ head ++ "    if (burrow.txnCount().startsWith(\"1\")) {}" ++ tail, 3, "a number supports in(lo, hi) and eql(n)" },
+        .{ head ++ "    if (burrow.txnId().eql(1)) {}" ++ tail, 3, "burrow.txnId() is part of a value" },
+        .{ head ++ "    if (burrow.sessionId().in(1, 2)) {}" ++ tail, 3, "burrow.sessionId() is part of a value" },
+        .{ head ++ "    if (burrow.uniqueId().eql(\"x\")) {}" ++ tail, 3, "burrow.uniqueId() is part of a value" },
+        .{ head ++ "    if (burrow.processId().exists()) {}" ++ tail, 3, "burrow.processId() is part of a value" },
+        .{ head ++ "    req.setHeader(\"X\", burrow.serverTxnCount());" ++ tail, 3, "only send_request and read_response have" },
+        .{ head ++ "    req.setHeader(\"X\", burrow.txnId(1));" ++ tail, 3, "takes 0 argument(s), not 1" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    if (burrow.serverTxnCount().eql(0)) {}\n}", 3, "only send_request and read_response have" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "a rules file declares at most max_states states" {
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(testing.allocator);

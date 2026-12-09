@@ -350,6 +350,49 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   else, such as `eql("hit")`, is an error when the rules load. Test a
   prefix with `startsWith("hit")`. It has no `exists()`.
 
+### Request ids, counts and random numbers
+
+These read what burrow knows about the request and its connections, and
+draw random numbers. Each works in every hook unless the table says
+otherwise.
+
+| Function | Value | Use |
+|----|----|----|
+| `burrow.txnId()` | burrow's id for the request, counting from 0 since it started. | Values |
+| `burrow.sessionId()` | burrow's id for the client connection, counting from 0 since it started. | Values |
+| `burrow.processId()` | A random UUID burrow made when it started. | Values |
+| `burrow.uniqueId()` | `processId()`, `-` and `txnId()`: an id no other request shares, even across restarts. It is not the `X-Request-Id` burrow sends the parent. | Values |
+| `burrow.txnCount()` | How many requests the client connection has carried, this one included: 1 for the first. | Values, `in` and `eql` |
+| `burrow.serverTxnCount()` | How many requests the connection to the parent carried before this one: 0 on a new connection. Only in `read_response`; in `send_request`, where the connection is not chosen yet, it is missing: no range holds and a value has nothing. | Values, `in` and `eql` |
+| `burrow.random(n)` | A random number from 0 to `n - 1`, drawn again each time it is read. `n` is 1 to 65535. | Values, `in` and `eql` |
+
+``` zig
+pub fn remap(req: burrow.ClientRequest) void {
+    req.setHeader("X-Unique-Id", burrow.uniqueId());
+    // Sample 1 request in 100.
+    if (burrow.random(100).eql(0)) {
+        req.setHeader("X-Trace", "1");
+    }
+}
+
+pub fn read_response(resp: burrow.ServerResponse) void {
+    if (burrow.serverTxnCount().in(1, 65535)) {
+        resp.setHeader("X-Reused-Connection", "1");
+    }
+}
+```
+
+- **Ranges** are `in(lo, hi)`, both ends included, and `eql(n)`, with
+  plain decimal numbers of at most 65535. A range `burrow.random(n)` can't
+  reach, such as `burrow.random(10).in(0, 10)`, is an error when the rules
+  load. So is `serverTxnCount()` in `remap` or `send_response`.
+- **Each read draws again.** `burrow.random(100)` in a condition and again
+  in a value are two numbers. To put one draw in several values, keep it
+  in a state with `roll.set(burrow.random(100))` and use `roll`; a state
+  is text, so it is tested with `eql` and the other text tests, not `in`.
+- **Ids are for values.** Ranges of ids mean nothing, so testing
+  `txnId()`, `sessionId()`, `processId()` or `uniqueId()` is an error.
+
 ### Regular expressions
 
 `matches` takes a Perl-compatible regular expression, as header_rewrite

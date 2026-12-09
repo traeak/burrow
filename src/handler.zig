@@ -162,6 +162,11 @@ pub const Handler = struct {
     counters: *stats.Counters,
     /// Request ids, for the access log and `X-Request-Id`.
     ids: access_log.Ids = .{ .prefix = 0 },
+    /// For rules: the UUID made at startup, and the next request's and
+    /// client connection's ids.
+    process_id: [36]u8 = "00000000-0000-0000-0000-000000000000".*,
+    next_txn_id: std.atomic.Value(u64) = .init(0),
+    next_session_id: std.atomic.Value(u64) = .init(0),
 
     /// One client connection, as its requests see it.
     pub const Client = struct {
@@ -172,6 +177,10 @@ pub const Handler = struct {
         mark: *dscp.Mark,
         /// Everything written to it, counted.
         counted: *const Counted,
+        /// Its id, for rules, and the requests it has carried, the one
+        /// being served included.
+        session_id: u64 = 0,
+        requests: u64 = 0,
     };
 
     /// The current rules and settings, with a reference for the caller.
@@ -231,6 +240,9 @@ pub const Handler = struct {
             .mark = mark,
             .request_id = "",
             .keep_alive = request.head.keep_alive and !g.connection_close and !h.isDraining(),
+            .txn_id = h.next_txn_id.fetchAdd(1, .monotonic),
+            .session_id = client.session_id,
+            .txn_count = client.requests,
         };
         // Every request with a response, early refusals (400, 408, 413)
         // included.
@@ -384,6 +396,11 @@ const Request = struct {
     mark: *dscp.Mark,
     /// What the rules files remember for this request (`burrow.state`).
     rules_states: rules_host.States = .{},
+    /// For rules: this request's id, its client connection's, and the
+    /// requests that connection has carried, this one included.
+    txn_id: u64,
+    session_id: u64,
+    txn_count: u64,
     /// `X-Request-Id`: the client's, or one burrow made.
     request_id: []const u8,
     /// For the access log: the last parent asked, its status, the time to
@@ -835,6 +852,8 @@ const Request = struct {
         throttler: ?*thread.Throttler = null,
         /// The parent's counters, for a failure while reading the body.
         counters: ?*stats.Parent = null,
+        /// The exchanges the parent connection carried before this one.
+        parent_uses: ?u32 = null,
 
         /// Closes the body (the connection is reused only if it was read
         /// to its end) and lets the rule's next request go.
@@ -1299,7 +1318,7 @@ const Request = struct {
             if (last.stream) |b| b.destroy(h.pool);
             // A response with no body has no stream.
             if (streamed and resp.stream == null) out.destroy(h.pool);
-            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = if (to.proxy) |p| p.name else "", .stream = resp.stream, .pool = h.pool, .counters = counters };
+            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = if (to.proxy) |p| p.name else "", .stream = resp.stream, .pool = h.pool, .counters = counters, .parent_uses = resp.conn_uses };
             if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, to.timeout_ms);
             last.fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch {
                 if (last.stream) |b| b.destroy(h.pool);
@@ -1453,6 +1472,11 @@ const Request = struct {
             .url = r.rules_url,
             .mark = r.mark,
             .states = &r.rules_states,
+            .io = r.h.io,
+            .txn_id = r.txn_id,
+            .session_id = r.session_id,
+            .txn_count = r.txn_count,
+            .process_id = &r.h.process_id,
         };
         host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
         return host;
@@ -1530,6 +1554,7 @@ const Request = struct {
     /// failed under `.fail_closed`.
     fn readResponseHook(r: *Request, got: *Got) !bool {
         var host = try r.rulesHost();
+        host.server_txn_count = got.parent_uses;
         var resp = try rules_host.Msg.init(r.arena, got.fields, got.status);
         host.msgs[@backingInt(rules_host.Target.server_response)] = &resp;
         if (rules_host.run(r.rule_set, .read_response, &host) == .failed) return false;
