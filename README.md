@@ -293,7 +293,8 @@ and does not tunnel.
 A parent whose `url` is `https://` is asked over TLS (1.2 or 1.3), on
 OpenSSL as for clients. Its certificate must be trusted by the system's
 CAs (OpenSSL's default locations; `SSL_CERT_FILE` or `SSL_CERT_DIR` in
-burrow's environment replace them), must name the parent's host, and is
+burrow's environment replace them) or by a CA in burrow.zon's
+`parent_ca_file` (PEM, trusted as well; a restart takes up a change), must name the parent's host, and is
 checked against the clock at every handshake. A parent named by an IP
 address must have it in its certificate; a name is also sent as SNI.
 TLS connections are kept open and reused, as plain ones are, up to
@@ -332,9 +333,8 @@ A parent in `remap.zon` can be asked through a forward proxy:
   `send_request` doesn't apply. Inside a tunnel it does, as without a
   proxy.
 - **Failures.** A 407 from the proxy, a CONNECT it refuses, or no
-  connection to it, fails that attempt like an unreachable parent: with
-  `consistent_hash` the retry goes to the next parent, and the client gets
-  502 when none answer. For an `http://` parent, any other status the proxy
+  connection to it, fails that attempt like an unreachable parent: the
+  retry goes to the next parent, and the client gets 502 when none answer. For an `http://` parent, any other status the proxy
   sends, such as its own 502 or 503, is the parent's answer, and
   `retry_codes` applies to it.
 - **Limits.** The proxy is `http://`, with a name or an IPv4 address;
@@ -713,6 +713,9 @@ The response is `no-store`; other methods get 405.
 - **Retries go to another parent.** Go grove takes the next point on the
   ring, which with 1024 points per parent is usually the same parent. The
   first choice is unchanged (checked against Go's own chash).
+- **`round_robin` takes turns.** Each request of a rule goes to the next
+  of its parents, and a retry to the one after; Go grove always asked the
+  first. Weights are for `consistent_hash` only.
 - **Config is ZON only.** `rfc_compliant` is now `request_cache_control`;
   remap keys with hyphens use underscores (`query_string`,
   `certificate_file`, `certificate_key_file`, `connection_close`), and

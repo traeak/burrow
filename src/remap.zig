@@ -64,6 +64,8 @@ pub const Rule = struct {
     retry_codes: []const u16,
     /// For `.consistent_hash` parent selection.
     ring: ?chash.Ring = null,
+    /// Round robin's next turn, shared by every request of the rule.
+    rr_next: ?*std.atomic.Value(usize) = null,
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
     range_miss: RangeMiss = .full,
@@ -93,8 +95,17 @@ pub const Rule = struct {
         return std.mem.concat(arena, u8, &.{ m, ":", try r.cacheUrl(arena, from_uri) });
     }
 
-    /// The parent to try after `failures` failed ones.
-    pub fn parent(r: *const Rule, path: []const u8, query: []const u8, failures: usize) *const To {
+    /// Where a request's parents start: for round robin the next in turn,
+    /// else 0. Taken once per request; `parent` counts from it.
+    pub fn firstParent(r: *const Rule) usize {
+        if (r.parent_selection != .round_robin) return 0;
+        const next = r.rr_next orelse return 0;
+        return next.fetchAdd(1, .monotonic);
+    }
+
+    /// The parent to try after `failures` failed ones; `start` is
+    /// `firstParent`'s.
+    pub fn parent(r: *const Rule, path: []const u8, query: []const u8, failures: usize, start: usize) *const To {
         switch (r.parent_selection) {
             .consistent_hash => if (r.ring) |ring| {
                 // Hashed on the decoded path (Go's `r.URL.Path`), and the
@@ -108,8 +119,9 @@ pub const Rule = struct {
                 };
                 if (ring.parent(name, failures)) |i| return &r.to[i];
             },
-            // Go grove has no round robin: it uses the first parent.
-            .round_robin => {},
+            // Each request the next parent in turn, each retry the one
+            // after; weights are for consistent hashing.
+            .round_robin => return &r.to[(start +% failures) % r.to.len],
         }
         return &r.to[0];
     }
@@ -349,6 +361,10 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
             .range_miss = range_miss,
             .rules_file = nonEmpty(jr.rules_file),
         };
+        if (ps == .round_robin) {
+            r.rr_next = try arena.create(std.atomic.Value(usize));
+            r.rr_next.?.* = .init(0);
+        }
         if (ps == .consistent_hash) {
             const nodes = try arena.alloc(chash.Ring.Node, tos.len);
             for (tos, nodes) |t, *n| n.* = .{ .name = t.url, .proxy_host = if (t.proxy_url) |p| proxyHost(p) else null, .weight = t.weight };
@@ -529,6 +545,27 @@ test "proxy_url is parsed when the rules load, and bad ones are refused" {
     }
 }
 
+test "round robin takes each parent in turn, and a retry the next one" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\.{ .retry_num = 2, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, .rules = .{.{
+        \\    .from = "http://a",
+        \\    .to = .{ .{ .url = "http://p0" }, .{ .url = "http://p1" }, .{ .url = "http://p2" } },
+        \\}} }
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    const r = &rs.rules[0];
+    for (0..7) |i| {
+        const start = r.firstParent();
+        try testing.expectEqual(i, start);
+        for (0..3) |f| {
+            try testing.expectEqual(&r.to[(i + f) % 3], r.parent("/x", "", f, start));
+        }
+    }
+}
+
 test "parent hashing decodes the path" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
@@ -551,7 +588,7 @@ test "parent hashing decodes the path" {
         var buf: [64]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         for (decoded) |c| if (c == ' ' or c >= 0x80) try w.print("%{X:0>2}", .{c}) else try w.writeByte(c);
-        try testing.expectEqual(r.parent(decoded, "", 0), r.parent(w.buffered(), "", 0));
+        try testing.expectEqual(r.parent(decoded, "", 0, 0), r.parent(w.buffered(), "", 0, 0));
     }
 }
 

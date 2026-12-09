@@ -46,6 +46,9 @@ pub const Config = struct {
     concurrent_rule_requests: u32 = 100000,
     cert_file: []const u8 = "",
     key_file: []const u8 = "",
+    /// PEM certificates of CAs that https parents' certificates may chain
+    /// to, trusted as well as the system's.
+    parent_ca_file: []const u8 = "",
     interface_name: []const u8 = "",
     /// Send `Connection: close` with every response (to drain a cache).
     connection_close: bool = false,

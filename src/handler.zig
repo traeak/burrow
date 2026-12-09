@@ -1241,8 +1241,9 @@ const Request = struct {
         const idempotent = rfc.idempotentMethod(r.method);
         var last: Got = r.failedGot();
         var failures: usize = 0;
+        const start = rule.firstParent();
         while (failures <= rule.retry_num) : (failures += 1) {
-            const to = rule.parent(path, query, failures);
+            const to = rule.parent(path, query, failures, start);
             const uri = r.mappedUri(rule, to.url, rule.query_string.remap) catch return last;
             var opts = g.parent_options;
             opts.timeout_ms = to.timeout_ms;

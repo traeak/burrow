@@ -155,7 +155,8 @@ pub fn main(init: std.process.Init) !void {
     // TLS both ways: to clients (below) and to https parents.
     burrow.tls.init() catch fatal("cannot set up TLS", .{});
     var tdiag: burrow.tls.Diagnostic = .{};
-    var parent_tls = burrow.tls.Client.init(null, &tdiag) catch fatal("TLS for parents: {s}", .{tdiag.message});
+    const ca_file: ?[]const u8 = if (cfg.parent_ca_file.len != 0) cfg.parent_ca_file else null;
+    var parent_tls = burrow.tls.Client.init(ca_file, &tdiag) catch fatal("TLS for parents: {s}", .{tdiag.message});
     defer parent_tls.deinit();
     var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls };
     defer pool.deinit();
