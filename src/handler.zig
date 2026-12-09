@@ -1554,7 +1554,7 @@ const Request = struct {
     /// failed under `.fail_closed`.
     fn readResponseHook(r: *Request, got: *Got) !bool {
         var host = try r.rulesHost();
-        host.server_txn_count = got.parent_uses;
+        host.server_txn_count = if (got.parent_uses) |n| n else null;
         var resp = try rules_host.Msg.init(r.arena, got.fields, got.status);
         host.msgs[@backingInt(rules_host.Target.server_response)] = &resp;
         if (rules_host.run(r.rule_set, .read_response, &host) == .failed) return false;
