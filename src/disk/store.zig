@@ -391,6 +391,19 @@ pub const Store = struct {
         return filed;
     }
 
+    /// Whether `key`'s entry has seq `seq` and the record holding its body
+    /// is among the next `window` bytes the writer will write over (a
+    /// pad's included): the oldest part of the log, soon evicted.
+    pub fn nearEviction(s: *Store, key: []const u8, seq: u64, window: u64) bool {
+        const hash = keyHash(key);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        const e = s.index.get(hash) orelse return false;
+        if (e.seq != seq) return false;
+        const ahead = if (e.body_off >= s.head) e.body_off - s.head else s.sb.log_end - s.head + (e.body_off - s.sb.log_start);
+        return ahead < window;
+    }
+
     /// The seq of `key`'s entry, if it has one.
     pub fn entrySeq(s: *Store, key: []const u8) ?u64 {
         const hash = keyHash(key);

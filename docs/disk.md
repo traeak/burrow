@@ -18,8 +18,8 @@ Decided 2026-12-09:
 - Tombstones are queued like stores (never dropped): a crash can lose the
   last few, and those objects come back after a restart, still subject to
   freshness and revalidation.
-- Eviction is oldest written first (a ring); rewriting hot hits may come
-  later as an option.
+- Eviction is oldest written first (a ring); a disk hit about to be
+  overwritten is written again (`rewrite_window_pct`, step 5).
 
 - Write-through: every object the memory cache keeps is also queued for
   disk. A crash loses only what was still queued (victim writes would
@@ -211,8 +211,15 @@ step 3 decides.
 
 Oldest written first (the log is a ring), as in ATS. That is not least
 recently used: an object read often is overwritten as soon as one read
-once. Rewriting a hit that lies in the oldest part of the log keeps it, at
-the cost of writes (see the open questions).
+once. A hit read from the store whose body's record lies within
+`rewrite_window_pct` (default 25) of the log ahead of the writer is
+queued to be written again: a new record, filed as a store of the key
+would be, while the entry it was read from serves until then. It costs a
+write per such hit, and is skipped when the queue is half full, so it
+never makes room by dropping new objects. Only lookups that miss memory
+read the store: an object kept hot in memory is never read from disk,
+and ages out of the store all the same (missing after a restart, until
+fetched again).
 
 ## How it is verified
 
@@ -384,4 +391,24 @@ derivation, directory layout and the port of ATS's recovery.
    The crash test's twin needed two allowances, both the store being
    right: a write that crashed after wrapping leaves its pad, which
    replay keeps; and a head at the log's end is its start.
-5. Rewriting hot hits, if wanted.
+5. Rewriting hits about to be overwritten. Done: `DiskTier.find` checks a
+   hit read from the store with `Store.nearEviction` (the body's record,
+   which for an update is the older one, within the window ahead of the
+   head) and queues the object again under `mutex`, without taking the
+   entry, unless the key has a pending write or the queue is half full.
+   The hit is then returned as a queue hit, so `promote` takes it. A
+   freshen that cancels a pending write (a rewrite, or any store) is now
+   written whole, not as an update: the canceled record may be on disk,
+   replay would file it, and an update over the entry before it would be
+   refused, bringing back the old fields after a crash.
+   Tests, in `disk_tier.zig`:
+   - a hit in the oldest quarter is written again and still served after
+     the writer passes its old record (control: window 0, it is gone);
+   - the hit that queued a rewrite is promoted to memory (control:
+     returned as a store hit, `promote` refuses it);
+   - a freshen while the rewrite's record is written but not filed
+     serves the new fields after a crash (control: written as an update
+     over the old entry, replay refuses it and the old fields come back);
+     a drop at the same point stays dropped after a crash (control: no
+     tombstone, the rewrite's record brings it back).
+   Still open: objects hot in memory are never rewritten (see Eviction).

@@ -71,6 +71,7 @@ has open:
 | `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`), or shares one with a cyclone tier of the same name. |
 | `queue_bytes` | Objects waiting to be written (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
+| `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
 
 Lookups go to memory, then this tier, then the cyclone tier, then the
 parents; a hit here is read whole and checked before it is sent, and kept
@@ -588,7 +589,7 @@ one:
                 "read_failures": 0, "queued": 1, "queued_bytes": 0,
                 "written": 1, "dropped": 0, "canceled": 0,
                 "write_errors": 0, "checkpoint_errors": 0,
-                "forced_checkpoints": 0, "removed": 0, "updates": 0,
+                "forced_checkpoints": 0, "removed": 0, "rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
                               "stop": "older_record", ... } } }
@@ -633,7 +634,8 @@ requests are not counted.
   queue), `read_failures` records that failed a check or were
   overwritten while read, `dropped` objects not written for a full
   queue, `canceled` writes a newer store or an invalidation made
-  pointless, `updates` freshened objects written as new metadata over
+  pointless, `rewrites` hits written again before the writer reached
+  them, `updates` freshened objects written as new metadata over
   the stored body (`updates_whole` written whole instead, their body
   gone), `tombstones` invalidations written to last through a crash,
   and `recovery` what opening the store found. `admitted` and `refused` count the new responses that

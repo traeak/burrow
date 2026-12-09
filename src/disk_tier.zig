@@ -46,6 +46,15 @@ pub const Options = struct {
     skip_promote_check: bool = false,
     /// Tests: `stop` writes no checkpoint, as a crash would not.
     no_stop_checkpoint: bool = false,
+    /// Hits whose body lies within this share of the log ahead of the
+    /// writer (soon overwritten) are written again (0: never).
+    rewrite_window_pct: u8 = 25,
+    /// A negative control: a hit that queues a rewrite is returned as
+    /// read from the store (which `promote` then refuses).
+    rewrite_hit_as_seq: bool = false,
+    /// A negative control: a freshen that cancels a pending write is still
+    /// written as an update over the entry it took.
+    update_over_canceled: bool = false,
     /// A negative control: `drop` queues no tombstone.
     no_tombstones: bool = false,
     /// A negative control: an update refers to the stored body whatever
@@ -70,6 +79,8 @@ pub const Counters = struct {
     write_errors: std.atomic.Value(u64) = .init(0),
     checkpoint_errors: std.atomic.Value(u64) = .init(0),
     removed: std.atomic.Value(u64) = .init(0),
+    /// Hits written again, being near the oldest end of the log.
+    rewrites: std.atomic.Value(u64) = .init(0),
     /// Of `written`: updates (metadata only).
     updates: std.atomic.Value(u64) = .init(0),
     /// Updates written whole instead: the body they referred to was gone
@@ -185,8 +196,11 @@ pub const DiskTier = struct {
             if (was.any()) t.queueTombstone(hash, key);
             return;
         }
-        // An update needs the body in the store: the entry just taken.
-        const base = if (freshened) was.entry else null;
+        // An update needs the body in the store: the entry just taken. Not
+        // if a write of the key was canceled: it may be on disk already,
+        // and replay would file it, and refuse the update over another
+        // body (the object is written whole instead).
+        const base = if (freshened and (!was.job or t.opts.update_over_canceled)) was.entry else null;
         const job = t.gpa.create(Job) catch return t.dropOnOom(hash, key, was);
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
@@ -299,7 +313,7 @@ pub const DiskTier = struct {
                 return .{ .obj = job.obj.?.retain(), .from = .{ .job = job } };
             }
         }
-        return t.read(key) catch |err| switch (err) {
+        const hit = t.read(key) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 _ = t.counters.read_failures.fetchAdd(1, .monotonic);
@@ -307,7 +321,46 @@ pub const DiskTier = struct {
                 std.debug.print("burrow: disk: reading {s}: {s}\n", .{ key, @errorName(err) });
                 return null;
             },
+        } orelse return null;
+        return t.rewriteIfOld(key, hash, hit);
+    }
+
+    /// A hit whose body is about to be overwritten (the oldest part of the
+    /// log) is queued to be written again, as `keep` would but leaving
+    /// the entry in place until the new record is filed; skipped when the
+    /// queue is half full or the key changed since it was read. Returned
+    /// as a queue hit then, so `promote` takes it.
+    fn rewriteIfOld(t: *DiskTier, key: []const u8, hash: KeyHash, hit: Hit) Hit {
+        if (t.opts.rewrite_window_pct == 0) return hit;
+        const window = t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
+        const obj = hit.obj;
+        const bytes = obj.body.len + key.len;
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes / 2) return hit;
+        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.seq, window)) return hit;
+        const job = t.gpa.create(Job) catch return hit;
+        job.* = .{
+            .key = t.gpa.dupe(u8, key) catch {
+                t.gpa.destroy(job);
+                return hit;
+            },
+            .hash = hash,
+            .obj = obj.retain(),
+            .bytes = bytes,
         };
+        t.pending.put(t.gpa, hash, job) catch {
+            obj.release();
+            t.gpa.free(job.key);
+            t.gpa.destroy(job);
+            return hit;
+        };
+        t.queue.append(&job.node);
+        t.queued_bytes += bytes;
+        _ = t.counters.rewrites.fetchAdd(1, .monotonic);
+        t.cond.signal(t.io);
+        if (t.opts.rewrite_hit_as_seq) return hit;
+        return .{ .obj = obj, .from = .{ .job = job } };
     }
 
     /// Keeps a hit in `mem` (`MemCache.add`), unless the key has changed
@@ -381,6 +434,7 @@ pub const DiskTier = struct {
         checkpoint_errors: u64,
         forced_checkpoints: u64,
         removed: u64,
+        rewrites: u64,
         updates: u64,
         updates_whole: u64,
         tombstones: u64,
@@ -410,6 +464,7 @@ pub const DiskTier = struct {
             .checkpoint_errors = c.checkpoint_errors.load(.monotonic),
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
             .removed = c.removed.load(.monotonic),
+            .rewrites = c.rewrites.load(.monotonic),
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),
             .tombstones = c.tombstones.load(.monotonic),
@@ -821,5 +876,165 @@ test "a freshened object is written as an update over the stored body" {
         // Negative control: without the body check the update serves the
         // old body under the new fields.
         try testing.expectEqualStrings(if (control) "old body" else "new body", g.body);
+    }
+}
+
+/// Keeps filler objects until `key`'s record (seq `seq`) is within the
+/// rewrite window ahead of the writer. Returns how many are written.
+fn fillUntilNear(t: *DiskTier, key: []const u8, seq: u64, written: u64) !u64 {
+    const filler: [32 * 1024]u8 = @splat('f');
+    const o = try testObj(&filler, 200);
+    defer o.release();
+    const window = t.store.sb.logLen() / 100 * 25;
+    var n = written;
+    var i: usize = 0;
+    while (!t.store.nearEviction(key, seq, window)) : (i += 1) {
+        if (i > 1000) return error.NeverNear;
+        var key_buf: [32]u8 = undefined;
+        t.keep(try std.fmt.bufPrint(&key_buf, "GET:http://fill/{d}", .{i}), o);
+        n += 1;
+        try waitWritten(t, n);
+    }
+    return n;
+}
+
+/// Keeps filler objects until the record `seq` is overwritten.
+fn fillPast(t: *DiskTier, seq: u64, written: u64) !void {
+    const filler: [32 * 1024]u8 = @splat('g');
+    const o = try testObj(&filler, 200);
+    defer o.release();
+    var n = written;
+    var i: usize = 0;
+    while (t.store.oldest_live.load(.acquire) <= seq) : (i += 1) {
+        if (i > 1000) return error.NeverPast;
+        var key_buf: [32]u8 = undefined;
+        t.keep(try std.fmt.bufPrint(&key_buf, "GET:http://past/{d}", .{i}), o);
+        n += 1;
+        try waitWritten(t, n);
+    }
+}
+
+test "a hit about to be overwritten is written again" {
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const t = try tt.open(.{ .checkpoint_interval_s = 0, .rewrite_window_pct = if (control) 0 else 25 });
+        defer t.stop();
+        const a = try testObj("hot object", 200);
+        defer a.release();
+        t.keep("GET:http://hot", a);
+        try waitWritten(t, 1);
+        const seq = t.store.entrySeq("GET:http://hot").?;
+        var n = try fillUntilNear(t, "GET:http://hot", seq, 1);
+        // In the oldest quarter: rewritten (with the window at 0, not).
+        const hit = (try t.find("GET:http://hot")).?;
+        hit.obj.release();
+        try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.rewrites.load(.monotonic));
+        if (!control) {
+            n += 1;
+            try waitWritten(t, n);
+        }
+        try fillPast(t, seq, n);
+        const got = try t.lookup("GET:http://hot");
+        defer if (got) |o| o.release();
+        // Negative control: never rewritten, it was overwritten.
+        try testing.expectEqual(control, got == null);
+        if (got) |o| try testing.expectEqualStrings("hot object", o.body);
+    }
+}
+
+test "a hit that queues a rewrite is promoted to memory" {
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var mem: MemCache = .init(testing.allocator, testing.io, 1 << 20);
+        defer mem.deinit();
+        const t = try tt.open(.{ .checkpoint_interval_s = 0, .rewrite_hit_as_seq = control });
+        defer t.stop();
+        const a = try testObj("hot object", 200);
+        defer a.release();
+        t.keep("GET:http://hot", a);
+        try waitWritten(t, 1);
+        const seq = t.store.entrySeq("GET:http://hot").?;
+        _ = try fillUntilNear(t, "GET:http://hot", seq, 1);
+        const hit = (try t.find("GET:http://hot")).?;
+        defer hit.obj.release();
+        try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
+        t.promote("GET:http://hot", hit, &mem);
+        const in_mem = mem.get("GET:http://hot");
+        defer if (in_mem) |o| o.release();
+        // Negative control: returned as read from the store, the hit is
+        // refused (the key has a pending write).
+        try testing.expectEqual(control, in_mem == null);
+    }
+}
+
+/// While a rewrite's record is on disk but not yet filed: a freshen of
+/// the key, or a drop.
+const DuringRewrite = struct {
+    t: *DiskTier,
+    obj: ?*CacheObj,
+    fired: bool = false,
+
+    fn hook(ctx: *anyopaque) void {
+        const d: *DuringRewrite = @ptrCast(@alignCast(ctx));
+        if (d.fired) return;
+        d.fired = true;
+        if (d.obj) |o| d.t.freshen("GET:http://hot", o) else d.t.drop("GET:http://hot");
+    }
+};
+
+test "a freshen or a drop during a rewrite lasts through a crash" {
+    for ([_]bool{ false, true }) |freshen| {
+        for ([_]bool{ false, true }) |control| {
+            var tt = try TestTier.init();
+            defer tt.deinit();
+            const v2 = try testObj("hot object", 299);
+            defer v2.release();
+            {
+                const t = try tt.open(.{
+                    .checkpoint_interval_s = 0,
+                    .no_stop_checkpoint = true,
+                    .update_over_canceled = freshen and control,
+                    .no_tombstones = !freshen and control,
+                });
+                defer t.stop();
+                const a = try testObj("hot object", 200);
+                defer a.release();
+                t.keep("GET:http://hot", a);
+                try waitWritten(t, 1);
+                const seq = t.store.entrySeq("GET:http://hot").?;
+                const n = try fillUntilNear(t, "GET:http://hot", seq, 1);
+                var during: DuringRewrite = .{ .t = t, .obj = if (freshen) v2 else null };
+                t.store.hooks.after_write = .{ .ctx = &during, .f = DuringRewrite.hook };
+                const hit = (try t.find("GET:http://hot")).?;
+                hit.obj.release();
+                try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
+                // The rewrite is canceled; a freshen's write follows.
+                if (freshen) try waitWritten(t, n + 1) else {
+                    for (0..400) |_| {
+                        if (t.counters.tombstones.load(.acquire) >= 1 or (control and during.fired)) break;
+                        try testing.io.sleep(.fromMilliseconds(5), .awake);
+                    }
+                    try testing.io.sleep(.fromMilliseconds(20), .awake);
+                }
+                try testing.expect(during.fired);
+            }
+            // A crash (no checkpoint at stop): replay files the rewrite's
+            // record, which was written.
+            const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+            defer t.stop();
+            const got = try t.lookup("GET:http://hot");
+            defer if (got) |o| o.release();
+            if (freshen) {
+                // Negative control: the update over the canceled rewrite's
+                // base is refused by replay; the old fields come back.
+                try testing.expectEqual(@as(u16, if (control) 200 else 299), got.?.code);
+            } else {
+                // Negative control: without a tombstone the dropped key is
+                // back.
+                try testing.expectEqual(control, got != null);
+            }
+        }
     }
 }

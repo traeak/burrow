@@ -97,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
         const t = burrow.disk_tier.DiskTier.open(gpa, io, dc.path, .{
             .queue_bytes = dc.queue_bytes,
             .checkpoint_interval_s = dc.checkpoint_interval_s,
+            .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
             .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         }) catch |err| fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) });
         disk_tier = t;

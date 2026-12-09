@@ -119,6 +119,10 @@ pub const Disk = struct {
     /// when the writer needs one). What was written since the last one
     /// is replayed at start.
     checkpoint_interval_s: u32 = 60,
+    /// A disk hit whose object is within this percentage of the store
+    /// ahead of the writer (soon overwritten: eviction is oldest written
+    /// first) is written again (0: never).
+    rewrite_window_pct: u8 = 25,
 };
 
 pub const Cyclone = struct {
