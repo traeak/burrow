@@ -826,10 +826,9 @@ const Request = struct {
             const io = j.h.io;
             const f = j.obj.fill.?;
             const b = j.body;
-            // All of it within the parent's `timeout_ms`, as a body read
-            // whole always was; a windowed one as fast as its readers go,
-            // each read bounded alone.
-            if (b.read_timeout_ms != 0 and !f.windowed()) b.read_until_ms = watchdog.nowMs(io) + b.read_timeout_ms;
+            // Each read must make progress within the parent's
+            // `timeout_ms` (`Body.watch`); there is no bound on the whole,
+            // since clients are sent it as it comes.
             var failure: ?anyerror = null;
             var filled: usize = 0;
             while (filled < f.total) {
@@ -854,7 +853,6 @@ const Request = struct {
                 filled += n;
                 f.add(n);
             }
-            b.read_until_ms = null;
             b.destroy(j.pool);
             if (j.throttler) |t| t.release(io);
             if (failure) |err| {

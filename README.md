@@ -156,7 +156,7 @@ Parent timeouts:
 | Key | Where | Description |
 | --- | --- | --- |
 | `parent_request_timeout_ms` | burrow.toml (default 30000) | Time to connect to a parent, TLS handshake included. |
-| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last body byte (a body sent while it is read is still read within it; a slow client may take longer to receive it); except for a body too large to store ([Large responses](#large-responses)), passed on or shared as it arrives, which has `timeout_ms` to its response head and then for each read to make progress (slow clients may make it take longer in all). The most specific level wins. |
+| `timeout_ms` | remap.toml: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last byte of a body read whole before it is sent (up to 256 KiB, or chunked). A body sent as it arrives ([Large responses](#large-responses)) has `timeout_ms` to its response head and then for each read to make progress, with no bound on the whole (a slow parent that keeps sending, or slow clients, may make it take longer). The most specific level wins. |
 | `parent_response_header_timeout_ms` | burrow.toml (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
 | `header_timeout_ms` | remap.toml: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
 | `parent_request_idle_connection_timeout_ms` | burrow.toml (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
@@ -372,8 +372,9 @@ If the parent fails partway through a body being sent, every client
 being sent it has its connection closed with the response short (RFC
 9112 §8: a Content-Length not reached, or no last chunk), never ended
 as if complete, and nothing is stored; the next request fetches again.
-A response read whole that is cut short is a 502, or a 504 if the
-parent stopped sending for `timeout_ms`. Without a Content-Length, an
+A response read whole that is cut short is a 502, or a 504 if it took
+longer than `timeout_ms`; a client sent nothing yet of a body sent as it
+arrives gets the same if the parent stops sending for `timeout_ms`. Without a Content-Length, an
 HTTP/1.0 client gets the body delimited by the connection's close.
 
 ### Memory admission
