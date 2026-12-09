@@ -1,0 +1,194 @@
+#!/bin/sh
+# End-to-end check of burrow's disk tier (docs/disk.md): objects stored
+# through burrow come back from disk, byte for byte and without the
+# origin, after burrow is killed (SIGKILL) and after a clean stop; an
+# invalidation reaches the origin; a stale object from disk is revalidated
+# with a 304, and its freshened copy read back after a restart. Negative
+# control: restarted on an empty store, the same check fails.
+#
+# usage: tools/check-disk.sh   (after `zig build`; needs python3 and curl)
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+burrow="$here/../zig-out/bin/burrow"
+[ -x "$burrow" ] || { echo "build burrow first (zig build)" >&2; exit 1; }
+T=$(mktemp -d)
+origin_pid=
+burrow_pid=
+cleanup() {
+    if [ -n "$burrow_pid" ]; then kill -9 "$burrow_pid" 2>/dev/null || true; fi
+    if [ -n "$origin_pid" ]; then kill "$origin_pid" 2>/dev/null || true; fi
+    rm -rf "${T:?}"
+}
+trap cleanup EXIT INT TERM
+
+free_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+oport=$(free_port)
+bport=$(free_port)
+n=40
+
+: > "$T/origin.log"
+python3 "$here/disk-origin.py" serve "$oport" "$T/origin.log" &
+origin_pid=$!
+
+cat > "$T/remap.zon" <<ZON
+.{
+    .retry_num = 0,
+    .retry_codes = .{},
+    .timeout_ms = 5000,
+    .parent_selection = .round_robin,
+    .stats = .{ .allow = .{"127.0.0.1/32"} },
+    .rules = .{
+        .{ .name = "t", .from = "http://127.0.0.1:$bport", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+    },
+}
+ZON
+write_config() { # store
+    cat > "$T/burrow.zon" <<ZON
+.{
+    .port = $bport,
+    .https_port = 0,
+    .cache_size_bytes = 2097152,
+    .max_object_bytes = 1048576,
+    .stats_path = "/_stats",
+    .remap_rules_file = "$T/remap.zon",
+    .disk = .{ .path = "$1", .checkpoint_interval_s = 1 },
+}
+ZON
+}
+
+start() {
+    "$burrow" -cfg "$T/burrow.zon" > "$T/burrow.out" 2>&1 &
+    burrow_pid=$!
+    i=0
+    until curl -s -o /dev/null "http://127.0.0.1:$bport/_stats"; do
+        i=$((i + 1))
+        if [ $i -gt 100 ]; then cat "$T/burrow.out" >&2; echo "burrow did not start" >&2; exit 1; fi
+        sleep 0.1
+    done
+}
+
+stat() { # a field of the default cache's disk stats, or of requests
+    curl -s "http://127.0.0.1:$bport/_stats" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+d = [c for c in s["caches"] if c["name"] == ""][0]["disk"]
+k = sys.argv[1]
+print(s["requests"][k[9:]] if k.startswith("requests.") else d[k])' "$1"
+}
+
+origin_gets() {
+    grep -c '^GET /o/' "$T/origin.log" || true
+}
+
+stop() {
+    kill -TERM "$burrow_pid"
+    wait "$burrow_pid" 2>/dev/null || true
+    burrow_pid=
+}
+
+wait_written() { # count
+    i=0
+    until [ "$(stat written)" -ge "$1" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: not written" >&2; exit 1; }
+        sleep 0.1
+    done
+}
+
+fetch_stale() {
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/s/1"
+    python3 "$here/disk-origin.py" body 1001 > "$T/want"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /s/1 differs from the origin's" >&2; exit 1; }
+}
+
+# Every object through burrow, compared with the origin's body.
+fetch_all() {
+    k=1
+    while [ $k -le $n ]; do
+        curl -sf -o "$T/got" "http://127.0.0.1:$bport/o/$k"
+        python3 "$here/disk-origin.py" body $k > "$T/want"
+        cmp -s "$T/got" "$T/want" || { echo "FAIL: /o/$k differs from the origin's" >&2; exit 1; }
+        k=$((k + 1))
+    done
+}
+
+"$burrow" -format-disk "$T/store" 64M -avg-object 16K
+"$burrow" -format-disk "$T/empty" 64M -avg-object 16K
+if "$burrow" -format-disk "$T/store" 64M 2> "$T/err"; then
+    echo "FAIL: formatting a store again was not refused" >&2; exit 1
+fi
+
+write_config "$T/store"
+start
+fetch_all
+[ "$(origin_gets)" -eq $n ] || { echo "FAIL: expected $n origin fetches" >&2; exit 1; }
+i=0
+until [ "$(stat written)" -ge $n ]; do
+    i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: not all written" >&2; exit 1; }
+    sleep 0.1
+done
+if "$burrow" -format-disk "$T/store" 64M -force 2> "$T/err"; then
+    echo "FAIL: formatting a store in use was not refused" >&2; exit 1
+fi
+grep -q 'in use' "$T/err"
+
+# Killed: what was written since the last checkpoint is replayed.
+kill -9 "$burrow_pid"
+wait "$burrow_pid" 2>/dev/null || true
+burrow_pid=
+start
+grep 'disk' "$T/burrow.out"
+fetch_all
+[ "$(origin_gets)" -eq $n ] || { echo "FAIL: after SIGKILL, the origin was asked again" >&2; exit 1; }
+[ "$(stat requests.disk_hit)" -eq $n ] || { echo "FAIL: expected $n disk hits" >&2; exit 1; }
+[ "$(stat read_failures)" -eq 0 ]
+echo "ok: after SIGKILL, $n objects from disk"
+
+# An invalidation: the next GET goes to the origin.
+curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/5"
+curl -sf -o /dev/null "http://127.0.0.1:$bport/o/5"
+[ "$(origin_gets)" -eq $((n + 1)) ] || { echo "FAIL: /o/5 was served after a POST invalidated it" >&2; exit 1; }
+echo "ok: a POST invalidates the disk copy"
+
+# A clean stop: checkpointed, nothing to replay.
+kill -TERM "$burrow_pid"
+wait "$burrow_pid" 2>/dev/null || true
+burrow_pid=
+start
+grep -q 'replayed, stopped' "$T/burrow.out"
+before=$(origin_gets)
+fetch_all
+[ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after a clean stop, the origin was asked again" >&2; exit 1; }
+echo "ok: after a clean stop, $n objects from disk"
+
+# Stale on disk: revalidated (a 304), and the freshened copy written back
+# (with only the Vary-named request fields) reads back after a restart.
+fetch_stale
+wait_written 1
+stop
+start
+sleep 3
+fetch_stale
+[ "$(stat requests.disk_revalidated)" -eq 1 ] || { echo "FAIL: /s/1 was not revalidated from disk" >&2; exit 1; }
+[ "$(grep -c '^GET /s/1 304$' "$T/origin.log")" -eq 1 ] || { echo "FAIL: expected one 304 for /s/1" >&2; exit 1; }
+wait_written 1
+stop
+start
+sleep 3
+fetch_stale
+[ "$(stat requests.disk_revalidated)" -eq 1 ] || { echo "FAIL: the freshened /s/1 was not read back from disk" >&2; exit 1; }
+[ "$(grep -c '^GET /s/1$' "$T/origin.log")" -eq 1 ] || { echo "FAIL: /s/1 was fetched whole again" >&2; exit 1; }
+echo "ok: a stale object from disk is revalidated, and its freshened copy read back"
+stop
+
+# Negative control: on an empty store the origin is asked for every one.
+write_config "$T/empty"
+start
+before=$(origin_gets)
+fetch_all
+[ "$(origin_gets)" -eq $((before + n)) ] || { echo "FAIL: control: an empty store served objects" >&2; exit 1; }
+echo "ok: control: on an empty store, all $n from the origin"
+stop
+echo "check-disk: all passed"

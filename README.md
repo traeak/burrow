@@ -27,7 +27,10 @@ Traffic Server disk cache in-process through cyclone (a sibling checkout,
 `../cyclone`), as a read-only tier behind the memory cache: an object ATS
 stored is served from the spans, chosen among its alternates as ATS would,
 and revalidated with the parent when stale. ATS must not be running on
-those spans. Nothing is written to them; new objects go to memory only.
+those spans. Nothing is written to them. burrow also has a disk tier of
+its own ([docs/disk.md](docs/disk.md)): every object the memory cache
+keeps is written through to a store burrow formats, and read back from it
+after memory lets it go or burrow restarts.
 
 burrow links the system OpenSSL 3 (libssl and libcrypto) for HTTPS, and
 the system PCRE2 (libpcre2-8, with JIT) for the patterns in
@@ -38,6 +41,8 @@ zig build                          # zig-out/bin/burrow
 zig build -Doptimize=ReleaseFast
 zig build test                     # unit tests
 ./zig-out/bin/burrow -cfg conf/burrow.zon [--access-log]
+./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
+tools/check-disk.sh                # the disk tier, end to end
 ```
 
 Configuration is ZON (Zig Object Notation, the syntax of `build.zig.zon`):
@@ -49,6 +54,30 @@ A field burrow doesn't know, or a value of the wrong type, is an error
 with its line and column:
 
     burrow: config conf/burrow.zon:12:6: unexpected field 'prot'
+
+burrow's own disk tier is the `disk` field, on a store made by
+`burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]` (a regular
+file; SIZE takes K, M, G or T). Formatting refuses a file with anything in
+its first MiB, or a store, unless `-force`, and a store a running burrow
+has open:
+
+```zig
+.disk = .{ .path = "/var/cache/burrow/store" },
+```
+
+| Key | Description |
+| --- | --- |
+| `path` | The store. |
+| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`), or shares one with a cyclone tier of the same name. |
+| `queue_bytes` | Objects waiting to be written (default 64 MiB); past it, a new object is not written. |
+| `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
+
+Lookups go to memory, then this tier, then the cyclone tier, then the
+parents; a hit here is read whole and checked before it is sent, and kept
+in memory if admission allows. `-avg-object` (default 64K) sizes the
+index: a store holds at most SIZE / BYTES objects, oldest written going
+first. An invalidation does not yet survive a crash (it does a clean
+stop); see [docs/disk.md](docs/disk.md).
 
 The ATS tier is the `cyclone` field:
 
@@ -478,6 +507,7 @@ one:
   "uptime_s": 3600,
   "requests": {
     "mem_hit": 2, "mem_revalidated": 0, "mem_stale": 0,
+    "disk_hit": 0, "disk_revalidated": 0, "disk_stale": 0,
     "tier_hit": 0, "tier_revalidated": 0, "tier_refreshed": 0, "tier_stale": 0,
     "miss": 6, "write_through": 1, "not_cached": 1, "error_response": 1,
     "answered": 0
@@ -497,7 +527,14 @@ one:
   "caches": [
     { "name": "", "bytes": 148, "objects": 1,
       "admission": { "slots": 1024, "used": 2, "threshold": 2,
-                     "window_s": 3600, "admitted": 1, "refused": 2 } }
+                     "window_s": 3600, "admitted": 1, "refused": 2 },
+      "disk": { "objects": 1, "hits": 0, "queued_hits": 0, "misses": 0,
+                "read_failures": 0, "queued": 1, "queued_bytes": 0,
+                "written": 1, "dropped": 0, "canceled": 0,
+                "write_errors": 0, "checkpoint_errors": 0,
+                "forced_checkpoints": 0, "removed": 0,
+                "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
+                              "stop": "older_record", ... } } }
   ]
 }
 ```
@@ -507,7 +544,8 @@ differences by the difference in `uptime_s`. The stats endpoint's own
 requests are not counted.
 
 - **`requests`**: every request that got a response, by how it was
-  answered (the access log's result column): from memory or the tier,
+  answered (the access log's result column): from memory, the disk tier
+  or the cyclone tier,
   fresh (`*_hit`), after a 304 (`*_revalidated`), stale because the
   parents failed (`*_stale`); `tier_refreshed` when validating a tier
   object brought a new response; `miss` when a parent was asked with
@@ -532,8 +570,13 @@ requests are not counted.
 - **`counters`**: the counters rules files declare, by name
   ([docs/rules.md](docs/rules.md#counters)).
 - **`caches`**: per memory cache (`name` is `""` for the default one,
-  else the cyclone cache's name); `admission` is null without an
-  admission table. `admitted` and `refused` count the new responses that
+  else the disk or cyclone tier's name); `admission` is null without an
+  admission table, `disk` without a disk tier: `hits` and `misses` are
+  lookups that reached the store (`queued_hits` were answered from the
+  queue), `read_failures` records that failed a check or were
+  overwritten while read, `dropped` objects not written for a full
+  queue, `canceled` writes a newer store or an invalidation made
+  pointless, and `recovery` what opening the store found. `admitted` and `refused` count the new responses that
   were and were not kept in memory; `used` is the slots holding a key. A
   high `refused` with a low hit rate means the threshold is too strict,
   or the table too small to remember keys between their misses.

@@ -38,7 +38,34 @@ pub const FormatError = error{
     /// system, anything not zero.
     NotEmpty,
     AlreadyABurrowStore,
-} || std.mem.Allocator.Error || Superblock.Error || Io.File.OpenError || Io.File.ReadPositionalError || Io.File.WritePositionalError || Io.File.SetLengthError || Io.File.LengthError || Io.File.SyncError;
+} || LockError || std.mem.Allocator.Error || Superblock.Error || Io.File.OpenError || Io.File.ReadPositionalError || Io.File.WritePositionalError || Io.File.SetLengthError || Io.File.LengthError || Io.File.SyncError;
+
+pub const LockError = error{
+    /// Another process (a running burrow, a format) has the store open.
+    InUse,
+    /// Only regular files are supported yet: a block device's size is
+    /// not found the way a file's is.
+    NotAFile,
+} || Io.File.StatError;
+
+/// Opens `path` for reading and writing, locked against every other
+/// process that opens it this way, and refuses what is not a regular file.
+fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
+    const file = dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => return error.InUse,
+        error.FileNotFound => if (create)
+            dir.createFile(io, path, .{ .read = true, .truncate = false, .exclusive = true, .lock = .exclusive, .lock_nonblocking = true }) catch |e| switch (e) {
+                error.WouldBlock => return error.InUse,
+                else => return e,
+            }
+        else
+            return err,
+        else => return err,
+    };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotAFile;
+    return file;
+}
 
 /// Makes a store of `size` bytes at `path` (a file, created if missing).
 /// Refuses anything whose first `probe_len` bytes are not all zero unless
@@ -48,10 +75,7 @@ pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: Forma
     io.random(&id);
     const sb = try Superblock.layout(id, size, opts.avg_object_bytes);
 
-    const file = dir.openFile(io, path, .{ .mode = .read_write }) catch |err| switch (err) {
-        error.FileNotFound => try dir.createFile(io, path, .{ .read = true, .truncate = false, .exclusive = true }),
-        else => |e| return e,
-    };
+    const file = try openLocked(io, dir, path, true);
     defer file.close(io);
     if (!opts.force) {
         const probe = try std.heap.page_allocator.alloc(u8, probe_len);
@@ -226,7 +250,7 @@ pub const Store = struct {
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
     /// Checkpoints the writer wrote before passing the last one's head.
-    forced_checkpoints: u64 = 0,
+    forced_checkpoints: std.atomic.Value(u64) = .init(0),
 
     /// The newest checkpoint written whole (under `ckpt_lock`), and `pos`
     /// when it was copied (under `lock`).
@@ -236,16 +260,23 @@ pub const Store = struct {
     recovery: Recovery = .{},
     hooks: Hooks = .{},
 
-    pub const OpenError = error{ OutOfMemory, Truncated, Crashed } || Superblock.DecodeError || Io.File.OpenError || Io.File.ReadPositionalError || Io.File.WritePositionalError || Io.File.SyncError;
+    pub const OpenError = error{
+        OutOfMemory,
+        /// The file is shorter than the store it holds.
+        Truncated,
+        Crashed,
+    } || LockError || Superblock.DecodeError || Io.File.OpenError || Io.File.LengthError || Io.File.ReadPositionalError || Io.File.WritePositionalError || Io.File.SyncError;
 
-    /// Opens the store at `path`, recovering its index (`recover`).
-    /// Refuses anything that is not a store.
+    /// Opens the store at `path`, recovering its index (`recover`), and
+    /// holds it locked until `close`. Refuses anything that is not a store,
+    /// or is shorter than one.
     pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, opts: OpenOptions) OpenError!Store {
-        const file = try dir.openFile(io, path, .{ .mode = .read_write });
+        const file = try openLocked(io, dir, path, false);
         errdefer file.close(io);
         var b: [block]u8 = undefined;
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
+        if (try file.length(io) < sb.size) return error.Truncated;
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks };
         errdefer s.freeMemory();
         try s.recover();
@@ -291,6 +322,14 @@ pub const Store = struct {
     /// Writes `key`'s object at the head, replacing any older record of
     /// it. Returns its seq. One writer at a time.
     pub fn put(s: *Store, key: []const u8, meta: Meta, body: []const u8) PutError!u64 {
+        return (try s.putUnless(key, meta, body, null)).?;
+    }
+
+    /// As `put`, but the record is not filed (null) if `cancel` is set by
+    /// then. Whoever sets it and then calls `remove` for the key leaves no
+    /// entry from this put: the flag is read under `lock`, which `remove`
+    /// takes after setting it.
+    pub fn putUnless(s: *Store, key: []const u8, meta: Meta, body: []const u8, cancel: ?*const std.atomic.Value(bool)) PutError!?u64 {
         const meta_bytes = try meta.encode(s.gpa);
         defer s.gpa.free(meta_bytes);
         s.write_lock.lockUncancelable(s.io);
@@ -309,19 +348,41 @@ pub const Store = struct {
         const rec = try format.buildRecord(s.gpa, h, key, meta_bytes, body);
         defer s.gpa.free(rec);
         try s.writeAt(rec, seq, probe.prefixLen() + body.len / 2);
-        try s.fileRecord(keyHash(key), seq, n);
+        if (!try s.fileRecord(keyHash(key), seq, n, cancel)) return null;
         return seq;
     }
 
-    /// Files a record just written (or replayed) at the head.
-    fn fileRecord(s: *Store, hash: KeyHash, seq: u64, n: u64) !void {
+    /// Files a record just written (or replayed) at the head: in the
+    /// write order always (its space is used), in the index unless
+    /// `cancel` is set. Whether it went in the index.
+    fn fileRecord(s: *Store, hash: KeyHash, seq: u64, n: u64, cancel: ?*const std.atomic.Value(bool)) !bool {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
-        try s.index.put(s.gpa, hash, .{ .seq = seq, .off = s.head, .len = n });
+        const filed = if (cancel) |c| !c.load(.acquire) else true;
+        if (filed) try s.index.put(s.gpa, hash, .{ .seq = seq, .off = s.head, .len = n });
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
+        return filed;
+    }
+
+    /// The seq of `key`'s entry, if it has one.
+    pub fn entrySeq(s: *Store, key: []const u8) ?u64 {
+        const hash = keyHash(key);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        const e = s.index.get(hash) orelse return null;
+        return e.seq;
+    }
+
+    /// Drops `key`'s entry, if any: it is no longer served from here. (A
+    /// tombstone that survives a restart is step 4.)
+    pub fn remove(s: *Store, key: []const u8) void {
+        const hash = keyHash(key);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        _ = s.index.remove(hash);
     }
 
     /// Before `n` bytes are written at the head: if they would reach the
@@ -336,7 +397,7 @@ pub const Store = struct {
         };
         if (passes) {
             try s.checkpoint();
-            s.forced_checkpoints += 1;
+            _ = s.forced_checkpoints.fetchAdd(1, .monotonic);
         }
     }
 
@@ -599,7 +660,7 @@ pub const Store = struct {
                     if (try s.file.readPositionalAll(s.io, body, h + prefix_len) != body.len) break .{ .why = .bad_body, .reach = n };
                     if (!s.hooks.replay_skip_crc and format.Crc.hash(body) != hd.body_crc) break .{ .why = .bad_body, .reach = n };
                     s.limit(h, h + n, hd.seq);
-                    try s.fileRecord(keyHash(prefix[format.header_len..][0..hd.key_len]), hd.seq, n);
+                    _ = try s.fileRecord(keyHash(prefix[format.header_len..][0..hd.key_len]), hd.seq, n, null);
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
                 },
@@ -1212,7 +1273,7 @@ fn crashRun(run: CrashRun) !Outcome {
         }
         if (!crashed and !clean) continue;
         if (crashed) crashes += 1;
-        out.forced_checkpoints += s.forced_checkpoints;
+        out.forced_checkpoints += s.forced_checkpoints.load(.monotonic);
         s.close();
         s_slot = null;
         var hooks = run.hooks;
@@ -1370,4 +1431,142 @@ test "a store with neither checkpoint starts over under a new id" {
     t.store.close();
     t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
     try testing.expectEqual(1, t.store.recovery.gen);
+}
+
+const CancelMidWrite = struct {
+    store: *Store,
+    flag: std.atomic.Value(bool) = .init(false),
+
+    fn hook(ctx: *anyopaque) void {
+        const c: *CancelMidWrite = @ptrCast(@alignCast(ctx));
+        // A newer store or an invalidation arrives while the record is
+        // being written: the flag, then the entry dropped.
+        c.flag.store(true, .release);
+        c.store.remove("GET http://x");
+    }
+};
+
+test "a put cancelled during its write is never filed" {
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var c: CancelMidWrite = .{ .store = &t.store };
+        t.store.hooks.after_write = .{ .ctx = &c, .f = CancelMidWrite.hook };
+        // Negative control: without the flag, filing undoes the drop.
+        const filed = try t.store.putUnless("GET http://x", testMeta(200), "superseded", if (control) null else &c.flag);
+        try testing.expectEqual(control, filed != null);
+        try testing.expectEqual(control, try t.store.get(arena_state.allocator(), "GET http://x") != null);
+    }
+}
+
+test "a store is used by one process at a time, and must be whole" {
+    const io = testing.io;
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    try testing.expectError(error.InUse, Store.open(testing.allocator, io, t.tmp.dir, "store", .{}));
+    try testing.expectError(error.InUse, formatStore(io, t.tmp.dir, "store", 4 << 20, .{ .force = true }));
+    t.store.close();
+    {
+        const f = try t.tmp.dir.openFile(io, "store", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, 3 << 20);
+    }
+    try testing.expectError(error.Truncated, Store.open(testing.allocator, io, t.tmp.dir, "store", .{}));
+    // A device is refused before anything is written to it.
+    try testing.expectError(error.NotAFile, formatStore(io, Io.Dir.cwd(), "/dev/null", 4 << 20, .{ .force = true }));
+    try testing.expectError(error.NotAFile, Store.open(testing.allocator, io, Io.Dir.cwd(), "/dev/null", .{}));
+    // Reopened for deinit.
+    _ = try formatStore(io, t.tmp.dir, "store", 4 << 20, .{ .force = true, .avg_object_bytes = 4096 });
+    t.store = try Store.open(testing.allocator, io, t.tmp.dir, "store", .{});
+}
+
+/// A body that says which key and version it is: 16 bytes of (key,
+/// version), then bytes from a generator seeded with them.
+fn selfBody(buf: []u8, key: u64, version: u64) void {
+    std.mem.writeInt(u64, buf[0..8], key, .little);
+    std.mem.writeInt(u64, buf[8..16], version, .little);
+    var g: std.Random.DefaultPrng = .init(key *% 0x9e3779b97f4a7c15 ^ version);
+    g.random().bytes(buf[16..]);
+}
+
+fn selfBodyOk(b: []const u8, key: u64) bool {
+    if (b.len < 16 or std.mem.readInt(u64, b[0..8], .little) != key) return false;
+    const want = testing.allocator.alloc(u8, b.len) catch return false;
+    defer testing.allocator.free(want);
+    selfBody(want, key, std.mem.readInt(u64, b[8..16], .little));
+    return std.mem.eql(u8, want, b);
+}
+
+const TwoThreads = struct {
+    store: *Store,
+    writes: usize,
+    done: std.atomic.Value(bool) = .init(false),
+    good: usize = 0,
+    bad: usize = 0,
+    cut: usize = 0,
+
+    const keys = 20;
+
+    fn write(tt: *TwoThreads) void {
+        defer tt.done.store(true, .release);
+        var prng: std.Random.DefaultPrng = .init(11);
+        const rand = prng.random();
+        var buf: [64 * 1024]u8 = undefined;
+        for (0..tt.writes) |v| {
+            const k = rand.uintLessThan(u64, keys);
+            const b = buf[0 .. 16 + rand.uintLessThan(usize, buf.len - 16)];
+            selfBody(b, k, v);
+            var key_buf: [32]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_buf, "GET http://t/{d}", .{k}) catch unreachable;
+            _ = tt.store.put(key, testMeta(200), b) catch @panic("put");
+        }
+    }
+
+    fn read(tt: *TwoThreads) void {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var k: u64 = 0;
+        while (!tt.done.load(.acquire)) : (k = (k + 1) % keys) {
+            _ = arena_state.reset(.retain_capacity);
+            var key_buf: [32]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_buf, "GET http://t/{d}", .{k}) catch unreachable;
+            const f = (tt.store.get(arena_state.allocator(), key) catch @panic("get")) orelse continue;
+            var r = tt.store.bodyReader(f);
+            const b = readAll(testing.allocator, &r) catch {
+                tt.cut += 1;
+                continue;
+            };
+            defer testing.allocator.free(b);
+            if (selfBodyOk(b, k)) tt.good += 1 else tt.bad += 1;
+        }
+    }
+
+    fn run(hooks: Hooks, writes: usize) !TwoThreads {
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks = hooks;
+        var tt: TwoThreads = .{ .store = &t.store, .writes = writes };
+        const w = try std.Thread.spawn(.{}, write, .{&tt});
+        const r = try std.Thread.spawn(.{}, read, .{&tt});
+        w.join();
+        r.join();
+        return tt;
+    }
+};
+
+test "a reader and the writer on two threads: every whole read is a stored body" {
+    const tt = try TwoThreads.run(.{}, 4000);
+    try testing.expectEqual(0, tt.bad);
+    try testing.expect(tt.good > 100);
+    // Negative control: without the check after reading and the CRCs, the
+    // writer's bytes are read as the object's.
+    var bad: usize = 0;
+    for (0..5) |_| {
+        const c = try TwoThreads.run(.{ .skip_recheck = true, .skip_header_check = true }, 4000);
+        bad += c.bad;
+        if (bad > 0) break;
+    }
+    try testing.expect(bad > 0);
 }

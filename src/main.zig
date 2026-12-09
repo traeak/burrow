@@ -1,5 +1,5 @@
-//! burrow: an HTTP caching proxy, with an ATS disk cache read through
-//! cyclone as a tier behind memory.
+//! burrow: an HTTP caching proxy, with a disk tier of its own and an ATS
+//! disk cache read through cyclone as tiers behind memory.
 
 const std = @import("std");
 const Io = std.Io;
@@ -7,10 +7,18 @@ const burrow = @import("burrow");
 
 const usage =
     \\usage: burrow -cfg FILE [--access-log]
+    \\       burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
-    \\its .cyclone field serves objects from an ATS disk cache, read-only.
-    \\ATS must not be running on those spans.
+    \\its .disk field keeps objects on disk as well as in memory, in a store
+    \\made with -format-disk; its .cyclone field serves objects from an ATS
+    \\disk cache, read-only. ATS must not be running on those spans.
+    \\
+    \\-format-disk makes a store of SIZE bytes (K, M, G or T suffixes) in the
+    \\file PATH, created if missing. It refuses a file with anything in its
+    \\first MiB, or a store, unless -force; and anything but a regular file.
+    \\-avg-object sizes the index (default 64K): the store holds at most
+    \\SIZE / BYTES objects.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -27,6 +35,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+
+    if (args.len > 1 and std.mem.eql(u8, args[1], "-format-disk")) return formatDisk(io, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
     var access_log = false;
@@ -81,6 +91,38 @@ pub fn main(init: std.process.Init) !void {
             try caches.append(arena, .{ .name = cy.name, .mem = m, .tier = &tier, .promote_max = cy.promote_max_bytes });
         }
     }
+    // burrow's own disk tier, behind the memory cache of its name (made
+    // here if no other tier made it).
+    var disk_tier: ?*burrow.disk_tier.DiskTier = null;
+    var disk_mem: ?*burrow.memcache.MemCache = null;
+    defer if (disk_mem) |m| m.deinit();
+    if (cfg.disk) |dc| {
+        const t = burrow.disk_tier.DiskTier.open(gpa, io, dc.path, .{
+            .queue_bytes = dc.queue_bytes,
+            .checkpoint_interval_s = dc.checkpoint_interval_s,
+            .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
+        }) catch |err| fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) });
+        disk_tier = t;
+        const rec = t.store.recovery;
+        std.debug.print("burrow: disk '{s}': {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}\n", .{ dc.path, t.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+        for (caches.items) |*c| {
+            if (std.mem.eql(u8, c.name, dc.name)) {
+                c.disk = t;
+                break;
+            }
+        } else {
+            const m = try arena.create(burrow.memcache.MemCache);
+            m.* = .init(gpa, io, cfg.file_mem_bytes);
+            disk_mem = m;
+            try caches.append(arena, .{ .name = dc.name, .mem = m, .disk = t });
+        }
+    }
+    // Stopped after the handler's fills (which keep objects) are done:
+    // see the end of `main`. On error returns, at least the queue is
+    // written and a checkpoint taken.
+    var disk_stopped = false;
+    defer if (!disk_stopped) if (disk_tier) |t| t.stop();
+
     const cache_names = try arena.alloc([]const u8, caches.items.len);
     for (caches.items, cache_names) |c, *n| n.* = c.name;
 
@@ -172,6 +214,13 @@ pub fn main(init: std.process.Init) !void {
         while (server.activeConnections() != 0 and burrow.watchdog.nowMs(io) < until)
             io.sleep(.fromMilliseconds(20), .awake) catch break;
     }
+    // With no request left, nothing uses the disk tier: what is queued is
+    // written, and it is checkpointed. Requests still running make the exit
+    // below a crash, which the next start recovers from.
+    if (server.activeConnections() == 0) if (disk_tier) |t| {
+        t.stop();
+        disk_stopped = true;
+    };
     switch (drained) {
         .clean => std.debug.print("burrow: stopped\n", .{}),
         .timed_out, .aborted => |why| {
@@ -183,6 +232,60 @@ pub fn main(init: std.process.Init) !void {
             }
         },
     }
+}
+
+/// `burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]`.
+fn formatDisk(io: Io, args: []const []const u8) !void {
+    var path: ?[]const u8 = null;
+    var size: ?u64 = null;
+    var opts: burrow.disk.store.FormatOptions = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-force")) {
+            opts.force = true;
+        } else if (std.mem.eql(u8, a, "-avg-object")) {
+            i += 1;
+            if (i == args.len) fatal("-avg-object needs a size", .{});
+            opts.avg_object_bytes = parseSize(args[i]) orelse fatal("bad size '{s}'", .{args[i]});
+        } else if (path == null) {
+            path = a;
+        } else if (size == null) {
+            size = parseSize(a) orelse fatal("bad size '{s}'", .{a});
+        } else fatal("unknown argument '{s}'\n\n{s}", .{ a, usage });
+    }
+    const p = path orelse fatal("-format-disk needs a path and a size\n\n{s}", .{usage});
+    const n = size orelse fatal("-format-disk needs a size\n\n{s}", .{usage});
+    const sb = burrow.disk.store.formatStore(io, Io.Dir.cwd(), p, n, opts) catch |err| switch (err) {
+        error.NotEmpty => fatal("'{s}' is not empty (its first MiB holds data); -force formats it anyway", .{p}),
+        error.AlreadyABurrowStore => fatal("'{s}' is a burrow store already; -force formats it again, emptying it", .{p}),
+        error.InUse => fatal("'{s}' is in use (a running burrow?)", .{p}),
+        error.NotAFile => fatal("'{s}' is not a regular file (only files are supported yet)", .{p}),
+        error.TooSmall => fatal("{d} bytes is too small for a store", .{n}),
+        else => fatal("formatting '{s}': {s}", .{ p, @errorName(err) }),
+    };
+    std.debug.print("burrow: formatted '{s}': {d} bytes, up to {d} objects\n", .{ p, sb.size, sb.max_entries });
+}
+
+/// A byte count, with an optional K, M, G or T suffix (powers of 1024).
+fn parseSize(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    const shift: u6 = switch (std.ascii.toUpper(text[text.len - 1])) {
+        'K' => 10,
+        'M' => 20,
+        'G' => 30,
+        'T' => 40,
+        else => 0,
+    };
+    const digits = if (shift == 0) text else text[0 .. text.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return std.math.shlExact(u64, n, shift) catch null;
+}
+
+test parseSize {
+    try std.testing.expectEqual(@as(?u64, 4 << 30), parseSize("4G"));
+    try std.testing.expectEqual(@as(?u64, 512), parseSize("512"));
+    try std.testing.expectEqual(@as(?u64, null), parseSize("x"));
 }
 
 /// SIGHUP: reads the config file and the remap rules again. If either is

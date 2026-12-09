@@ -9,7 +9,7 @@ const remap = @import("remap.zig");
 const Counter = std.atomic.Value(u64);
 
 /// How a request was answered, as in the access log.
-pub const Result = enum { none, mem_hit, mem_revalidated, mem_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response, stats, answered };
+pub const Result = enum { none, mem_hit, mem_revalidated, mem_stale, disk_hit, disk_revalidated, disk_stale, tier_hit, tier_revalidated, tier_refreshed, tier_stale, miss, write_through, not_cached, error_response, stats, answered };
 
 /// A response to a Range request (RFC 9110 §14).
 pub const RangeResult = enum { single, multipart, not_satisfiable };
@@ -169,6 +169,7 @@ pub const Counters = struct {
             @field(statuses, name) = c.status_classes[i].load(.monotonic);
 
         const hits = requests.mem_hit + requests.mem_revalidated + requests.mem_stale +
+            requests.disk_hit + requests.disk_revalidated + requests.disk_stale +
             requests.tier_hit + requests.tier_revalidated + requests.tier_stale;
         const lookups = hits + requests.miss + requests.tier_refreshed;
 
@@ -210,6 +211,10 @@ pub const ResultCounts = struct {
     mem_hit: u64,
     mem_revalidated: u64,
     mem_stale: u64,
+    /// Answered from burrow's own disk tier (`disk`).
+    disk_hit: u64,
+    disk_revalidated: u64,
+    disk_stale: u64,
     tier_hit: u64,
     tier_revalidated: u64,
     tier_refreshed: u64,
@@ -268,6 +273,7 @@ test "counts and the hit ratio" {
     var c: Counters = .init(std.testing.allocator, io);
     defer c.deinit();
     c.request(.mem_hit, 200);
+    c.request(.disk_hit, 200);
     c.request(.tier_revalidated, 200);
     c.request(.miss, 200);
     c.request(.tier_refreshed, 200);
@@ -276,9 +282,10 @@ test "counts and the hit ratio" {
     c.request(.stats, 200); // not counted
     const rep = try c.report(a.allocator(), io, rules, &.{});
     try std.testing.expectEqual(@as(u64, 1), rep.requests.mem_hit);
-    try std.testing.expectEqual(@as(u64, 5), rep.status.@"2xx");
+    try std.testing.expectEqual(@as(u64, 1), rep.requests.disk_hit);
+    try std.testing.expectEqual(@as(u64, 6), rep.status.@"2xx");
     try std.testing.expectEqual(@as(u64, 1), rep.status.@"5xx");
-    try std.testing.expectEqual(@as(?f64, 0.5), rep.hit_ratio);
+    try std.testing.expectEqual(@as(?f64, 0.6), rep.hit_ratio);
 }
 
 test "parent errors by kind" {

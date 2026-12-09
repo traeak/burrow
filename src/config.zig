@@ -1,5 +1,5 @@
-//! The burrow config file, plus a `cyclone` section for the ATS disk cache
-//! tier.
+//! The burrow config file, plus a `disk` section for burrow's own disk
+//! tier and a `cyclone` section for the ATS disk cache tier.
 //!
 //! The file is ZON (Zig Object Notation): one struct literal whose fields
 //! are `Config`'s. A key it doesn't know, or a value of the wrong type, is
@@ -93,6 +93,9 @@ pub const Config = struct {
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,
 
+    /// burrow's own disk cache, written through from memory (docs/disk.md).
+    disk: ?Disk = null,
+
     /// The ATS cache to serve from, read-only.
     cyclone: ?Cyclone = null,
 
@@ -102,6 +105,21 @@ pub const Config = struct {
     /// On SIGTERM or SIGINT, how long requests in progress may take to
     /// finish before burrow exits anyway (0: no limit).
     shutdown_timeout_ms: u32 = 60_000,
+};
+
+pub const Disk = struct {
+    /// The cache name remap rules use for this tier (`cache_name`). The
+    /// default, "", puts it behind the default memory cache.
+    name: []const u8 = "",
+    /// The store: a file made by `burrow -format-disk PATH SIZE`.
+    path: []const u8,
+    /// Objects waiting to be written, in bytes; past it, a new object is
+    /// not written (and the key's older copy on disk is dropped).
+    queue_bytes: u64 = 64 * mib,
+    /// Seconds between checkpoints of the index (0: only at shutdown, and
+    /// when the writer needs one). What was written since the last one
+    /// is replayed at start.
+    checkpoint_interval_s: u32 = 60,
 };
 
 pub const Cyclone = struct {
@@ -185,6 +203,7 @@ test "a ZON config loads, with defaults" {
         \\    .cache_size_bytes = 50000,
         \\    .remap_rules_file = "./remap.zon",
         \\    .plugins = .{ "ats_log", "http_stats" },
+        \\    .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 },
         \\    // A comment.
         \\    .cyclone = .{
         \\        .volumes = .{1},
@@ -201,6 +220,9 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(@as(u64, 50000), cfg.cache_size_bytes);
     try std.testing.expectEqual(@as(u32, 30000), cfg.parent_request_timeout_ms);
     try std.testing.expectEqualStrings("http_stats", cfg.plugins[1]);
+    try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
+    try std.testing.expectEqual(@as(u64, 1048576), cfg.disk.?.queue_bytes);
+    try std.testing.expectEqual(@as(u32, 60), cfg.disk.?.checkpoint_interval_s);
     const cy = cfg.cyclone.?;
     try std.testing.expectEqual(@as(usize, 2), cy.spans.len);
     try std.testing.expectEqualStrings("/dev/sdc", cy.spans[1].seed.?);

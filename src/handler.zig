@@ -1,5 +1,5 @@
-//! Serving one request: remap, cache lookup (memory, then the cyclone
-//! tier), reuse or revalidation as RFC 9111 allows, and fetching from the
+//! Serving one request: remap, cache lookup (memory, then burrow's disk
+//! tier, then the cyclone tier), reuse or revalidation as RFC 9111 allows, and fetching from the
 //! parents with retries.
 
 const std = @import("std");
@@ -12,6 +12,7 @@ const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
 const Tier = @import("cyclone_tier.zig").Tier;
+const DiskTier = @import("disk_tier.zig").DiskTier;
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
@@ -71,11 +72,13 @@ pub const Invalidations = struct {
     }
 };
 
-/// A cache a remap rule can name: memory, with an optional cyclone tier
-/// behind it.
+/// A cache a remap rule can name: memory, with burrow's own disk tier
+/// and a cyclone tier behind it, either optional.
 pub const NamedCache = struct {
     name: []const u8,
     mem: *MemCache,
+    /// Written through: every whole object memory keeps (`keep`).
+    disk: ?*DiskTier = null,
     tier: ?*Tier = null,
     /// Bodies up to this size are copied from the tier into memory.
     promote_max: u64 = 0,
@@ -86,6 +89,40 @@ pub const NamedCache = struct {
     fn admit(c: *const NamedCache, key: []const u8) bool {
         const t = c.admission orelse return true;
         return t.admit(key);
+    }
+
+    /// Stores `obj` under `key` in memory and, when it is whole and
+    /// memory can hold it, queues it for the disk tier. The disk first: a
+    /// disk hit read before is then not promoted over it (`promote`).
+    fn keep(c: *const NamedCache, key: []const u8, obj: *CacheObj) !void {
+        if (c.disk) |d| {
+            if (!obj.storable or obj.tier_body or !obj.complete() or obj.size > c.mem.max_bytes) {
+                // Not written: what the disk has for the key is out of date.
+                d.drop(key);
+            } else d.keep(key, obj);
+        }
+        try c.mem.add(key, obj);
+    }
+
+    /// `key` is no longer cached, on disk or in memory (in that order, as
+    /// `keep`).
+    fn drop(c: *const NamedCache, key: []const u8) void {
+        if (c.disk) |d| d.drop(key);
+        c.mem.remove(key);
+    }
+
+    /// `key`'s object from memory, or else from the disk tier (and then
+    /// kept in memory if admitted). With a reference the caller releases.
+    fn lookup(c: *const NamedCache, key: []const u8, from_disk: *bool) !?*CacheObj {
+        from_disk.* = false;
+        if (c.mem.get(key)) |obj| return obj;
+        const d = c.disk orelse return null;
+        const hit = try d.find(key) orelse return null;
+        from_disk.* = true;
+        // Into memory only (the disk has it), unless the key changed
+        // while it was read.
+        if (c.admit(key)) d.promote(key, hit, c.mem);
+        return hit.obj;
     }
 };
 
@@ -355,17 +392,19 @@ const Request = struct {
         r.lookup_key = r.cache_url;
         r.cache_status = "miss";
 
-        // Memory. An object stored for a request with other Vary field
-        // values is passed over (and replaced by the next fetch).
-        if (cache.mem.get(key)) |obj| mem: {
+        // Memory, then the disk tier. An object stored for a request with
+        // other Vary field values is passed over (and replaced by the next
+        // fetch).
+        var from_disk = false;
+        if (try cache.lookup(key, &from_disk)) |obj| mem: {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
             const reuse = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
             r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
             if (reuse == .can) {
-                r.result = .mem_hit;
+                r.result = if (from_disk) .disk_hit else .mem_hit;
                 if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
-                cache.mem.remove(key);
+                cache.drop(key);
                 break :mem;
             }
             if (only_if_cached) return r.sendError(504);
@@ -377,7 +416,7 @@ const Request = struct {
                     // to the stale response, where that is allowed.
                     if (reuse == .must_revalidate_can_stale and rl.got.status >= 500) {
                         rl.got.finish(h.io);
-                        r.result = .mem_stale;
+                        r.result = if (from_disk) .disk_stale else .mem_stale;
                         if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
                         return r.sendError(rl.got.status);
                     }
@@ -390,16 +429,16 @@ const Request = struct {
             // §4.2.4, §4.3.3: stale when the parent cannot be reached or
             // fails, unless that is forbidden.
             if (reuse == .must_revalidate_can_stale and (serverFailed(fresh.origin_code) or fill_failed != null)) {
-                r.result = .mem_stale;
+                r.result = if (from_disk) .disk_stale else .mem_stale;
                 if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
             }
             if (fill_failed) |code| {
                 r.result = .miss;
                 return r.sendError(code);
             }
-            r.result = if (fresh.origin_code == 304) .mem_revalidated else .miss;
+            r.result = if (fresh.origin_code != 304) .miss else if (from_disk) .disk_revalidated else .mem_revalidated;
             if (try r.sendStored(rule, cache, fresh, null)) return;
-            cache.mem.remove(key);
+            cache.drop(key);
         }
 
         // The cyclone tier.
@@ -446,7 +485,7 @@ const Request = struct {
         r.cache_status = "skipped";
         const got = r.fetchFromParents(rule, null, .{});
         if (!got.failed and got.status >= 200 and got.status < 400) {
-            cache.mem.remove(try r.cacheKey("GET"));
+            cache.drop(try r.cacheKey("GET"));
             if (cache.tier != null) h.invalidated.mark(h.gpa, h.io, r.cache_url, r.now);
         }
         r.result = .write_through;
@@ -562,7 +601,7 @@ const Request = struct {
         errdefer obj.release();
         // A tier hit served as it is need not be kept without its body:
         // the tier has it all already.
-        if (storable and (small or response_time != hit.resp_time) and cache.admit(key)) try cache.mem.add(key, obj);
+        if (storable and (small or response_time != hit.resp_time) and cache.admit(key)) try cache.keep(key, obj);
         return obj;
     }
 
@@ -573,7 +612,7 @@ const Request = struct {
         // A shared response too large to keep is not stored either.
         if ((obj.storable and !obj.windowed()) or serverFailed(obj.origin_code)) return;
         _ = rule;
-        cache.mem.remove(key);
+        cache.drop(key);
         if (cache.tier != null) r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
     }
 
@@ -920,7 +959,7 @@ const Request = struct {
             } else {
                 f.end(true, 0);
                 // Stored before the flight closes: no newcomer misses it.
-                if (j.add) j.cache.mem.add(j.key, j.obj) catch {};
+                if (j.add) j.cache.keep(j.key, j.obj) catch {};
             }
             if (j.hold) |hd| hd.end();
             j.obj.release();
@@ -1043,7 +1082,7 @@ const Request = struct {
     /// stored (passed on as it arrived): it must not be served again.
     fn dropStored(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8) void {
         _ = rule;
-        cache.mem.remove(key);
+        cache.drop(key);
         if (cache.tier != null) r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
     }
 
@@ -1207,7 +1246,7 @@ const Request = struct {
         errdefer obj.release();
         if (storable and !(revalidating and got.status >= 500)) {
             if (replaces == .memory or cache.admit(key)) {
-                try cache.mem.add(key, obj);
+                try cache.keep(key, obj);
             } else if (replaces == .tier) {
                 r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
             }
@@ -1242,7 +1281,7 @@ const Request = struct {
             .tier_stamp = old.tier_stamp,
         });
         errdefer obj.release();
-        if (storable) try cache.mem.add(key, obj);
+        if (storable) try cache.keep(key, obj);
         return obj;
     }
 
@@ -1929,6 +1968,8 @@ const Stats = struct {
         objects: u64,
         /// Null when the cache has no admission table.
         admission: ?udi.Table.Stats,
+        /// Null when the cache has no disk tier.
+        disk: ?DiskTier.Stats,
     };
 
     fn of(h: *Handler, g: *const Live, arena: std.mem.Allocator) !Stats {
@@ -1938,6 +1979,7 @@ const Stats = struct {
             .bytes = c.mem.size(),
             .objects = c.mem.count(),
             .admission = if (c.admission) |t| t.stats() else null,
+            .disk = if (c.disk) |d| d.stats() else null,
         };
         const rep = try h.counters.report(arena, h.io, g.rules.rules, g.parents);
         return .{

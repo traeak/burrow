@@ -26,6 +26,14 @@
     // .client_write_timeout_ms = 60000, // no progress sending a response
     // .shutdown_timeout_ms = 60000, // SIGTERM: time for requests in progress
 
+    // burrow's own disk cache, written through from memory; make the store
+    // with `burrow -format-disk /var/cache/burrow/store 100G`.
+    // .disk = .{
+    //     .path = "/var/cache/burrow/store",
+    //     .queue_bytes = 67108864, // waiting to be written; more is not written
+    //     .checkpoint_interval_s = 60,
+    // },
+
     // The ATS disk cache, read-only, behind the memory cache. ATS must not be
     // running on these spans.
     // .cyclone = .{

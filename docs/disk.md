@@ -27,19 +27,36 @@ Decided 2026-12-09:
 
 ## What is stored
 
-Exactly what the memory cache stores: an object passed to `MemCache.add`,
-with its whole body in memory (at most `max_object_bytes`). A response too
+Exactly what the memory cache stores: an object passed to `MemCache.add`
+(through `NamedCache.keep`), with its whole body in memory (at most
+`max_object_bytes`). An object memory keeps without a body (a cyclone
+tier object too large to promote), or does not keep, is not written, and
+the key's older copy here is dropped. A response too
 large to keep (`windowed`) is never stored, here as in memory. So a
 record's length is known before its first byte is written, and one writer
 writes one record at a time.
 
 Stores go through a bounded queue (bytes) to one writer task
 (`io.concurrent`). When the queue is full the store is dropped and counted:
-a store never delays or fails a response.
+a store never delays or fails a response. What this tier has for a key is
+never older than what memory had: queuing a key, dropping it for a full
+queue, or invalidating it takes its entry out of the index at once and
+cancels its writes still pending (a flag `Store.putUnless` reads under the
+index lock when it files the record), and until the new one is written a
+lookup is answered from the queue.
+
+The request fields written with an object are only those its Vary names
+(all a later request is matched on), and an empty Authorization if one
+was sent (its presence decides whether the response may be stored, RFC
+9111 §3.5). Cookies and credentials stay off disk unless Vary names them.
 
 Lookup order: memory, then this tier, then the ATS tier if one is
 configured, then the parents. A hit here is promoted to memory under the
-memory cache's admission rules, as ATS tier hits are now.
+memory cache's admission rules, as ATS tier hits are now, and only if the
+key has not changed since it was read (`DiskTier.promote`, checked under
+the tier's lock, which `keep` and `drop` take before they change memory).
+With an admission table, an object memory refuses is not written here
+either: this tier holds what memory kept. A read error is a miss.
 
 ## On disk
 
@@ -107,16 +124,13 @@ buffer. Then, as cyclone-d's writer does (its slice D):
 
 A lookup copies the entry under the lock. The first read takes the
 header, key and metadata, and checks magic, store id, seq, header CRC and
-the key string. The body is read in pieces as it is sent. After every read
-the reader checks `seq >= oldest_live` again (an atomic load), as cyclone's
-`stillValid` does after each read. A record the writer reached in the
-meantime is a miss if nothing was sent yet. Otherwise the response is cut
-short and the connection closed (`cutShort`): a client never gets other
-bytes than the object's. A slow client reading a large body as the writer
-laps it is cut short too. Nothing pins a record in v1.
-
-The body CRC is checked as the body is sent. A mismatch at the end can
-only cut the response short, and the record is dropped from the index.
+the key string. Then the whole body is read (it is at most
+`max_object_bytes`, and a hit becomes an object in memory anyway), and
+after every read the reader checks `seq >= oldest_live` again (an atomic
+load), as cyclone's `stillValid` does after each read. Its CRC is checked
+before anything is sent. A record the writer reached, or that fails a
+check, is a miss (and a damaged one is dropped from the index), so a
+client never gets other bytes than the object's, after a power cut too.
 
 ## Updates and invalidations
 
@@ -277,7 +291,50 @@ derivation, directory layout and the port of ATS's recovery.
    Not covered by these tests: the syncs. A crash here is a process
    dying, so what was written stays in the page cache; a power cut, which
    the syncs are for, is not simulated.
-3. burrow integration: config (`[disk]`), lookup order, promotion, stats,
-   the queue.
+3. ~~burrow integration~~ done: the `disk` field in burrow.zon,
+   `burrow -format-disk`, `src/disk_tier.zig` (the queue, the writer and
+   checkpoint tasks, lookups read whole), `NamedCache.keep`, `drop` and
+   `lookup` in the handler (memory, then disk, then the cyclone tier; a
+   disk hit is promoted to memory if admitted), the `disk_*` results and
+   each cache's `disk` stats. The store is locked against a second
+   process, refuses anything but a regular file (a device's size is not
+   found yet), and must be as long as it was formatted.
+   Tests:
+   - in `store.zig`: a put canceled during its write is never filed
+     (control: without the flag, filing undoes the drop); a second open
+     or format of a store in use is refused, and a short file or a
+     device; a reader and the writer on two threads (4000 stores into a
+     2 MiB store), every whole read a body that was stored for its key
+     (control: without the check after reading and the CRCs, the writer's
+     bytes are read);
+   - in `disk_tier.zig`: objects kept are written and read back after a
+     restart, with only the Vary-named request fields; a store dropped
+     for a full queue leaves no older version to be read (control:
+     keeping the old entry serves it); a newer store is answered from the
+     queue, and a drop is a miss at once; the request fields written
+     match and decide storability as all of them did; a hit read before
+     a drop or a newer store is not promoted into memory after it
+     (control: promoted anyway, the older version is back in memory);
+   - `tools/check-disk.sh`, end to end with a test origin
+     (`tools/disk-origin.py`): 40 objects through burrow, burrow killed
+     with SIGKILL and restarted, all 40 from disk byte for byte without
+     the origin; a POST invalidates one; again after a clean stop; a
+     stale object read from disk after a restart is revalidated with a
+     304, and its freshened copy (written again) read back after another;
+     formatting a store again, or one in use, is refused. Control: on an
+     empty store all 40 come from the origin.
+
+   Still open:
+   - Invalidations do not survive a crash: replay files every record
+     written since the last checkpoint, those dropped since and canceled
+     writes included (the checkpoint at a clean stop excludes them).
+     Tombstones (step 4) close that; until then an invalidated object can
+     come back after a crash, subject to freshness and revalidation.
+   - A checkpoint copies the index under the lock lookups and stores
+     take: about 18 ms at 1 M entries and 280 ms at 16 M (a 1 TB store of
+     64 KiB objects; ReleaseFast), every `checkpoint_interval_s`. Copying
+     in slices, or keeping the write order as the checkpoint's source,
+     would bound the pause.
+   - Block devices.
 4. Updates and tombstones.
 5. Rewriting hot hits, if wanted.
