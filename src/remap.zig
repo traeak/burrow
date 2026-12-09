@@ -7,6 +7,7 @@
 const std = @import("std");
 const chash = @import("chash.zig");
 const config = @import("config.zig");
+const parent = @import("parent.zig");
 
 pub const ParentSelection = enum { consistent_hash, round_robin };
 
@@ -32,6 +33,8 @@ pub const To = struct {
     url: []const u8,
     weight: f64 = 1.0,
     proxy_url: ?[]const u8 = null,
+    /// `proxy_url`, parsed: the parent is asked through this proxy.
+    proxy: ?parent.Proxy = null,
     timeout_ms: u32,
     /// Time from having a connection to the whole response head; null:
     /// `parent_response_header_timeout_ms` from the config.
@@ -289,12 +292,6 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
         },
         else => return err,
     };
-    const fail = struct {
-        fn f(d: *Diagnostic, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) LoadError {
-            d.message = std.fmt.allocPrint(a, fmt, args) catch "out of memory";
-            return error.InvalidRules;
-        }
-    }.f;
 
     if (j.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "retry code invalid: {d}", .{c});
 
@@ -325,7 +322,9 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8
             const codes = jt.retry_codes orelse retry_codes orelse
                 return fail(diag, arena, "to {s}: no retry_codes - must be set at the top level, in the rule, or in the to", .{jt.url});
             if (jt.retry_codes) |cs| for (cs) |c| if (!validCode(c)) return fail(diag, arena, "to {s}: retry code invalid: {d}", .{ jt.url, c });
-            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = jt.proxy_url, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
+            const proxy_url = nonEmpty(jt.proxy_url);
+            const proxy = if (proxy_url) |p| try parseProxy(arena, jt.url, p, diag) else null;
+            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
         }
 
         r.* = .{
@@ -374,6 +373,22 @@ fn percentDecode(w: *std.Io.Writer, s: []const u8) !void {
         }
         try w.writeByte(s[i]);
     }
+}
+
+fn fail(d: *Diagnostic, a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) LoadError {
+    d.message = std.fmt.allocPrint(a, fmt, args) catch "out of memory";
+    return error.InvalidRules;
+}
+
+fn parseProxy(arena: std.mem.Allocator, url: []const u8, proxy_url: []const u8, diag: *Diagnostic) (LoadError || std.mem.Allocator.Error)!parent.Proxy {
+    if (std.ascii.startsWithIgnoreCase(url, "https://")) {
+        return fail(diag, arena, "to {s}: proxy_url is for http parents; an https parent can't be reached through a proxy (CONNECT) yet", .{url});
+    }
+    return parent.Proxy.parse(arena, proxy_url) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ProxySchemeUnsupported => fail(diag, arena, "to {s}: proxy_url must be an http:// proxy", .{url}),
+        error.ProxyUrlInvalid => fail(diag, arena, "to {s}: proxy_url must be http://[user:password@]host[:port]", .{url}),
+    };
 }
 
 /// The host of a proxy URL (Go's `url.Hostname()`): no scheme, port or
@@ -482,6 +497,40 @@ test "a misspelt key or value says where" {
         \\.{ .rules = .{.{ .from = "http://a", .query-string = .{} }} }
     , &diag));
     try testing.expectEqual(@as(u32, 1), diag.line);
+}
+
+test "proxy_url is parsed when the rules load, and bad ones are refused" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const head = ".{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, .rules = .{.{ .from = \"http://a\", .to = .{.{ .url = ";
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(), head ++ "\"http://b\", .proxy_url = \"http://u%40x:p@proxy.example:3128\" }} }} }", &diag);
+    defer rs.deinit(testing.allocator);
+    const p = rs.rules[0].to[0].proxy.?;
+    try testing.expectEqualStrings("proxy.example", p.host);
+    try testing.expectEqual(@as(u16, 3128), p.port);
+    try testing.expectEqualStrings("proxy.example:3128", p.name);
+    // base64("u@x:p")
+    try testing.expectEqualStrings("Basic dUB4OnA=", p.authorization.?);
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "\"https://b\", .proxy_url = \"http://proxy\"", "an https parent can't be reached through a proxy" },
+        .{ "\"http://b\", .proxy_url = \"https://proxy\"", "must be an http:// proxy" },
+        .{ "\"http://b\", .proxy_url = \"socks5://proxy:1080\"", "must be an http:// proxy" },
+        .{ "\"http://b\", .proxy_url = \"proxy:3128\"", "must be http://[user:password@]host[:port]" },
+        .{ "\"http://b\", .proxy_url = \"http://proxy/path\"", "must be http://[user:password@]host[:port]" },
+        .{ "\"http://b\", .proxy_url = \"http://proxy:99999\"", "must be http://[user:password@]host[:port]" },
+        .{ "\"http://b\", .proxy_url = \"http://:3128\"", "must be http://[user:password@]host[:port]" },
+    };
+    for (cases) |c| {
+        diag = .{};
+        const src = try std.mem.concat(a.allocator(), u8, &.{ head, c[0], " }} }} }" });
+        try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(), src, &diag));
+        if (std.mem.indexOf(u8, diag.message, c[1]) == null) {
+            std.debug.print("{s}: got {s}\n", .{ c[0], diag.message });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "parent hashing decodes the path" {

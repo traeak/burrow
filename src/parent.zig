@@ -300,8 +300,81 @@ pub const Options = struct {
     /// limit.
     header_timeout_ms: u32 = 0,
     /// The Host field to send in place of the parent's own name (a rules
-    /// file's `send_request` set it).
+    /// file's `send_request` set it). Not through a proxy: there Host is
+    /// the target's authority (RFC 9112 §3.2).
     host_field: ?[]const u8 = null,
+    /// The forward proxy to send the request through (`proxy_url`); only
+    /// for an http parent.
+    proxy: ?*const Proxy = null,
+};
+
+/// A forward proxy a parent is asked through: burrow connects to it and
+/// sends the request with its target in absolute form (RFC 9112 §3.2.2).
+pub const Proxy = struct {
+    host: []const u8,
+    port: u16,
+    /// "host:port", without the credentials: what is recorded of the proxy.
+    name: []const u8 = "",
+    /// The Proxy-Authorization value (RFC 9110 §11.7.2), Basic from the
+    /// URL's user and password, as Go's transport sends it.
+    authorization: ?[]const u8 = null,
+
+    pub const ParseError = error{
+        /// Not http://: an https or socks5 proxy isn't supported.
+        ProxySchemeUnsupported,
+        /// No host, a bad port, or a path, query or fragment.
+        ProxyUrlInvalid,
+    } || std.mem.Allocator.Error;
+
+    /// Parses `http://[user[:password]@]host[:port][/]`, host a name or an
+    /// IPv4 address; the user and
+    /// password are percent-decoded.
+    pub fn parse(arena: std.mem.Allocator, url: []const u8) ParseError!Proxy {
+        const sep = std.mem.indexOf(u8, url, "://") orelse return error.ProxyUrlInvalid;
+        if (!std.ascii.eqlIgnoreCase(url[0..sep], "http")) return error.ProxySchemeUnsupported;
+        var rest = url[sep + 3 ..];
+        if (std.mem.endsWith(u8, rest, "/")) rest = rest[0 .. rest.len - 1];
+        if (std.mem.indexOfAny(u8, rest, "/?#") != null) return error.ProxyUrlInvalid;
+        var out: Proxy = .{ .host = undefined, .port = 80 };
+        if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at| {
+            const info = rest[0..at];
+            rest = rest[at + 1 ..];
+            const colon = std.mem.indexOfScalar(u8, info, ':');
+            const user = try decodeUserinfo(arena, if (colon) |c| info[0..c] else info);
+            const pass = try decodeUserinfo(arena, if (colon) |c| info[c + 1 ..] else "");
+            const plain = try std.fmt.allocPrint(arena, "{s}:{s}", .{ user, pass });
+            const enc = std.base64.standard.Encoder;
+            const b64 = try arena.alloc(u8, enc.calcSize(plain.len));
+            out.authorization = try std.fmt.allocPrint(arena, "Basic {s}", .{enc.encode(b64, plain)});
+        }
+        // A name or an IPv4 address: as for parents, std's HostName takes
+        // no IPv6 literal.
+        var host = rest;
+        if (std.mem.lastIndexOfScalar(u8, host, ':')) |i| {
+            out.port = std.fmt.parseInt(u16, host[i + 1 ..], 10) catch return error.ProxyUrlInvalid;
+            host = host[0..i];
+        }
+        if (out.port == 0) return error.ProxyUrlInvalid;
+        _ = Io.net.HostName.init(host) catch return error.ProxyUrlInvalid;
+        out.host = host;
+        out.name = try std.fmt.allocPrint(arena, "{s}:{d}", .{ host, out.port });
+        return out;
+    }
+
+    fn decodeUserinfo(arena: std.mem.Allocator, s: []const u8) ParseError![]const u8 {
+        const out = try arena.alloc(u8, s.len);
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            if (s[i] == '%') {
+                if (i + 2 >= s.len) return error.ProxyUrlInvalid;
+                out[n] = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch return error.ProxyUrlInvalid;
+                i += 2;
+            } else out[n] = s[i];
+            n += 1;
+        }
+        return out[0..n];
+    }
 };
 
 pub const Error = error{
@@ -320,6 +393,9 @@ pub const Error = error{
     HeaderTimeout,
     /// The request's task was canceled (by the watcher, on a timeout).
     Canceled,
+    /// The proxy answered 407: it wants credentials `proxy_url` didn't
+    /// have, or refused them.
+    ProxyAuthRequired,
 } || std.mem.Allocator.Error;
 
 /// Sends `method uri` with `fields` (hop-by-hop fields and Host are
@@ -482,10 +558,13 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     else
         return error.UnsupportedUriScheme;
     const port = target.port orelse defaultPort(protocol);
-    const host = Io.net.HostName.init(target.host) catch return error.BadUri;
+    const proxy = opts.proxy;
+    // Tunneling to an https parent (CONNECT) isn't supported.
+    if (proxy != null and protocol == .tls) return error.UnsupportedUriScheme;
+    const host = Io.net.HostName.init(if (proxy) |p| p.host else target.host) catch return error.BadUri;
 
     const req_time = now(io);
-    const conn = pool.connect(host, port, protocol) catch |err| return switch (err) {
+    const conn = pool.connect(host, if (proxy) |p| p.port else port, protocol) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         else => error.ConnectFailed,
     };
@@ -497,7 +576,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
 
     // The request head.
     const w = conn.writer();
-    writeHead(w, method, target, port, protocol, opts.host_field, fields, req_body) catch return failure(conn, error.NoResponse);
+    writeHead(w, method, target, port, protocol, opts.host_field, fields, req_body, proxy) catch return failure(conn, error.NoResponse);
     if (req_body) |b| w.writeAll(b) catch return failure(conn, error.NoResponse);
     conn.flush() catch return failure(conn, error.NoResponse);
 
@@ -520,6 +599,9 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
         if (head.status >= 200 or head.status == 101) break;
         reader.state = .ready;
     }
+    // The proxy's own refusal, not the parent's answer; the connection,
+    // with its body unread, is closed.
+    if (proxy != null and head.status == 407) return error.ProxyAuthRequired;
     if (progress) |p| p.head.set(io);
     const resp_time = now(io);
 
@@ -620,12 +702,21 @@ fn splitUri(uri: []const u8) ?Target {
 
 /// The request head; with `body`, its Content-Length (the client's
 /// framing fields are not passed on).
-fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: std.http.Client.Protocol, host_field: ?[]const u8, fields: []const Field, body: ?[]const u8) !void {
+/// Through a proxy, the target is in absolute form (RFC 9112 §3.2.2), Host
+/// is its authority (§3.2) whatever `host_field` says, and the proxy's
+/// credentials follow.
+fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: std.http.Client.Protocol, host_field: ?[]const u8, fields: []const Field, body: ?[]const u8, proxy: ?*const Proxy) !void {
     const slash = if (t.path[0] == '?') "/" else "";
-    try w.print("{s} {s}{s} HTTP/1.1\r\n", .{ method, slash, t.path });
-    if (host_field) |h| {
-        try w.print("Host: {s}\r\n", .{h});
+    try w.print("{s} ", .{method});
+    if (proxy != null) {
+        try w.writeAll("http://");
+        try writeAuthority(w, t, port, protocol);
+    }
+    try w.print("{s}{s} HTTP/1.1\r\n", .{ slash, t.path });
+    if (host_field != null and proxy == null) {
+        try w.print("Host: {s}\r\n", .{host_field.?});
     } else try writeHost(w, t, port, protocol);
+    if (proxy) |p| if (p.authorization) |a| try w.print("Proxy-Authorization: {s}\r\n", .{a});
     for (fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
         if (std.mem.indexOfAny(u8, f.name, "\r\n:") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
@@ -637,13 +728,17 @@ fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: 
 
 /// Host: the parent's FQDN, with the port when it is not the default.
 fn writeHost(w: *Io.Writer, t: Target, port: u16, protocol: std.http.Client.Protocol) !void {
-    const bracket = std.mem.indexOfScalar(u8, t.host, ':') != null;
     try w.writeAll("Host: ");
+    try writeAuthority(w, t, port, protocol);
+    try w.writeAll("\r\n");
+}
+
+fn writeAuthority(w: *Io.Writer, t: Target, port: u16, protocol: std.http.Client.Protocol) !void {
+    const bracket = std.mem.indexOfScalar(u8, t.host, ':') != null;
     if (bracket) try w.writeByte('[');
     try w.writeAll(t.host);
     if (bracket) try w.writeByte(']');
     if (port != defaultPort(protocol)) try w.print(":{d}", .{port});
-    try w.writeAll("\r\n");
 }
 
 const Head = struct {
@@ -776,6 +871,90 @@ fn replyOnce(io: Io, listener: *Io.net.Server, reply: []const u8) void {
     var w = conn.writer(io, &wbuf);
     w.interface.writeAll(reply) catch return;
     w.interface.flush() catch return;
+}
+
+/// As replyOnce, keeping the request head in `head`.
+fn captureOnce(io: Io, listener: *Io.net.Server, reply: []const u8, head: *std.ArrayList(u8)) void {
+    const conn = listener.accept(io) catch return;
+    defer conn.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = conn.reader(io, &rbuf);
+    while (true) {
+        const line = r.interface.takeDelimiterInclusive('\n') catch return;
+        head.appendSlice(std.testing.allocator, line) catch return;
+        if (std.mem.eql(u8, line, "\r\n")) break;
+    }
+    var wbuf: [256]u8 = undefined;
+    var w = conn.writer(io, &wbuf);
+    w.interface.writeAll(reply) catch return;
+    w.interface.flush() catch return;
+}
+
+test "through a proxy, the target is in absolute form with the proxy's credentials" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(std.testing.allocator);
+    var server = try io.concurrent(captureOnce, .{ io, &listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", &head });
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var proxy = try Proxy.parse(arena.allocator(), "http://user:pw@127.0.0.1");
+    proxy.port = listener.socket.address.getPort();
+    const fields = [_]Field{
+        .{ .name = "Proxy-Authorization", .value = "Basic client" },
+        .{ .name = "X-A", .value = "1" },
+    };
+    const resp = try request(&pool, arena.allocator(), "GET", "http://parent.example:8080/a/b?q=1", &fields, null, .{ .proxy = &proxy, .host_field = "ignored.example" });
+    server.await(io);
+    try std.testing.expectEqualStrings("ok", resp.body);
+    try std.testing.expectEqualStrings(
+        "GET http://parent.example:8080/a/b?q=1 HTTP/1.1\r\n" ++
+            "Host: parent.example:8080\r\n" ++
+            "Proxy-Authorization: Basic dXNlcjpwdw==\r\n" ++
+            "X-A: 1\r\n\r\n",
+        head.items,
+    );
+}
+
+test "a 407 from the proxy fails the request" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(replyOnce, .{ io, &listener, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n" });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const proxy: Proxy = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() };
+    try std.testing.expectError(error.ProxyAuthRequired, request(&pool, arena.allocator(), "GET", "http://parent.example/", &.{}, null, .{ .proxy = &proxy }));
+    try std.testing.expectError(error.UnsupportedUriScheme, request(&pool, arena.allocator(), "GET", "https://parent.example/", &.{}, null, .{ .proxy = &proxy }));
+}
+
+test "Proxy.parse" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try Proxy.parse(a, "HTTP://10.0.0.1:3128/");
+    try std.testing.expectEqualStrings("10.0.0.1", p.host);
+    try std.testing.expectEqualStrings("10.0.0.1:3128", p.name);
+    try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://[::1]:3128"));
+    try std.testing.expectEqual(@as(?[]const u8, null), p.authorization);
+    try std.testing.expectEqual(@as(u16, 80), (try Proxy.parse(a, "http://proxy")).port);
+    try std.testing.expectEqualStrings("Basic dTo=", (try Proxy.parse(a, "http://u@proxy")).authorization.?);
+    try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://u:%zz@proxy"));
+    try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://proxy:0"));
+    try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://proxy?x"));
+    try std.testing.expectError(error.ProxySchemeUnsupported, Proxy.parse(a, "https://proxy"));
 }
 
 test "a body shorter than its Content-Length fails (RFC 9112 §8)" {

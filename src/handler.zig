@@ -1247,6 +1247,7 @@ const Request = struct {
             var opts = g.parent_options;
             opts.timeout_ms = to.timeout_ms;
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
+            if (to.proxy) |*p| opts.proxy = p;
             // Each attempt's request, as the rules leave it.
             var sent = fields;
             if (send_rules) {
@@ -1297,7 +1298,7 @@ const Request = struct {
             if (last.stream) |b| b.destroy(h.pool);
             // A response with no body has no stream.
             if (streamed and resp.stream == null) out.destroy(h.pool);
-            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = to.proxy_url orelse "", .stream = resp.stream, .pool = h.pool, .counters = counters };
+            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = if (to.proxy) |p| p.name else "", .stream = resp.stream, .pool = h.pool, .counters = counters };
             if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, to.timeout_ms);
             last.fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch {
                 if (last.stream) |b| b.destroy(h.pool);

@@ -288,6 +288,37 @@ with 400, never forwarded.
 `CONNECT` gets 501 and the connection is closed: burrow is a reverse proxy
 and does not tunnel.
 
+## Parents through a proxy
+
+A parent in `remap.zon` can be asked through a forward proxy:
+
+```zon
+.to = .{
+    .{ .url = "http://origin.example", .proxy_url = "http://user:secret@proxy.example:3128" },
+},
+```
+
+- **How it's sent.** burrow connects to the proxy and sends the request
+  with the parent's URL as its target (`GET http://origin.example/a
+  HTTP/1.1`, RFC 9112 §3.2.2). Connections to the proxy are kept open and
+  reused like a parent's.
+- **Credentials.** A user and password in the URL, percent-decoded, become
+  `Proxy-Authorization: Basic ...`. A client's own `Proxy-Authorization`
+  is never passed on. Only `host:port` of the proxy is kept with a cached
+  object.
+- **Host.** It is the parent's, as RFC 9112 §3.2 requires and the proxy
+  enforces, so a `Host` a rules file sets in `send_request` doesn't apply.
+- **Failures.** A 407 from the proxy, or no connection to it, fails that
+  attempt like an unreachable parent: with `consistent_hash` the retry goes
+  to the next parent, and the client gets 502 when none answer. Any other
+  status the proxy sends, such as its own 502 or 503, is the parent's
+  answer, and `retry_codes` applies to it.
+- **Limits.** The proxy is `http://` with a name or an IPv4 address; and the
+  parent must be `http://`, because burrow can't yet reach an `https://`
+  parent through a proxy (CONNECT). Either is refused when the rules load.
+  `proxy_url` still also names the parent for `consistent_hash`, as in Go
+  grove.
+
 ## Caching
 
 burrow is a shared cache following RFC 9111, with RFC 9110 for conditional
@@ -682,8 +713,9 @@ The response is `no-store`; other methods get 405.
 ## Not ported yet
 
 - **HTTP/2**: burrow speaks HTTP/1.1 to clients and parents.
-- **Per-parent `proxy_url`**: read in `remap.zon`, but only as the name a
-  parent is chosen by; requests go to the parent directly.
+- **`proxy_url` for an `https://` parent**, which needs a CONNECT tunnel;
+  an `http://` parent goes through its proxy (see
+  [Parents through a proxy](#parents-through-a-proxy)).
 - **WebSocket** and other `Upgrade` pass-through.
 - **Go grove's cache inspector** (`http_cacheinspector`), a page listing
   what the cache holds.
