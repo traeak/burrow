@@ -174,8 +174,34 @@ req.setCookie("edge", .{ "v", req.header("X-Version") });
   of its own through it.
 - **Size.** Reading has no limit. A change fails the operation when the
   request's `Cookie` fields total more than about 16 KiB.
-- Response cookies are `Set-Cookie` fields: change them with the header
-  operations.
+- Response cookies are `Set-Cookie` fields: change their attributes with
+  `setCookieAttribute`, below, and the rest with the header operations.
+
+`resp.setCookieAttribute(cookie, attribute, value)` changes one attribute
+of a response's `Set-Cookie` fields, in `read_response` and
+`send_response`. `cookie` names the cookie, or is `null` for every one the
+response sets:
+
+```zig
+pub fn send_response(resp: burrow.ClientResponse) void {
+    resp.setCookieAttribute(null, "Secure", true);
+    resp.setCookieAttribute("session", "SameSite", "Lax");
+    resp.setCookieAttribute("session", "Max-Age", null);
+}
+```
+
+- **Attributes**: `Expires`, `Max-Age`, `Domain`, `Path` and `SameSite`
+  take a value, or `null` to remove the attribute; `Secure`, `HttpOnly`
+  and `Partitioned` take `true` to add the flag and `false` to remove it.
+  A name in any case matches, and is written as listed here.
+- **Changes**: an attribute already in the field is replaced where it is,
+  and later copies of it are dropped; a missing one is added at the end.
+- **Values**: a literal is checked when the rules load (`SameSite` is
+  `Strict`, `Lax` or `None`, `Max-Age` a whole number of seconds, and none
+  may hold `;` or control characters). A built value that is empty changes
+  nothing; one holding `;` or a control character fails the operation.
+- **Hits**: changes made in `read_response` are stored with the response,
+  so a hit gets them too.
 
 ### Query parameters
 
@@ -463,6 +489,7 @@ These are methods of the message the hook can change:
 | `req.setCookie("name", value)` | Sets the cookie `name` in the request's `Cookie` header, adding it if there is none. See [Cookies](#cookies). |
 | `req.addCookie("name", value)` | Adds the cookie `name` unless the request already has one. |
 | `req.rmCookie("name")` | Removes every cookie named `name`. |
+| `resp.setCookieAttribute("name", "SameSite", "Lax")` | Sets an attribute of the response's `Set-Cookie` field for `name`, or every one with `null`. Only in `read_response` and `send_response`. See [Cookies](#cookies). |
 | `resp.setStatus(410)` | Sets the response status and its standard reason phrase. Only in `read_response` and `send_response`, and not to or from a status burrow frames itself (see below). |
 | `resp.setReason(value)` | In `send_response`, sets the reason phrase after the status, as in `HTTP/1.1 503 Down For Maintenance`. An empty value leaves the standard one; a later `setStatus` puts it back. |
 | `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |

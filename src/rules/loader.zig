@@ -988,6 +988,10 @@ const Lowerer = struct {
         return ms;
     }
 
+    fn isNull(self: *Lowerer, node: Node.Index) bool {
+        return self.tree.nodeTag(node) == .identifier and std.mem.eql(u8, self.tokenText(self.tree.nodeMainToken(node)), "null");
+    }
+
     fn boolLiteral(self: *Lowerer, node: Node.Index, comptime what: []const u8) Error!bool {
         if (self.tree.nodeTag(node) == .identifier) {
             const text = self.tokenText(self.tree.nodeMainToken(node));
@@ -1900,6 +1904,36 @@ const Lowerer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "setCookieAttribute")) {
+            try self.expectArgs(method_token, args, 3);
+            if (target != .server_response and target != .client_response) {
+                return self.fail(method_token, "setCookieAttribute changes a response's Set-Cookie fields; a request's cookies change with setCookie and rmCookie", .{});
+            }
+            if (!plan.canWrite(self.hook, target)) {
+                return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
+            }
+            const name: ?plan.StrId = if (self.isNull(args[0])) null else try self.cookieName(args[0]);
+            const attributes = "a cookie attribute is Expires, Max-Age, Domain, Path, SameSite, Secure, HttpOnly or Partitioned";
+            if (self.tree.nodeTag(args[1]) != .string_literal) {
+                return self.failNode(args[1], attributes, .{});
+            }
+            const attr = plan.cookie.Attribute.parse(try self.stringLiteral(args[1])) orelse return self.failNode(args[1], attributes, .{});
+            var on = true;
+            var value: plan.Value = .{ .start = 0, .len = 0 };
+            if (attr.isFlag()) {
+                on = try self.boolLiteral(args[2], "setCookieAttribute with " ++ "a flag such as Secure");
+            } else if (self.isNull(args[2])) {
+                on = false;
+            } else {
+                if (self.tree.nodeTag(args[2]) == .string_literal and !plan.cookie.attributeLiteralAllowed(attr, try self.stringLiteral(args[2]))) {
+                    return self.failNode(args[2], "not a {s} value: {s}", .{ attr.name(), attributeHint(attr) });
+                }
+                value = try self.lowerValue(args[2]);
+            }
+            _ = try self.emit(.{ .set_cookie_attribute = .{ .target = target, .attr = attr, .on = on, .cookie = name, .value = value } }, token);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "setReason")) {
             try self.expectArgs(method_token, args, 1);
             if (plan.statusTarget(self.hook) != target) {
@@ -2055,7 +2089,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setReason, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2099,7 +2133,7 @@ const Lowerer = struct {
     /// first use, or null for null, which clears the strategy. The name is a
     /// literal so that it is looked up once, when the rules load.
     fn strategyIndex(self: *Lowerer, node: Node.Index) Error!?u16 {
-        if (self.tree.nodeTag(node) == .identifier and std.mem.eql(u8, self.tokenText(self.tree.nodeMainToken(node)), "null")) {
+        if (self.isNull(node)) {
             return null;
         }
         if (self.tree.nodeTag(node) != .string_literal) {
@@ -2383,6 +2417,15 @@ fn targetName(target: Target) []const u8 {
 }
 
 /// Why setting cntl in a hook httpCntlAvailable refuses would do nothing.
+/// What a literal value of attr must be.
+fn attributeHint(attr: plan.cookie.Attribute) []const u8 {
+    return switch (attr) {
+        .same_site => "SameSite is Strict, Lax or None",
+        .max_age => "Max-Age is a whole number of seconds",
+        else => "a value is not empty, and has no ';' or control characters",
+    };
+}
+
 /// Why setting kind in a hook originTimeoutAvailable refuses would do
 /// nothing.
 fn originTimeoutTooLate(kind: plan.OriginTimeout) []const u8 {

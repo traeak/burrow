@@ -2377,6 +2377,73 @@ test "setCacheKey, cacheKey() and sortedQuery() are checked when the rules load"
     }
 }
 
+test "setCookieAttribute edits a response's Set-Cookie fields" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn read_response(resp: burrow.ServerResponse) void {
+        \\    resp.setCookieAttribute("sid", "samesite", "Lax");
+        \\    resp.setCookieAttribute(null, "Secure", true);
+        \\    resp.setCookieAttribute("tracking", "HttpOnly", false);
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    resp.setCookieAttribute(null, "Domain", req.header("X-Domain"));
+        \\    resp.setCookieAttribute("sid", "Max-Age", null);
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [4][]const u8 = undefined;
+    var scratch: [64]u8 = undefined;
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try host.addField(.server_response, "Set-Cookie", "sid=1; Max-Age=60; SameSite=None");
+    try host.addField(.server_response, "Set-Cookie", "tracking=2; HttpOnly; Path=/");
+    try host.addField(.server_response, "Set-Cookie", "lang=en; Secure");
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.read_response).?, &scratch).outcome);
+    const got = host.values(.server_response, "Set-Cookie", &buf);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqualStrings("sid=1; Max-Age=60; SameSite=Lax; Secure", got[0]);
+    try testing.expectEqualStrings("tracking=2; Path=/; Secure", got[1]);
+    try testing.expectEqualStrings("lang=en; Secure", got[2]);
+
+    const Case = struct { description: []const u8, domain: ?[]const u8, outcome: interp.Outcome, want: []const u8 };
+    const cases = [_]Case{
+        .{ .description = "a built value", .domain = "example.com", .outcome = .completed, .want = "sid=1; Domain=example.com" },
+        .{ .description = "an empty one changes nothing", .domain = null, .outcome = .completed, .want = "sid=1" },
+        .{ .description = "one with ';' fails the op", .domain = "a.com; Secure", .outcome = .failed_closed, .want = "sid=1; Max-Age=5" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var h = MockHost.init(testing.allocator);
+        defer h.deinit();
+        try h.addField(.client_response, "Set-Cookie", "sid=1; Max-Age=5");
+        if (c.domain) |d| try h.addField(.client_request, "X-Domain", d);
+        try testing.expectEqual(c.outcome, interp.run(MockHost, &h, rules.planFor(.send_response).?, &scratch).outcome);
+        try testing.expectEqualStrings(c.want, h.values(.client_response, "Set-Cookie", &buf)[0]);
+    }
+}
+
+test "setCookieAttribute is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const send = head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ send ++ "resp.setCookieAttribute(\"sid\", \"Priority\", \"High\");\n}", 3, "a cookie attribute is Expires, Max-Age" },
+        .{ send ++ "resp.setCookieAttribute(\"sid\", \"SameSite\", \"Loose\");\n}", 3, "SameSite is Strict, Lax or None" },
+        .{ send ++ "resp.setCookieAttribute(\"sid\", \"Max-Age\", \"1h\");\n}", 3, "Max-Age is a whole number of seconds" },
+        .{ send ++ "resp.setCookieAttribute(\"sid\", \"Path\", \"/a;b\");\n}", 3, "no ';' or control characters" },
+        .{ send ++ "resp.setCookieAttribute(\"sid\", \"Secure\", \"yes\");\n}", 3, "a flag such as Secure takes true or false" },
+        .{ send ++ "resp.setCookieAttribute(\"a b\", \"Secure\", true);\n}", 3, "is not a cookie name" },
+        .{ send ++ "resp.setCookieAttribute(\"sid\", \"Secure\");\n}", 3, "takes 3 argument(s), not 2" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setCookieAttribute(\"sid\", \"Secure\", true);\n}", 3, "a request's cookies change with setCookie" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "setReason sets the response's reason phrase, unless the value is empty" {
     const source =
         \\const burrow = @import("burrow");

@@ -23,6 +23,9 @@
 //! A request may carry several Cookie fields (HTTP/2 clients may split them);
 //! the interpreter joins them with "; " before calling these, and writes a
 //! rewritten header back as one field.
+//!
+//! Also the attributes of a Set-Cookie response field: one cookie's
+//! name=value, then attributes separated by ';' (RFC 6265bis section 4.1.1).
 
 const std = @import("std");
 
@@ -143,7 +146,201 @@ fn writePair(out: *std.Io.Writer, name: []const u8, value: []const u8) error{NoS
     out.writeAll(value) catch return error.NoSpaceLeft;
 }
 
+/// A Set-Cookie attribute, for setCookieAttribute.
+pub const Attribute = enum(u8) {
+    expires,
+    max_age,
+    domain,
+    path,
+    same_site,
+    secure,
+    http_only,
+    partitioned,
+
+    /// As the attribute is written; a field's attribute matches it in any case.
+    pub fn name(attr: Attribute) []const u8 {
+        return switch (attr) {
+            .expires => "Expires",
+            .max_age => "Max-Age",
+            .domain => "Domain",
+            .path => "Path",
+            .same_site => "SameSite",
+            .secure => "Secure",
+            .http_only => "HttpOnly",
+            .partitioned => "Partitioned",
+        };
+    }
+
+    /// Whether the attribute is present or not, without a value.
+    pub fn isFlag(attr: Attribute) bool {
+        return attr == .secure or attr == .http_only or attr == .partitioned;
+    }
+
+    /// The attribute named text, in any case.
+    pub fn parse(text: []const u8) ?Attribute {
+        for (std.enums.values(Attribute)) |attr| {
+            if (std.ascii.eqlIgnoreCase(text, attr.name())) {
+                return attr;
+            }
+        }
+        return null;
+    }
+};
+
+/// Whether value can be an attribute's value: not empty, and av-octets,
+/// which leave out controls and ';' (RFC 6265bis section 4.1.1). A ';' would
+/// start another attribute.
+pub fn attributeValueAllowed(value: []const u8) bool {
+    if (value.len == 0) {
+        return false;
+    }
+    for (value) |ch| {
+        if (ch < ' ' or 0x7f <= ch or ch == ';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether a literal value fits attr where browsers check it: SameSite is
+/// Strict, Lax or None, and Max-Age a whole number of seconds.
+pub fn attributeLiteralAllowed(attr: Attribute, value: []const u8) bool {
+    if (!attributeValueAllowed(value)) {
+        return false;
+    }
+    return switch (attr) {
+        .same_site => for ([_][]const u8{ "Strict", "Lax", "None" }) |v| {
+            if (std.ascii.eqlIgnoreCase(value, v)) {
+                break true;
+            }
+        } else false,
+        .max_age => blk: {
+            const digits = if (value[0] == '-') value[1..] else value;
+            if (digits.len == 0) {
+                break :blk false;
+            }
+            for (digits) |ch| {
+                if (!std.ascii.isDigit(ch)) {
+                    break :blk false;
+                }
+            }
+            break :blk true;
+        },
+        else => true,
+    };
+}
+
+pub const AttributeEdit = union(enum) {
+    /// Replace the attribute's first occurrence and drop later ones, or
+    /// append it. A flag's value is ignored.
+    set: []const u8,
+    /// Drop every occurrence.
+    remove,
+};
+
+/// Writes the Set-Cookie field value field, with change applied to attr,
+/// into dst; the cookie's pair first, then its attributes, separated by
+/// "; ". Only for the cookie named name, or any with null. Returns null when
+/// the field is another cookie's or doesn't change, and error.NoSpaceLeft
+/// when the result doesn't fit in dst.
+pub fn editAttribute(dst: []u8, field: []const u8, name: ?[]const u8, attr: Attribute, change: AttributeEdit) error{NoSpaceLeft}!?[]u8 {
+    const semi = std.mem.indexOfScalar(u8, field, ';') orelse field.len;
+    const pair = trim(field[0..semi]);
+    if (pair.len == 0) {
+        return null;
+    }
+    if (name) |n| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return null;
+        if (!std.mem.eql(u8, trim(pair[0..eq]), n)) {
+            return null;
+        }
+    }
+    var out: std.Io.Writer = .fixed(dst);
+    out.writeAll(pair) catch return error.NoSpaceLeft;
+    var found = false;
+    var rest = if (semi == field.len) "" else field[semi + 1 ..];
+    while (rest.len != 0) {
+        const end = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+        const text = trim(rest[0..end]);
+        rest = if (end == rest.len) "" else rest[end + 1 ..];
+        if (text.len == 0) {
+            continue;
+        }
+        const attr_name = trim(text[0 .. std.mem.indexOfScalar(u8, text, '=') orelse text.len]);
+        if (std.ascii.eqlIgnoreCase(attr_name, attr.name())) {
+            if (change == .set and !found) {
+                try writeAttribute(&out, attr, change.set);
+            }
+            found = true;
+            continue;
+        }
+        try writeSep(&out);
+        out.writeAll(text) catch return error.NoSpaceLeft;
+    }
+    switch (change) {
+        .remove => if (!found) return null,
+        .set => |value| if (!found) try writeAttribute(&out, attr, value),
+    }
+    if (std.mem.eql(u8, out.buffered(), field)) {
+        return null;
+    }
+    return out.buffered();
+}
+
+fn writeAttribute(out: *std.Io.Writer, attr: Attribute, value: []const u8) error{NoSpaceLeft}!void {
+    try writeSep(out);
+    out.writeAll(attr.name()) catch return error.NoSpaceLeft;
+    if (!attr.isFlag()) {
+        out.writeByte('=') catch return error.NoSpaceLeft;
+        out.writeAll(value) catch return error.NoSpaceLeft;
+    }
+}
+
 const testing = std.testing;
+
+test "editAttribute: set, replace and remove, for one cookie or any" {
+    var buf: [128]u8 = undefined;
+    const Case = struct { description: []const u8, field: []const u8, name: ?[]const u8, attr: Attribute, change: AttributeEdit, want: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .description = "appends a missing attribute", .field = "sid=1; Path=/", .name = "sid", .attr = .same_site, .change = .{ .set = "Lax" }, .want = "sid=1; Path=/; SameSite=Lax" },
+        .{ .description = "replaces in place, in any case", .field = "sid=1; samesite=None; Path=/", .name = "sid", .attr = .same_site, .change = .{ .set = "Lax" }, .want = "sid=1; SameSite=Lax; Path=/" },
+        .{ .description = "drops later duplicates", .field = "sid=1; Max-Age=5; max-age=9", .name = null, .attr = .max_age, .change = .{ .set = "60" }, .want = "sid=1; Max-Age=60" },
+        .{ .description = "a flag has no value", .field = "sid=1", .name = null, .attr = .secure, .change = .{ .set = "ignored" }, .want = "sid=1; Secure" },
+        .{ .description = "a flag already there is no change", .field = "sid=1; Secure", .name = null, .attr = .secure, .change = .{ .set = "" }, .want = null },
+        .{ .description = "removes every occurrence", .field = "sid=1; HttpOnly; Path=/; httponly", .name = "sid", .attr = .http_only, .change = .remove, .want = "sid=1; Path=/" },
+        .{ .description = "removing a missing attribute is no change", .field = "sid=1; Path=/", .name = "sid", .attr = .domain, .change = .remove, .want = null },
+        .{ .description = "another cookie is left", .field = "other=1; Path=/", .name = "sid", .attr = .secure, .change = .{ .set = "" }, .want = null },
+        .{ .description = "a cookie name is exact", .field = "SID=1", .name = "sid", .attr = .secure, .change = .{ .set = "" }, .want = null },
+        .{ .description = "spacing is normalized", .field = " sid=1 ;Path=/ ;; Secure", .name = "sid", .attr = .path, .change = .{ .set = "/app" }, .want = "sid=1; Path=/app; Secure" },
+        .{ .description = "an attribute's prefix is another name", .field = "sid=1; Pathx=/", .name = null, .attr = .path, .change = .remove, .want = null },
+        .{ .description = "an empty field is left", .field = "", .name = null, .attr = .secure, .change = .{ .set = "" }, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        const got = try editAttribute(&buf, c.field, c.name, c.attr, c.change);
+        if (c.want) |want| {
+            try testing.expectEqualStrings(want, got.?);
+        } else {
+            try testing.expectEqual(@as(?[]u8, null), got);
+        }
+    }
+    var small: [8]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, editAttribute(&small, "sid=1", null, .same_site, .{ .set = "Strict" }));
+}
+
+test "attribute names and values" {
+    try testing.expectEqual(Attribute.same_site, Attribute.parse("samesite").?);
+    try testing.expectEqual(Attribute.max_age, Attribute.parse("Max-Age").?);
+    try testing.expectEqual(@as(?Attribute, null), Attribute.parse("MaxAge"));
+    try testing.expect(attributeLiteralAllowed(.same_site, "lax"));
+    try testing.expect(!attributeLiteralAllowed(.same_site, "Loose"));
+    try testing.expect(attributeLiteralAllowed(.max_age, "-1"));
+    try testing.expect(!attributeLiteralAllowed(.max_age, "1h"));
+    try testing.expect(attributeLiteralAllowed(.expires, "Wed, 21 Oct 2026 07:28:00 GMT"));
+    for ([_][]const u8{ "", "a;b", "a\r\nb" }) |bad| {
+        try testing.expect(!attributeValueAllowed(bad));
+    }
+}
 
 test "find: exact names, trimmed values, first match" {
     const h = " a=1;b = 2 ;; flag; A=3; a=4;c=";

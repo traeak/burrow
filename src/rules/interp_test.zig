@@ -710,3 +710,37 @@ test "a failure at every host call on a response hook releases all handles" {
         }
     }
 }
+
+test "a failure at every host call while editing Set-Cookie fields releases all handles" {
+    var scratch: [16]u8 = undefined;
+    const ops = [_]Op{
+        .{ .set_cookie_attribute = .{ .target = .client_response, .attr = .same_site, .on = true, .cookie = null, .value = .{ .start = 0, .len = 1 } } },
+        .{ .set_cookie_attribute = .{ .target = .client_response, .attr = .secure, .on = false, .cookie = 1, .value = .{ .start = 0, .len = 0 } } },
+    };
+    const strings = [_][]const u8{ "Lax", "sid" };
+    const parts = [_]plan.Part{.{ .literal = 0 }};
+    for ([_]plan.ErrorPolicy{ .fail_open, .fail_closed }) |policy| {
+        const p: Plan = .{ .hook = .send_response, .ops = &ops, .strings = &strings, .parts = &parts, .on_error = policy };
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var host = MockHost.init(testing.allocator);
+            defer host.deinit();
+            try host.addField(.client_response, "Set-Cookie", "sid=1; Secure");
+            try host.addField(.client_response, "Set-Cookie", "lang=en");
+            host.fail_at = i;
+            const result = try runValidated(&host, p, &scratch);
+            try expectClean(&host);
+            if (host.calls <= i) {
+                // No call was failed: the run is complete and the sweep is done.
+                try testing.expectEqual(interp.Outcome.completed, result.outcome);
+                var buf: [4][]const u8 = undefined;
+                const got = host.values(.client_response, "Set-Cookie", &buf);
+                try testing.expectEqualStrings("sid=1; SameSite=Lax", got[0]);
+                try testing.expectEqualStrings("lang=en; SameSite=Lax", got[1]);
+                break;
+            }
+            try testing.expectEqual(@as(usize, 1), host.errors_recorded);
+            try testing.expectEqual(policy == .fail_closed, host.failed_transaction);
+        }
+    }
+}

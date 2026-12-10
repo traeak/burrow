@@ -634,6 +634,11 @@ pub const Op = union(enum) {
     set_cookie: struct { target: Target, name: StrId, value: Value, add: bool },
     /// Removes every cookie named name.
     rm_cookie: struct { target: Target, name: StrId },
+    /// Sets attr on the response's Set-Cookie fields for cookie, or every
+    /// one with null (see cookie.editAttribute); with on false, removes it.
+    /// value is a valued attribute's; a built value that is empty changes
+    /// nothing, and one that isn't an attribute value fails the op.
+    set_cookie_attribute: struct { target: Target, attr: cookie.Attribute, on: bool, cookie: ?StrId, value: Value },
     set_status: u16,
     /// Sets the reason phrase of the response the hook sees (statusTarget)
     /// to the built value; an empty one leaves the reason as it is.
@@ -1104,6 +1109,28 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
             // A value of one literal is known now; others are checked as built.
             if (parts.len == 1 and parts[0] == .literal and !cookie.valueAllowed(try string(plan, parts[0].literal))) {
                 return error.InvalidCookie;
+            }
+        },
+        .set_cookie_attribute => |c| {
+            if (c.target != .server_response and c.target != .client_response) {
+                return error.InvalidCookie;
+            }
+            if (!canWrite(plan.hook, c.target)) {
+                return error.TargetNotWritable;
+            }
+            if (c.cookie) |id| {
+                if (!cookie.nameAllowed(try string(plan, id))) {
+                    return error.InvalidCookie;
+                }
+            }
+            if (c.on and !c.attr.isFlag()) {
+                const parts = try valueParts(plan, c.value);
+                for (parts) |part| {
+                    try validatePart(plan, part);
+                }
+                if (parts.len == 1 and parts[0] == .literal and !cookie.attributeLiteralAllowed(c.attr, try string(plan, parts[0].literal))) {
+                    return error.InvalidCookie;
+                }
             }
         },
         .rm_cookie => |c| {

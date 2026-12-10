@@ -256,6 +256,7 @@ fn Context(comptime Host: type) type {
                     .rm_header => |r| try self.removeAll(try self.hdr(r.target), try self.str(r.name)),
                     .set_cookie => |c| try self.editCookie(c.target, try self.str(c.name), c.value, c.add),
                     .rm_cookie => |c| try self.editCookie(c.target, try self.str(c.name), null, false),
+                    .set_cookie_attribute => |c| try self.editCookieAttribute(c.target, c.cookie, c.attr, c.on, c.value),
                     .set_status => |code| try self.host.setStatus(try self.hdr(try self.statusTarget()), code),
                     .set_reason => |v| {
                         const reason = try self.buildValue(v);
@@ -882,6 +883,42 @@ fn Context(comptime Host: type) type {
                 self.discard(hd, field);
                 return err;
             };
+        }
+
+        /// Edits each Set-Cookie field of the target response in turn.
+        noinline fn editCookieAttribute(self: *Self, target: Target, name_id: ?plan_mod.StrId, attr: cookie.Attribute, on: bool, value: Value) Error!void {
+            // As in rewriteCookies: only bytes written are read.
+            @setRuntimeSafety(false);
+            var change: cookie.AttributeEdit = .remove;
+            if (on) {
+                change = .{ .set = "" };
+                if (!attr.isFlag()) {
+                    const bytes = try self.buildValue(value);
+                    if (bytes.len == 0) {
+                        return;
+                    }
+                    if (!cookie.attributeValueAllowed(bytes)) {
+                        return error.InvalidCookieValue;
+                    }
+                    change = .{ .set = bytes };
+                }
+            }
+            const name = if (name_id) |id| try self.str(id) else null;
+            const hd = try self.hdr(target);
+            var buf: [cookie_buf_len]u8 = undefined;
+            var current = try self.host.fieldFind(hd, "Set-Cookie");
+            while (current) |field| {
+                const next = blk: {
+                    defer self.host.fieldRelease(hd, field);
+                    const text = try self.host.fieldValue(hd, field);
+                    const updated = cookie.editAttribute(&buf, text, name, attr, change) catch return error.ScratchOverflow;
+                    if (updated) |u| {
+                        try self.host.fieldSetValue(hd, field, u);
+                    }
+                    break :blk try self.host.fieldNextDup(hd, field);
+                };
+                current = next;
+            }
         }
 
         /// Built before the query is read: the value may read it.
