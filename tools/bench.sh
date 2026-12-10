@@ -18,7 +18,9 @@
 # measuring (0 for a hit scenario, or it isn't measuring hits).
 #
 # CPUs: the proxy gets N, the origin the next two, h2load the N after
-# those, taken a physical core at a time (hyperthread siblings together). burrow is built ReleaseFast into the work directory;
+# those, taken a physical core at a time (hyperthread siblings together).
+# hit-1m's h2load gets up to 2N (what is left): with N, taking in 1 MiB
+# responses held both proxies to the same ~24k req/s at half their CPU. burrow is built ReleaseFast into the work directory;
 # ATS must be a release build (an -O0 one makes the comparison
 # meaningless). Both get a disk cache: ATS a span file, burrow a store.
 #
@@ -66,6 +68,8 @@ cpus() { local IFS=,; echo "${order[*]:$1:$2}"; } # FIRST COUNT
 proxy_cpus=$(cpus 0 "$cores")
 origin_cpus=$(cpus "$cores" 2)
 client_cpus=$(cpus $((cores + 2)) "$cores")
+wide_n=$(( ncpu - cores - 2 < cores * 2 ? ncpu - cores - 2 : cores * 2 ))
+wide_cpus=$(cpus $((cores + 2)) "$wide_n")
 origin_port=18901
 proxy_port=18900
 disk_size=2G
@@ -216,14 +220,14 @@ urls "$work/u-many-16k" obj 16384 2000
 urls "$work/u-miss-1k" nostore 1024 1
 urls "$work/u-disk-256k" obj 262144 2000
 
-# name ram urls connections requests warm(0/1)
+# name ram urls connections requests warm(0/1) client(n: N CPUs, w: 2N)
 scenarios=(
-  "hit-1k 268435456 u-1k 64 200000 1"
-  "hit-64k 268435456 u-64k 64 50000 1"
-  "hit-1m 268435456 u-1m 32 5000 1"
-  "hit-many-16k 268435456 u-many-16k 64 100000 1"
-  "miss-1k 268435456 u-miss-1k 16 5000 0"
-  "disk-256k 1048576 u-disk-256k 32 20000 1"
+  "hit-1k 268435456 u-1k 64 200000 1 n"
+  "hit-64k 268435456 u-64k 64 50000 1 n"
+  "hit-1m 268435456 u-1m 32 5000 1 w"
+  "hit-many-16k 268435456 u-many-16k 64 100000 1 n"
+  "miss-1k 268435456 u-miss-1k 16 5000 0 n"
+  "disk-256k 1048576 u-disk-256k 32 20000 1 n"
 )
 # disk-256k: a memory cache of 1 MiB holds a 256 KiB object (burrow
 # stores none larger than its memory cache) but only a few, so nearly
@@ -234,8 +238,10 @@ ticks_per_s=$(getconf CLK_TCK)
 results=$work/results.tsv
 printf 'scenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\n' > "$results"
 
-run_one() { # PROXY NAME URLS C N WARM
+run_one() { # PROXY NAME URLS C N WARM CLIENT
   local proxy=$1 name=$2 file=$work/$3 c=$4 n=$5 warm=$6 out before after o0 o1
+  local client_cpus=$client_cpus t=$cores
+  [ "$7" = w ] && { client_cpus=$wide_cpus; t=$wide_n; }
   if [ "$warm" = 1 ]; then
     # One connection through the whole list: h2load starts every
     # connection at the top of it, so more would warm only the first
@@ -251,10 +257,10 @@ run_one() { # PROXY NAME URLS C N WARM
   local lines warm_n
   lines=$(wc -l < "$file")
   warm_n=$(( lines > c * 16 ? lines : c * 16 ))
-  taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$cores" -n "$warm_n" -i "$file" >/dev/null 2>&1 || true
+  taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$warm_n" -i "$file" >/dev/null 2>&1 || true
   o0=$(origin_count)
   before=$(cpu_ticks)
-  out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$cores" -n "$n" -i "$file" 2>&1) || true
+  out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$n" -i "$file" 2>&1) || true
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   after=$(cpu_ticks)
   o1=$(origin_count)
@@ -291,7 +297,7 @@ selected() { [ -z "$only" ] || [[ ",$only," == *",$1,"* ]]; }
 for proxy in $proxies; do
   ram=""
   for s in "${scenarios[@]}"; do
-    read -r name sram file c n warm <<< "$s"
+    read -r name sram file c n warm client <<< "$s"
     n=$((n / div))
     selected "$name" || continue
     if [ "$sram" != "$ram" ]; then
@@ -301,7 +307,7 @@ for proxy in $proxies; do
       ram=$sram
     fi
     say "$proxy: $name"
-    run_one "$proxy" "$name" "$file" "$c" "$n" "$warm"
+    run_one "$proxy" "$name" "$file" "$c" "$n" "$warm" "$client"
   done
   stop_proxy
 done
@@ -312,4 +318,5 @@ echo
 echo "burrow $rev; ATS $("$ats/bin/traffic_server" -V 2>&1 | head -1)"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
-echo " the origin while measuring. Work directory: $work)"
+echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."
+echo " Work directory: $work)"
