@@ -120,6 +120,9 @@ pub const Msg = struct {
     entries: std.ArrayList(Entry) = .empty,
     /// A response's status.
     status: u16 = 0,
+    /// A reason phrase `setReason` gave the response; null for the
+    /// status's standard one.
+    reason: ?[]const u8 = null,
     /// Whether the rules changed a field.
     changed: bool = false,
 
@@ -554,6 +557,19 @@ pub const Host = struct {
         const m = try h.msg(hdr);
         if (m.status == 0 or framed(m.status) or framed(code)) return error.HostFailure;
         m.status = code;
+        // As in Traffic Server: a new status brings its standard reason.
+        m.reason = null;
+        m.changed = true;
+    }
+
+    /// Only on the client response: burrow writes the standard reason for
+    /// a parent's status, so `loader.checkBurrow` refuses one in
+    /// read_response.
+    pub fn setReason(h: *Host, hdr: Hdr, reason: []const u8) Error!void {
+        if (hdr != .client_response) return error.HostFailure;
+        const m = try h.msg(hdr);
+        if (m.status == 0) return error.HostFailure;
+        m.reason = try h.dupe(reason);
         m.changed = true;
     }
 
@@ -776,6 +792,23 @@ test "setDebug sets the request's flag, and without one does nothing" {
     try bare.setDebug();
 }
 
+test "setReason gives the client response a reason, until a new status" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var resp = try Msg.init(arena, &.{}, 503);
+    var host: Host = .{ .arena = arena, .now_s = 0 };
+    host.msgs[@backingInt(Target.client_response)] = &resp;
+    try host.setReason(.client_response, "Down For Maintenance");
+    try std.testing.expectEqualStrings("Down For Maintenance", resp.reason.?);
+    try std.testing.expect(resp.changed);
+    try host.setStatus(.client_response, 404);
+    try std.testing.expectEqual(@as(?[]const u8, null), resp.reason);
+    var sresp = try Msg.init(arena, &.{}, 200);
+    host.msgs[@backingInt(Target.server_response)] = &sresp;
+    try std.testing.expectError(error.HostFailure, host.setReason(.server_response, "x"));
+}
+
 test "setHttpCntl sets the request's flags burrow has" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -811,6 +844,7 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.req_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .req_cacheable" },
         .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    burrow.setHttpCntl(.resp_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .resp_cacheable" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.intercept_retry, true);\n}", .msg = "no intercept can fail" },
+        .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setReason(\"Slow\");\n}", .msg = "only send_response can change it" },
     };
     for (cases) |c| {
         var diag: loader.Diagnostic = .{};

@@ -614,6 +614,9 @@ pub const Op = union(enum) {
     /// Removes every cookie named name.
     rm_cookie: struct { target: Target, name: StrId },
     set_status: u16,
+    /// Sets the reason phrase of the response the hook sees (statusTarget)
+    /// to the built value; an empty one leaves the reason as it is.
+    set_reason: Value,
     /// Runs the nth remap plugin the rule set loaded; n < Plan.plugin_count.
     call_plugin: u16,
     /// Changes part of the client request URL, in remap only. part is never
@@ -1030,6 +1033,17 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
             try validateCookieRef(plan, c.target, c.name);
             if (!canWrite(plan.hook, c.target)) {
                 return error.TargetNotWritable;
+            }
+        },
+        .set_reason => |v| {
+            if (statusTarget(plan.hook) == null) {
+                return error.StatusNotAvailable;
+            }
+            for (try valueParts(plan, v)) |part| {
+                try validatePart(plan, part);
+                if (part == .literal) {
+                    try validateHeaderValue(try string(plan, part.literal));
+                }
             }
         },
         .set_status => |code| {

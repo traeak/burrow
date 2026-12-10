@@ -463,6 +463,7 @@ These are methods of the message the hook can change:
 | `req.addCookie("name", value)` | Adds the cookie `name` unless the request already has one. |
 | `req.rmCookie("name")` | Removes every cookie named `name`. |
 | `resp.setStatus(410)` | Sets the response status and its standard reason phrase. Only in `read_response` and `send_response`, and not to or from a status burrow frames itself (see below). |
+| `resp.setReason(value)` | In `send_response`, sets the reason phrase after the status, as in `HTTP/1.1 503 Down For Maintenance`. An empty value leaves the standard one; a later `setStatus` puts it back. |
 | `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |
 | `resp.setBody(body, "text/plain")` | In `send_response`, replaces the body of a response burrow made itself. See [Answering without the parent](#answering-without-the-parent). |
 | `req.setDscp(34)`, `resp.setDscp(34)` | Marks the packets of the response to the client with a DSCP. See [Marking packets](#marking-packets). |
@@ -893,6 +894,8 @@ rejected when it loads:
 
 - **Calling other plugins** (`burrow.plugin(...)`).
 - **Changing settings** (`burrow.setConfig(...)`).
+- **`setReason` in `read_response`**: burrow sends the standard reason
+  for a parent's status, so only `send_response` can change it.
 - **The transaction controls `.req_cacheable`, `.resp_cacheable`,
   `.intercept_retry` and `.skip_remap`**: burrow caches only GET and HEAD,
   has no plugins to intercept a request, and remaps every request.

@@ -216,6 +216,10 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
                 .set_header => |h| try checkField(p, h.target, h.name, at, diag),
                 .add_header => |h| try checkField(p, h.target, h.name, at, diag),
                 .rm_header => |h| try checkField(p, h.target, h.name, at, diag),
+                .set_reason => if (p.hook == .read_response) {
+                    diag.set(at.line, at.column, "burrow sends the standard reason for a parent's status, so only send_response can change it", .{});
+                    return error.InvalidRules;
+                },
                 .set_http_cntl => |c| switch (c.cntl) {
                     .logging, .txn_debug, .server_no_store => {},
                     .req_cacheable, .resp_cacheable => {
@@ -1814,6 +1818,15 @@ const Lowerer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "setReason")) {
+            try self.expectArgs(method_token, args, 1);
+            if (plan.statusTarget(self.hook) != target) {
+                return self.statusUnavailable(method_token, "setReason");
+            }
+            _ = try self.emit(.{ .set_reason = try self.lowerValue(args[0]) }, token);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "setDscp")) {
             try self.expectArgs(method_token, args, 1);
             const want = plan.dscpTarget(self.hook) orelse
@@ -1949,7 +1962,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setReason, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });

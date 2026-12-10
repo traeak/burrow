@@ -1180,13 +1180,13 @@ const Request = struct {
         r.status_sent = head.status;
         const st = head.status;
         if (st == 304 or st == 204 or (st >= 100 and st < 200))
-            return respondWithoutBody(r.request, st, head.headers, r.keepAlive());
+            return respondWithoutBody(r.request, st, head.reason, head.headers, r.keepAlive());
         const stream = got.stream orelse {
             if (head.body) |b| return r.respondWhole(head, b);
             // Read whole already (a bodiless or failed answer).
             var bw = try r.request.respondStreaming(r.body_buffer, .{
                 .content_length = got.body.len,
-                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .keep_alive = r.keepAlive(), .extra_headers = head.headers },
+                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = head.headers },
             });
             try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
             r.armWrite();
@@ -1200,6 +1200,7 @@ const Request = struct {
             .content_length = length,
             .respond_options = .{
                 .status = @fromBackingInt(@intCast(st)),
+                .reason = head.reason,
                 .keep_alive = r.keepAlive(),
                 .extra_headers = head.headers,
                 .transfer_encoding = if (length == null and http10) .none else null,
@@ -1623,6 +1624,8 @@ const Request = struct {
         headers: []const std.http.Header,
         /// From `setBody`, for a response burrow made.
         body: ?[]const u8 = null,
+        /// From `setReason`; null for the standard one, or a stored one.
+        reason: ?[]const u8 = null,
     };
 
     /// Runs the rule's `send_response` rules on `head`. `generated`: burrow
@@ -1647,6 +1650,7 @@ const Request = struct {
         }
         if (!resp.changed) return true;
         head.status = resp.status;
+        head.reason = resp.reason;
         const out = try resp.fields(r.arena);
         const headers = try r.arena.alloc(std.http.Header, out.len);
         for (out, headers) |f, *hd| hd.* = .{ .name = f.name, .value = f.value };
@@ -1691,6 +1695,7 @@ const Request = struct {
         const st: std.http.Status = @fromBackingInt(@intCast(head.status));
         try r.request.respond(body, .{
             .status = st,
+            .reason = head.reason,
             .keep_alive = r.keepAlive(),
             .extra_headers = head.headers,
         });
@@ -1769,7 +1774,7 @@ const Request = struct {
         }
         r.responded = true;
         r.status_sent = 304;
-        try respondWithoutBody(r.request, 304, head.headers, r.keepAlive());
+        try respondWithoutBody(r.request, 304, head.reason, head.headers, r.keepAlive());
         return true;
     }
 
@@ -1811,7 +1816,7 @@ const Request = struct {
             if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
             r.responded = true;
             r.status_sent = s.code;
-            return respondWithoutBody(r.request, s.code, head.headers, r.keepAlive());
+            return respondWithoutBody(r.request, s.code, head.reason, head.headers, r.keepAlive());
         }
         const size = content.size();
         const plan = try rfc.rangePlan(r.arena, r.method, r.fields, s, size);
@@ -1829,7 +1834,7 @@ const Request = struct {
                     .content_length = size,
                     .respond_options = .{
                         .status = @fromBackingInt(@intCast(head.status)),
-                        .reason = if (reason.len != 0 and head.status == s.code) reason else null,
+                        .reason = head.reason orelse if (reason.len != 0 and head.status == s.code) reason else null,
                         .keep_alive = r.keepAlive(),
                         .extra_headers = head.headers,
                     },
@@ -1862,7 +1867,7 @@ const Request = struct {
                     r.status_sent = 206;
                     var bw = try r.request.respondStreaming(r.body_buffer, .{
                         .content_length = ranges[0].len(),
-                        .respond_options = .{ .status = .partial_content, .keep_alive = r.keepAlive(), .extra_headers = head.headers },
+                        .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = head.headers },
                     });
                     try r.writeContent(&bw, content, ranges[0]);
                     r.armWrite();
@@ -1901,7 +1906,7 @@ const Request = struct {
                 try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
                 var bw = try r.request.respondStreaming(r.body_buffer, .{
                     .content_length = total,
-                    .respond_options = .{ .status = .partial_content, .keep_alive = r.keepAlive(), .extra_headers = out.items },
+                    .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = out.items },
                 });
                 for (ranges, part_heads) |range, ph| {
                     r.armWrite();
@@ -2253,13 +2258,13 @@ const client_only_fields = [_][]const u8{ "If-None-Match", "If-Modified-Since", 
 
 /// A 304, 204 or 1xx: no Content-Length at all (`respond` would send
 /// `content-length: 0`, which for a 304 claims an empty representation).
-fn respondWithoutBody(request: *std.http.Server.Request, status: u16, headers: []const std.http.Header, keep_alive: bool) !void {
+fn respondWithoutBody(request: *std.http.Server.Request, status: u16, reason: ?[]const u8, headers: []const std.http.Header, keep_alive: bool) !void {
     // Any request body has been read in full by now (`Handler.serve`).
     const ka = keep_alive and request.head.keep_alive;
     if (ka) request.server.reader.state = .ready;
     const out = request.server.out;
     const st: std.http.Status = @fromBackingInt(@intCast(status));
-    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, st.phrase() orelse "" });
+    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason orelse st.phrase() orelse "" });
     switch (request.head.version) {
         .@"HTTP/1.0" => if (ka) try out.writeAll("connection: keep-alive\r\n"),
         .@"HTTP/1.1" => if (!ka) try out.writeAll("connection: close\r\n"),

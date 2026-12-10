@@ -2261,6 +2261,53 @@ test "setCacheKey, cacheKey() and sortedQuery() are checked when the rules load"
     }
 }
 
+test "setReason sets the response's reason phrase, unless the value is empty" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn read_response(resp: burrow.ServerResponse) void {
+        \\    if (resp.status().in(500, 599)) {
+        \\        resp.setReason(.{ "Origin Trouble ", resp.header("X-Code") });
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setReason(resp.header("X-Reason"));
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var scratch: [64]u8 = undefined;
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.server_response)].status = 503;
+    try host.addField(.server_response, "X-Code", "7");
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.read_response).?, &scratch).outcome);
+    try testing.expectEqualStrings("Origin Trouble 7", host.messages[@backingInt(Target.server_response)].reason);
+
+    // Without X-Reason the value is empty, and the reason stays.
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqualStrings("OK", host.messages[@backingInt(Target.client_response)].reason);
+    try host.addField(.client_response, "X-Reason", "Quite Fine");
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqualStrings("Quite Fine", host.messages[@backingInt(Target.client_response)].reason);
+}
+
+test "setReason is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const send = head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setReason(\"x\");\n}", 3, "setReason() is only available in read_response and send_response" },
+        .{ send ++ "    req.setReason(\"x\");\n}", 3, "setReason() in send_response is only available on the client response" },
+        .{ send ++ "    resp.setReason(\"a\\r\\nX-Evil: 1\");\n}", 3, "may not contain CR, LF or NUL" },
+        .{ send ++ "    resp.setReason();\n}", 3, "takes 1 argument(s), not 0" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "setDscp marks the client connection in remap and send_response" {
     const source =
         \\const burrow = @import("burrow");

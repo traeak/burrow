@@ -55,6 +55,7 @@
 //!   cacheKey(dst) Error!?usize               (copies the lookup's key into dst; null if none)
 //!   method(Hdr) Error![]const u8
 //!   status(Hdr) Error!u16                    setStatus(Hdr, u16) Error!void
+//!   setReason(Hdr, []const u8) Error!void
 //!   callPlugin(index) Error!PluginResult      setConfig(index, ConfigArg) Error!void
 //!   failTransaction() void                   recordError(anyerror, op_index) void
 //!
@@ -253,6 +254,12 @@ fn Context(comptime Host: type) type {
                     .set_cookie => |c| try self.editCookie(c.target, try self.str(c.name), c.value, c.add),
                     .rm_cookie => |c| try self.editCookie(c.target, try self.str(c.name), null, false),
                     .set_status => |code| try self.host.setStatus(try self.hdr(try self.statusTarget()), code),
+                    .set_reason => |v| {
+                        const reason = try self.buildValue(v);
+                        if (reason.len != 0) {
+                            try self.host.setReason(try self.hdr(try self.statusTarget()), reason);
+                        }
+                    },
                     .set_config => |n| try self.setConfig(n),
                     .set_debug => try self.host.setDebug(),
                     .set_http_cntl => |c| try self.host.setHttpCntl(c.cntl, c.on),

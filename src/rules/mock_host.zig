@@ -56,6 +56,7 @@ const Message = struct {
     scheme: []const u8 = "http",
     port: u16 = 80,
     status: u16 = 200,
+    reason: []const u8 = "OK",
 };
 
 const target_count = std.meta.tags(Target).len;
@@ -527,6 +528,16 @@ pub fn status(self: *MockHost, hdr: Hdr) Error!u16 {
 pub fn setStatus(self: *MockHost, hdr: Hdr, code: u16) Error!void {
     try self.tick();
     self.messages[@backingInt(hdr.target)].status = code;
+}
+
+pub fn setReason(self: *MockHost, hdr: Hdr, reason: []const u8) Error!void {
+    try self.tick();
+    const copy = self.gpa.dupe(u8, reason) catch return error.HostFailure;
+    self.url_values.append(self.gpa, copy) catch {
+        self.gpa.free(copy);
+        return error.HostFailure;
+    };
+    self.messages[@backingInt(hdr.target)].reason = copy;
 }
 
 pub fn callPlugin(self: *MockHost, index: u16) Error!interp.PluginResult {
