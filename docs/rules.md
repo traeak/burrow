@@ -494,6 +494,7 @@ These are methods of the message the hook can change:
 | `resp.setReason(value)` | In `send_response`, sets the reason phrase after the status, as in `HTTP/1.1 503 Down For Maintenance`. An empty value leaves the standard one; a later `setStatus` puts it back. |
 | `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |
 | `resp.setBody(body, "text/plain")` | In `send_response`, replaces the body of a response burrow made itself. See [Answering without the parent](#answering-without-the-parent). |
+| `burrow.file("errors/403.html")` | As the body of `respond` or `setBody`, a file's contents, read when the rules load. See [Answering without the parent](#answering-without-the-parent). |
 | `sresp.setBodyFrom(url)` | In `read_response`, answers with the body fetched from `url` in place of the parent's response. See [Answering without the parent](#answering-without-the-parent). |
 | `req.setDscp(34)`, `resp.setDscp(34)` | Marks the packets of the response to the client with a DSCP. See [Marking packets](#marking-packets). |
 | `req.setMark(0x100)`, `resp.setMark(0x100)` | Sets the client connection's socket mark (`SO_MARK`) for the response. See [Marking packets](#marking-packets). |
@@ -703,6 +704,20 @@ a response burrow made itself: a `respond`, a redirect, or one of its own
 errors, such as the 502 when no parent could be reached, or a 416. A
 response from a parent or a cache keeps its body, so the operation does
 nothing there. An empty body removes the body and its `Content-Type`.
+
+The body of `respond` or `setBody` can be a file, `burrow.file(path)`:
+
+```zig
+req.respond(403, burrow.file("errors/403.html"), "text/html");
+```
+
+- **The file is read when the rules load,** so a change to it takes a
+  reload, and a request never reads it. A relative path is relative to the
+  rules file's directory.
+- **The rules don't load** if the file can't be read, or is larger than
+  `max_object_bytes`.
+- **It is the whole body:** it can't be joined with other values, and the
+  8 KiB limit on a built body doesn't apply to it.
 
 `sresp.setBodyFrom(url)` in `read_response` answers the client with the
 body of another URL in place of the parent's response, for example a

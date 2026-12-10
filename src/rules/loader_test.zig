@@ -1835,6 +1835,72 @@ test "respond and setBody are checked when the rules load" {
     }
 }
 
+test "burrow.file is a body whose contents the loader's caller gives, each path once" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("admin/")) {
+        \\        req.respond(403, burrow.file("errors/403.json"), "application/json");
+        \\    } else if (req.path().eql("big")) {
+        \\        req.respond(503, burrow.file("big.html"), "text/html");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setBody(burrow.file("errors/403.json"), "application/json");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 2), rules.files.len);
+    try testing.expectEqualStrings("errors/403.json", rules.files[0].path);
+    try testing.expectEqual(@as(usize, 5), rules.files[0].line);
+    try testing.expectEqual(@as(usize, 38), rules.files[0].column);
+    try testing.expectEqualStrings("big.html", rules.files[1].path);
+
+    // Larger than runRemap's scratch buffer: a body from a file is used
+    // as it is.
+    const big: [300]u8 = @splat('x');
+    try rules.setFile(0, "{\"denied\": true}\n");
+    try rules.setFile(1, &big);
+    var scratch: [64]u8 = undefined;
+
+    const cases = [_]struct { []const u8, u16, []const u8 }{
+        .{ "admin/x", 403, "{\"denied\": true}\n" },
+        .{ "big", 503, &big },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].path = c[0];
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqual(@as(?u16, c[1]), host.body_status);
+        try testing.expectEqualStrings(c[2], host.body.items);
+    }
+
+    // The same path is one file, so send_response has its contents too.
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqualStrings("{\"denied\": true}\n", host.body.items);
+}
+
+test "burrow.file is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "req.respond(403, .{ \"a\", burrow.file(\"x.html\") }, \"text/html\");\n}", 3, "burrow.file is a whole body" },
+        .{ remap ++ "req.setHeader(\"X\", burrow.file(\"x.html\"));\n}", 3, "burrow.file is a whole body" },
+        .{ remap ++ "req.respond(403, burrow.file(req.path()), \"text/html\");\n}", 3, "burrow.file takes the path of a file" },
+        .{ remap ++ "req.respond(403, burrow.file(\"\"), \"text/html\");\n}", 3, "burrow.file takes the path of a file" },
+        .{ remap ++ "req.respond(403, burrow.file(\"a\", \"b\"), \"text/html\");\n}", 3, "burrow.file takes the path of a file" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "setBodyFrom asks for a URL's body in read_response, and a later call replaces an earlier one" {
     const source =
         \\const burrow = @import("burrow");

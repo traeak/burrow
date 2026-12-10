@@ -654,6 +654,15 @@ fn Context(comptime Host: type) type {
             if (self.plan.parts.len < end) {
                 return error.InvalidPlan;
             }
+            // A literal outlives the run, so it needs no copy, and isn't
+            // held to the scratch buffer's size: a body from burrow.file can
+            // be larger.
+            if (value.len == 1) {
+                switch (self.plan.parts[value.start]) {
+                    .literal => |id| return self.str(id),
+                    else => {},
+                }
+            }
             var len: usize = 0;
             for (self.plan.parts[value.start..end]) |part| {
                 switch (part) {

@@ -96,6 +96,15 @@ pub const Rules = struct {
     /// Where in the file each op of each hook's plan came from, indexed by
     /// Hook and then like the plan's ops.
     op_positions: [hook_count][]const Position = @splat(&.{}),
+    /// The files burrow.file names, each path once.
+    files: []const FileDecl,
+    /// The strings every plan indexes, which setFile writes.
+    strings: [][]const u8,
+
+    /// Gives the indexth file its contents, copied.
+    pub fn setFile(self: *Rules, index: usize, contents: []const u8) error{OutOfMemory}!void {
+        self.strings[self.files[index].string] = try self.arena.allocator().dupe(u8, contents);
+    }
 
     pub fn deinit(self: *Rules) void {
         for (self.regexes) |re| {
@@ -122,6 +131,12 @@ pub const CounterDecl = struct { decl_name: []const u8, name: []const u8, line: 
 /// A burrow.state("name") declaration: name is what the rules files of a
 /// request share the state by, decl_name the constant the rules use.
 pub const StateDecl = struct { decl_name: []const u8, name: []const u8 };
+
+/// A file whose contents are a body, from burrow.file(path): Rules.strings
+/// holds them at `string`, empty until whoever loads the rules reads the
+/// file and calls Rules.setFile. A relative path is relative to the rules
+/// file's directory.
+pub const FileDecl = struct { path: [:0]const u8, string: plan.StrId, line: usize, column: usize };
 
 /// A strategy name setNextHopStrategy uses, and the position, 1-based, of
 /// its first use.
@@ -361,6 +376,8 @@ pub fn load(gpa: Allocator, source: []const u8, diag: *Diagnostic) Error!Rules {
         .strategies = lowerer.strategies.items,
         .regexes = lowerer.regexes.items,
         .op_positions = op_positions,
+        .files = lowerer.files.items,
+        .strings = lowerer.strings.items,
     };
 }
 
@@ -550,6 +567,7 @@ const Lowerer = struct {
     counters: std.ArrayList(CounterDecl) = .empty,
     states: std.ArrayList(StateDecl) = .empty,
     strategies: std.ArrayList(StrategyDecl) = .empty,
+    files: std.ArrayList(FileDecl) = .empty,
     regexes: std.ArrayList(plan.Regex) = .empty,
     captures: std.ArrayList(plan.Capture) = .empty,
     cidr_lists: std.ArrayList([]const plan.Cidr) = .empty,
@@ -1984,7 +2002,7 @@ const Lowerer = struct {
                 return self.failNode(args[0], "respond takes a status that has a body: 200-599, but not 204, 304 or a redirect, which is redirect(); not {d}", .{code});
             }
             const content_type = try self.contentType(args[2]);
-            _ = try self.emit(.{ .respond = .{ .status = code, .body = try self.lowerValue(args[1]), .content_type = content_type } }, token);
+            _ = try self.emit(.{ .respond = .{ .status = code, .body = try self.lowerBody(args[1]), .content_type = content_type } }, token);
             return;
         }
         if (std.mem.eql(u8, method, "setBody")) {
@@ -1993,7 +2011,7 @@ const Lowerer = struct {
                 return self.fail(method_token, "setBody() replaces the body of a response Traffic Server generates, so it is only available on the response in send_response; remap has respond()", .{});
             }
             const content_type = try self.contentType(args[1]);
-            _ = try self.emit(.{ .set_body = .{ .body = try self.lowerValue(args[0]), .content_type = content_type } }, token);
+            _ = try self.emit(.{ .set_body = .{ .body = try self.lowerBody(args[0]), .content_type = content_type } }, token);
             return;
         }
         if (std.mem.eql(u8, method, "setBodyFrom")) {
@@ -2306,6 +2324,43 @@ const Lowerer = struct {
         return .{ .start = start, .len = len };
     }
 
+    /// Lowers a body: a value, or burrow.file(path), whose contents the
+    /// rules' loader reads, so the body costs nothing to build.
+    fn lowerBody(self: *Lowerer, node: Node.Index) Error!plan.Value {
+        var buf: [1]Node.Index = undefined;
+        const call = self.tree.fullCall(&buf, node) orelse return self.lowerValue(node);
+        if (!self.isDslMember(call.ast.fn_expr, "file")) {
+            return self.lowerValue(node);
+        }
+        const usage = "burrow.file takes the path of a file, relative to the rules file's directory, as a string literal";
+        if (call.ast.params.len != 1 or self.tree.nodeTag(call.ast.params[0]) != .string_literal) {
+            return self.failNode(node, usage, .{});
+        }
+        const path = try self.stringLiteral(call.ast.params[0]);
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+            return self.failNode(call.ast.params[0], usage, .{});
+        }
+        const id = for (self.files.items) |f| {
+            if (std.mem.eql(u8, f.path, path)) {
+                break f.string;
+            }
+        } else blk: {
+            // A slot of its own, never shared with an equal literal, for
+            // Rules.setFile to fill.
+            const id = std.math.cast(plan.StrId, self.strings.items.len) orelse return self.failNode(node, "too many distinct strings", .{});
+            try self.strings.append(self.a, "");
+            const loc = self.tree.tokenLocation(0, self.tree.firstToken(call.ast.params[0]));
+            try self.files.append(self.a, .{ .path = try self.a.dupeSentinel(u8, path, 0), .string = id, .line = loc.line + 1, .column = loc.column + 1 });
+            break :blk id;
+        };
+        const start = std.math.cast(u16, self.parts.items.len) orelse return self.failNode(node, "too many value parts", .{});
+        try self.parts.append(self.a, .{ .literal = id });
+        if (std.math.maxInt(u16) < self.parts.items.len) {
+            return self.failNode(node, "too many value parts", .{});
+        }
+        return .{ .start = start, .len = 1 };
+    }
+
     /// Lowers a value that may be a whole URL, and so may use querySuffix().
     fn lowerUrlValue(self: *Lowerer, node: Node.Index) Error!plan.Value {
         self.query_suffix_ok = true;
@@ -2316,6 +2371,12 @@ const Lowerer = struct {
     fn lowerPart(self: *Lowerer, node: Node.Index) Error!Part {
         if (self.tree.nodeTag(node) == .string_literal) {
             return .{ .literal = try self.intern(node) };
+        }
+        var buf: [1]Node.Index = undefined;
+        if (self.tree.fullCall(&buf, node)) |call| {
+            if (self.isDslMember(call.ast.fn_expr, "file")) {
+                return self.failNode(node, "burrow.file is a whole body, of respond or setBody, and can't be part of a value", .{});
+            }
         }
         if (try self.capturePart(node)) |part| {
             return part;

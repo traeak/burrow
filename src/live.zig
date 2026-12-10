@@ -141,7 +141,7 @@ pub const Live = struct {
         errdefer for (files.items) |f| f.destroy(gpa);
         var plugins: Plugins = .{ .dir = sources.plugin_dir orelse cfg.plugin_dir };
         errdefer plugins.unload(gpa);
-        const rule_sets = try loadRuleSets(gpa, arena, io, &rules, &counters.rules, &files, &plugins, diag);
+        const rule_sets = try loadRuleSets(gpa, arena, io, &rules, &counters.rules, &files, &plugins, cfg.max_object_bytes, diag);
 
         const certs = try loadCerts(gpa, arena, &cfg, rules.rules, diag);
         errdefer if (certs) |c| c.deinit();
@@ -214,14 +214,14 @@ pub const Live = struct {
 
     /// What each rule runs: the top-level rules file and plugins, then
     /// its own. A rules file named more than once is loaded once.
-    fn loadRuleSets(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rules: *const remap.Rules, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, diag: *Diagnostic) (Error || error{OutOfMemory})![]rules_host.Set {
+    fn loadRuleSets(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rules: *const remap.Rules, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, max_body: u64, diag: *Diagnostic) (Error || error{OutOfMemory})![]rules_host.Set {
         const sets = try arena.alloc(rules_host.Set, rules.rules.len);
         var top_steps: std.ArrayList(rules_host.Set.Step) = .empty;
-        const top = if (rules.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, plugins, diag) else null;
+        const top = if (rules.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, plugins, max_body, diag) else null;
         if (top) |f| try top_steps.append(arena, .{ .file = f });
         for (rules.plugins) |ref| try top_steps.append(arena, .{ .plugin = try plugins.instance(gpa, io, ref, diag) });
         for (rules.rules, sets) |r, *set| {
-            const own = if (r.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, plugins, diag) else null;
+            const own = if (r.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, plugins, max_body, diag) else null;
             var list: std.ArrayList(rules_host.Set.Step) = .empty;
             try list.appendSlice(arena, top_steps.items);
             if (own) |f| if (f != top) try list.append(arena, .{ .file = f });
@@ -265,7 +265,7 @@ pub const Live = struct {
         }
     };
 
-    fn loadRulesFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []const u8, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, diag: *Diagnostic) (Error || error{OutOfMemory})!*rules_host.File {
+    fn loadRulesFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []const u8, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, max_body: u64, diag: *Diagnostic) (Error || error{OutOfMemory})!*rules_host.File {
         for (files.items) |f| if (std.mem.eql(u8, f.path, path)) return f;
         const source = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(rules_host.max_source_len + 1)) catch |err| {
             diag.set("rules file '{s}': {s}", .{ path, @errorName(err) });
@@ -281,6 +281,13 @@ pub const Live = struct {
             else => |e| return e,
         };
         files.appendAssumeCapacity(f);
+        f.readBodies(gpa, io, max_body, &rdiag) catch |err| switch (err) {
+            error.InvalidRules => {
+                diag.set("rules file {s}:{d}:{d}: {s}", .{ path, rdiag.line, rdiag.column, rdiag.message() });
+                return error.InvalidRules;
+            },
+            else => |e| return e,
+        };
         // The plugins it calls (`burrow.plugin`): an instance each, loaded
         // as remap.zon's are, with the generation.
         const instances = try arena.alloc(*plugin.Instance, f.rules.plugins.len);

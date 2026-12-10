@@ -67,6 +67,34 @@ pub const File = struct {
         }
     }
 
+    /// Reads each file the rules answer with (`burrow.file`), from the
+    /// rules file's directory unless its path is absolute. A file over
+    /// `max` bytes is refused, as burrow holds no larger response. On
+    /// error.InvalidRules, `diag` says which file and why.
+    pub fn readBodies(f: *File, gpa: std.mem.Allocator, io: std.Io, max: u64, diag: *loader.Diagnostic) error{ OutOfMemory, InvalidRules }!void {
+        const dir = std.fs.path.dirname(f.path) orelse ".";
+        const limit: usize = @intCast(@min(max, std.math.maxInt(usize) - 1));
+        for (f.rules.files, 0..) |decl, i| {
+            const full = if (std.fs.path.isAbsolute(decl.path)) try gpa.dupe(u8, decl.path) else try std.fs.path.join(gpa, &.{ dir, decl.path });
+            defer gpa.free(full);
+            const contents = std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(limit + 1)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.StreamTooLong => return refuseFmt(diag, decl.line, decl.column, "body file {s} is larger than max_object_bytes, {d} bytes", .{ full, max }),
+                else => return refuseFmt(diag, decl.line, decl.column, "cannot read body file {s}: {s}", .{ full, @errorName(err) }),
+            };
+            defer gpa.free(contents);
+            try f.rules.setFile(i, contents);
+        }
+    }
+
+    fn refuseFmt(diag: *loader.Diagnostic, line: usize, column: usize, comptime fmt: []const u8, args: anytype) error{InvalidRules} {
+        var w: std.Io.Writer = .fixed(&diag.buf);
+        // A message too long for buf is kept truncated.
+        w.print(fmt, args) catch {};
+        diag.* = .{ .line = line, .column = column, .buf = diag.buf, .len = w.end };
+        return error.InvalidRules;
+    }
+
     fn refuse(diag: *loader.Diagnostic, p: loader.PluginDecl, msg: []const u8) error{InvalidRules} {
         const n = @min(msg.len, diag.buf.len);
         @memcpy(diag.buf[0..n], msg[0..n]);
@@ -783,6 +811,54 @@ test "a hook's rules change a message" {
     try std.testing.expectEqualStrings("Cache-Control", out[3].name);
     try std.testing.expectEqual(@as(u16, 503), resp.status);
     try std.testing.expectEqual(@as(u64, 1), (try registry.get(std.testing.io, "rules.seen")).load(.monotonic));
+}
+
+test "burrow.file answers with a file read from the rules file's directory, and refuses one it can't read or that is too large" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rules/errors");
+    // Larger than a built value may be: a body from a file is used as it is.
+    const big: [scratch_size + 100]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/errors/403.html", .data = &big });
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/rules/t.zig", .{tmp.sub_path});
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.respond(403, burrow.file("errors/403.html"), "text/html");
+        \\}
+    ;
+
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, path, source, io, &registry, &diag);
+    defer f.destroy(a);
+    try f.readBodies(a, io, big.len, &diag);
+    var req = try Msg.init(arena, &.{.{ .name = "Host", .value = "h" }}, 0);
+    var url = ClientUrl.parse("http://o/a").?;
+    var host: Host = .{ .arena = arena, .now_s = 0, .url = &url };
+    host.msgs[@backingInt(Target.client_request)] = &req;
+    try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .remap, &host));
+    const answer = host.answer.?.respond;
+    try std.testing.expectEqual(@as(u16, 403), answer.status);
+    try std.testing.expectEqualStrings(&big, answer.body);
+    try std.testing.expectEqualStrings("text/html", answer.content_type);
+
+    // One byte over the cap.
+    try std.testing.expectError(error.InvalidRules, f.readBodies(a, io, big.len - 1, &diag));
+    try std.testing.expectEqual(@as(usize, 3), diag.line);
+    try std.testing.expectEqual(@as(usize, 34), diag.column);
+    try std.testing.expect(std.mem.endsWith(u8, diag.message(), "/rules/errors/403.html is larger than max_object_bytes, 8291 bytes"));
+
+    const missing = try File.load(a, path, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    req.respond(403, burrow.file(\"no.html\"), \"text/html\");\n}", io, &registry, &diag);
+    defer missing.destroy(a);
+    try std.testing.expectError(error.InvalidRules, missing.readBodies(a, io, big.len, &diag));
+    try std.testing.expect(std.mem.endsWith(u8, diag.message(), "/rules/no.html: FileNotFound"));
 }
 
 test "rules files share a request's states across hooks" {
