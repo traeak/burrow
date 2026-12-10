@@ -28,6 +28,12 @@ const usage =
 
 const IoUring = @import("io_uring.zig");
 
+/// Connections the kernel queues for accept on the HTTP and HTTPS ports
+/// (capped by net.core.somaxconn). std's default, 128, overflows when a
+/// few thousand clients connect at once: the overflow's handshakes then
+/// hang in retransmission for minutes.
+const listen_backlog = 4096;
+
 extern "c" fn mallopt(param: c_int, value: c_int) c_int;
 
 /// glibc's malloc serves a block over its mmap threshold (128 KiB at
@@ -210,12 +216,12 @@ pub fn main(init: std.process.Init) !void {
 
     burrow.signals.install();
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
-    const listener = burrow.listen.exclusive(addr, Io.net.default_kernel_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
+    const listener = burrow.listen.exclusive(addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
     // HTTPS: with cert_file and key_file (checked by `Live.load`).
     var tls_listener: ?Io.net.Server = null;
     if (cfg.https_port != 0 and live.certs != null) {
         const tls_addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.https_port) };
-        tls_listener = burrow.listen.exclusive(tls_addr, Io.net.default_kernel_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
+        tls_listener = burrow.listen.exclusive(tls_addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
     }
     if (tls_listener != null) {
         std.debug.print("burrow: listening on port {d} and {d} (HTTPS), {d} remap rule(s){s}\n", .{ cfg.port, cfg.https_port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
