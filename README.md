@@ -570,6 +570,14 @@ lookup index, in each memory cache.
 | `ram_admission_threshold` | 2 | Misses before a key's response is kept. |
 | `ram_admission_window_s` | 3600 | Seconds unseen before a key's count is forgotten (0: never). |
 
+With glibc, burrow fixes malloc's mmap threshold at 32 MiB and its trim
+threshold at 64 MiB, so a cached object comes from the heap and the
+space it frees is kept for the next, rather than mapped, faulted in and
+given back each time: a 256 KiB disk hit took 9 to 60 page faults
+without this. Memory freed by evictions is kept (tens of MiB) rather
+than returned. `GLIBC_TUNABLES` naming any `glibc.malloc.` setting
+leaves glibc's own choices.
+
 ## Access log
 
 With `access_log` in burrow.zon, burrow writes one line per request, once

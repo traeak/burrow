@@ -2,6 +2,7 @@
 //! disk cache read through cyclone as tiers behind memory.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const burrow = @import("burrow");
 
@@ -27,6 +28,25 @@ const usage =
 
 const IoUring = @import("io_uring.zig");
 
+extern "c" fn mallopt(param: c_int, value: c_int) c_int;
+
+/// glibc's malloc serves a block over its mmap threshold (128 KiB at
+/// first) from a fresh mapping, and freeing one raises the threshold to its
+/// size and the trim threshold to twice that, so the heap is given back and
+/// faulted in again as objects of a few hundred KiB come and go: a 256 KiB
+/// disk hit took 9-60 page faults and a quarter of its kernel time. Fixed
+/// at glibc's own maximum (32 MiB, the default max_object_bytes) and twice
+/// that, cached objects come from the heap and their freed space is kept.
+/// GLIBC_TUNABLES with malloc settings leaves glibc's choice.
+fn tuneMalloc(env: *const std.process.Environ.Map) void {
+    if (comptime !(builtin.link_libc and builtin.target.isGnuLibC())) return;
+    if (env.get("GLIBC_TUNABLES")) |t| if (std.mem.indexOf(u8, t, "glibc.malloc.") != null) return;
+    const M_TRIM_THRESHOLD = -1;
+    const M_MMAP_THRESHOLD = -3;
+    _ = mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    _ = mallopt(M_TRIM_THRESHOLD, 64 << 20);
+}
+
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("burrow: " ++ fmt ++ "\n", args);
     std.process.exit(1);
@@ -34,6 +54,7 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
+    tuneMalloc(init.environ_map);
     // BURROW_IO=uring runs burrow on io_uring fibers (src/io_uring.zig, a
     // fork of std's Io.Uring with TCP added), an experiment: parents and
     // proxies must then be given as IP addresses. One Io for everything:
