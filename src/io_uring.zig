@@ -1,9 +1,10 @@
-//! Io on io_uring fibers, for burrow's experimental `BURROW_IO=uring`.
+//! Io on io_uring fibers: burrow's default (`BURROW_IO=threaded` for
+//! std's threads instead).
 //!
 //! A copy of std/Io/Uring.zig from Zig 0.17.1, which stubs TCP, with
 //! burrow's additions marked "burrow": listen, accept, connect, reading and
-//! writing a stream, an IP-literal-only lookup, and the clock read through
-//! libc. Zig's standard library is MIT licensed, Copyright (c) Zig
+//! writing a stream, host name lookups (getaddrinfo on a thread of their
+//! own), fibers' stacks ending unwinding, and the clock read through libc. Zig's standard library is MIT licensed, Copyright (c) Zig
 //! contributors; see NOTICE.
 
 const addressFromPosix = Io.Threaded.addressFromPosix;
@@ -791,7 +792,7 @@ pub fn io(ev: *Evented) Io {
             .netShutdown = netShutdown,
             .netInterfaceNameResolve = netInterfaceNameResolveUnavailable,
             .netInterfaceName = netInterfaceNameUnavailable,
-            .netLookup = netLookupLiteral,
+            .netLookup = netLookup,
         },
     };
 }
@@ -1468,6 +1469,12 @@ fn concurrent(
     };
 
     const closure: *AsyncClosure = .fromFiber(fiber);
+    // burrow: a return address of 0 where `entry` finds one ends stack
+    // unwinding at the fiber's first frame. Otherwise an unwinder reads a
+    // reused fiber's stale bytes as the caller's address and walks into
+    // them (in Debug builds every allocation captures a trace: ~50 ms a
+    // request).
+    if (builtin.cpu.arch == .x86_64) @as(*usize, @ptrFromInt(@intFromPtr(closure) - 8)).* = 0;
     fiber.* = .{
         .required_align = {},
         .context = switch (builtin.cpu.arch) {
@@ -1832,6 +1839,12 @@ fn groupConcurrent(
     };
 
     const closure: *Group.AsyncClosure = .fromFiber(fiber);
+    // burrow: a return address of 0 where `entry` finds one ends stack
+    // unwinding at the fiber's first frame. Otherwise an unwinder reads a
+    // reused fiber's stale bytes as the caller's address and walks into
+    // them (in Debug builds every allocation captures a trace: ~50 ms a
+    // request).
+    if (builtin.cpu.arch == .x86_64) @as(*usize, @ptrFromInt(@intFromPtr(closure) - 8)).* = 0;
     fiber.* = .{
         .required_align = {},
         .context = switch (builtin.cpu.arch) {
@@ -5439,7 +5452,11 @@ fn netWrite(
 
 /// IP literals only: a name is `UnknownHostName` (burrow's parents and
 /// proxies are given as addresses when it runs on this Io).
-fn netLookupLiteral(
+// burrow: a host name is looked up with libc's getaddrinfo (glibc's, for
+// the Name Service Switch, as std's threaded Io does) on a thread of its
+// own, while the fiber waits: a slow lookup holds up no other fiber. An
+// IP address is parsed here.
+fn netLookup(
     userdata: ?*anyopaque,
     host_name: net.HostName,
     resolved: *Io.Queue(net.HostName.LookupResult),
@@ -5449,23 +5466,121 @@ fn netLookupLiteral(
     const ev_io = ev.io();
     defer resolved.close(ev_io);
     const name = host_name.bytes;
-    const addr: net.IpAddress = if (net.IpAddress.parseIp6(name, options.port)) |a| a else |_| if (net.IpAddress.parseIp4(name, options.port)) |a| a else |_| return error.UnknownHostName;
-    switch (addr) {
-        .ip4 => if (options.family == .ip6) return error.UnknownHostName,
-        .ip6 => if (options.family == .ip4) return error.UnknownHostName,
+    const literal: ?net.IpAddress = if (net.IpAddress.parseIp6(name, options.port)) |a| a else |_| if (net.IpAddress.parseIp4(name, options.port)) |a| a else |_| null;
+    if (literal) |addr| {
+        switch (addr) {
+            .ip4 => if (options.family == .ip6) return error.UnknownHostName,
+            .ip6 => if (options.family == .ip4) return error.UnknownHostName,
+        }
+        try putResult(ev_io, resolved, .{ .address = addr });
+        if (options.canonical_name_buffer) |buf| {
+            @memcpy(buf[0..name.len], name);
+            try putResult(ev_io, resolved, .{ .canonical_name = .{ .bytes = buf[0..name.len] } });
+        }
+        return;
     }
-    resolved.putOne(ev_io, .{ .address = addr }) catch |err| switch (err) {
-        error.Closed => unreachable,
+
+    const job = try Lookup.start(name, options);
+    defer job.release();
+    while (@atomicLoad(u32, &job.done, .acquire) == 0) try ev_io.futexWait(u32, &job.done, 0);
+    switch (job.rc) {
+        @as(std.c.EAI, @fromBackingInt(0)) => {},
+        .SYSTEM => return std.posix.unexpectedErrno(job.errno),
+        .ADDRFAMILY, .FAMILY => return error.AddressFamilyUnsupported,
+        .AGAIN, .FAIL => return error.NameServerFailure,
+        .MEMORY => return error.SystemResources,
+        .NODATA, .NONAME => return error.UnknownHostName,
+        else => return error.Unexpected,
+    }
+    var canon: ?[*:0]const u8 = null;
+    var it = job.res;
+    while (it) |info| : (it = info.next) {
+        const addr = info.addr orelse continue;
+        try putResult(ev_io, resolved, .{ .address = addressFromPosix(@alignCast(@fieldParentPtr("any", addr))) });
+        if (canon == null) canon = info.canonname;
+    }
+    if (canon) |c| if (options.canonical_name_buffer) |buf| {
+        const n = std.mem.sliceTo(c, 0);
+        if (n.len <= buf.len) {
+            @memcpy(buf[0..n.len], n);
+            try putResult(ev_io, resolved, .{ .canonical_name = .{ .bytes = buf[0..n.len] } });
+        }
+    };
+}
+
+fn putResult(ev_io: Io, resolved: *Io.Queue(net.HostName.LookupResult), r: net.HostName.LookupResult) Io.Cancelable!void {
+    resolved.putOne(ev_io, r) catch |err| switch (err) {
+        error.Closed => unreachable, // not closed until `netLookup` returns
         error.Canceled => |e| return e,
     };
-    if (options.canonical_name_buffer) |buf| {
-        @memcpy(buf[0..name.len], name);
-        resolved.putOne(ev_io, .{ .canonical_name = .{ .bytes = buf[0..name.len] } }) catch |err| switch (err) {
-            error.Closed => unreachable,
-            error.Canceled => |e| return e,
-        };
-    }
 }
+
+// burrow: one getaddrinfo call, on a thread of its own. Shared by that
+// thread and the fiber waiting for it (which may be canceled and go):
+// whichever finishes with it last frees it.
+const Lookup = struct {
+    refs: std.atomic.Value(u32) = .init(2),
+    /// 1 once `rc` and `res` are set; the futex word the fiber waits on.
+    done: u32 = 0,
+    name: [net.HostName.max_len:0]u8 = undefined,
+    port: [8:0]u8 = undefined,
+    hints: std.c.addrinfo,
+    rc: std.c.EAI = @fromBackingInt(0),
+    errno: linux.E = .SUCCESS,
+    res: ?*std.c.addrinfo = null,
+
+    const gpa = std.heap.c_allocator;
+
+    fn start(name: []const u8, options: net.HostName.LookupOptions) net.HostName.LookupError!*Lookup {
+        const l = gpa.create(Lookup) catch return error.SystemResources;
+        l.* = .{ .hints = .{
+            .flags = .{ .CANONNAME = options.canonical_name_buffer != null, .NUMERICSERV = true },
+            .family = if (options.family) |f| switch (f) {
+                .ip4 => std.posix.AF.INET,
+                .ip6 => std.posix.AF.INET6,
+            } else std.posix.AF.UNSPEC,
+            .socktype = std.posix.SOCK.STREAM,
+            .protocol = std.posix.IPPROTO.TCP,
+            .canonname = null,
+            .addr = null,
+            .addrlen = 0,
+            .next = null,
+        } };
+        @memcpy(l.name[0..name.len], name);
+        l.name[name.len] = 0;
+        _ = std.fmt.bufPrintSentinel(&l.port, "{d}", .{options.port}, 0) catch unreachable;
+        // getaddrinfo may use a good deal of stack (NSS modules).
+        const thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, run, .{l}) catch {
+            gpa.destroy(l);
+            return error.SystemResources;
+        };
+        thread.detach();
+        return l;
+    }
+
+    fn run(l: *Lookup) void {
+        const name: [*:0]const u8 = &l.name;
+        while (true) {
+            l.rc = std.c.getaddrinfo(name, &l.port, &l.hints, &l.res);
+            if (l.rc == .SYSTEM) {
+                l.errno = std.posix.errno(@as(c_int, -1));
+                if (l.errno == .INTR) continue;
+            }
+            break;
+        }
+        @atomicStore(u32, &l.done, 1, .release);
+        // The fiber's wait is io_uring's FUTEX_WAIT on this word (private,
+        // 32 bits), which a plain FUTEX_WAKE reaches.
+        _ = linux.futex_3arg(&l.done, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+        l.release();
+    }
+
+    fn release(l: *Lookup) void {
+        if (l.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (l.res) |r| std.c.freeaddrinfo(r);
+        gpa.destroy(l);
+    }
+};
 
 fn netListenUnixUnavailable(
     userdata: ?*anyopaque,
@@ -6612,8 +6727,12 @@ test "io_uring TCP: connect, accept, a write larger than the socket buffer, shut
     try t_io.sleep(.fromMilliseconds(20), .awake);
     try std.testing.expectError(error.Canceled, accepting.cancel(t_io));
 
-    // A name is not looked up.
-    try std.testing.expectError(error.UnknownHostName, net.HostName.connect(.{ .bytes = "localhost" }, t_io, port, .{ .mode = .stream }));
+    // A name is looked up (getaddrinfo, on a thread of its own): the
+    // listener is still there.
+    const by_name = try net.HostName.connect(.{ .bytes = "localhost" }, t_io, port, .{ .mode = .stream });
+    by_name.close(t_io);
+    // One that does not resolve (RFC 6761 §6.4: .invalid never does).
+    try std.testing.expectError(error.UnknownHostName, net.HostName.connect(.{ .bytes = "no-such-host.invalid" }, t_io, port, .{ .mode = .stream }));
 
     // Connecting to a closed port is refused.
     const closed: net.IpAddress = .{ .ip4 = .loopback(1) };

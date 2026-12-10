@@ -279,18 +279,25 @@ restart binds at once, even while the old process's connections linger
 in TIME_WAIT. So a restart is stop, then start: there is no overlap
 where both serve.
 
-Each connection is served on a thread of its own. Threads are kept for
-reuse once started, and burrow starts `start_threads` of them (default
-64, at most `max_connections`) when it starts: starting many at once, as
-a burst of new connections would, costs their first requests several
-milliseconds each. Set it near the connections burrow usually serves.
+burrow serves connections on io_uring fibers (src/io_uring.zig): one
+worker thread per CPU it may run on, each with its own ring, switching
+between connections as their I/O completes. Host names (parents,
+proxies) are looked up with the system's resolver on a thread of their
+own, so a slow lookup holds up no other connection. A disk store on
+tmpfs is slower this way, since io_uring passes buffered reads of tmpfs
+files to kernel workers: keep it on a disk filesystem.
 
-`BURROW_IO=uring` in burrow's environment runs it on io_uring fibers, a
-few worker threads, instead of a thread per connection: an experiment
-(src/io_uring.zig). Memory hits take less kernel time (about 1 µs less
-per 1 KiB hit, 2 µs per 64 KiB). Parents and proxies must then be IP
-addresses (no name lookups), and a disk store on tmpfs is slower, since
-io_uring passes its reads to kernel workers.
+`BURROW_IO=threaded` in burrow's environment serves each connection on a
+thread of its own instead, and so does burrow where io_uring is
+unavailable (an old kernel, `kernel.io_uring_disabled`, a container's
+seccomp filter), saying so in the log; `BURROW_IO=uring` makes that an
+error instead. The threaded way costs more kernel time per request
+(about 1 µs per 1 KiB memory hit, 2 µs per 64 KiB; misses about 30% more
+CPU) and has a longer tail with many connections per CPU. Its threads
+are kept for reuse once started, and burrow starts `start_threads` of
+them (default 64, at most `max_connections`) when it starts: starting
+many at once, as a burst of new connections would, costs their first
+requests several milliseconds each.
 
 ## Timeouts
 

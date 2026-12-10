@@ -61,13 +61,29 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     tuneMalloc(init.environ_map);
-    // BURROW_IO=uring runs burrow on io_uring fibers (src/io_uring.zig, a
-    // fork of std's Io.Uring with TCP added), an experiment: parents and
-    // proxies must then be given as IP addresses. One Io for everything:
-    // chosen before anything uses one.
+    // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
+    // Io.Uring with TCP added), a few threads for all connections; or,
+    // with BURROW_IO=threaded, on std's threads, one per connection. Where
+    // io_uring is unavailable (an old kernel, kernel.io_uring_disabled, a
+    // container's seccomp filter), on threads, unless BURROW_IO=uring asks
+    // for it. One Io for everything: chosen before anything uses one.
     var uring: IoUring = undefined;
-    const use_uring = if (init.environ_map.get("BURROW_IO")) |v| std.mem.eql(u8, v, "uring") else false;
-    if (use_uring) uring.init(gpa, .{ .log2_ring_entries = 8 }) catch |err| fatal("io_uring: {s}", .{@errorName(err)});
+    const io_env = init.environ_map.get("BURROW_IO") orelse "";
+    const want: enum { default, uring, threaded } = if (io_env.len == 0)
+        .default
+    else if (std.mem.eql(u8, io_env, "uring"))
+        .uring
+    else if (std.mem.eql(u8, io_env, "threaded"))
+        .threaded
+    else
+        fatal("BURROW_IO={s}: uring or threaded", .{io_env});
+    const use_uring = want != .threaded and if (uring.init(gpa, .{ .log2_ring_entries = 8 })) true else |err| switch (want) {
+        .uring => fatal("io_uring: {s}", .{@errorName(err)}),
+        else => no: {
+            std.debug.print("burrow: io_uring unavailable ({s}): a thread per connection instead\n", .{@errorName(err)});
+            break :no false;
+        },
+    };
     defer if (use_uring) uring.deinit();
     const io = if (use_uring) uring.io() else init.io;
     const arena = init.arena.allocator();

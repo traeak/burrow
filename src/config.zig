@@ -119,7 +119,8 @@ pub const Config = struct {
     /// first keeps the cost of starting one, a millisecond or more when
     /// many start at once, out of a burst of new connections' first
     /// requests. At most `max_connections`; 0 starts them as needed only.
-    /// Not used with `BURROW_IO=uring`.
+    /// Used only with `BURROW_IO=threaded` (or where io_uring is
+    /// unavailable): io_uring serves connections on fibers.
     start_threads: u32 = 64,
 
     /// On SIGTERM or SIGINT, how long requests in progress may take to

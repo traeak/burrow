@@ -35,8 +35,9 @@
     // .client_write_timeout_ms = 60000, // no progress sending a response
     // .shutdown_timeout_ms = 60000, // SIGTERM: time for requests in progress
 
-    // Connections served at once, and the threads for them started with
-    // burrow (more start as needed); these are the defaults.
+    // Connections served at once, and, with BURROW_IO=threaded, the
+    // threads for them started with burrow (more start as needed); these
+    // are the defaults.
     // .max_connections = 1024,
     // .start_threads = 64,
 
