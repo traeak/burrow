@@ -1418,7 +1418,90 @@ const SwitchMessage = struct {
 };
 
 inline fn contextSwitch(message: *const SwitchMessage) *const SwitchMessage {
-    return @fieldParentPtr("contexts", Io.fiber.contextSwitch(&message.contexts));
+    return @fieldParentPtr("contexts", fiberSwitch(&message.contexts));
+}
+
+// burrow: std's `Io.fiber.contextSwitch` for x86_64 without `rsi` in its
+// clobbers. std names `rsi` as the asm's input, its output and a clobber;
+// LLVM may then not load the input, and did not in `idle` built
+// ReleaseSafe: the switch read a stale `rsi` as the message, and every
+// start crashed with a general protection fault.
+inline fn fiberSwitch(s: *const Io.fiber.Switch) *const Io.fiber.Switch {
+    if (builtin.cpu.arch != .x86_64) return Io.fiber.contextSwitch(s);
+    return asm volatile (
+        \\ movq 0(%%rsi), %%rax
+        \\ movq 8(%%rsi), %%rcx
+        \\ leaq 0f(%%rip), %%rdx
+        \\ movq %%rsp, 0(%%rax)
+        \\ movq %%rbp, 8(%%rax)
+        \\ movq %%rdx, 16(%%rax)
+        \\ movq 0(%%rcx), %%rsp
+        \\ movq 8(%%rcx), %%rbp
+        \\ jmpq *16(%%rcx)
+        \\0:
+        : [received_message] "={rsi}" (-> *const Io.fiber.Switch),
+        : [message_to_send] "{rsi}" (s),
+        : .{
+          .rax = true,
+          .rcx = true,
+          .rdx = true,
+          .rbx = true,
+          .rdi = true,
+          .r8 = true,
+          .r9 = true,
+          .r10 = true,
+          .r11 = true,
+          .r12 = true,
+          .r13 = true,
+          .r14 = true,
+          .r15 = true,
+          .mm0 = true,
+          .mm1 = true,
+          .mm2 = true,
+          .mm3 = true,
+          .mm4 = true,
+          .mm5 = true,
+          .mm6 = true,
+          .mm7 = true,
+          .zmm0 = true,
+          .zmm1 = true,
+          .zmm2 = true,
+          .zmm3 = true,
+          .zmm4 = true,
+          .zmm5 = true,
+          .zmm6 = true,
+          .zmm7 = true,
+          .zmm8 = true,
+          .zmm9 = true,
+          .zmm10 = true,
+          .zmm11 = true,
+          .zmm12 = true,
+          .zmm13 = true,
+          .zmm14 = true,
+          .zmm15 = true,
+          .zmm16 = true,
+          .zmm17 = true,
+          .zmm18 = true,
+          .zmm19 = true,
+          .zmm20 = true,
+          .zmm21 = true,
+          .zmm22 = true,
+          .zmm23 = true,
+          .zmm24 = true,
+          .zmm25 = true,
+          .zmm26 = true,
+          .zmm27 = true,
+          .zmm28 = true,
+          .zmm29 = true,
+          .zmm30 = true,
+          .zmm31 = true,
+          .fpsr = true,
+          .fpcr = true,
+          .mxcsr = true,
+          .rflags = true,
+          .dirflag = true,
+          .memory = true,
+        });
 }
 
 fn crashHandler(userdata: ?*anyopaque) void {
