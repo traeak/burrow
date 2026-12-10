@@ -116,6 +116,17 @@ pub fn run(set: Set, hook: Hook, host: *Host) Outcome {
 }
 
 /// One message's fields, as a hook changes them.
+/// Timeouts a rules file gave the request's parent requests, in
+/// milliseconds; null keeps remap.zon's.
+pub const OriginTimeouts = struct {
+    /// In place of the parent's `timeout_ms`.
+    active: ?u32 = null,
+    /// The wait for the response head, and between reads of its body.
+    inactive: ?u32 = null,
+    /// In place of `parent_request_timeout_ms`.
+    connect: ?u32 = null,
+};
+
 pub const Msg = struct {
     entries: std.ArrayList(Entry) = .empty,
     /// A response's status.
@@ -250,6 +261,9 @@ pub const Host = struct {
     /// Whether the parent's response is kept out of the cache, for
     /// `setHttpCntl(.server_no_store, ...)`; null, it does nothing.
     no_store: ?*bool = null,
+    /// The request's own timeouts to its parents, for `setOriginTimeout`;
+    /// null, it does nothing.
+    origin_timeouts: ?*OriginTimeouts = null,
     /// The request's states.
     states: ?*States = null,
     /// For `burrow.random`; without it, drawing fails.
@@ -526,6 +540,17 @@ pub const Host = struct {
         if (flag) |f| f.* = on;
     }
 
+    /// Only the timeouts `checkBurrow` lets a rules file have.
+    pub fn setOriginTimeout(h: *Host, kind: plan.OriginTimeout, ms: u32) Error!void {
+        const t = h.origin_timeouts orelse return;
+        switch (kind) {
+            .active => t.active = ms,
+            .inactive => t.inactive = ms,
+            .connect => t.connect = ms,
+            .dns => return error.HostFailure,
+        }
+    }
+
     /// The first key set stays, as in Traffic Server.
     pub fn setCacheKey(h: *Host, key: []const u8) Error!void {
         if (h.cache_key != null) return;
@@ -792,6 +817,18 @@ test "setDebug sets the request's flag, and without one does nothing" {
     try bare.setDebug();
 }
 
+test "setOriginTimeout keeps each timeout the rules set" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var timeouts: OriginTimeouts = .{};
+    var host: Host = .{ .arena = arena_state.allocator(), .now_s = 0, .origin_timeouts = &timeouts };
+    try host.setOriginTimeout(.active, 120000);
+    try host.setOriginTimeout(.connect, 2000);
+    try host.setOriginTimeout(.connect, 3000);
+    try std.testing.expectEqual(OriginTimeouts{ .active = 120000, .connect = 3000 }, timeouts);
+    try std.testing.expectError(error.HostFailure, host.setOriginTimeout(.dns, 10));
+}
+
 test "setReason gives the client response a reason, until a new status" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -845,6 +882,8 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    burrow.setHttpCntl(.resp_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .resp_cacheable" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.intercept_retry, true);\n}", .msg = "no intercept can fail" },
         .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setReason(\"Slow\");\n}", .msg = "only send_response can change it" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setOriginTimeout(.dns, 100);\n}", .msg = "use .connect" },
+        .{ .src = "pub fn send_request(sreq: burrow.ServerRequest) void {\n    burrow.setOriginTimeout(.inactive, 100);\n}", .msg = "set it in remap" },
     };
     for (cases) |c| {
         var diag: loader.Diagnostic = .{};

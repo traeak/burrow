@@ -656,6 +656,11 @@ pub const Op = union(enum) {
     /// Sets one of the transaction's controls, in a hook where
     /// httpCntlAvailable says it still matters.
     set_http_cntl: struct { cntl: HttpCntl, on: bool },
+    /// Sets one of the transaction's timeouts to the origin, in
+    /// milliseconds, 1 to max_timeout_ms, in a hook where
+    /// originTimeoutAvailable says it still matters. Aligned to 2 so that
+    /// Op stays 14 bytes.
+    set_origin_timeout: struct { kind: OriginTimeout, ms: u32 align(2) },
     /// Turns on the transaction's debug flag, so burrow writes its access
     /// log line to stderr as well. It stays on for the rest of the
     /// transaction.
@@ -793,6 +798,8 @@ pub const ValidationError = error{
     DscpNotAllowed,
     MarkNotAllowed,
     HttpCntlNotAllowed,
+    OriginTimeoutNotAllowed,
+    InvalidTimeout,
     TargetNotReadable,
     TargetNotWritable,
     StatusNotAvailable,
@@ -869,6 +876,33 @@ pub const HttpCntl = enum(u8) {
 
 /// Whether setting cntl in hook can still matter: core reads each control
 /// at one point of the transaction, and a later change does nothing.
+/// A timeout on the transaction's side to the origin, as header_rewrite's
+/// set-timeout-out names it.
+pub const OriginTimeout = enum(u8) {
+    /// The whole exchange with the origin.
+    active = 0,
+    /// The longest wait for the origin to send or take bytes.
+    inactive = 1,
+    /// Each attempt to connect.
+    connect = 2,
+    /// The origin's name lookup.
+    dns = 3,
+};
+
+/// The longest timeout core takes, in milliseconds: an int.
+pub const max_timeout_ms = std.math.maxInt(i32);
+
+/// Whether setting kind in hook can still matter. Core looks the origin up
+/// and connects to it right after remap, and gives the connection its
+/// active timeout then; it applies the inactivity timeout again as it sends
+/// the request.
+pub fn originTimeoutAvailable(kind: OriginTimeout, hook: Hook) bool {
+    return switch (kind) {
+        .active, .connect, .dns => hook == .read_request or hook == .remap,
+        .inactive => hook == .read_request or hook == .remap or hook == .send_request,
+    };
+}
+
 pub fn httpCntlAvailable(cntl: HttpCntl, hook: Hook) bool {
     return switch (cntl) {
         // Read when the transaction is logged, and by every debug message.
@@ -1220,6 +1254,14 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         },
         // Any hook: the flag is the transaction's.
         .set_debug => {},
+        .set_origin_timeout => |t| {
+            if (!originTimeoutAvailable(t.kind, plan.hook)) {
+                return error.OriginTimeoutNotAllowed;
+            }
+            if (t.ms == 0 or max_timeout_ms < t.ms) {
+                return error.InvalidTimeout;
+            }
+        },
         .set_http_cntl => |c| if (!httpCntlAvailable(c.cntl, plan.hook)) {
             return error.HttpCntlNotAllowed;
         },
@@ -1775,6 +1817,32 @@ test "validate bounds states by the states declared, in any hook" {
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[1..2], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[2..], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
+}
+
+test "validate allows each origin timeout only where core still applies it, within an int" {
+    var diag: Diagnostic = .{};
+    const hooks = std.enums.values(Hook);
+    const cases = [_]struct { OriginTimeout, []const Hook }{
+        .{ .active, &.{ .read_request, .remap } },
+        .{ .connect, &.{ .read_request, .remap } },
+        .{ .dns, &.{ .read_request, .remap } },
+        .{ .inactive, &.{ .read_request, .remap, .send_request } },
+    };
+    for (cases) |c| {
+        const ops = [_]Op{.{ .set_origin_timeout = .{ .kind = c[0], .ms = 1000 } }};
+        for (hooks) |hook| {
+            const p: Plan = .{ .hook = hook, .ops = &ops, .strings = &.{}, .parts = &.{} };
+            if (std.mem.indexOfScalar(Hook, c[1], hook) != null) {
+                try validate(p, &diag);
+            } else {
+                try expectInvalid(error.OriginTimeoutNotAllowed, p, 0);
+            }
+        }
+    }
+    for ([_]u32{ 0, max_timeout_ms + 1, std.math.maxInt(u32) }) |ms| {
+        const ops = [_]Op{.{ .set_origin_timeout = .{ .kind = .active, .ms = ms } }};
+        try expectInvalid(error.InvalidTimeout, .{ .hook = .remap, .ops = &ops, .strings = &.{}, .parts = &.{} }, 0);
+    }
 }
 
 test "validate allows each transaction control only where core still reads it" {

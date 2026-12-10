@@ -19,7 +19,7 @@
 //! A rules file is Zig syntax, parsed with std.zig.Ast, but only a small
 //! allowlist of constructs means anything: the burrow import, on_error, plugin
 //! declarations, and one pub fn per hook whose body is if/else, method calls
-//! on the hook's messages, burrow.setConfig, burrow.setDebug and burrow.setHttpCntl. Everything else is rejected with a line and
+//! on the hook's messages and burrow's setConfig, setDebug, setHttpCntl and setOriginTimeout. Everything else is rejected with a line and
 //! column, so a rule set either lowers completely or not at all.
 //!
 //! The source is untrusted text. Its size is capped, and a token pre-scan
@@ -218,6 +218,13 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
                 .rm_header => |h| try checkField(p, h.target, h.name, at, diag),
                 .set_reason => if (p.hook == .read_response) {
                     diag.set(at.line, at.column, "burrow sends the standard reason for a parent's status, so only send_response can change it", .{});
+                    return error.InvalidRules;
+                },
+                .set_origin_timeout => |t| if (t.kind == .dns) {
+                    diag.set(at.line, at.column, "burrow looks a parent's name up as it connects, so use .connect", .{});
+                    return error.InvalidRules;
+                } else if (p.hook != .remap) {
+                    diag.set(at.line, at.column, "burrow starts a parent's timers before {s} runs, so set it in remap", .{@tagName(p.hook)});
                     return error.InvalidRules;
                 },
                 .set_http_cntl => |c| switch (c.cntl) {
@@ -930,6 +937,35 @@ const Lowerer = struct {
         }
         return std.meta.stringToEnum(plan.HttpCntl, self.tokenText(self.tree.nodeMainToken(node))) orelse
             self.failNode(node, expected, .{});
+    }
+
+    /// A timeout kind for setOriginTimeout, as an enum literal.
+    fn originTimeout(self: *Lowerer, node: Node.Index) Error!plan.OriginTimeout {
+        const expected = "setOriginTimeout takes a timeout: .active, .inactive, .connect or .dns";
+        if (self.tree.nodeTag(node) != .enum_literal) {
+            return self.failNode(node, expected, .{});
+        }
+        return std.meta.stringToEnum(plan.OriginTimeout, self.tokenText(self.tree.nodeMainToken(node))) orelse
+            self.failNode(node, expected, .{});
+    }
+
+    /// A timeout in milliseconds: a plain decimal from 1 to the largest
+    /// core takes.
+    fn timeoutMs(self: *Lowerer, node: Node.Index) Error!u32 {
+        if (self.tree.nodeTag(node) != .number_literal) {
+            return self.failNode(node, "setOriginTimeout takes a number of milliseconds", .{});
+        }
+        const text = self.tokenText(self.tree.nodeMainToken(node));
+        for (text) |ch| {
+            if (!std.ascii.isDigit(ch)) {
+                return self.failNode(node, "a timeout is a plain decimal number of milliseconds", .{});
+            }
+        }
+        const ms = std.fmt.parseInt(u32, text, 10) catch 0;
+        if (ms == 0 or plan.max_timeout_ms < ms) {
+            return self.failNode(node, "a timeout is 1 to {d} milliseconds", .{plan.max_timeout_ms});
+        }
+        return ms;
     }
 
     fn boolLiteral(self: *Lowerer, node: Node.Index, comptime what: []const u8) Error!bool {
@@ -1770,8 +1806,18 @@ const Lowerer = struct {
             _ = try self.emit(.{ .set_http_cntl = .{ .cntl = cntl, .on = on } }, token);
             return;
         }
+        if (self.isDslMember(call.ast.fn_expr, "setOriginTimeout")) {
+            try self.expectArgs(method_token, args, 2);
+            const kind = try self.originTimeout(args[0]);
+            const ms = try self.timeoutMs(args[1]);
+            if (!plan.originTimeoutAvailable(kind, self.hook)) {
+                return self.failNode(args[0], ".{s} {s}", .{ @tagName(kind), originTimeoutTooLate(kind) });
+            }
+            _ = try self.emit(.{ .set_origin_timeout = .{ .kind = kind, .ms = ms } }, token);
+            return;
+        }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug and setHttpCntl, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl and setOriginTimeout, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
@@ -2290,6 +2336,15 @@ fn targetName(target: Target) []const u8 {
 }
 
 /// Why setting cntl in a hook httpCntlAvailable refuses would do nothing.
+/// Why setting kind in a hook originTimeoutAvailable refuses would do
+/// nothing.
+fn originTimeoutTooLate(kind: plan.OriginTimeout) []const u8 {
+    return switch (kind) {
+        .active, .connect, .dns => "is only available in remap: core looks the origin up and connects to it right after",
+        .inactive => "is only available in remap and send_request: core applies it as it sends the request",
+    };
+}
+
 fn httpCntlTooLate(cntl: plan.HttpCntl) []const u8 {
     return switch (cntl) {
         .skip_remap => "can't be set by remap rules: core decides whether to remap before any remap plugin runs",
@@ -2311,6 +2366,8 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",
         error.MarkNotAllowed => "setMark marks the connection to the client, so it is only available in remap and send_response",
         error.HttpCntlNotAllowed => "setHttpCntl's control is read before this hook runs",
+        error.OriginTimeoutNotAllowed => "setOriginTimeout's timeout is applied before this hook runs",
+        error.InvalidTimeout => "timeout is outside 1 to 2147483647 milliseconds",
         error.TooManyParts => "a value joins too many parts",
         error.TargetNotReadable => "this hook cannot read that message",
         error.TargetNotWritable => "this hook cannot change that message",

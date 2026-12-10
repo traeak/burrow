@@ -444,6 +444,8 @@ const Request = struct {
     /// Set by a rules file's `setHttpCntl(.server_no_store, true)`: the
     /// parent's response is treated as one marked no-store.
     no_store: bool = false,
+    /// Set by a rules file's `setOriginTimeout`.
+    origin_timeouts: rules_host.OriginTimeouts = .{},
     status_sent: u16 = 0,
     result: Result = .none,
 
@@ -889,6 +891,9 @@ const Request = struct {
         counters: ?*stats.Parent = null,
         /// The exchanges the parent connection carried before this one.
         parent_uses: ?u32 = null,
+        /// The most a body read whole may take (0 for no limit): the
+        /// parent's `timeout_ms`, or the rules' `.active`.
+        whole_body_ms: u32 = 0,
 
         /// Closes the body (the connection is reused only if it was read
         /// to its end) and lets the rule's next request go.
@@ -947,7 +952,7 @@ const Request = struct {
         // was (nothing but the parent sets the pace here).
         r.deadline.disarm();
         defer r.armWrite();
-        if (body.read_timeout_ms != 0) body.read_until_ms = watchdog.nowMs(io) + body.read_timeout_ms;
+        if (got.whole_body_ms != 0) body.read_until_ms = watchdog.nowMs(io) + got.whole_body_ms;
         const read = body.readUpTo(r.arena, @intCast(cap));
         // Not after: the body may be passed on, or freed.
         body.read_until_ms = null;
@@ -1301,8 +1306,13 @@ const Request = struct {
             const to = rule.parent(path, query, failures, start);
             const uri = r.mappedUri(rule, to.url, rule.query_string.remap) catch return last;
             var opts = g.parent_options;
-            opts.timeout_ms = to.timeout_ms;
+            const ot = r.origin_timeouts;
+            opts.timeout_ms = ot.active orelse to.timeout_ms;
             if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
+            // Nothing comes from the parent before its head, so waiting
+            // for it is a wait without activity.
+            if (ot.inactive) |t| opts.header_timeout_ms = t;
+            if (ot.connect) |t| opts.connect_timeout_ms = t;
             if (to.proxy) |*p| opts.proxy = p;
             // Each exchange's request, as the rules leave it: they run
             // once the connection is chosen, for `serverTxnCount()`.
@@ -1348,8 +1358,8 @@ const Request = struct {
             if (last.stream) |b| b.destroy(h.pool);
             // A response with no body has no stream.
             if (streamed and resp.stream == null) out.destroy(h.pool);
-            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = if (to.proxy) |p| p.name else "", .stream = resp.stream, .pool = h.pool, .counters = counters, .parent_uses = resp.conn_uses };
-            if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, to.timeout_ms);
+            last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = if (to.proxy) |p| p.name else "", .stream = resp.stream, .pool = h.pool, .counters = counters, .parent_uses = resp.conn_uses, .whole_body_ms = opts.timeout_ms };
+            if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, ot.inactive orelse ot.active orelse to.timeout_ms);
             last.fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch {
                 if (last.stream) |b| b.destroy(h.pool);
                 return r.failedGot();
@@ -1504,6 +1514,7 @@ const Request = struct {
             .debug = &r.debug,
             .logging = &r.logging,
             .no_store = &r.no_store,
+            .origin_timeouts = &r.origin_timeouts,
             .states = &r.rules_states,
             .io = r.h.io,
             .txn_id = r.txn_id,

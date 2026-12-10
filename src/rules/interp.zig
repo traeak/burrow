@@ -48,6 +48,7 @@
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
 //!   setDebug() Error!void                    (turns on the transaction's debug flag)
 //!   setHttpCntl(plan.HttpCntl, bool) Error!void
+//!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
 //!   txnNumber(plan.TxnNumber) Error!?u64     (null when the transaction has none)
@@ -263,6 +264,7 @@ fn Context(comptime Host: type) type {
                     .set_config => |n| try self.setConfig(n),
                     .set_debug => try self.host.setDebug(),
                     .set_http_cntl => |c| try self.host.setHttpCntl(c.cntl, c.on),
+                    .set_origin_timeout => |t| try self.host.setOriginTimeout(t.kind, t.ms),
                     .increment => |n| try self.host.increment(n),
                     .set_strategy => |n| try self.host.setStrategy(n),
                     .set_dscp => |v| try self.host.setDscp(v),

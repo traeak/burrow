@@ -2465,7 +2465,58 @@ test "setDebug is checked when the rules load" {
     const cases = [_]struct { []const u8, usize, []const u8 }{
         .{ remap ++ "    burrow.setDebug(true);\n}", 3, "takes 0 argument(s), not 1" },
         .{ remap ++ "    req.setDebug();\n}", 3, "unknown method 'setDebug'" },
-        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig, setDebug and setHttpCntl" },
+        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig, setDebug, setHttpCntl and setOriginTimeout" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "setOriginTimeout sets a timeout to the origin where core still applies it" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("reports/")) {
+        \\        burrow.setOriginTimeout(.active, 120000);
+        \\        burrow.setOriginTimeout(.inactive, 30000);
+        \\    }
+        \\    burrow.setOriginTimeout(.connect, 2000);
+        \\    burrow.setOriginTimeout(.dns, 2147483647);
+        \\}
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    burrow.setOriginTimeout(.inactive, 1);
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const Set = struct { plan.OriginTimeout, u32 };
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "reports/q3";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+    try testing.expectEqualSlices(Set, &.{ .{ .active, 120000 }, .{ .inactive, 30000 }, .{ .connect, 2000 }, .{ .dns, 2147483647 }, .{ .inactive, 1 } }, host.origin_timeouts.items);
+}
+
+test "setOriginTimeout is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    burrow.setOriginTimeout(.connect, 10);\n}", 3, ".connect is only available in remap" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    burrow.setOriginTimeout(.active, 10);\n}", 3, ".active is only available in remap" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    burrow.setOriginTimeout(.inactive, 10);\n}", 3, ".inactive is only available in remap and send_request" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    burrow.setOriginTimeout(.dns, 10);\n}", 3, ".dns is only available in remap" },
+        .{ remap ++ "    burrow.setOriginTimeout(.active, 0);\n}", 3, "1 to 2147483647 milliseconds" },
+        .{ remap ++ "    burrow.setOriginTimeout(.active, 2147483648);\n}", 3, "1 to 2147483647 milliseconds" },
+        .{ remap ++ "    burrow.setOriginTimeout(.active, 99999999999999999999);\n}", 3, "1 to 2147483647 milliseconds" },
+        .{ remap ++ "    burrow.setOriginTimeout(.active, 1_000);\n}", 3, "plain decimal number of milliseconds" },
+        .{ remap ++ "    burrow.setOriginTimeout(.active, req.path());\n}", 3, "takes a number of milliseconds" },
+        .{ remap ++ "    burrow.setOriginTimeout(.read, 10);\n}", 3, "takes a timeout: .active, .inactive, .connect or .dns" },
+        .{ remap ++ "    burrow.setOriginTimeout(.active);\n}", 3, "takes 2 argument(s), not 1" },
     };
     for (cases) |c| {
         try expectRejected(c[0], c[1], c[2]);

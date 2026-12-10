@@ -130,6 +130,8 @@ body_status: ?u16 = null,
 body: std.ArrayList(u8) = .empty,
 content_type: std.ArrayList(u8) = .empty,
 
+/// Each setOriginTimeout call, in order.
+origin_timeouts: std.ArrayList(struct { plan.OriginTimeout, u32 }) = .empty,
 /// Each setHttpCntl call, in order.
 http_cntls: std.ArrayList(struct { plan.HttpCntl, bool }) = .empty,
 /// How many times setDebug was called.
@@ -158,6 +160,7 @@ pub fn deinit(self: *MockHost) void {
     self.dscps.deinit(self.gpa);
     self.marks.deinit(self.gpa);
     self.http_cntls.deinit(self.gpa);
+    self.origin_timeouts.deinit(self.gpa);
     for (self.state_copies.items) |c| self.gpa.free(c);
     self.state_copies.deinit(self.gpa);
     self.cache_key.deinit(self.gpa);
@@ -552,6 +555,11 @@ pub fn callPlugin(self: *MockHost, index: u16) Error!interp.PluginResult {
 pub fn setConfig(self: *MockHost, index: u16, value: interp.ConfigArg) Error!void {
     try self.tick();
     self.configs_set.append(self.gpa, .{ .index = index, .value = value }) catch return error.HostFailure;
+}
+
+pub fn setOriginTimeout(self: *MockHost, kind: plan.OriginTimeout, ms: u32) Error!void {
+    try self.tick();
+    self.origin_timeouts.append(self.gpa, .{ kind, ms }) catch return error.HostFailure;
 }
 
 pub fn setHttpCntl(self: *MockHost, cntl: plan.HttpCntl, on: bool) Error!void {

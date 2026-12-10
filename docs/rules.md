@@ -824,6 +824,31 @@ A control used in a hook after the one where it still matters is an error
 when the rules load. So are the language's others, which burrow has no
 use for (see [What burrow leaves out](#what-burrow-leaves-out)).
 
+## Parent timeouts
+
+`burrow.setOriginTimeout(timeout, ms)` sets one of the request's timeouts
+toward its parents, in milliseconds, as Traffic Server's `set-timeout-out`
+does. `ms` is a plain decimal from 1 to 2147483647. It is only available in
+`remap`: burrow starts a parent's timers as it connects, before
+`send_request` runs.
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("reports/")) {
+        burrow.setOriginTimeout(.active, 120000); // slow reports get two minutes
+    }
+    burrow.setOriginTimeout(.connect, 2000);
+}
+```
+
+| Timeout | In place of | Limits |
+|---|---|---|
+| `.active` | remap.zon's `timeout_ms` | Each parent request, as `timeout_ms` does (see the README's timeouts). |
+| `.inactive` | `timeout_ms` and `header_timeout_ms`, for the waits | The wait for the response head, and each wait for more of its body. A body read whole still has all of `.active` (or `timeout_ms`), not more. |
+| `.connect` | `parent_request_timeout_ms` | Connecting, TLS handshake included. |
+
+When every parent runs out of time, the client gets a 504.
+
 ## Debugging a request
 
 `burrow.setDebug()` flags the request: burrow then writes its access log
@@ -899,6 +924,9 @@ rejected when it loads:
 - **The transaction controls `.req_cacheable`, `.resp_cacheable`,
   `.intercept_retry` and `.skip_remap`**: burrow caches only GET and HEAD,
   has no plugins to intercept a request, and remaps every request.
+- **`setOriginTimeout(.dns, ...)`**: burrow looks a parent's name up as
+  it connects, so `.connect` covers it. No timeout can be set in
+  `send_request`.
 - **Next-hop strategies** (`setNextHopStrategy`): a rule's parents are in
   `remap.zon`.
 - **Changing where a request goes** (`setUrl`, `setHost`, `setScheme`,
