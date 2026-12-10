@@ -1660,10 +1660,12 @@ const Request = struct {
         got.generated = true;
     }
 
-    /// The response to `url` for `setBodyFrom`, if a 200 with a body,
-    /// from a parent of the remap rule it matches. Neither the cache nor
-    /// that rule's rules take part, so a page under the same rules can't
-    /// fetch itself; nor its throttler, which this request may hold.
+    /// The response to `url` for `setBodyFrom`, if a 200 with a body of
+    /// at most `max_object_bytes`, the most burrow holds of a response in
+    /// memory, from a parent of the remap rule it matches. Neither the
+    /// cache nor that rule's rules take part, so a page under the same
+    /// rules can't fetch itself; nor its throttler, which this request may
+    /// hold.
     fn fetchBodyFrom(r: *Request, url: []const u8) ?parent.Response {
         const g = r.g;
         const rule = g.rules.find(url) orelse return null;
@@ -1673,6 +1675,7 @@ const Request = struct {
         const to = rule.parent(target[0 .. q orelse target.len], if (q) |i| target[i + 1 ..] else "", 0, rule.firstParent());
         const uri = std.mem.concat(r.arena, u8, &.{ to.url, url[rule.from.len..] }) catch return null;
         var opts = g.parent_options;
+        opts.max_body = @intCast(@min(g.max_object_bytes, std.math.maxInt(usize)));
         opts.timeout_ms = to.timeout_ms;
         if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
         if (to.proxy) |*p| opts.proxy = p;

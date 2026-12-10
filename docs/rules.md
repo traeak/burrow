@@ -730,8 +730,11 @@ pub fn read_response(sresp: burrow.ServerResponse, req: burrow.ClientRequest) vo
   argument, `sresp.setBodyFrom(url, "text/html")`, a string literal. It
   is not stored, and unlike in ATS, `setBody` in `send_response` does not
   replace its body.
-- **When the fetch fails,** times out, or answers other than 200 with a
-  body, the parent's response goes to the client unchanged.
+- **Size:** burrow reads no more of the page than `max_object_bytes`,
+  the most it holds of a response in memory.
+- **When the fetch fails,** times out, answers other than 200 with a
+  body, or is too large, the parent's response goes to the client
+  unchanged.
 
 ## Marking packets
 
