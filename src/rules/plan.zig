@@ -665,6 +665,10 @@ pub const Op = union(enum) {
     /// (RFC 2474), in remap and send_response only. The last mark set
     /// before the response goes out wins.
     set_dscp: u6,
+    /// Sets the Linux socket mark (SO_MARK) of the connection to the
+    /// client, which routing and netfilter rules can match, in remap and
+    /// send_response only. Aligned to 2 so that Op stays 14 bytes.
+    set_mark: u32 align(2),
     /// Sets the key the cache looks the transaction up and stores it under,
     /// in place of its URL; in remap only, as the lookup follows. Core keeps
     /// the first key a transaction sets. A built value failing
@@ -777,6 +781,7 @@ pub const ValidationError = error{
     CacheKeyNotAllowed,
     InvalidCacheKey,
     DscpNotAllowed,
+    MarkNotAllowed,
     TargetNotReadable,
     TargetNotWritable,
     StatusNotAvailable,
@@ -846,7 +851,7 @@ pub fn dscpAvailable(hook: Hook) bool {
     return hook == .remap or hook == .send_response;
 }
 
-/// The message setDscp is called on in a hook that has it.
+/// The message setDscp and setMark are called on in a hook that has them.
 pub fn dscpTarget(hook: Hook) ?Target {
     return switch (hook) {
         .remap => .client_request,
@@ -1031,6 +1036,9 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         },
         .set_dscp => if (!dscpAvailable(plan.hook)) {
             return error.DscpNotAllowed;
+        },
+        .set_mark => if (!dscpAvailable(plan.hook)) {
+            return error.MarkNotAllowed;
         },
         .set_cache_key => |v| {
             if (plan.hook != .remap) {

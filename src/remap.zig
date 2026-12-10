@@ -56,6 +56,9 @@ pub const Rule = struct {
     /// The DSCP (0-63) the rule's responses to clients carry; rules files
     /// can change it per request.
     dscp: u6 = 0,
+    /// The SO_MARK the rule's client connections carry while its responses
+    /// go out; rules files can change it per request.
+    mark: u32 = 0,
     timeout_ms: u32,
     parent_selection: ParentSelection,
     to: []const To,
@@ -248,6 +251,7 @@ const RuleFile = struct {
     concurrent_rule_requests: u32 = 0,
     retry_num: ?u32 = null,
     dscp: u6 = 0,
+    mark: u32 = 0,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
@@ -358,6 +362,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             // time; the to-level checks above already guarantee values.
             .retry_num = rule_retry_num orelse tos[0].retry_num,
             .dscp = jr.dscp,
+            .mark = jr.mark,
             .timeout_ms = rule_timeout orelse tos[0].timeout_ms,
             .parent_selection = ps,
             .to = tos,
@@ -524,6 +529,7 @@ test "the example rules read the same in ZON and JSON" {
         \\            .name = "media",
         \\            .from = "http://media.example.com",
         \\            .dscp = 34,
+        \\            .mark = 0x1f00,
         \\            .range_miss = .forward,
         \\            .concurrent_rule_requests = 500,
         \\            .to = .{
@@ -571,6 +577,7 @@ test "the example rules read the same in ZON and JSON" {
         \\      "name": "media",
         \\      "from": "http://media.example.com",
         \\      "dscp": 34,
+        \\      "mark": 7936,
         \\      "range_miss": "forward",
         \\      "concurrent_rule_requests": 500,
         \\      "to": [
@@ -592,6 +599,7 @@ test "the example rules read the same in ZON and JSON" {
         \\}
     , &diag);
     try testing.expectEqualDeep(zon, json);
+    try testing.expectEqual(@as(u32, 0x1f00), zon.rules[1].mark);
 }
 
 test "a misspelt key or value in JSON says where" {

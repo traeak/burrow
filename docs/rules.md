@@ -27,8 +27,7 @@ pub fn send_response(resp: burrow.ClientResponse) void {
 The language is that of the `zig_dsl` Traffic Server plugin, with
 `@import("burrow")` in place of `@import("dsl")`. burrow leaves out what
 has no meaning outside Traffic Server (see
-[What burrow leaves out](#what-burrow-leaves-out)), and adds `setDscp`
-([Marking packets](#marking-packets)), which the plugin doesn't have.
+[What burrow leaves out](#what-burrow-leaves-out)).
 
 ## Attaching rules files
 
@@ -467,6 +466,7 @@ These are methods of the message the hook can change:
 | `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |
 | `resp.setBody(body, "text/plain")` | In `send_response`, replaces the body of a response burrow made itself. See [Answering without the parent](#answering-without-the-parent). |
 | `req.setDscp(34)`, `resp.setDscp(34)` | Marks the packets of the response to the client with a DSCP. See [Marking packets](#marking-packets). |
+| `req.setMark(0x100)`, `resp.setMark(0x100)` | Sets the client connection's socket mark (`SO_MARK`) for the response. See [Marking packets](#marking-packets). |
 
 A value is a string literal, an accessor, or a tuple of them, joined in order:
 
@@ -690,6 +690,29 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   matches and for the stats endpoint.
 - **A failure doesn't fail the request.** If the system refuses the mark,
   burrow logs it once and responses go out unmarked.
+
+`setMark(n)` sets the Linux socket mark (`SO_MARK`) of the client
+connection to `n` while the response goes out. The mark never leaves the
+host: routing rules (`ip rule add fwmark`) and netfilter match it, for
+example to send some clients' responses out another interface.
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("bulk/")) {
+        req.setMark(0x100);
+    }
+}
+```
+
+It works as `setDscp` does: in the same hooks, from the rule's `mark`
+(default 0) in `remap.zon`, starting again with each request, and before
+an answer. It differs in two ways:
+
+- **It needs a privilege.** Linux lets only a process with
+  `CAP_NET_ADMIN` set a mark. Without it, burrow logs that once and the
+  connections stay unmarked.
+- **The value** is 0-4294967295, in decimal or in hex with `0x`, checked
+  when the rules load.
 
 ## Counters
 

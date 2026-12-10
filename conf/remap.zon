@@ -41,6 +41,7 @@
             .name = "media",
             .from = "http://media.example.com",
             .dscp = 34,
+            // .mark = 0x100, // SO_MARK, for policy routing (needs CAP_NET_ADMIN)
             .range_miss = .forward,
             .concurrent_rule_requests = 500,
             .to = .{

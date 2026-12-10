@@ -2311,3 +2311,57 @@ test "setDscp is checked when the rules load" {
         try expectRejected(c[0], c[1], c[2]);
     }
 }
+
+test "setMark sets the client connection's mark in remap and send_response" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setMark(7);
+        \\    if (req.path().startsWith("video/")) {
+        \\        req.setMark(0xffffffff);
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (resp.status().in(500, 599)) {
+        \\        resp.setMark(0x1F00);
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "video/a.mp4";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualSlices(u32, &.{ 7, 0xffffffff }, host.marks.items);
+
+    var resp_host = MockHost.init(testing.allocator);
+    defer resp_host.deinit();
+    resp_host.messages[@backingInt(Target.client_response)].status = 503;
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqualSlices(u32, &.{0x1f00}, resp_host.marks.items);
+}
+
+test "setMark is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setMark(4294967296);\n}", 3, "outside 32 bits" },
+        .{ remap ++ "    req.setMark(0x100000000);\n}", 3, "outside 32 bits" },
+        .{ remap ++ "    req.setMark(1_000);\n}", 3, "decimal or 0x hex" },
+        .{ remap ++ "    req.setMark(0o17);\n}", 3, "decimal or 0x hex" },
+        .{ remap ++ "    req.setMark(1.5);\n}", 3, "decimal or 0x hex" },
+        .{ remap ++ "    req.setMark(req.path());\n}", 3, "takes a number" },
+        .{ remap ++ "    req.setMark();\n}", 3, "takes 1 argument(s), not 0" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setMark(10);\n}", 3, "only available in remap and send_response" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setMark(10);\n}", 3, "only available in remap and send_response" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.setMark(10);\n    resp.setHeader(\"X\", \"1\");\n}", 3, "setMark is on the client response" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}

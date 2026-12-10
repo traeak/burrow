@@ -106,6 +106,8 @@ states: [64]?[]u8 = @splat(null),
 state_copies: std.ArrayList([]u8) = .empty,
 /// Every DSCP setDscp set, in order.
 dscps: std.ArrayList(u6) = .empty,
+/// Every mark setMark set, in order.
+marks: std.ArrayList(u32) = .empty,
 /// What cacheKey() returns: the key the cache lookup used, or null.
 lookup_key: ?[]const u8 = null,
 /// What txnNumber() returns, by plan.TxnNumber; null for one the
@@ -149,6 +151,7 @@ pub fn deinit(self: *MockHost) void {
     }
     self.open_handles.deinit(self.gpa);
     self.dscps.deinit(self.gpa);
+    self.marks.deinit(self.gpa);
     for (self.state_copies.items) |c| self.gpa.free(c);
     self.state_copies.deinit(self.gpa);
     self.cache_key.deinit(self.gpa);
@@ -454,6 +457,11 @@ pub fn stateSet(self: *MockHost, index: u16, value: ?[]const u8) Error!void {
 pub fn setDscp(self: *MockHost, value: u6) Error!void {
     try self.tick();
     self.dscps.append(self.gpa, value) catch return error.HostFailure;
+}
+
+pub fn setMark(self: *MockHost, value: u32) Error!void {
+    try self.tick();
+    self.marks.append(self.gpa, value) catch return error.HostFailure;
 }
 
 pub fn setCacheKey(self: *MockHost, key: []const u8) Error!void {

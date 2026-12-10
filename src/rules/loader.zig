@@ -903,6 +903,28 @@ const Lowerer = struct {
         return port;
     }
 
+    /// A socket mark, in decimal or with 0x in hex as netfilter rules
+    /// usually write it.
+    fn markValue(self: *Lowerer, node: Node.Index) Error!u32 {
+        if (self.tree.nodeTag(node) != .number_literal) {
+            return self.failNode(node, "setMark takes a number, 0-4294967295", .{});
+        }
+        const text = self.tokenText(self.tree.nodeMainToken(node));
+        const is_hex = std.mem.startsWith(u8, text, "0x");
+        const digits = if (is_hex) text[2..] else text;
+        for (digits) |ch| {
+            const ok = if (is_hex) std.ascii.isHex(ch) else std.ascii.isDigit(ch);
+            if (!ok) {
+                return self.failNode(node, "a mark is a decimal or 0x hex number, without underscores", .{});
+            }
+        }
+        if (digits.len == 0) {
+            return self.failNode(node, "a mark is a decimal or 0x hex number, without underscores", .{});
+        }
+        return std.fmt.parseInt(u32, digits, if (is_hex) 16 else 10) catch
+            self.failNode(node, "mark {s} is outside 32 bits", .{text});
+    }
+
     fn statusCode(self: *Lowerer, node: Node.Index) Error!u16 {
         if (self.tree.nodeTag(node) != .number_literal) {
             return self.failNode(node, "expected a status code", .{});
@@ -1750,6 +1772,17 @@ const Lowerer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "setMark")) {
+            try self.expectArgs(method_token, args, 1);
+            const want = plan.dscpTarget(self.hook) orelse
+                return self.fail(method_token, "setMark marks the connection to the client, so it is only available in remap and send_response", .{});
+            if (target != want) {
+                return self.fail(method_token, "in {s}, setMark is on the {s}", .{ @tagName(self.hook), targetName(want) });
+            }
+            _ = try self.emit(.{ .set_mark = try self.markValue(args[0]) }, token);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "redirect")) {
             try self.expectArgs(method_token, args, 2);
             return self.lowerRedirect(target, method_token, args[0], args[1], token);
@@ -1863,7 +1896,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setDscp, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2199,6 +2232,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",
         error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",
+        error.MarkNotAllowed => "setMark marks the connection to the client, so it is only available in remap and send_response",
         error.TooManyParts => "a value joins too many parts",
         error.TargetNotReadable => "this hook cannot read that message",
         error.TargetNotWritable => "this hook cannot change that message",

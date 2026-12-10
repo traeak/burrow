@@ -45,6 +45,7 @@
 //!   setStrategy(?index) Error!void           (the indexth strategy, or null to clear)
 //!   setCacheKey(key) Error!void              (core keeps the first key set)
 //!   setDscp(u6) Error!void                   (marks the response to the client)
+//!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
 //!   txnNumber(plan.TxnNumber) Error!?u64     (null when the transaction has none)
@@ -254,6 +255,7 @@ fn Context(comptime Host: type) type {
                     .increment => |n| try self.host.increment(n),
                     .set_strategy => |n| try self.host.setStrategy(n),
                     .set_dscp => |v| try self.host.setDscp(v),
+                    .set_mark => |v| try self.host.setMark(v),
                     .set_state => |s| try self.host.stateSet(s.index, if (s.value) |v| try self.buildValue(v) else null),
                     .set_cache_key => |v| {
                         const key = try self.buildValue(v);

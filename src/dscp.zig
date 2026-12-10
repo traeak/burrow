@@ -5,6 +5,10 @@
 //! The listeners are dual-stack IPv6 sockets, so a client's connection is
 //! IPv6, or IPv4 mapped into it: both options are set, and one failing is
 //! no failure.
+//!
+//! A connection can also carry a Linux socket mark (SO_MARK), which never
+//! leaves the host: routing and netfilter rules match it. Setting one
+//! needs CAP_NET_ADMIN.
 
 const std = @import("std");
 const posix = std.posix;
@@ -17,6 +21,8 @@ pub const Mark = struct {
     handle: ?posix.socket_t,
     /// What the socket is set to; a new socket's is 0.
     current: u6 = 0,
+    /// The SO_MARK the socket is set to; a new socket's is 0.
+    so_mark: u32 = 0,
 
     pub fn set(m: *Mark, value: u6) void {
         if (value == m.current) return;
@@ -28,20 +34,34 @@ pub const Mark = struct {
         const v6 = posix.setsockopt(h, posix.IPPROTO.IPV6, linux.IPV6.TCLASS, std.mem.asBytes(&byte));
         const v4 = posix.setsockopt(h, posix.IPPROTO.IP, linux.IP.TOS, std.mem.asBytes(&byte));
         if (v6) |_| {} else |err6| if (v4) |_| {} else |_| {
-            warnOnce(err6);
+            warnOnce(&warned_dscp, "a DSCP", err6);
             return;
         }
         m.current = value;
     }
+
+    pub fn setSoMark(m: *Mark, value: u32) void {
+        if (value == m.so_mark) return;
+        const h = m.handle orelse {
+            m.so_mark = value;
+            return;
+        };
+        posix.setsockopt(h, posix.SOL.SOCKET, linux.SO.MARK, std.mem.asBytes(&value)) catch |err| {
+            warnOnce(&warned_so_mark, "an SO_MARK", err);
+            return;
+        };
+        m.so_mark = value;
+    }
 };
 
-var warned: std.atomic.Value(bool) = .init(false);
+var warned_dscp: std.atomic.Value(bool) = .init(false);
+var warned_so_mark: std.atomic.Value(bool) = .init(false);
 
-/// The first failure only: one per request would flood the log, and the
-/// request goes on unmarked either way.
-fn warnOnce(err: anyerror) void {
+/// The first failure of each kind only: one per request would flood the
+/// log, and the request goes on unmarked either way.
+fn warnOnce(warned: *std.atomic.Value(bool), what: []const u8, err: anyerror) void {
     if (warned.swap(true, .monotonic)) return;
-    std.debug.print("burrow: could not set a DSCP on a client connection ({s}); responses go out unmarked\n", .{@errorName(err)});
+    std.debug.print("burrow: could not set {s} on a client connection ({s}); responses go out unmarked\n", .{ what, @errorName(err) });
 }
 
 fn readOption(fd: posix.socket_t, level: i32, name: u32) !c_int {
@@ -74,4 +94,30 @@ test "without a socket only the value changes" {
     var m: Mark = .{ .handle = null };
     m.set(34);
     try std.testing.expectEqual(@as(u6, 34), m.current);
+}
+
+test "an SO_MARK is set when the process may, and kept as the value" {
+    const rc = linux.socket(linux.AF.INET6, linux.SOCK.STREAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fd: posix.socket_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    // Without CAP_NET_ADMIN the system refuses; asked first, so the test
+    // writes no warning.
+    const probe: u32 = 1;
+    posix.setsockopt(fd, posix.SOL.SOCKET, linux.SO.MARK, std.mem.asBytes(&probe)) catch return error.SkipZigTest;
+    var m: Mark = .{ .handle = fd, .so_mark = probe };
+    m.setSoMark(0x1f00);
+    try std.testing.expectEqual(@as(u32, 0x1f00), m.so_mark);
+    try std.testing.expectEqual(@as(c_int, 0x1f00), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+    m.setSoMark(0xffffffff);
+    try std.testing.expectEqual(@as(c_int, -1), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+    m.setSoMark(0);
+    try std.testing.expectEqual(@as(c_int, 0), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+}
+
+test "without a socket only the SO_MARK value changes" {
+    var m: Mark = .{ .handle = null };
+    m.setSoMark(7);
+    try std.testing.expectEqual(@as(u32, 7), m.so_mark);
 }

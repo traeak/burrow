@@ -293,12 +293,14 @@ pub const Handler = struct {
         const target = try arena.dupe(u8, request.head.target);
         r.target = target;
         r.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
-        // The connection keeps its mark between requests: each response
+        // The connection keeps its marks between requests: each response
         // starts from its own rule's, or none (no rule, the stats).
-        mark.set(if (g.stats_path.len == 0 or !std.mem.eql(u8, pathOf(target), g.stats_path))
-            if (g.rules.find(r.from_uri)) |rule| rule.dscp else 0
+        const marked_rule = if (g.stats_path.len == 0 or !std.mem.eql(u8, pathOf(target), g.stats_path))
+            g.rules.find(r.from_uri)
         else
-            0);
+            null;
+        mark.set(if (marked_rule) |rule| rule.dscp else 0);
+        mark.setSoMark(if (marked_rule) |rule| rule.mark else 0);
 
         // The request body, forwarded to the parent: read in chunks, each
         // within the body timeout.
@@ -466,6 +468,7 @@ const Request = struct {
             .bytes = bytes,
             .range = if (r.log_range) |k| @tagName(k) else null,
             .dscp = r.mark.current,
+            .mark = r.mark.so_mark,
             .parent_us = r.log_parent_us,
             .us = @intCast(start.durationTo(Io.Clock.awake.now(r.h.io)).toMicroseconds()),
             .err = if (failure) |e| @errorName(e) else null,

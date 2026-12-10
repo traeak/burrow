@@ -237,7 +237,7 @@ pub const Host = struct {
     /// so `setBody` may replace its body.
     generated: bool = false,
 
-    /// The client connection's mark, for `setDscp`.
+    /// The client connection's mark, for `setDscp` and `setMark`.
     mark: ?*dscp.Mark = null,
     /// The request's states.
     states: ?*States = null,
@@ -490,6 +490,12 @@ pub const Host = struct {
     pub fn setDscp(h: *Host, value: u6) Error!void {
         const m = h.mark orelse return error.HostFailure;
         m.set(value);
+    }
+
+    /// Applied at once, as `setDscp` is.
+    pub fn setMark(h: *Host, value: u32) Error!void {
+        const m = h.mark orelse return error.HostFailure;
+        m.setSoMark(value);
     }
 
     /// The first key set stays, as in Traffic Server.
