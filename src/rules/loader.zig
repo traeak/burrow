@@ -1626,9 +1626,9 @@ const Lowerer = struct {
         return .{ .start = start, .len = 1 };
     }
 
-    /// Lowers in(lo, hi) and eql(n) on a number, and isSet() on a session
-    /// flag. A transaction's ids are for values: no range of them means
-    /// anything.
+    /// Lowers in(lo, hi), eql(n), lt(n) and gt(n) on a number, and isSet()
+    /// on a session flag, as one range. A transaction's ids are for values:
+    /// no range of them means anything.
     fn lowerNumberTest(self: *Lowerer, number: plan.Number, method_token: TokenIndex, args: []const Node.Index) Error!Op {
         if (number == .txn and (number.txn == .txn_id or number.txn == .session_id)) {
             return self.fail(method_token, "{s} is part of a value, such as a header's, and can't be tested", .{if (number.txn == .txn_id) "burrow.txnId()" else "burrow.sessionId()"});
@@ -1651,8 +1651,31 @@ const Lowerer = struct {
             if (hi < lo) {
                 return self.failNode(args[0], "range {d}-{d} is empty", .{ lo, hi });
             }
+        } else if (std.mem.eql(u8, method, "lt")) {
+            try self.expectArgs(method_token, args, 1);
+            const n = try self.numberBound(args[0], "a number");
+            if (n == 0) {
+                return self.failNode(args[0], "no number is less than 0", .{});
+            }
+            lo = 0;
+            hi = n - 1;
+        } else if (std.mem.eql(u8, method, "gt")) {
+            try self.expectArgs(method_token, args, 1);
+            const n = try self.numberBound(args[0], "a number");
+            // A range's ends are 16 bits; a transaction's counts can be
+            // larger, so only a number with a largest value has a gt.
+            const max: u16 = switch (number) {
+                .session => |f| f.max(),
+                .random => |limit| limit - 1,
+                .txn => return self.fail(method_token, "a transaction's count has no largest value to test up to; test !{s}.in(0, {d})", .{ if (number.txn == .txn_count) "burrow.txnCount()" else "burrow.serverTxnCount()", n }),
+            };
+            if (max <= n) {
+                return self.failNode(args[0], "{s} is at most {d}, so nothing is greater than {d}", .{ if (number == .random) "burrow.random(n)" else "this session field", max, n });
+            }
+            lo = n + 1;
+            hi = max;
         } else {
-            return self.fail(method_token, "a number supports in(lo, hi) and eql(n)", .{});
+            return self.fail(method_token, "a number supports in(lo, hi), eql(n), lt(n) and gt(n)", .{});
         }
         if (number == .random and number.random <= hi) {
             return self.failNode(args[args.len - 1], "burrow.random({d}) is 0-{d}, so {d} is outside it", .{ number.random, number.random - 1, hi });

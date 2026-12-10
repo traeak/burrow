@@ -410,10 +410,14 @@ pub fn send_request(sreq: burrow.ServerRequest) void {
 }
 ```
 
-- **Ranges** are `in(lo, hi)`, both ends included, and `eql(n)`, with
-  plain decimal numbers of at most 65535. A range `burrow.random(n)` can't
-  reach, such as `burrow.random(10).in(0, 10)`, is an error when the rules
-  load. So is `serverTxnCount()` in `remap` or `send_response`.
+- **Ranges** are `in(lo, hi)`, both ends included, `eql(n)`, `lt(n)` and
+  `gt(n)`, with plain decimal numbers of at most 65535. A range
+  `burrow.random(n)` can't reach, such as `burrow.random(10).in(0, 10)`, is
+  an error when the rules load. So is `serverTxnCount()` in `remap` or
+  `send_response`.
+- **`gt` needs a largest value,** which `burrow.random(n)` and session
+  fields have and a count doesn't: for more than 5 requests, test
+  `!burrow.txnCount().in(0, 5)`.
 - **Each read draws again.** `burrow.random(100)` in a condition and again
   in a value are two numbers. To put one draw in several values, keep it
   in a state with `roll.set(burrow.random(100))` and use `roll`; a state
@@ -957,7 +961,7 @@ pub fn send_response(resp: burrow.ClientResponse) void {
 | `burrow.sessionInt8(n)`, `n` 0-3 | A number, 0-255. |
 | `burrow.sessionInt16()` | A number, 0-65535. |
 | `f.set(value)` on a number | Sets it to a number literal, checked when the rules load, or to a value built as a header's is, which must be a plain decimal number in the field's range when it is built, or the operation fails. |
-| `f.eql(n)`, `f.in(lo, hi)` | Tests it, as `burrow.txnCount()`. |
+| `f.eql(n)`, `f.in(lo, hi)`, `f.lt(n)`, `f.gt(n)` | Tests it, as `burrow.txnCount()`: equal to `n`, from `lo` to `hi`, less than `n`, greater than `n`. |
 | `f` in a value, as in `setHeader("X-User-Id", user)` | Its value, in decimal. |
 
 - **It lasts the connection.** A new connection's fields are all 0, and

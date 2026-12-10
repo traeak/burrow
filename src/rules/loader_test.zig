@@ -2314,7 +2314,7 @@ test "ids, counts and random numbers are checked when the rules load" {
         .{ head ++ "    if (burrow.random(\"10\").in(0, 1)) {}" ++ tail, 3, "takes a plain decimal number" },
         .{ head ++ "    if (burrow.random().in(0, 1)) {}" ++ tail, 3, "takes 1 argument(s), not 0" },
         .{ head ++ "    if (burrow.txnCount().in(3, 1)) {}" ++ tail, 3, "range 3-1 is empty" },
-        .{ head ++ "    if (burrow.txnCount().startsWith(\"1\")) {}" ++ tail, 3, "a number supports in(lo, hi) and eql(n)" },
+        .{ head ++ "    if (burrow.txnCount().startsWith(\"1\")) {}" ++ tail, 3, "a number supports in(lo, hi), eql(n), lt(n) and gt(n)" },
         .{ head ++ "    if (burrow.txnId().eql(1)) {}" ++ tail, 3, "burrow.txnId() is part of a value" },
         .{ head ++ "    if (burrow.sessionId().in(1, 2)) {}" ++ tail, 3, "burrow.sessionId() is part of a value" },
         .{ head ++ "    if (burrow.uniqueId().eql(\"x\")) {}" ++ tail, 3, "burrow.uniqueId() is part of a value" },
@@ -2778,6 +2778,72 @@ test "session fields last the client session, in header_rewrite's layout" {
     }
 }
 
+test "lt and gt test a number against one end, as header_rewrite's < and >" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const tries = burrow.sessionInt8(0);
+        \\const user = burrow.sessionInt16();
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (tries.lt(3)) {
+        \\        req.setHeader("X-Few", "1");
+        \\    }
+        \\    if (tries.gt(3)) {
+        \\        req.setHeader("X-Many", "1");
+        \\    }
+        \\    if (user.gt(65534)) {
+        \\        req.setHeader("X-Top", "1");
+        \\    }
+        \\    if (burrow.txnCount().lt(2)) {
+        \\        req.setHeader("X-First", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const Case = struct { tries: u64, user: u64, txn_count: u64, set: []const []const u8 };
+    const cases = [_]Case{
+        .{ .tries = 0, .user = 0, .txn_count = 1, .set = &.{ "X-Few", "X-First" } },
+        .{ .tries = 2, .user = 65534, .txn_count = 2, .set = &.{"X-Few"} },
+        .{ .tries = 3, .user = 0, .txn_count = 70000, .set = &.{} },
+        .{ .tries = 4, .user = 65535, .txn_count = 2, .set = &.{ "X-Many", "X-Top" } },
+        .{ .tries = 255, .user = 0, .txn_count = 2, .set = &.{"X-Many"} },
+    };
+    const names = [_][]const u8{ "X-Few", "X-Many", "X-Top", "X-First" };
+    for (cases) |c| {
+        errdefer std.debug.print("tries {d}, user {d}, txn_count {d}\n", .{ c.tries, c.user, c.txn_count });
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.session_word = c.tries << 16 | c.user << 48;
+        host.txn_numbers[@backingInt(plan.TxnNumber.txn_count)] = c.txn_count;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        for (names) |name| {
+            const want: []const []const u8 = for (c.set) |n| {
+                if (std.mem.eql(u8, n, name)) break &.{"1"};
+            } else &.{};
+            try expectHeader(&host, .client_request, name, want);
+        }
+    }
+}
+
+test "lt and gt are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\nconst tries = burrow.sessionInt8(0);\nconst vip = burrow.sessionFlag(0);\npub fn remap(req: burrow.ClientRequest) void {\n    if (";
+    const tail = ") {\n        req.setHeader(\"X\", \"1\");\n    }\n}";
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "tries.lt(0)", "no number is less than 0" },
+        .{ "tries.gt(255)", "this session field is at most 255, so nothing is greater than 255" },
+        .{ "vip.gt(1)", "this session field is at most 1, so nothing is greater than 1" },
+        .{ "burrow.random(10).gt(9)", "burrow.random(n) is at most 9, so nothing is greater than 9" },
+        .{ "burrow.txnCount().gt(5)", "test !burrow.txnCount().in(0, 5)" },
+        .{ "tries.lt(65536)", "at most 65535" },
+        .{ "tries.gt()", "takes 1 argument(s), not 0" },
+    };
+    inline for (cases) |c| {
+        try expectRejected(head ++ c[0] ++ tail, 5, c[1]);
+    }
+}
+
 test "session fields are checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\n";
     const fields = head ++ "const vip = burrow.sessionFlag(15);\nconst tries = burrow.sessionInt8(3);\n";
@@ -2793,7 +2859,7 @@ test "session fields are checked when the rules load" {
         .{ remap ++ "    tries.set(256);\n}", 5, "this session field holds 0-255" },
         .{ remap ++ "    tries.set(true);\n}", 5, "holds a number, 0-255; only a flag is true or false" },
         .{ remap ++ "    tries.clear();\n}", 5, "a session field has set(value)" },
-        .{ remap ++ "    if (tries.isSet()) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "a number supports in(lo, hi) and eql(n)" },
+        .{ remap ++ "    if (tries.isSet()) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "a number supports in(lo, hi), eql(n), lt(n) and gt(n)" },
         .{ remap ++ "    if (tries.in(1, 256)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "holds 0-255, so 256 is outside it" },
         .{ remap ++ "    if (vip.eql(2)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "holds 0-1, so 2 is outside it" },
     };
