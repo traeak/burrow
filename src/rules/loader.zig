@@ -798,8 +798,18 @@ const Lowerer = struct {
         if (self.tree.nodeTag(lhs) != .identifier) {
             return false;
         }
-        const bound = self.dsl_name orelse "burrow";
-        return std.mem.eql(u8, self.tokenText(self.tree.nodeMainToken(lhs)), bound) and std.mem.eql(u8, self.tokenText(field), member);
+        return self.tokenIs(self.tree.nodeMainToken(lhs), self.dsl_name orelse "burrow") and self.tokenIs(field, member);
+    }
+
+    /// Whether identifier token is text. Unlike tokenText, it doesn't run
+    /// the tokenizer to find where the token ends, which matters on paths
+    /// that test every call against several names.
+    fn tokenIs(self: *const Lowerer, token: TokenIndex, text: []const u8) bool {
+        const rest = self.tree.source[self.tree.tokenStart(token)..];
+        if (!std.mem.startsWith(u8, rest, text)) {
+            return false;
+        }
+        return rest.len == text.len or !(std.ascii.isAlphanumeric(rest[text.len]) or rest[text.len] == '_');
     }
 
     fn lowerPluginDecl(self: *Lowerer, name: []const u8, name_token: TokenIndex, call: Node.Index, args: []const Node.Index) Error!void {
