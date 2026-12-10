@@ -4,7 +4,8 @@
 //! A copy of std/Io/Uring.zig from Zig 0.17.1, which stubs TCP, with
 //! burrow's additions marked "burrow": listen, accept, connect, reading and
 //! writing a stream, host name lookups (getaddrinfo on a thread of their
-//! own), fibers' stacks ending unwinding, and the clock read through libc. Zig's standard library is MIT licensed, Copyright (c) Zig
+//! own), fibers' stacks ending unwinding, new and ready fibers spread over
+//! idle threads, and the clock read through libc. Zig's standard library is MIT licensed, Copyright (c) Zig
 //! contributors; see NOTICE.
 
 const addressFromPosix = Io.Threaded.addressFromPosix;
@@ -1269,8 +1270,60 @@ fn idle(ev: *Evented, thread: *Thread) void {
                 },
             };
         }
-        if (maybe_ready_queue) |ready_queue| _ = ev.schedule(thread, ready_queue);
+        if (maybe_ready_queue) |ready_queue| _ = ev.spread(thread, ready_queue);
     }
+}
+
+// burrow: a batch of fibers made ready by one thread's completions is
+// spread over idle threads, one fiber each, the rest kept here; std's
+// `schedule` hands the whole batch to one thread. Batches moving whole
+// kept every connection together, on one thread or two of four: serving
+// 1 MiB hits, half the throughput in about half the runs.
+fn spread(ev: *Evented, thread: *Thread, queue: Fiber.Queue) bool {
+    var woke = false;
+    var head: *Fiber = queue.head;
+    while (head.status.queue_next) |next| {
+        head.status.queue_next = null;
+        if (!ev.handOff(thread, head)) {
+            head.status.queue_next = next;
+            break;
+        }
+        woke = true;
+        head = next;
+    } else return ev.schedule(thread, .{ .head = head, .tail = head }) or woke;
+    // No thread idle: the rest as std does (a new thread, or this one).
+    return ev.schedule(thread, .{ .head = head, .tail = queue.tail }) or woke;
+}
+
+// burrow: gives `fiber` to another thread whose ready queue is empty,
+// looking at every thread (std's `schedule` looks at one), and wakes it.
+fn handOff(ev: *Evented, thread: *Thread, fiber: *Fiber) bool {
+    const active = @atomicLoad(u32, &ev.threads.active, .acquire);
+    for (0..active) |_| {
+        defer thread.idle_search_index += 1;
+        if (thread.idle_search_index >= active) thread.idle_search_index = 0;
+        const other = &ev.threads.allocated[0..active][thread.idle_search_index];
+        if (other == thread) continue;
+        if (@cmpxchgStrong(?*Fiber, &other.ready_queue, null, fiber, .release, .monotonic) != null) continue;
+        thread.enqueue().* = .{
+            .opcode = .MSG_RING,
+            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+            .ioprio = 0,
+            .fd = other.io_uring.fd,
+            .off = @backingInt(Completion.Userdata.wakeup),
+            .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
+            .len = 0,
+            .rw_flags = 0,
+            .user_data = @backingInt(Completion.Userdata.wakeup),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        return true;
+    }
+    return false;
 }
 
 const SwitchMessage = struct {
@@ -1520,7 +1573,8 @@ fn concurrent(
     @memcpy(closure.contextPointer(), context);
 
     const thread: *Thread = .current();
-    if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+    // burrow: to an idle thread if there is one (`handOff`).
+    if (ev.handOff(thread, fiber) or ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
     return @ptrCast(fiber);
 }
 
@@ -1890,7 +1944,8 @@ fn groupConcurrent(
     @memcpy(closure.contextPointer(), context);
     group.addFiber(ev, fiber);
     const thread: *Thread = .current();
-    if (ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+    // burrow: to an idle thread if there is one (`handOff`).
+    if (ev.handOff(thread, fiber) or ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
 }
 
 fn groupAwait(
