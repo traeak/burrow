@@ -11,7 +11,8 @@
 # ReleaseFast). --proxies burrow (or ats) runs only that one.
 # --quick sends a tenth of the requests, to check the setup.
 #
-# Each scenario warms the cache, then measures: requests per second,
+# Each scenario warms the cache, and the proxy at the measured connection
+# count, then measures: requests per second,
 # MB/s, median, p99 and max request time, the proxy's CPU seconds per 10k
 # requests, its RSS, and how many requests reached the origin while
 # measuring (0 for a hit scenario, or it isn't measuring hits).
@@ -243,6 +244,14 @@ run_one() { # PROXY NAME URLS C N WARM
     for _ in 1 2; do taskset -c "$client_cpus" h2load --h1 -c 1 -t 1 -n "$(wc -l < "$file")" -i "$file" >/dev/null 2>&1 || true; done
     sleep 1
   fi
+  # Then the measured connection count, briefly, so what is measured is
+  # the proxy serving that many, not its first requests on each (new
+  # threads, buffers): those cost burrow's thread-per-connection serving
+  # up to ~20 ms each when 32 start at once.
+  local lines warm_n
+  lines=$(wc -l < "$file")
+  warm_n=$(( lines > c * 16 ? lines : c * 16 ))
+  taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$cores" -n "$warm_n" -i "$file" >/dev/null 2>&1 || true
   o0=$(origin_count)
   before=$(cpu_ticks)
   out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$cores" -n "$n" -i "$file" 2>&1) || true

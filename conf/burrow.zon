@@ -35,6 +35,11 @@
     // .client_write_timeout_ms = 60000, // no progress sending a response
     // .shutdown_timeout_ms = 60000, // SIGTERM: time for requests in progress
 
+    // Connections served at once, and the threads for them started with
+    // burrow (more start as needed); these are the defaults.
+    // .max_connections = 1024,
+    // .start_threads = 64,
+
     // burrow's own disk cache, written through from memory; make the store
     // with `burrow -format-disk /var/cache/burrow/store 100G`.
     // .disk = .{

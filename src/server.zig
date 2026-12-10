@@ -33,6 +33,40 @@ pub const Server = struct {
     tls_accept_future: ?Io.Future(void) = null,
     stopping: std.atomic.Value(bool) = .init(false),
 
+    /// Starts `n` of the Io's worker threads now, so that new connections
+    /// find them waiting: each task holds its thread until all have one,
+    /// so none is reused, then ends, leaving its thread idle in the pool
+    /// (std's threads never exit). Each also allocates once, which binds
+    /// its thread to a malloc arena. Gives up after a second, keeping the
+    /// threads started by then.
+    pub fn startThreads(io: Io, gpa: std.mem.Allocator, n: u32) void {
+        if (n == 0) return;
+        const futures = gpa.alloc(Io.Future(void), n) catch return;
+        defer gpa.free(futures);
+        var hold: Hold = .{ .gpa = gpa, .until_ms = watchdog.nowMs(io) + 1000 };
+        var made: usize = 0;
+        for (futures) |*f| {
+            f.* = io.concurrent(Hold.run, .{ &hold, io }) catch break;
+            made += 1;
+        }
+        hold.want.store(@intCast(made), .release);
+        for (futures[0..made]) |*f| f.await(io);
+    }
+
+    const Hold = struct {
+        gpa: std.mem.Allocator,
+        until_ms: i64,
+        started: std.atomic.Value(u32) = .init(0),
+        want: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+
+        fn run(h: *Hold, io: Io) void {
+            if (h.gpa.alloc(u8, 64)) |b| h.gpa.free(b) else |_| {}
+            _ = h.started.fetchAdd(1, .acq_rel);
+            while (h.started.load(.acquire) < h.want.load(.acquire) and watchdog.nowMs(io) < h.until_ms)
+                io.sleep(.fromMilliseconds(1), .awake) catch return;
+        }
+    };
+
     /// Starts the watchdog and the accept loop, and returns. Fails only if
     /// the watchdog cannot start: serving without client timeouts would
     /// let stalled clients hold every connection.

@@ -114,6 +114,14 @@ pub const Config = struct {
     /// Connections served at once; beyond that, accepting waits.
     max_connections: u32 = 1024,
 
+    /// Worker threads started with burrow (each connection is served on
+    /// one; more start as connections need them, and stay). Starting them
+    /// first keeps the cost of starting one, a millisecond or more when
+    /// many start at once, out of a burst of new connections' first
+    /// requests. At most `max_connections`; 0 starts them as needed only.
+    /// Not used with `BURROW_IO=uring`.
+    start_threads: u32 = 64,
+
     /// On SIGTERM or SIGINT, how long requests in progress may take to
     /// finish before burrow exits anyway (0: no limit).
     shutdown_timeout_ms: u32 = 60_000,

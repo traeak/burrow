@@ -279,6 +279,12 @@ restart binds at once, even while the old process's connections linger
 in TIME_WAIT. So a restart is stop, then start: there is no overlap
 where both serve.
 
+Each connection is served on a thread of its own. Threads are kept for
+reuse once started, and burrow starts `start_threads` of them (default
+64, at most `max_connections`) when it starts: starting many at once, as
+a burst of new connections would, costs their first requests several
+milliseconds each. Set it near the connections burrow usually serves.
+
 `BURROW_IO=uring` in burrow's environment runs it on io_uring fibers, a
 few worker threads, instead of a thread per connection: an experiment
 (src/io_uring.zig). Memory hits take less kernel time (about 1 µs less
