@@ -25,6 +25,8 @@ const usage =
     \\
 ;
 
+const IoUring = @import("io_uring.zig");
+
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("burrow: " ++ fmt ++ "\n", args);
     std.process.exit(1);
@@ -32,7 +34,15 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    const io = init.io;
+    // BURROW_IO=uring runs burrow on io_uring fibers (src/io_uring.zig, a
+    // fork of std's Io.Uring with TCP added), an experiment: parents and
+    // proxies must then be given as IP addresses. One Io for everything:
+    // chosen before anything uses one.
+    var uring: IoUring = undefined;
+    const use_uring = if (init.environ_map.get("BURROW_IO")) |v| std.mem.eql(u8, v, "uring") else false;
+    if (use_uring) uring.init(gpa, .{ .log2_ring_entries = 8 }) catch |err| fatal("io_uring: {s}", .{@errorName(err)});
+    defer if (use_uring) uring.deinit();
+    const io = if (use_uring) uring.io() else init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
@@ -326,4 +336,8 @@ fn reload(ctl: *burrow.control.Control) void {
     }
     for (o.restart_required) |name| std.debug.print("burrow: reload: '{s}' changed; restart to apply it\n", .{name});
     std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{o.rules});
+}
+
+test {
+    _ = IoUring;
 }

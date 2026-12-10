@@ -250,6 +250,13 @@ restart binds at once, even while the old process's connections linger
 in TIME_WAIT. So a restart is stop, then start: there is no overlap
 where both serve.
 
+`BURROW_IO=uring` in burrow's environment runs it on io_uring fibers, a
+few worker threads, instead of a thread per connection: an experiment
+(src/io_uring.zig). Memory hits take less kernel time (about 1 µs less
+per 1 KiB hit, 2 µs per 64 KiB). Parents and proxies must then be IP
+addresses (no name lookups), and a disk store on tmpfs is slower, since
+io_uring passes its reads to kernel workers.
+
 ## Timeouts
 
 Parent timeouts:
