@@ -1186,7 +1186,7 @@ const Request = struct {
             // Read whole already (a bodiless or failed answer).
             var bw = try r.request.respondStreaming(r.body_buffer, .{
                 .content_length = got.body.len,
-                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = head.headers },
+                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, head.headers) },
             });
             try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
             r.armWrite();
@@ -1202,7 +1202,7 @@ const Request = struct {
                 .status = @fromBackingInt(@intCast(st)),
                 .reason = head.reason,
                 .keep_alive = r.keepAlive(),
-                .extra_headers = head.headers,
+                .extra_headers = try joinHeaders(r.arena, head.headers),
                 .transfer_encoding = if (length == null and http10) .none else null,
             },
         });
@@ -1697,7 +1697,7 @@ const Request = struct {
             .status = st,
             .reason = head.reason,
             .keep_alive = r.keepAlive(),
-            .extra_headers = head.headers,
+            .extra_headers = try joinHeaders(r.arena, head.headers),
         });
     }
 
@@ -1713,16 +1713,21 @@ const Request = struct {
     /// Accept-Ranges and Content-Range (a forwarded Range request's
     /// answer).
     fn responseHeadersKeeping(r: *Request, fields: []const Field, age: ?i64, keep_ranges: bool) ![]std.http.Header {
+        return r.responseHeadersFiltered(fields, false, age, keep_ranges);
+    }
+
+    /// As `responseHeadersKeeping`; `filtered`: `fields` are all
+    /// `http.sendable` already (a cached object's `send_fields`).
+    fn responseHeadersFiltered(r: *Request, fields: []const Field, filtered: bool, age: ?i64, keep_ranges: bool) ![]std.http.Header {
         var out: std.ArrayList(std.http.Header) = try .initCapacity(r.arena, fields.len + 1);
         const ranges_own = cacheableMethod(r.method) and !keep_ranges;
         for (fields) |f| {
-            if (http.isHopByHop(f.name) or std.ascii.eqlIgnoreCase(f.name, "Content-Length")) continue;
+            if (!filtered and !http.sendable(f)) continue;
             // For GET and HEAD, ranges are burrow's own: it serves them
             // from the whole representation, whatever the parent supports.
             // Other methods' responses are passed on as they are.
             if (ranges_own and (std.ascii.eqlIgnoreCase(f.name, "Accept-Ranges") or std.ascii.eqlIgnoreCase(f.name, "Content-Range"))) continue;
             if (age != null and std.ascii.eqlIgnoreCase(f.name, "Age")) continue;
-            if (std.mem.indexOfAny(u8, f.name, "\r\n") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
             out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
         }
         if (age) |a| out.appendAssumeCapacity(.{ .name = "Age", .value = try std.fmt.allocPrint(r.arena, "{d}", .{a}) });
@@ -1810,7 +1815,10 @@ const Request = struct {
     /// phrase, if any.
     fn sendContent(r: *Request, s: rfc.Stored, reason: []const u8, content: Content, age: ?i64) !void {
         if (try r.sendNotModified(s, age)) return;
-        var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeaders(s.fields, age));
+        var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(if (s.send_fields) |sf|
+            try r.responseHeadersFiltered(sf, true, age, false)
+        else
+            try r.responseHeaders(s.fields, age));
         if (s.code == 304 or s.code == 204 or (s.code >= 100 and s.code < 200)) {
             var head: Head = .{ .status = s.code, .headers = headers.items };
             if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
@@ -1836,7 +1844,7 @@ const Request = struct {
                         .status = @fromBackingInt(@intCast(head.status)),
                         .reason = head.reason orelse if (reason.len != 0 and head.status == s.code) reason else null,
                         .keep_alive = r.keepAlive(),
-                        .extra_headers = head.headers,
+                        .extra_headers = try joinHeaders(r.arena, head.headers),
                     },
                 });
                 try r.writeContent(&bw, content, .{ .start = 0, .end = size });
@@ -1867,7 +1875,7 @@ const Request = struct {
                     r.status_sent = 206;
                     var bw = try r.request.respondStreaming(r.body_buffer, .{
                         .content_length = ranges[0].len(),
-                        .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = head.headers },
+                        .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, head.headers) },
                     });
                     try r.writeContent(&bw, content, ranges[0]);
                     r.armWrite();
@@ -1906,7 +1914,7 @@ const Request = struct {
                 try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
                 var bw = try r.request.respondStreaming(r.body_buffer, .{
                     .content_length = total,
-                    .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = out.items },
+                    .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, out.items) },
                 });
                 for (ranges, part_heads) |range, ph| {
                     r.armWrite();
@@ -2275,6 +2283,46 @@ fn respondWithoutBody(request: *std.http.Server.Request, status: u16, reason: ?[
     }
     try out.writeAll("\r\n");
     try out.flush();
+}
+
+/// `headers` as the one header std's server writes the same bytes for:
+/// the first's name, and a value that runs on through the others
+/// ("v1\r\nName2: v2..."). std writes each header with `writeVecAll` of
+/// four pieces, a third of a small hit's CPU; one header is one call.
+/// Only for writing: rules and checks see `headers` as they are.
+fn joinHeaders(arena: std.mem.Allocator, headers: []const std.http.Header) ![]const std.http.Header {
+    if (headers.len < 2) return headers;
+    var len: usize = headers[0].value.len;
+    for (headers[1..]) |hd| len += 2 + hd.name.len + 2 + hd.value.len;
+    const v = try arena.alloc(u8, len);
+    var at: usize = 0;
+    for (headers, 0..) |hd, i| {
+        if (i > 0) {
+            for ([_][]const u8{ "\r\n", hd.name, ": " }) |part| {
+                @memcpy(v[at..][0..part.len], part);
+                at += part.len;
+            }
+        }
+        @memcpy(v[at..][0..hd.value.len], hd.value);
+        at += hd.value.len;
+    }
+    std.debug.assert(at == len);
+    const one = try arena.alloc(std.http.Header, 1);
+    one[0] = .{ .name = headers[0].name, .value = v };
+    return one;
+}
+
+test joinHeaders {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hs: []const std.http.Header = &.{ .{ .name = "A", .value = "1" }, .{ .name = "Bee", .value = "" }, .{ .name = "C", .value = "x y" } };
+    const one = try joinHeaders(a, hs);
+    try std.testing.expectEqual(1, one.len);
+    var w: std.Io.Writer.Allocating = .init(a);
+    for (one) |hd| try w.writer.print("{s}: {s}\r\n", .{ hd.name, hd.value });
+    try std.testing.expectEqualStrings("A: 1\r\nBee: \r\nC: x y\r\n", w.written());
+    try std.testing.expectEqual(hs.ptr, (try joinHeaders(a, hs[0..1])).ptr);
 }
 
 test pathOf {

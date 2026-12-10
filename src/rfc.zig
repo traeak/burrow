@@ -241,11 +241,16 @@ pub const Stored = struct {
     request_time: i64,
     /// When the response was received.
     response_time: i64,
+    /// `date()`, if already worked out (a cached object parses it once).
+    date_at: ?i64 = null,
+    /// `fields` that may be sent as they are (`http.sendable`), if worked
+    /// out already.
+    send_fields: ?[]const Field = null,
 
     /// The Date field, or the time the response was received without a
     /// valid one (RFC 9110 §6.6.1).
     fn date(s: Stored) i64 {
-        return http.getDate(s.fields, "Date") orelse s.response_time;
+        return s.date_at orelse http.getDate(s.fields, "Date") orelse s.response_time;
     }
 };
 

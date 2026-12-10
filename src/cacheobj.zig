@@ -20,6 +20,12 @@ pub const CacheObj = struct {
     req_fields: []const Field,
     resp_fields: []const Field,
     resp_cc: rfc.CacheControl,
+    /// The Date field (or `response_time` without a valid one), parsed
+    /// once: every hit works out the object's age from it.
+    resp_date: i64,
+    /// `resp_fields` that may go to a client as they are
+    /// (`http.sendable`), worked out once.
+    send_fields: []const Field,
     /// The status sent to clients.
     code: u16,
     /// The status the parent answered (304 after a revalidation).
@@ -367,6 +373,8 @@ pub const CacheObj = struct {
             .req_fields = try http.dupe(a, in.req_fields),
             .resp_fields = resp,
             .resp_cc = try rfc.parseCacheControl(a, resp),
+            .resp_date = http.getDate(resp, "Date") orelse in.response_time,
+            .send_fields = try http.sendableFields(a, resp),
             .code = in.code,
             .origin_code = in.origin_code,
             .proxy = try a.dupe(u8, in.proxy),
@@ -432,7 +440,7 @@ pub const CacheObj = struct {
 
     /// The object as RFC 9111's rules see it.
     pub fn stored(obj: *const CacheObj) rfc.Stored {
-        return .{ .code = obj.code, .fields = obj.resp_fields, .cc = obj.resp_cc, .request_time = obj.request_time, .response_time = obj.response_time };
+        return .{ .code = obj.code, .fields = obj.resp_fields, .cc = obj.resp_cc, .request_time = obj.request_time, .response_time = obj.response_time, .date_at = obj.resp_date, .send_fields = obj.send_fields };
     }
 
     pub fn retain(obj: *CacheObj) *CacheObj {

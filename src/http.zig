@@ -66,6 +66,21 @@ pub fn isHopByHop(name: []const u8) bool {
     return false;
 }
 
+/// Whether a stored or received field may go to a client as it is: not
+/// hop-by-hop, not Content-Length (std's server writes its own), and no
+/// CR or LF that would split it.
+pub fn sendable(f: Field) bool {
+    if (isHopByHop(f.name) or std.ascii.eqlIgnoreCase(f.name, "Content-Length")) return false;
+    return std.mem.indexOfAny(u8, f.name, "\r\n") == null and std.mem.indexOfAny(u8, f.value, "\r\n") == null;
+}
+
+/// `fields` that are `sendable`, allocated with `a`.
+pub fn sendableFields(a: std.mem.Allocator, fields: []const Field) ![]const Field {
+    var out: std.ArrayList(Field) = try .initCapacity(a, fields.len);
+    for (fields) |f| if (sendable(f)) out.appendAssumeCapacity(f);
+    return out.items;
+}
+
 /// An HTTP-date (RFC 1123, RFC 850 or asctime) in seconds since the epoch;
 /// null if it does not parse.
 pub fn parseDate(text: []const u8) ?i64 {
