@@ -1713,7 +1713,9 @@ const Request = struct {
             .status = st,
             .reason = head.reason,
             .keep_alive = r.keepAlive(),
-            .extra_headers = try joinHeaders(r.arena, head.headers),
+            // std's `respond` checks each header for CRLF where safety
+            // checks are on, which a joined one has.
+            .extra_headers = if (std.debug.runtime_safety) head.headers else try joinHeaders(r.arena, head.headers),
         });
     }
 
