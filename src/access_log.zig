@@ -96,7 +96,7 @@ fn warnOnce(e: linux.E) void {
 }
 
 /// The keys every line can have, in order.
-const fixed_keys = [_][]const u8{ "ts", "id", "client", "tls", "method", "host", "path", "query", "status", "result", "rule", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "parent_ms", "ms", "error" };
+const fixed_keys = [_][]const u8{ "ts", "id", "client", "tls", "method", "host", "path", "query", "status", "result", "rule", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "ms", "error" };
 
 /// `User-Agent` -> `user_agent`. A key that would repeat a fixed one is
 /// refused, so a line never has a key twice.
@@ -139,6 +139,8 @@ pub const Entry = struct {
     range: ?[]const u8 = null,
     dscp: u6 = 0,
     mark: u32 = 0,
+    /// Whether a rules file called `setDebug`.
+    debug: bool = false,
     /// Microseconds to the parent's response head, if a parent answered.
     parent_us: ?u64 = null,
     /// Microseconds from the request's arrival to its response's end.
@@ -173,6 +175,7 @@ pub fn format(w: *Io.Writer, sink: *const Sink, e: Entry) Io.Writer.Error!void {
     if (e.range) |r| try pair(w, "range", r);
     if (e.dscp != 0) try w.print(" dscp={d}", .{e.dscp});
     if (e.mark != 0) try w.print(" mark=0x{x}", .{e.mark});
+    if (e.debug) try w.writeAll(" debug=true");
     if (e.parent_us) |us| try writeMs(w, "parent_ms", us);
     try writeMs(w, "ms", e.us);
     if (e.err) |err| try pair(w, "error", err);
@@ -326,6 +329,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .bytes = 5123,
         .dscp = 10,
         .mark = 0x1f00,
+        .debug = true,
         .parent_us = 12_400,
         .us = 13_104,
         .fields = &.{ .{ .name = "user-agent", .value = "curl/8.9 (x86_64)" }, .{ .name = "Host", .value = "x" } },
@@ -333,7 +337,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
     try testing.expectEqualStrings(
         "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 tls=true method=GET host=www.example.com " ++
             "path=/v1/items query=\"id=7\" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 " ++
-            "attempts=1 bytes=5123 dscp=10 mark=0x1f00 parent_ms=12.400 ms=13.104 user_agent=\"curl/8.9 (x86_64)\"\n",
+            "attempts=1 bytes=5123 dscp=10 mark=0x1f00 debug=true parent_ms=12.400 ms=13.104 user_agent=\"curl/8.9 (x86_64)\"\n",
         w.buffered(),
     );
 }

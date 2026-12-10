@@ -46,6 +46,7 @@
 //!   setCacheKey(key) Error!void              (core keeps the first key set)
 //!   setDscp(u6) Error!void                   (marks the response to the client)
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
+//!   setDebug() Error!void                    (turns on the transaction's debug flag)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
 //!   txnNumber(plan.TxnNumber) Error!?u64     (null when the transaction has none)
@@ -252,6 +253,7 @@ fn Context(comptime Host: type) type {
                     .rm_cookie => |c| try self.editCookie(c.target, try self.str(c.name), null, false),
                     .set_status => |code| try self.host.setStatus(try self.hdr(try self.statusTarget()), code),
                     .set_config => |n| try self.setConfig(n),
+                    .set_debug => try self.host.setDebug(),
                     .increment => |n| try self.host.increment(n),
                     .set_strategy => |n| try self.host.setStrategy(n),
                     .set_dscp => |v| try self.host.setDscp(v),

@@ -129,6 +129,8 @@ body_status: ?u16 = null,
 body: std.ArrayList(u8) = .empty,
 content_type: std.ArrayList(u8) = .empty,
 
+/// How many times setDebug was called.
+debug_calls: usize = 0,
 /// Each setConfig call, in order.
 configs_set: std.ArrayList(struct { index: u16, value: interp.ConfigArg }) = .empty,
 
@@ -536,6 +538,11 @@ pub fn callPlugin(self: *MockHost, index: u16) Error!interp.PluginResult {
 pub fn setConfig(self: *MockHost, index: u16, value: interp.ConfigArg) Error!void {
     try self.tick();
     self.configs_set.append(self.gpa, .{ .index = index, .value = value }) catch return error.HostFailure;
+}
+
+pub fn setDebug(self: *MockHost) Error!void {
+    try self.tick();
+    self.debug_calls += 1;
 }
 
 pub fn failTransaction(self: *MockHost) void {

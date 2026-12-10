@@ -259,7 +259,18 @@ pub const Handler = struct {
         defer if (ctx.responded) h.counters.request(ctx.result, ctx.status_sent);
         // The access log line, once the response has ended, however it did.
         var failure: ?anyerror = null;
-        defer if (g.access_log) |*sink| ctx.logLine(sink, client, arrived_ms, start, client.counted.count() - sent_before, failure);
+        defer {
+            const bytes = client.counted.count() - sent_before;
+            if (g.access_log) |*sink| ctx.logLine(sink, client, arrived_ms, start, bytes, failure);
+            // With the access log's fields, if there is one, so the two
+            // lines read alike.
+            if (ctx.debug) ctx.logLine(&.{
+                .fd = 2,
+                .owned = false,
+                .options = if (g.access_log) |*s| s.options else .{},
+                .header_keys = if (g.access_log) |*s| s.header_keys else &.{},
+            }, client, arrived_ms, start, bytes, failure);
+        }
         return serveRest(&ctx, h, g, arena, request, scheme, client_ip, mark, body_buffer, deadline, &failure) catch |err| {
             failure = err;
             return err;
@@ -424,6 +435,9 @@ const Request = struct {
     log_range: ?stats.RangeResult = null,
     keep_alive: bool,
     responded: bool = false,
+    /// Set by a rules file's `setDebug`: the access log line goes to
+    /// stderr as well.
+    debug: bool = false,
     status_sent: u16 = 0,
     result: Result = .none,
 
@@ -469,6 +483,7 @@ const Request = struct {
             .range = if (r.log_range) |k| @tagName(k) else null,
             .dscp = r.mark.current,
             .mark = r.mark.so_mark,
+            .debug = r.debug,
             .parent_us = r.log_parent_us,
             .us = @intCast(start.durationTo(Io.Clock.awake.now(r.h.io)).toMicroseconds()),
             .err = if (failure) |e| @errorName(e) else null,
@@ -1478,6 +1493,7 @@ const Request = struct {
             .lookup_key = r.lookup_key,
             .url = r.rules_url,
             .mark = r.mark,
+            .debug = &r.debug,
             .states = &r.rules_states,
             .io = r.h.io,
             .txn_id = r.txn_id,

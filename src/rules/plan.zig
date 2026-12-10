@@ -650,6 +650,10 @@ pub const Op = union(enum) {
     set_body: struct { body: Value, content_type: StrId },
     /// Applies Plan.configs[n] to the transaction.
     set_config: u16,
+    /// Turns on the transaction's debug flag, so burrow writes its access
+    /// log line to stderr as well. It stays on for the rest of the
+    /// transaction.
+    set_debug,
     /// Adds 1 to the nth counter the rule set declared; n < Plan.counter_count.
     increment: u16,
     /// Sets the transaction's next-hop strategy to the nth the rule set
@@ -1167,6 +1171,8 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                 return error.InvalidPort;
             }
         },
+        // Any hook: the flag is the transaction's.
+        .set_debug => {},
         .set_config => |n| {
             if (plan.configs.len <= n) {
                 return error.ConfigOutOfRange;

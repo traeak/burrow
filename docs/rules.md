@@ -793,6 +793,29 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   error.
 - **Size.** A value is at most 8 KiB, like any value rules build.
 
+## Debugging a request
+
+`burrow.setDebug()` flags the request: burrow then writes its access log
+line to stderr as well, with `debug=true`, whether or not `access_log` is
+set. It is the language's `set-debug` from Traffic Server, where the flag
+turns on core's debug messages for the transaction; burrow has no such
+messages, so the line is what it logs.
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.header("X-Debug-Token").eql("open-sesame")) {
+        burrow.setDebug();
+    }
+}
+```
+
+- **Any hook.** In `send_request` and `read_response`, a fetch shared by
+  several clients flags the request that made it.
+- **Never a failure.** A rules file that runs under Traffic Server runs
+  here too.
+- **Mind who can turn it on.** Each flagged request writes a line to
+  stderr, so key it on something a client can't guess, or on its address.
+
 ## When an operation fails
 
 Operations can fail while rules run, for example when a built value is

@@ -239,6 +239,8 @@ pub const Host = struct {
 
     /// The client connection's mark, for `setDscp` and `setMark`.
     mark: ?*dscp.Mark = null,
+    /// The request's debug flag, for `setDebug`; null, it does nothing.
+    debug: ?*bool = null,
     /// The request's states.
     states: ?*States = null,
     /// For `burrow.random`; without it, drawing fails.
@@ -498,6 +500,12 @@ pub const Host = struct {
         m.setSoMark(value);
     }
 
+    /// Never fails: the rules that call it are valid in every hook, so
+    /// a rules file that runs under Traffic Server runs here too.
+    pub fn setDebug(h: *Host) Error!void {
+        if (h.debug) |d| d.* = true;
+    }
+
     /// The first key set stays, as in Traffic Server.
     pub fn setCacheKey(h: *Host, key: []const u8) Error!void {
         if (h.cache_key != null) return;
@@ -738,6 +746,17 @@ test "rules read burrow's ids and counts, and draw numbers" {
         try std.testing.expectEqual(Outcome.done, run(set, .read_response, &h2));
         try std.testing.expectEqual(case[1], (try sresp.fields(arena)).len == 1);
     }
+}
+
+test "setDebug sets the request's flag, and without one does nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var flag = false;
+    var host: Host = .{ .arena = arena_state.allocator(), .now_s = 0, .debug = &flag };
+    try host.setDebug();
+    try std.testing.expect(flag);
+    var bare: Host = .{ .arena = arena_state.allocator(), .now_s = 0 };
+    try bare.setDebug();
 }
 
 test "burrow refuses what it cannot run" {

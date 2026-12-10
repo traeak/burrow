@@ -596,6 +596,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 | `range` | `single`, `multipart` or `not_satisfiable`, for a Range request answered with ranges. |
 | `dscp` | The [DSCP](docs/rules.md#marking-packets) the response carried, if not 0. |
 | `mark` | The [socket mark](docs/rules.md#marking-packets) the client connection carried for the response, in hex, if not 0. |
+| `debug` | `true` when a rules file [flagged the request](docs/rules.md#debugging-a-request); the line is written to stderr as well. |
 | `ms` | Milliseconds from the request's arrival to its response's end. |
 | `error` | Why the response ended early, such as `WriteFailed` when the client stopped reading. |
 | others | The `headers` asked for, under their names in lower case with `-` as `_` (`user_agent`); left out when the request has none. A name whose key is one of the above (`Host`) is refused. |

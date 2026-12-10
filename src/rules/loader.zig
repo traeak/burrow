@@ -19,7 +19,7 @@
 //! A rules file is Zig syntax, parsed with std.zig.Ast, but only a small
 //! allowlist of constructs means anything: the burrow import, on_error, plugin
 //! declarations, and one pub fn per hook whose body is if/else, method calls
-//! on the hook's messages and burrow.setConfig. Everything else is rejected with a line and
+//! on the hook's messages, burrow.setConfig and burrow.setDebug. Everything else is rejected with a line and
 //! column, so a rule set either lowers completely or not at all.
 //!
 //! The source is untrusted text. Its size is capped, and a token pre-scan
@@ -1713,8 +1713,13 @@ const Lowerer = struct {
             try self.expectArgs(method_token, args, 2);
             return self.lowerSetConfig(args[0], args[1], token);
         }
+        if (self.isDslMember(call.ast.fn_expr, "setDebug")) {
+            try self.expectArgs(method_token, args, 0);
+            _ = try self.emit(.set_debug, token);
+            return;
+        }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig and setDebug, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {

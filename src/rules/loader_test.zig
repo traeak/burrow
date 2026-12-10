@@ -2365,3 +2365,62 @@ test "setMark is checked when the rules load" {
         try expectRejected(c[0], c[1], c[2]);
     }
 }
+
+test "setDebug turns on the transaction's debug flag in any hook" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-Debug").exists()) {
+        \\        burrow.setDebug();
+        \\    }
+        \\}
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    burrow.setDebug();
+        \\}
+        \\
+        \\pub fn read_response(resp: burrow.ServerResponse) void {
+        \\    burrow.setDebug();
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (resp.status().in(500, 599)) {
+        \\        burrow.setDebug();
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var plain = MockHost.init(testing.allocator);
+    defer plain.deinit();
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &plain).outcome);
+    try testing.expectEqual(@as(usize, 0), plain.debug_calls);
+
+    var asked = MockHost.init(testing.allocator);
+    defer asked.deinit();
+    try asked.addField(.client_request, "X-Debug", "1");
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &asked).outcome);
+    try testing.expectEqual(@as(usize, 1), asked.debug_calls);
+
+    var later = MockHost.init(testing.allocator);
+    defer later.deinit();
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &later, rules.planFor(.send_request).?, &scratch).outcome);
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &later, rules.planFor(.read_response).?, &scratch).outcome);
+    try testing.expectEqual(@as(usize, 2), later.debug_calls);
+}
+
+test "setDebug is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    burrow.setDebug(true);\n}", 3, "takes 0 argument(s), not 1" },
+        .{ remap ++ "    req.setDebug();\n}", 3, "unknown method 'setDebug'" },
+        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig and setDebug" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
