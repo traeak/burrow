@@ -184,6 +184,16 @@ EOF
   proxy_pid=$!
   pids+=($proxy_pid)
   wait_up "$d/ats.log" "$rr/var/log/trafficserver/diags.log"
+  # Every exec_thread.affinity value binds ATS's threads to hwloc objects
+  # of the whole machine, out of the taskset: its event threads ran on all
+  # CPUs (hit-1m 33-37k req/s; 22-25k on the proxy's). Bind them back.
+  taskset -a -p -c "$proxy_cpus" "$proxy_pid" >/dev/null
+  local t want
+  want=$(taskset -c "$proxy_cpus" grep Cpus_allowed_list /proc/self/status | cut -f2)
+  for t in /proc/"$proxy_pid"/task/*; do
+    [ "$(grep Cpus_allowed_list "$t/status" | cut -f2)" = "$want" ] ||
+      { echo "ATS thread $(cat "$t/comm") is not on CPUs $proxy_cpus" >&2; exit 1; }
+  done
 }
 
 wait_up() { # LOG...
