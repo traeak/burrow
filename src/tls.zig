@@ -89,12 +89,24 @@ const TLSEXT_NAMETYPE_host_name = 0;
 const SSL_TLSEXT_ERR_OK = 0;
 const SSL_FILETYPE_PEM = 1;
 const SSL_ERROR_ZERO_RETURN = 6;
+const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
 const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
 const SSL_OP_CIPHER_SERVER_PREFERENCE: u64 = 1 << 22;
 const SSL_OP_NO_RENEGOTIATION: u64 = 1 << 30;
 const BIO_TYPE_SOURCE_SINK = 0x0400;
 const BIO_CTRL_EOF = 2;
 const BIO_CTRL_FLUSH = 11;
+// kTLS, from OpenSSL's internal BIO controls (bio.h lists their numbers).
+const BIO_CTRL_SET_KTLS = 72;
+const BIO_CTRL_GET_KTLS_SEND = 73;
+const BIO_CTRL_SET_KTLS_TX_SEND_CTRL_MSG = 74;
+const BIO_CTRL_CLEAR_KTLS_TX_CTRL_MSG = 75;
+const BIO_CTRL_GET_KTLS_RECV = 76;
+// Linux: linux/tls.h and linux/tcp.h.
+const SOL_TLS = 282;
+const TLS_TX = 1;
+const TLS_SET_RECORD_TYPE = 1;
+const TCP_ULP = 31;
 const BIO_FLAGS_READ = 0x01;
 const BIO_FLAGS_WRITE = 0x02;
 const BIO_FLAGS_IO_SPECIAL = 0x04;
@@ -157,11 +169,12 @@ pub const Certs = struct {
 
     /// Loads `default` and each of `named` (a pair given twice is loaded
     /// once). The result must not move: OpenSSL keeps a pointer to it.
-    pub fn load(gpa: std.mem.Allocator, default: Pair, named: []const Pair, diag: *Diagnostic) Error!*Certs {
+    /// `ktls`: offer OpenSSL the kernel's TLS for sending (see `Conn`).
+    pub fn load(gpa: std.mem.Allocator, default: Pair, named: []const Pair, ktls: bool, diag: *Diagnostic) Error!*Certs {
         ERR_clear_error();
         const c = try gpa.create(Certs);
         errdefer gpa.destroy(c);
-        const d = try newCtx(gpa, default, diag);
+        const d = try newCtx(gpa, default, ktls, diag);
         errdefer SSL_CTX_free(d);
         var list: std.ArrayList(*SSL_CTX) = .empty;
         errdefer {
@@ -174,7 +187,7 @@ pub const Certs = struct {
             } else false;
             if (seen) continue;
             try list.ensureUnusedCapacity(gpa, 1);
-            list.appendAssumeCapacity(try newCtx(gpa, p, diag));
+            list.appendAssumeCapacity(try newCtx(gpa, p, ktls, diag));
         }
         c.* = .{ .default = d, .named = try list.toOwnedSlice(gpa), .gpa = gpa };
         _ = SSL_CTX_callback_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, @ptrCast(&serverName));
@@ -190,7 +203,7 @@ pub const Certs = struct {
         c.gpa.destroy(c);
     }
 
-    fn newCtx(gpa: std.mem.Allocator, p: Pair, diag: *Diagnostic) Error!*SSL_CTX {
+    fn newCtx(gpa: std.mem.Allocator, p: Pair, ktls: bool, diag: *Diagnostic) Error!*SSL_CTX {
         const cert = try gpa.dupeSentinel(u8, p.cert_file, 0);
         defer gpa.free(cert);
         const key = try gpa.dupeSentinel(u8, p.key_file, 0);
@@ -206,6 +219,7 @@ pub const Certs = struct {
         // An EOF without close_notify reads as the end of the stream:
         // HTTP's own framing shows whether a request was cut short.
         _ = SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_IGNORE_UNEXPECTED_EOF | SSL_OP_CIPHER_SERVER_PREFERENCE);
+        if (ktls) _ = SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
         // The chain, so intermediates are sent too.
         if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
             diag.setSsl("certificate '{s}'", .{p.cert_file});
@@ -295,6 +309,15 @@ pub const Conn = struct {
     eof: bool = false,
     /// A read or write failed: no close_notify may follow (OpenSSL).
     failed: bool = false,
+    /// The socket's writer (`out`'s), for the kernel's TLS: set before
+    /// the handshake to allow it.
+    sock: ?*Io.net.Stream.Writer = null,
+    /// The kernel encrypts what is sent: plaintext goes straight to the
+    /// socket, not through OpenSSL.
+    ktls_tx: bool = false,
+    /// OpenSSL's next write is a record of this type, not application
+    /// data (kTLS sends it with a control message).
+    ctrl_type: ?u8 = null,
     /// Plaintext, for HTTP.
     reader: Io.Reader,
     writer: Io.Writer,
@@ -442,6 +465,7 @@ pub const Conn = struct {
 
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const c: *Conn = @alignCast(@fieldParentPtr("writer", w));
+        if (c.ktls_tx) return c.drainPlain(w, data, splat);
         const buffered = w.buffered();
         try c.writeAll(buffered);
         var n: usize = buffered.len;
@@ -467,8 +491,25 @@ pub const Conn = struct {
         return w.consume(n);
     }
 
+    /// With kTLS: what is buffered and `data`, sent as they are in one
+    /// write, as for plain HTTP (OpenSSL's records were flushed first).
+    fn drainPlain(c: *Conn, w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        errdefer c.failed = true;
+        try c.out.flush();
+        var parts: [16][]const u8 = undefined;
+        parts[0] = w.buffered();
+        const k = @min(data.len, parts.len - 1);
+        @memcpy(parts[1..][0..k], data[0..k]);
+        const n = try c.out.vtable.drain(c.out, parts[0 .. k + 1], if (k == data.len) splat else 1);
+        return w.consume(n);
+    }
+
     fn flush(w: *Io.Writer) Io.Writer.Error!void {
         const c: *Conn = @alignCast(@fieldParentPtr("writer", w));
+        if (c.ktls_tx) {
+            while (w.end > 0) _ = try c.drainPlain(w, &.{""}, 1);
+            return;
+        }
         try c.writeAll(w.buffered());
         w.end = 0;
     }
@@ -499,6 +540,11 @@ pub const Conn = struct {
         const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return -1));
         BIO_clear_flags(b, BIO_FLAGS_READ | BIO_FLAGS_WRITE | BIO_FLAGS_IO_SPECIAL | BIO_FLAGS_SHOULD_RETRY);
         if (len <= 0) return 0;
+        if (c.ctrl_type) |record_type| {
+            c.sendRecord(record_type, buf[0..@intCast(len)]) catch return -1;
+            c.ctrl_type = null;
+            return len;
+        }
         c.out.writeAll(buf[0..@intCast(len)]) catch return -1;
         c.out.flush() catch return -1;
         return len;
@@ -511,14 +557,62 @@ pub const Conn = struct {
     }
 
     fn bioCtrl(b: *BIO, cmd: c_int, larg: c_long, parg: ?*anyopaque) callconv(.c) c_long {
-        _ = larg;
-        _ = parg;
         const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return 0));
         return switch (cmd) {
             BIO_CTRL_FLUSH => if (c.out.flush()) 1 else |_| 0,
             BIO_CTRL_EOF => @intFromBool(c.eof),
+            // Sending only (larg 1): what was read ahead of the handshake's
+            // end is in `in`'s buffer, beyond the kernel's reach.
+            BIO_CTRL_SET_KTLS => @intFromBool(larg == 1 and c.startKtlsTx(parg)),
+            BIO_CTRL_GET_KTLS_SEND => @intFromBool(c.ktls_tx),
+            BIO_CTRL_GET_KTLS_RECV => 0,
+            BIO_CTRL_SET_KTLS_TX_SEND_CTRL_MSG => blk: {
+                c.ctrl_type = @intCast(larg);
+                break :blk 0;
+            },
+            BIO_CTRL_CLEAR_KTLS_TX_CTRL_MSG => blk: {
+                c.ctrl_type = null;
+                break :blk 0;
+            },
             else => 0,
         };
+    }
+
+    /// Hands the sending keys to the kernel (linux/tls.h): OpenSSL's
+    /// `struct tls_crypto_info_all`, the kernel's crypto info (at most 56
+    /// bytes) then its length. False leaves OpenSSL encrypting.
+    fn startKtlsTx(c: *Conn, parg: ?*anyopaque) bool {
+        const sock = c.sock orelse return false;
+        const info: [*]const u8 = @ptrCast(parg orelse return false);
+        const len = std.mem.readInt(usize, info[56..64], .little);
+        if (len < 4 or len > 56) return false;
+        const tls_version = std.mem.readInt(u16, info[0..2], .little);
+        if (tls_version != 0x0303 and tls_version != 0x0304) return false;
+        c.out.flush() catch return false;
+        const fd = sock.stream.socket.handle;
+        // Once: new keys (a TLS 1.3 KeyUpdate) go to the same socket.
+        if (!c.ktls_tx) std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_ULP, "tls") catch return false;
+        std.posix.setsockopt(fd, SOL_TLS, TLS_TX, info[0..len]) catch return false;
+        c.ktls_tx = true;
+        return true;
+    }
+
+    /// A record that is not application data (a ticket, an alert),
+    /// through the kernel's TLS: its type in a control message.
+    fn sendRecord(c: *Conn, record_type: u8, bytes: []const u8) Io.Writer.Error!void {
+        const sock = c.sock orelse return error.WriteFailed;
+        try c.out.flush();
+        // struct cmsghdr { size_t len; int level; int type; } then the byte.
+        var cmsg: [24]u8 align(8) = @splat(0);
+        std.mem.writeInt(usize, cmsg[0..8], 17, .little);
+        std.mem.writeInt(i32, cmsg[8..12], SOL_TLS, .little);
+        std.mem.writeInt(i32, cmsg[12..16], TLS_SET_RECORD_TYPE, .little);
+        cmsg[16] = record_type;
+        var rest = bytes;
+        while (rest.len > 0) {
+            sock.control = &cmsg;
+            rest = rest[try c.out.vtable.drain(c.out, &.{rest}, 1)..];
+        }
     }
 };
 
@@ -558,16 +652,16 @@ test "certificates load; a key that does not match is refused" {
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, &diag);
+    const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, false, &diag);
     try std.testing.expectEqual(@as(usize, 1), c.named.len);
     c.deinit();
-    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, &diag));
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, false, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "key values mismatch") != null);
-    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = "/nonexistent.pem", .key_file = t.default.key_file }, &.{}, &diag));
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = "/nonexistent.pem", .key_file = t.default.key_file }, &.{}, false, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "/nonexistent.pem") != null);
 }
 
-fn testServe(io: Io, listener: *Io.net.Server, certs: *const Certs) !void {
+fn testServe(io: Io, listener: *Io.net.Server, certs: *const Certs, ktls_used: *bool) !void {
     const s = try listener.accept(io);
     defer s.close(io);
     var raw_rbuf: [16 * 1024]u8 = undefined;
@@ -579,28 +673,48 @@ fn testServe(io: Io, listener: *Io.net.Server, certs: *const Certs) !void {
     var c: Conn = undefined;
     try c.init(certs, &raw_in.interface, &raw_out.interface, &rbuf, &wbuf);
     defer c.deinit();
+    c.sock = &raw_out;
     try c.handshake();
+    ktls_used.* = c.ktls_tx;
     const line = try c.reader.takeDelimiterInclusive('\n');
     try c.writer.print("you said {s}", .{line});
     // A long run of one byte, as a HEAD response's elided body is not,
     // but a splat is.
     try c.writer.splatByteAll('z', 10_000);
+    // Larger than a record and the write buffer, from a slice.
+    try c.writer.writeAll(&test_body);
     c.close();
 }
 
+const test_body: [300_000]u8 = blk: {
+    @setEvalBranchQuota(400_000);
+    var b: [300_000]u8 = undefined;
+    for (&b, 0..) |*x, i| x.* = @truncate(i * 7 + i / 251);
+    break :blk b;
+};
+
 test "a TLS connection carries data both ways" {
+    try testCarries(false);
+}
+
+test "a TLS connection carries data both ways, the kernel encrypting" {
+    try testCarries(true);
+}
+
+fn testCarries(ktls: bool) !void {
     try init();
     const io = std.testing.io;
     var t: TestCerts = .{ .tmp = undefined };
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, &diag);
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, ktls, &diag);
     defer certs.deinit();
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{});
     defer listener.deinit(io);
-    var server = try io.concurrent(testServe, .{ io, &listener, certs });
+    var ktls_used = false;
+    var server = try io.concurrent(testServe, .{ io, &listener, certs, &ktls_used });
     defer _ = server.cancel(io) catch {};
 
     const s = try Io.net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream });
@@ -629,8 +743,12 @@ test "a TLS connection carries data both ways" {
     _ = try client.reader.streamRemaining(&got.writer);
     try std.testing.expect(client.eof()); // close_notify came
     try std.testing.expectStringStartsWith(got.written(), "you said hello\n");
-    try std.testing.expectEqual(@as(usize, "you said hello\n".len + 10_000), got.written().len);
+    try std.testing.expectEqual(@as(usize, "you said hello\n".len + 10_000 + test_body.len), got.written().len);
+    try std.testing.expectEqualSlices(u8, &test_body, got.written()[got.written().len - test_body.len ..]);
     try server.await(io);
+    // With the kernel's TLS module loaded, it took the sending over.
+    const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
+    try std.testing.expectEqual(ktls and have_module, ktls_used);
     // The connection's BIO went with it.
     try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
 }
@@ -685,7 +803,7 @@ test "the certificate for the name asked for, else the default" {
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, &diag);
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, false, &diag);
     defer certs.deinit();
     try std.testing.expect(try testServedFor(certs, "named.test"));
     try std.testing.expect(try testServedFor(certs, "localhost"));

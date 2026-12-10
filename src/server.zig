@@ -220,6 +220,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         defer g.release();
         const certs = g.certs orelse return;
         conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, tls_buffers[2 * tls_buffer_len ..]) catch return;
+        conn.sock = &raw_out;
         secured = true;
         conn.handshake() catch {
             clean = false;

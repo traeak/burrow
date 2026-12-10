@@ -177,6 +177,17 @@ with the same rules: a rule's `from` names the scheme it matches
 
 Keys must not be encrypted (burrow does not ask for a passphrase).
 
+Responses are encrypted by the kernel (kTLS) where it can: with Linux's
+`tls` module loaded (`modprobe tls`; burrow can't load it) and a cipher
+the kernel has (AES-GCM, ChaCha20-Poly1305). OpenSSL makes the
+handshake; after it, a response's head and body go to the socket in one
+write, as for plain HTTP, and the kernel makes the records. Requests are
+still decrypted by OpenSSL. A 64 KiB response then takes about a fifth
+less CPU; a 1 KiB one about the same. `.ktls = false` leaves all of it
+to OpenSSL; without the module that happens anyway. A reload applies it
+to new connections. `/proc/net/tls_stat`'s `TlsTxSw` counts the
+connections the kernel took.
+
 A rule can have its own certificate, chosen by the name the client asks
 for (SNI): the first rule's certificate that covers the name (as
 `X509_check_host` decides: its subject alternative names, wildcards

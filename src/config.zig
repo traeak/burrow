@@ -52,6 +52,9 @@ pub const Config = struct {
     concurrent_rule_requests: u32 = 100000,
     cert_file: []const u8 = "",
     key_file: []const u8 = "",
+    /// HTTPS responses encrypted by the kernel (kTLS) where it can: Linux's
+    /// `tls` module loaded and a cipher it has. Otherwise OpenSSL does it.
+    ktls: bool = true,
     /// PEM certificates of CAs that https parents' certificates may chain
     /// to, trusted as well as the system's.
     parent_ca_file: []const u8 = "",

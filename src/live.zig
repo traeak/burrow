@@ -253,7 +253,7 @@ pub const Live = struct {
         }
         if (cfg.cert_file.len == 0) return null;
         var tdiag: tls.Diagnostic = .{};
-        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, &tdiag) catch |err| {
+        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, cfg.ktls, &tdiag) catch |err| {
             if (err == error.InvalidCertificate) diag.set("{s}", .{tdiag.message});
             return err;
         };
@@ -274,6 +274,7 @@ const reloadable = [_][]const u8{
     "stats_path",
     "remap_rules_file",
     "concurrent_rule_requests",
+    "ktls",
     "connection_close",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",
