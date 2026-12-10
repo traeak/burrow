@@ -51,6 +51,7 @@ write_config() { # store [checkpoint interval]
 .{
     .port = $bport,
     .https_port = 0,
+    .management_port = 0,
     .cache_size_bytes = 2097152,
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",

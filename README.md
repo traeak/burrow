@@ -43,6 +43,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -cfg conf/burrow.zon
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
+tools/check-management.sh          # the management port, end to end
 ```
 
 Configuration is ZON (Zig Object Notation, the syntax of `build.zig.zon`):
@@ -54,6 +55,14 @@ A field burrow doesn't know, or a value of the wrong type, is an error
 with its line and column:
 
     burrow: config conf/burrow.zon:12:6: unexpected field 'prot'
+
+Either file may be JSON instead, picked by its name: one ending in
+`.json` is read as JSON, any other as ZON. The keys and values are the
+same; enum literals are strings (`"parent_selection": "round_robin"`),
+lists are arrays, and JSON has no comments. Errors give the line and
+column too, and name the key:
+
+    burrow: config conf/burrow.json:3:9: unknown field 'prot'
 
 burrow's own disk tier is the `disk` field, on a store made by
 `burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]` (a regular
@@ -208,7 +217,8 @@ again), `request_cache_control`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
 `shutdown_timeout_ms`, `max_object_bytes`, `share_window_bytes`, and
 `cert_file` and
-`key_file` (with the certificates themselves). Any other key that
+`key_file` (with the certificates themselves). The management port's
+`POST /reload` does the same. Any other key that
 changed (the port, cache sizes,
 admission, `cyclone`, `max_connections`, the parent connection pool) is
 named in the log as needing a restart, and keeps its running value. The
@@ -600,6 +610,27 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 
 burrow's own messages (startup, reloads, errors) go to stderr.
 
+## Management port
+
+burrow listens on 127.0.0.1 at `management_port` (burrow.zon; default
+9900, 0 for none) for its management API: stats, and
+the config and remap rules read and changed over HTTP in JSON. A change
+is checked as a reload would load it, written back to the file in its
+own format (ZON or JSON; the old one kept as `FILE.prev`), and then takes
+effect, so the files and the running config agree. See
+[docs/management.md](docs/management.md).
+
+```sh
+curl -s localhost:9900/stats
+curl -s -X PATCH -H 'Content-Type: application/merge-patch+json' \
+  -d '{"client_idle_timeout_ms": 10000}' localhost:9900/config
+```
+
+The port has no credential: anything on the machine that can reach
+127.0.0.1 can change the config. From elsewhere, it is reached through
+burrow itself, by a remap rule that forwards to it, guarded as any rule
+is (`allow`/`deny`, rules files).
+
 ## Stats
 
 With `stats_path` set in burrow.zon (say `"/_stats"`; default `""`,
@@ -716,7 +747,7 @@ The response is `no-store`; other methods get 405.
 - **`round_robin` takes turns.** Each request of a rule goes to the next
   of its parents, and a retry to the one after; Go grove always asked the
   first. Weights are for `consistent_hash` only.
-- **Config is ZON only.** `rfc_compliant` is now `request_cache_control`;
+- **Config is ZON or JSON**, not grove's JSON layout. `rfc_compliant` is now `request_cache_control`;
   remap keys with hyphens use underscores (`query_string`,
   `certificate_file`, `certificate_key_file`, `connection_close`), and
   `parent_selection` and `range_miss` are enum literals

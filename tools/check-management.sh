@@ -1,0 +1,220 @@
+#!/bin/sh
+# End-to-end check of the management port (src/management.zig): it
+# listens on 127.0.0.1 only; reads stats, the config and the remap rules;
+# a change is written back to the file (ZON or JSON, the old one kept as
+# FILE.prev), takes effect at once, and survives a restart; a change that
+# changes nothing leaves the file (and its comments) alone; restart-only
+# keys are reported; bad changes, bodies not marked JSON and foreign Host
+# names are refused, the file untouched; every answer is no-store; and
+# it can be reached through burrow itself, by a remap rule.
+#
+# usage: tools/check-management.sh   (after `zig build`; needs python3,
+# curl and ss. BURROW=path picks another binary.)
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+burrow=${BURROW:-$here/../zig-out/bin/burrow}
+tmp=$(mktemp -d)
+port=18930
+mport=18931
+oport=18932
+problems=0
+bpid=
+opid=
+cleanup() {
+  [ -n "$bpid" ] && kill "$bpid" 2>/dev/null
+  [ -n "$opid" ] && kill "$opid" 2>/dev/null
+  wait 2>/dev/null
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+ok() { echo "ok: $*"; }
+problem() {
+  echo "PROBLEM: $*"
+  problems=$((problems + 1))
+}
+expect() { # NAME GOT WANT
+  if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$3'"; fi
+}
+contains() { # NAME TEXT PART
+  case $2 in *"$3"*) ok "$1" ;; *) problem "$1: '$3' not in: $2" ;; esac
+}
+
+python3 -I "$here/bench-origin.py" $oport &
+opid=$!
+
+start() { # CONFIG
+  "$burrow" -cfg "$1" >> "$tmp/log" 2>&1 &
+  bpid=$!
+  for _ in $(seq 50); do
+    curl -s -o /dev/null "http://127.0.0.1:$mport/" && return 0
+    sleep 0.1
+  done
+  echo "burrow did not start:"; tail -5 "$tmp/log"; exit 1
+}
+stop() {
+  kill "$bpid"; wait "$bpid" 2>/dev/null || true; bpid=
+}
+m() { # METHOD PATH [CURL ARGS]: body, then the status on the last line
+  method=$1 path=$2; shift 2
+  curl -s -X "$method" -w '\n%{http_code}' "$@" "http://127.0.0.1:$mport$path"
+}
+status() { tail -1; }
+body() { sed '$d'; }
+json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {'d': d}))" "$1"; }
+
+cat > "$tmp/burrow.zon" <<EOF
+// A hand-written config: its comments stay until the port changes it.
+.{
+    .port = $port,
+    .https_port = 0,
+    .management_port = $mport,
+    .remap_rules_file = "$tmp/remap.zon",
+    .client_idle_timeout_ms = 5000, // idle keep-alive
+}
+EOF
+cat > "$tmp/remap.zon" <<EOF
+.{
+    .parent_selection = .consistent_hash,
+    .retry_num = 0,
+    .timeout_ms = 5000,
+    .retry_codes = .{},
+    .rules = .{
+        .{ .name = "site", .from = "http://site.test:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        // Remote management: through burrow, guarded as any rule is.
+        .{ .name = "mgmt", .from = "http://mgmt.test:$port", .to = .{.{ .url = "http://127.0.0.1:$mport" }} },
+    },
+}
+EOF
+start "$tmp/burrow.zon"
+
+# Only 127.0.0.1.
+bound=$(ss -ltnH "sport = :$mport" | awk '{print $4}' | sort -u | tr '\n' ' ')
+expect "the management port listens on 127.0.0.1 only" "$bound" "127.0.0.1:$mport "
+
+# Reading.
+r=$(m GET /)
+expect "GET / answers" "$(echo "$r" | status)" 200
+contains "GET / lists the endpoints" "$(echo "$r" | body)" "PATCH /config"
+headers=$(curl -s -D - -o /dev/null "http://127.0.0.1:$mport/stats" | tr -d '\r' | tr A-Z a-z)
+contains "stats are JSON" "$headers" "content-type: application/json"
+contains "stats are no-store" "$headers" "cache-control: no-store"
+expect "GET /config is the file's keys" "$(m GET /config | body | json 'sorted(d)')" \
+  "['client_idle_timeout_ms', 'https_port', 'management_port', 'port', 'remap_rules_file']"
+expect "GET /config/effective has the defaults too" "$(m GET /config/effective | body | json 'd["parent_request_timeout_ms"]')" 30000
+expect "GET /remap" "$(m GET /remap | body | json '[r["name"] for r in d["rules"]]')" "['site', 'mgmt']"
+expect "GET /remap/rules/site" "$(m GET /remap/rules/site | body | json 'd["to"][0]["url"]')" "http://127.0.0.1:$oport"
+expect "an unknown rule is 404" "$(m GET /remap/rules/nope | status)" 404
+expect "an unknown path is 404" "$(m GET /nope | status)" 404
+expect "a wrong method is 405" "$(m DELETE /config | status)" 405
+
+# A change that changes nothing: the file is left alone, comments and all.
+cp "$tmp/burrow.zon" "$tmp/before"
+r=$(m PATCH /config -H 'Content-Type: application/merge-patch+json' -d '{"client_idle_timeout_ms": 5000}')
+expect "a no-op change answers" "$(echo "$r" | status)" 200
+expect "a no-op change says so" "$(echo "$r" | body | json 'd["changed"]')" False
+if cmp -s "$tmp/before" "$tmp/burrow.zon"; then ok "a no-op change leaves the file as it was"; else problem "a no-op change rewrote the file"; fi
+
+# Refused: not JSON, a foreign Host, an invalid value, an unknown key.
+expect "a body not marked JSON is 415" "$(m PATCH /config -d '{"port": 1}' | status)" 415
+expect "a foreign Host is 421" "$(m GET /config -H 'Host: evil.example.com' | status)" 421
+r=$(m PATCH /config -H 'Content-Type: application/json' -d '{"share_window_bytes": 10}')
+expect "an invalid value is 400" "$(echo "$r" | status)" 400
+contains "and says why" "$(echo "$r" | body)" "share_window_bytes"
+r=$(m PATCH /config -H 'Content-Type: application/json' -d '{"prot": 1}')
+expect "an unknown key is 400" "$(echo "$r" | status)" 400
+contains "and names it" "$(echo "$r" | body)" "prot: no such key"
+headers=$(curl -s -D - -o /dev/null -X PATCH -H 'Content-Type: application/json' -d '{"prot": 1}' "http://127.0.0.1:$mport/config" | tr -d '\r' | tr A-Z a-z)
+contains "errors are no-store too" "$headers" "cache-control: no-store"
+if cmp -s "$tmp/before" "$tmp/burrow.zon"; then ok "refused changes leave the file as it was"; else problem "a refused change changed the file"; fi
+
+# A change: written back, in effect at once, the old file kept.
+r=$(m PATCH /config -H 'Content-Type: application/merge-patch+json' -d '{"client_idle_timeout_ms": 7000}')
+expect "a change answers" "$(echo "$r" | status)" 200
+expect "and is in effect" "$(m GET /config/effective | body | json 'd["client_idle_timeout_ms"]')" 7000
+expect "and needs no restart" "$(echo "$r" | body | json 'd["restart_required"]')" "[]"
+contains "the file is rewritten" "$(cat "$tmp/burrow.zon")" ".client_idle_timeout_ms = 7000,"
+if cmp -s "$tmp/before" "$tmp/burrow.zon.prev"; then ok "the old file is kept as .prev"; else problem "no .prev of the old file"; fi
+r=$(m PATCH /config -H 'Content-Type: application/json' -d '{"port": 18939}')
+expect "a restart-only change is reported" "$(echo "$r" | body | json 'd["restart_required"]')" "['port']"
+expect "and the port in effect is still the old one" "$(m GET /config/effective | body | json 'd["port"]')" $port
+m PATCH /config -H 'Content-Type: application/json' -d "{\"port\": $port}" > /dev/null
+
+# Rules: put, used at once; deleted.
+host() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1:$port" "http://127.0.0.1:$port/obj/10/x"; }
+expect "an unknown site is not served" "$(host new.test)" 404
+r=$(m PUT /remap/rules/new -H 'Content-Type: application/json' -d "{\"from\": \"http://new.test:$port\", \"to\": [{\"url\": \"http://127.0.0.1:$oport\"}]}")
+expect "PUT a rule" "$(echo "$r" | body | json 'd["rules"]')" 3
+expect "the new rule serves" "$(host new.test)" 200
+expect "the new rule is last" "$(m GET /remap | body | json '[r["name"] for r in d["rules"]]')" "['site', 'mgmt', 'new']"
+expect "DELETE the rule" "$(m DELETE /remap/rules/new | body | json 'd["rules"]')" 2
+expect "and it no longer serves" "$(host new.test)" 404
+expect "deleting it again is 404" "$(m DELETE /remap/rules/new | status)" 404
+
+# Through burrow, by the mgmt rule.
+p() { # METHOD PATH [CURL ARGS]
+  method=$1 path=$2; shift 2
+  curl -s -X "$method" -w '\n%{http_code}' -H "Host: mgmt.test:$port" "$@" "http://127.0.0.1:$port$path"
+}
+r=$(p GET /stats)
+expect "stats through burrow" "$(echo "$r" | status)" 200
+# Each answer counts the request before it: a cached one would repeat.
+one=$(p GET /stats | body | json 'd["requests"]')
+two=$(p GET /stats | body | json 'd["requests"]')
+if [ "$one" != "$two" ]; then ok "management answers are not cached by burrow"; else problem "a management answer was cached: $one"; fi
+r=$(p PATCH /config -H 'Content-Type: application/merge-patch+json' -d '{"client_idle_timeout_ms": 8000}')
+expect "a change through burrow" "$(echo "$r" | body | json 'd["changed"]')" True
+contains "a change is logged" "$(cat "$tmp/log")" "management: $tmp/burrow.zon changed and written"
+
+# A whole file put: written, the old one kept.
+cp "$tmp/burrow.zon" "$tmp/before-put"
+whole=$(m GET /config | body | python3 -I -c "import json,sys; d=json.load(sys.stdin); d['stats_path']='/_stats'; print(json.dumps(d))")
+r=$(echo "$whole" | m PUT /config -H 'Content-Type: application/json' --data-binary @-)
+expect "PUT /config with a change" "$(echo "$r" | body | json 'd["changed"]')" True
+contains "the file has it" "$(cat "$tmp/burrow.zon")" '.stats_path = "/_stats",'
+if cmp -s "$tmp/before-put" "$tmp/burrow.zon.prev"; then ok "and .prev is the file before"; else problem ".prev is not the file before the PUT"; fi
+
+# remap_rules_file moved through /config: /remap follows it.
+cp "$tmp/remap.zon" "$tmp/remap2.zon"
+r=$(m PATCH /config -H 'Content-Type: application/json' -d "{\"remap_rules_file\": \"$tmp/remap2.zon\"}")
+expect "remap_rules_file changes" "$(echo "$r" | body | json 'd["changed"]')" True
+m PATCH /remap -H 'Content-Type: application/json' -d '{"timeout_ms": 6000}' > /dev/null
+contains "/remap edits the new file" "$(cat "$tmp/remap2.zon")" ".timeout_ms = 6000,"
+contains "and not the old one" "$(cat "$tmp/remap.zon")" ".timeout_ms = 5000,"
+
+# Replacing the rules through the very rule that carries the request:
+# the mgmt rule removes itself, and still answers.
+rules=$(m GET /remap | body | python3 -I -c "import json,sys; d=json.load(sys.stdin); d['rules']=[r for r in d['rules'] if r['name']!='mgmt']; print(json.dumps(d))")
+r=$(echo "$rules" | p PUT /remap -H 'Content-Type: application/json' --data-binary @-)
+expect "PUT /remap through the rule it removes answers" "$(echo "$r" | status)" 200
+expect "and changed it" "$(echo "$r" | body | json 'd["changed"]')" True
+expect "the rule is gone" "$(p GET /stats | status)" 404
+
+# SIGHUP still reloads; and the written files load from scratch.
+kill -HUP "$bpid"; sleep 0.3
+contains "SIGHUP reloads" "$(tail -1 "$tmp/log")" "reloaded: 1 remap rule(s)"
+stop
+start "$tmp/burrow.zon"
+expect "the written files load after a restart" "$(m GET /config/effective | body | json 'd["client_idle_timeout_ms"]')" 8000
+expect "with the moved rules file" "$(m GET /remap | body | json 'd["timeout_ms"]')" 6000
+expect "and serve" "$(host site.test)" 200
+stop
+
+# JSON files are written back as JSON.
+cat > "$tmp/burrow.json" <<EOF
+{ "port": $port, "https_port": 0, "management_port": $mport, "remap_rules_file": "$tmp/remap.json" }
+EOF
+m_rules=$(cat <<EOF
+{ "parent_selection": "consistent_hash", "retry_num": 0, "timeout_ms": 5000, "retry_codes": [],
+  "rules": [ { "name": "site", "from": "http://site.test:$port", "to": [ { "url": "http://127.0.0.1:$oport" } ] } ] }
+EOF
+)
+echo "$m_rules" > "$tmp/remap.json"
+start "$tmp/burrow.json"
+r=$(m PATCH /remap -H 'Content-Type: application/merge-patch+json' -d '{"parent_selection": "round_robin"}')
+expect "a JSON rules file changes" "$(echo "$r" | status)" 200
+expect "and is still JSON" "$(json 'd["parent_selection"]' < "$tmp/remap.json")" round_robin
+stop
+
+if [ $problems -eq 0 ]; then echo "check-management: all passed"; else echo "check-management: $problems problem(s)"; exit 1; fi

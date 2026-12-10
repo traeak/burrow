@@ -200,6 +200,16 @@ pub const Handler = struct {
         old.release();
     }
 
+    /// The stats report (what the stats endpoint answers), as JSON.
+    pub fn statsJson(h: *Handler, arena: std.mem.Allocator) ![]u8 {
+        const g = h.acquire();
+        defer g.release();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(try Stats.of(h, g, arena), .{ .whitespace = .indent_2 }, &out.writer);
+        try out.writer.writeByte('\n');
+        return out.written();
+    }
+
     /// The current client timeouts.
     pub fn timeouts(h: *Handler) watchdog.Timeouts {
         const l = h.acquire();

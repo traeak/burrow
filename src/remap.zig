@@ -265,7 +265,8 @@ const StatsFile = struct {
     deny: []const []const u8 = &.{},
 };
 
-const RulesFile = struct {
+/// The rules file as written (ZON or JSON), before it is checked.
+pub const RulesFile = struct {
     retry_num: ?u32 = null,
     rules: []const RuleFile = &.{},
     retry_codes: ?[]const u16 = null,
@@ -287,17 +288,23 @@ pub const Diagnostic = struct {
     message: []const u8 = "",
 };
 
-/// Loads and checks the ZON rules file. Everything
+/// Loads and checks the rules file, ZON or JSON by its name. Everything
 /// but the hash rings lives in `arena`; rings are allocated with `gpa`
 /// (see `Rules.deinit`).
 pub fn load(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Rules {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024 * 1024));
-    return parse(gpa, arena, bytes, diag);
+    return parseAs(gpa, arena, config.formatOf(path), bytes, diag);
 }
 
+/// `parseAs` for ZON.
 pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !Rules {
+    return parseAs(gpa, arena, .zon, bytes, diag);
+}
+
+/// Parses and checks rules in `format` (ZON or JSON).
+pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.Format, bytes: []const u8, diag: *Diagnostic) !Rules {
     var cdiag: config.Diagnostic = .{};
-    const j = config.parse(RulesFile, arena, bytes, &cdiag) catch |err| switch (err) {
+    const j = config.parseAs(RulesFile, format, arena, bytes, &cdiag) catch |err| switch (err) {
         error.InvalidConfig => {
             diag.* = .{ .line = cdiag.line, .column = cdiag.column, .message = cdiag.message };
             return error.InvalidRules;
@@ -483,6 +490,127 @@ test "rules" {
     try testing.expect(r.allowed(try Ip.parse("::1")));
     try testing.expect(rs.statsAllowed(try Ip.parse("127.0.0.1")));
     try testing.expect(!rs.statsAllowed(try Ip.parse("127.0.0.2")));
+}
+
+test "the example rules read the same in ZON and JSON" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: config.Diagnostic = .{};
+    // conf/remap.zon, without its comments.
+    const zon = try config.parseAs(RulesFile, .zon, a.allocator(),
+        \\.{
+        \\    .retry_num = 2,
+        \\    .retry_codes = .{ 500, 502, 503, 504 },
+        \\    .timeout_ms = 5000,
+        \\    .header_timeout_ms = 2000,
+        \\    .parent_selection = .consistent_hash,
+        \\    .range_miss = .full,
+        \\    .rules_file = "conf/rules/edge.zig",
+        \\    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
+        \\    .rules = .{
+        \\        .{
+        \\            .name = "www",
+        \\            .from = "https://www.example.com",
+        \\            .certificate_file = "/etc/burrow/www.pem",
+        \\            .certificate_key_file = "/etc/burrow/www.key",
+        \\            .query_string = .{ .remap = true, .cache = true },
+        \\            .rules_file = "conf/rules/www.zig",
+        \\            .to = .{
+        \\                .{ .url = "http://10.0.0.5:8080", .weight = 2.0 },
+        \\                .{ .url = "http://10.0.0.6:8080" },
+        \\            },
+        \\        },
+        \\        .{
+        \\            .name = "media",
+        \\            .from = "http://media.example.com",
+        \\            .dscp = 34,
+        \\            .range_miss = .forward,
+        \\            .concurrent_rule_requests = 500,
+        \\            .to = .{
+        \\                .{ .url = "http://10.0.1.5" },
+        \\                .{ .url = "http://10.0.1.6", .timeout_ms = 30000 },
+        \\            },
+        \\        },
+        \\        .{
+        \\            .name = "api",
+        \\            .from = "http://api.example.com/v1",
+        \\            .allow = .{"10.0.0.0/8"},
+        \\            .deny = .{"10.9.0.0/16"},
+        \\            .query_string = .{ .remap = true, .cache = false },
+        \\            .retry_codes = .{ 500, 502, 504 },
+        \\            .parent_selection = .round_robin,
+        \\            .to = .{.{ .url = "http://10.0.2.5:9000/api/v1" }},
+        \\        },
+        \\    },
+        \\}
+    , &diag);
+    const json = try config.parseAs(RulesFile, .json, a.allocator(),
+        \\{
+        \\  "retry_num": 2,
+        \\  "retry_codes": [500, 502, 503, 504],
+        \\  "timeout_ms": 5000,
+        \\  "header_timeout_ms": 2000,
+        \\  "parent_selection": "consistent_hash",
+        \\  "range_miss": "full",
+        \\  "rules_file": "conf/rules/edge.zig",
+        \\  "stats": { "allow": ["127.0.0.1/32", "10.0.0.0/8"] },
+        \\  "rules": [
+        \\    {
+        \\      "name": "www",
+        \\      "from": "https://www.example.com",
+        \\      "certificate_file": "/etc/burrow/www.pem",
+        \\      "certificate_key_file": "/etc/burrow/www.key",
+        \\      "query_string": { "remap": true, "cache": true },
+        \\      "rules_file": "conf/rules/www.zig",
+        \\      "to": [
+        \\        { "url": "http://10.0.0.5:8080", "weight": 2.0 },
+        \\        { "url": "http://10.0.0.6:8080" }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "name": "media",
+        \\      "from": "http://media.example.com",
+        \\      "dscp": 34,
+        \\      "range_miss": "forward",
+        \\      "concurrent_rule_requests": 500,
+        \\      "to": [
+        \\        { "url": "http://10.0.1.5" },
+        \\        { "url": "http://10.0.1.6", "timeout_ms": 30000 }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "name": "api",
+        \\      "from": "http://api.example.com/v1",
+        \\      "allow": ["10.0.0.0/8"],
+        \\      "deny": ["10.9.0.0/16"],
+        \\      "query_string": { "remap": true, "cache": false },
+        \\      "retry_codes": [500, 502, 504],
+        \\      "parent_selection": "round_robin",
+        \\      "to": [{ "url": "http://10.0.2.5:9000/api/v1" }]
+        \\    }
+        \\  ]
+        \\}
+    , &diag);
+    try testing.expectEqualDeep(zon, json);
+}
+
+test "a misspelt key or value in JSON says where" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.InvalidRules, parseAs(testing.allocator, a.allocator(), .json,
+        \\{
+        \\  "parent_selection": "consistent_hash",
+        \\  "rules": [{ "from": "http://a", "range_miss": "sometimes", "to": [{ "url": "http://b" }] }]
+        \\}
+    , &diag));
+    try testing.expectEqual(@as(u32, 3), diag.line);
+    try testing.expect(std.mem.indexOf(u8, diag.message, "sometimes") != null);
+    try testing.expectError(error.InvalidRules, parseAs(testing.allocator, a.allocator(), .json,
+        \\{ "rules": [{ "from": "http://a", "query-string": {} }] }
+    , &diag));
+    try testing.expectEqual(@as(u32, 1), diag.line);
+    try testing.expect(std.mem.indexOf(u8, diag.message, "query-string") != null);
 }
 
 test "a rule without parent selection is refused" {

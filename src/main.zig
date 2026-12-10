@@ -202,10 +202,31 @@ pub fn main(init: std.process.Init) !void {
     handler.watchdog = &server.watchdog;
     server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
 
+    // Reloads (SIGHUP) and the management port's changes, one at a time.
+    var ctl: burrow.control.Control = .{
+        .gpa = gpa,
+        .io = io,
+        .handler = &handler,
+        .cfg_path = cfg_path.?,
+        .running = &cfg,
+        .cache_names = cache_names,
+        .counters = &counters,
+        .serving_https = tls_listener != null,
+    };
+    var management: ?burrow.management.Management = null;
+    if (cfg.management_port != 0) {
+        const ml = burrow.management.Management.listen(io, cfg.management_port) catch |err|
+            fatal("listening on 127.0.0.1:{d} (management_port): {s}", .{ cfg.management_port, @errorName(err) });
+        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog };
+        management.?.start(io) catch |err| fatal("cannot start the management port: {s}", .{@errorName(err)});
+        std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{cfg.management_port});
+    }
+
     while (burrow.signals.stops() == 0) {
         io.sleep(.fromMilliseconds(100), .awake) catch break;
-        if (burrow.signals.takeReload()) reload(&handler, io, cfg_path.?, &cfg, cache_names, &counters, tls_listener != null);
+        if (burrow.signals.takeReload()) reload(&ctl);
     }
+    if (management) |*m| m.stop(io);
 
     const timeout_ms = handler.live.cfg.shutdown_timeout_ms;
     std.debug.print("burrow: shutting down: {d} connection(s) open; waiting up to {d} ms for requests in progress\n", .{ server.activeConnections(), timeout_ms });
@@ -294,26 +315,14 @@ test parseSize {
 
 /// SIGHUP: reads the config file and the remap rules again. If either is
 /// invalid, the running ones stay. Settings that take a restart are named.
-fn reload(h: *burrow.handler.Handler, io: Io, cfg_path: []const u8, running: *const burrow.config.Config, cache_names: []const []const u8, counters: *burrow.stats.Counters, serving_https: bool) void {
-    var diag: burrow.live.Live.Diagnostic = .{};
-    const new = burrow.live.Live.load(h.gpa, io, cfg_path, cache_names, counters, &diag) catch |err| {
-        const why = if (err == error.OutOfMemory) "out of memory" else diag.message;
-        std.debug.print("burrow: reload failed, keeping the running config: {s}\n", .{why});
-        return;
-    };
-    if (serving_https and new.certs == null) {
-        new.release();
-        std.debug.print("burrow: reload failed, keeping the running config: HTTPS is being served, so cert_file and key_file are needed (a restart turns HTTPS off)\n", .{});
+fn reload(ctl: *burrow.control.Control) void {
+    var a: std.heap.ArenaAllocator = .init(ctl.gpa);
+    defer a.deinit();
+    const o = ctl.reloadFiles(a.allocator());
+    if (o.status != 200) {
+        std.debug.print("burrow: reload failed, keeping the running config: {s}\n", .{o.message});
         return;
     }
-    const Warn = struct {
-        fn f(_: void, name: []const u8) void {
-            std.debug.print("burrow: reload: '{s}' changed; restart to apply it\n", .{name});
-        }
-    };
-    burrow.live.restartOnlyChanges(running, &new.cfg, {}, Warn.f);
-    if (!serving_https and new.certs != null) std.debug.print("burrow: reload: cert_file and key_file set; restart to serve HTTPS\n", .{});
-    const n = new.rules.rules.len;
-    h.swap(new);
-    std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{n});
+    for (o.restart_required) |name| std.debug.print("burrow: reload: '{s}' changed; restart to apply it\n", .{name});
+    std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{o.rules});
 }

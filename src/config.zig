@@ -40,6 +40,12 @@ pub const Config = struct {
     /// The path of the stats endpoint (JSON), on any host; "" for none.
     /// Who may read it: remap.zon's `stats` allow and deny.
     stats_path: []const u8 = "",
+    /// The management port (docs/management.md): stats, and the config and
+    /// remap rules read and changed over HTTP in JSON, on 127.0.0.1 only;
+    /// 0 for none. No credential: a remap rule forwarding to it, guarded
+    /// as any rule is, is how it is reached from elsewhere. A second
+    /// burrow on the machine needs another port (or 0).
+    management_port: u16 = 9900,
     remap_rules_file: []const u8 = "remap.zon",
     /// Requests in flight to one remap rule's parents; a rule's own
     /// `concurrent_rule_requests` overrides it.
@@ -157,10 +163,20 @@ pub const Cyclone = struct {
     };
 };
 
-/// Loads the ZON file `path`. Strings point into memory owned by `arena`.
+/// Loads the config file `path`, ZON or JSON by its name (`formatOf`).
+/// Strings point into memory owned by `arena`.
 pub fn load(arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) !Config {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * mib));
-    return parse(Config, arena, bytes, diag);
+    return parseAs(Config, formatOf(path), arena, bytes, diag);
+}
+
+/// The formats a config file can be in: the same keys and values either
+/// way, ZON's enum literals (`.round_robin`) being strings in JSON.
+pub const Format = enum { zon, json };
+
+/// A file ending in `.json` (any case) is JSON; any other, ZON.
+pub fn formatOf(path: []const u8) Format {
+    return if (std.ascii.endsWithIgnoreCase(path, ".json")) .json else .zon;
 }
 
 /// Why a config file failed to load: where, when the file itself is wrong
@@ -171,9 +187,78 @@ pub const Diagnostic = struct {
     message: []const u8 = "",
 };
 
-/// Parses `bytes`, ZON, into `T`. Keys `T` doesn't have are errors; ones
-/// left out take `T`'s defaults. The result lives in `arena`.
+/// Parses `bytes`, ZON, into `T` (`parseAs`).
 pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !T {
+    return parseAs(T, .zon, arena, bytes, diag);
+}
+
+/// Parses `bytes`, in `format`, into `T`. Keys `T` doesn't have are
+/// errors; ones left out take `T`'s defaults. The result lives in `arena`.
+pub fn parseAs(comptime T: type, format: Format, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !T {
+    return switch (format) {
+        .zon => parseZon(T, arena, bytes, diag),
+        .json => parseJson(T, arena, bytes, diag),
+    };
+}
+
+fn parseJson(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !T {
+    var scanner: std.json.Scanner = .initCompleteInput(arena, bytes);
+    var jd: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&jd);
+    return std.json.parseFromTokenSourceLeaky(T, arena, &scanner, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const at: usize = @intCast(jd.getByteOffset());
+            diag.* = .{
+                .line = @intCast(jd.getLine()),
+                .column = @intCast(@max(1, jd.getColumn())),
+                .message = try jsonMessage(arena, err, bytes[0..@min(at, bytes.len)]),
+            };
+            return error.InvalidConfig;
+        },
+    };
+}
+
+/// What a std.json error means for a config file. `before` is the input
+/// up to where parsing stopped: for a key, it ends with the key.
+fn jsonMessage(arena: std.mem.Allocator, err: anyerror, before: []const u8) ![]const u8 {
+    return switch (err) {
+        error.UnknownField => if (lastString(before)) |key|
+            std.fmt.allocPrint(arena, "unknown field '{s}'", .{key})
+        else
+            "unknown field",
+        error.DuplicateField => if (lastString(before)) |key|
+            std.fmt.allocPrint(arena, "duplicate field '{s}'", .{key})
+        else
+            "duplicate field",
+        error.MissingField => "a required field is missing from the object ending here",
+        error.UnexpectedToken => "unexpected value: of the wrong type here",
+        error.InvalidNumber, error.InvalidCharacter => "not a number of the type expected",
+        error.Overflow => "number out of range",
+        error.InvalidEnumTag => if (lastString(before)) |v|
+            std.fmt.allocPrint(arena, "'{s}' is not one of the values allowed here", .{v})
+        else
+            "not one of the values allowed here",
+        error.LengthMismatch => "an array of the wrong length",
+        error.UnexpectedEndOfInput => "the input ends too soon",
+        error.ValueTooLong => "a value too long",
+        else => "not valid JSON",
+    };
+}
+
+/// The last complete string literal in `s` (without escapes undone): the
+/// key or value the parser just read.
+fn lastString(s: []const u8) ?[]const u8 {
+    const end = std.mem.lastIndexOfScalar(u8, s, '"') orelse return null;
+    var i = end;
+    while (i > 0) {
+        i -= 1;
+        if (s[i] == '"' and (i == 0 or s[i - 1] != '\\')) return s[i + 1 .. end];
+    }
+    return null;
+}
+
+fn parseZon(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) !T {
     const source = try arena.dupeSentinel(u8, bytes, 0);
     var zd: std.zon.parse.Diagnostics = undefined;
     return std.zon.parse.fromSlice(T, .{
@@ -232,6 +317,46 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(@as(i32, 1), cy.volumes.?[0]);
     try std.testing.expectEqual(@as(u32, 8000), cy.avg_obj_size);
     try std.testing.expect(cy.load_directories);
+}
+
+test "a JSON config loads, with defaults, as ZON does" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const zon = try parse(Config, a.allocator(),
+        \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
+        \\   .remap_rules_file = "./remap.json",
+        \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 },
+        \\   .cyclone = .{ .volumes = .{1}, .spans = .{ .{ .path = "/dev/sdb" }, .{ .path = "/x", .seed = "/dev/sdc", .skip = 8192 } } } }
+    , &diag);
+    const json = try parseAs(Config, .json, a.allocator(),
+        \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
+        \\  "remap_rules_file": "./remap.json",
+        \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 },
+        \\  "cyclone": { "volumes": [1], "spans": [ { "path": "/dev/sdb" }, { "path": "/x", "seed": "/dev/sdc", "skip": 8192 } ] } }
+    , &diag);
+    try std.testing.expectEqualDeep(zon, json);
+    try std.testing.expectEqual(@as(u32, 30000), json.parent_request_timeout_ms);
+    try std.testing.expectEqual(@as(?[]const u8, null), json.cyclone.?.spans[0].seed);
+}
+
+test "a JSON error says where, and names the key" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{\n  \"port\": \"x\"\n}", &diag));
+    try std.testing.expectEqual(@as(u32, 2), diag.line);
+    try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{ \"prot\": 80 }", &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "prot") != null);
+    try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{ \"port\": 80, \"port\": 81 }", &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "duplicate") != null);
+    try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{ \"port\": 80", &diag));
+}
+
+test formatOf {
+    try std.testing.expectEqual(Format.json, formatOf("conf/burrow.JSON"));
+    try std.testing.expectEqual(Format.zon, formatOf("conf/burrow.zon"));
+    try std.testing.expectEqual(Format.zon, formatOf("burrow.conf"));
 }
 
 test "a ZON error says where" {

@@ -17,6 +17,9 @@
     // .max_object_bytes = 33554432, // larger responses are streamed, not stored
     // .share_window_bytes = 4194304, // held for requests sharing a larger one
     .remap_rules_file = "conf/remap.zon", // relative to where burrow runs
+    // Stats and config over HTTP on 127.0.0.1 (docs/management.md);
+    // 0 turns it off.
+    // .management_port = 9900,
 
     // Timeouts, in milliseconds (0 for none); these are the defaults.
     // .parent_request_timeout_ms = 30000, // connecting to a parent

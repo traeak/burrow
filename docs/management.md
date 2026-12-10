@@ -1,0 +1,149 @@
+# The management port
+
+On `management_port` (burrow.zon; default 9900, 0 for none), burrow
+answers a small HTTP/1.1 API on `127.0.0.1` at that port: stats, and the
+config and remap rules, read and changed in JSON. The files stay the
+source of truth: a change through the port is written back to the file
+it changes, so a restart, or a `SIGHUP`, keeps it.
+
+```zig
+.management_port = 9900, // the default; 0 turns it off
+```
+
+Each burrow on a machine needs its own port: a second one started with
+the default fails to start, saying the port is in use.
+
+## Endpoints
+
+| Method and path | What |
+| --- | --- |
+| `GET /` | the endpoints |
+| `GET /stats` | the stats report ([README](../README.md#stats)) |
+| `GET /config` | the config file, as JSON: the keys it sets |
+| `GET /config/effective` | every setting in effect, defaults included; restart-only keys as burrow started |
+| `PUT /config` | replace the config file |
+| `PATCH /config` | change it: a JSON merge patch (RFC 7396) |
+| `GET /remap` | the remap rules file, as JSON |
+| `PUT /remap` | replace it |
+| `PATCH /remap` | change it (merge patch; a list, `rules` included, is replaced whole) |
+| `GET /remap/rules/NAME` | the rule named NAME |
+| `PUT /remap/rules/NAME` | replace it in place, or add it after the others |
+| `DELETE /remap/rules/NAME` | remove it |
+| `POST /reload` | read the files again, as `SIGHUP` does |
+
+`GET /config` and `GET /remap` return what `PUT` takes, so a whole
+file can be read, edited and put back. In a merge patch, a key set to
+`null` is removed from the file, which puts it back to its default:
+
+```sh
+curl -s -X PATCH -H 'Content-Type: application/merge-patch+json' \
+  -d '{"stats_path": "/_stats", "client_idle_timeout_ms": null}' \
+  localhost:9900/config
+```
+
+```json
+{
+  "changed": true,
+  "message": "applied and written",
+  "written": "conf/burrow.zon",
+  "restart_required": [],
+  "rules": 3
+}
+```
+
+A rule is added after the others; rule order matters (the first that
+matches a request is used), so to put one elsewhere, `PUT /remap` with
+the list in the order wanted. `PUT /remap/rules/NAME` sets the rule's
+`name` to NAME if the body has none, and refuses one that differs. When
+two rules share a name, the by-name endpoints refuse it (409): change
+those with `PUT /remap`.
+
+## How a change is made
+
+Changes are made one at a time, and a `SIGHUP` reload waits its turn
+too. For each:
+
+1. The file is read now, not remembered: a hand edit not yet reloaded is
+   the starting point, and is kept.
+2. The change is applied to it as a document: its keys, in its order.
+3. The result is written out in the file's own format (ZON, with enum
+   literals, or JSON), with only the keys the document has: defaults
+   stay defaults. A key burrow doesn't know, or a value of the wrong type,
+   is refused (400) naming its path (`rules[2].to[0].weight: a number
+   expected, not a string`).
+4. If those bytes are what the file would be unchanged, nothing more is
+   done (`"changed": false`): the file, comments and all, is left alone.
+5. They are loaded exactly as a reload would load them: rules checked,
+   rules files compiled, certificates read. Any failure is a 400 with
+   the reason, and nothing changes.
+6. They replace the file atomically (a temporary file in the same
+   directory, renamed over it; through a symlink, the file it names),
+   keeping its permissions, with the old contents kept as `FILE.prev`.
+7. Only then does the new config take effect, for new requests; requests
+   in progress finish with the old one.
+
+Comments in a ZON file are lost when the port rewrites it (step 4 aside).
+
+Keys a reload can't change (the ports, cache sizes, the disk store,
+`cyclone`, `management_port`, ...) are written to the file but take
+effect at the next restart; the answer lists them in
+`restart_required`, and `GET /config/effective` goes on showing the
+values in use.
+
+Which remap rules file `/remap` changes is the one the config file names
+(the file a change is loaded with): after `remap_rules_file` changes
+through `/config`, `/remap` follows it.
+
+Each change applied, or refused, is logged on stderr, as a reload is.
+
+## Answers
+
+Every answer is JSON, with `Cache-Control: no-store`. A refusal is
+`{"error": "..."}` with its status: 400 for a change that is not valid,
+404 for no such rule or endpoint, 405 for a method a path doesn't take
+(with `Allow`), 409 for a rule name used twice, 413 for a body over
+16 MiB, 415 for a body not marked JSON, 421 for a Host that isn't local,
+500 when a file can't be read or written.
+
+## Who can use it
+
+The port listens on 127.0.0.1 only, and has no credential of its own:
+anything on the machine that can connect to it can change the config.
+
+Two checks keep web pages out. A request with a body must be marked
+JSON (`Content-Type: application/json`, or
+`application/merge-patch+json` for `PATCH`): a browser won't send that to
+another site without asking first, and the port never agrees. And the
+Host must be `localhost`, `127.0.0.1` or `[::1]` (any port), so a name
+pointed at 127.0.0.1 (DNS rebinding) is refused (421).
+
+To manage burrow from elsewhere, forward to the port through burrow
+itself, with a remap rule on the public port, guarded as any rule is:
+
+```zig
+.{
+    .name = "manage",
+    .from = "https://manage.example.com",
+    .allow = .{"10.0.0.0/8"},
+    .rules_file = "conf/rules/manage.zig", // say, a token check
+    .to = .{.{ .url = "http://127.0.0.1:9900" }},
+},
+```
+
+burrow sends the parent's authority as the Host (`127.0.0.1:9900`), so
+the Host check passes, and never caches the answers (`no-store`). To the
+port, a request forwarded this way comes from 127.0.0.1 like any other:
+the rule is the only gate, so don't map it from a rule anyone can reach.
+burrow never sends a `POST` or `PATCH` to a parent twice unless the
+first was never sent (RFC 9110 §9.2.2); a `PUT` or `DELETE` may be sent
+again on a retry code, which is safe, since applying it twice leaves the
+same result.
+
+A change made through that rule may replace the rule itself: the request
+finishes with the rules it started with, and gets its answer.
+
+## Not managed here yet
+
+The rules files a rule runs (`rules_file`), certificates and keys, and
+the access log's file are files of their own: change them on disk and
+`POST /reload`. There is no history beyond the one `FILE.prev`.

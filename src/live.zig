@@ -68,6 +68,21 @@ pub const Live = struct {
     /// Every rule's cache must be one of `cache_names`. The result has one
     /// reference, the caller's.
     pub fn load(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, cache_names: []const []const u8, counters: *stats.Counters, diag: *Diagnostic) !*Live {
+        return loadFrom(gpa, io, .{ .cfg_path = cfg_path }, cache_names, counters, diag);
+    }
+
+    /// Where `loadFrom` reads the config and the remap rules: the files,
+    /// or bytes given in place of either (in that file's format), to check
+    /// a change before it is written.
+    pub const Sources = struct {
+        cfg_path: []const u8,
+        cfg_bytes: ?[]const u8 = null,
+        remap_bytes: ?[]const u8 = null,
+    };
+
+    /// `load`, from `sources`.
+    pub fn loadFrom(gpa: std.mem.Allocator, io: Io, sources: Sources, cache_names: []const []const u8, counters: *stats.Counters, diag: *Diagnostic) !*Live {
+        const cfg_path = sources.cfg_path;
         const l = try gpa.create(Live);
         errdefer gpa.destroy(l);
         l.arena_state = .init(gpa);
@@ -75,7 +90,11 @@ pub const Live = struct {
         const arena = l.arena_state.allocator();
 
         var cdiag: config.Diagnostic = .{};
-        const cfg = config.load(arena, io, cfg_path, &cdiag) catch |err| {
+        const cfg_or = if (sources.cfg_bytes) |b|
+            config.parseAs(config.Config, config.formatOf(cfg_path), arena, b, &cdiag)
+        else
+            config.load(arena, io, cfg_path, &cdiag);
+        const cfg = cfg_or catch |err| {
             if (err == error.InvalidConfig and cdiag.line != 0)
                 diag.set("config {s}:{d}:{d}: {s}", .{ cfg_path, cdiag.line, cdiag.column, cdiag.message })
             else
@@ -87,7 +106,11 @@ pub const Live = struct {
             return error.InvalidConfig;
         }
         var rdiag: remap.Diagnostic = .{};
-        var rules = remap.load(gpa, arena, io, cfg.remap_rules_file, &rdiag) catch |err| {
+        const rules_or = if (sources.remap_bytes) |b|
+            remap.parseAs(gpa, arena, config.formatOf(cfg.remap_rules_file), b, &rdiag)
+        else
+            remap.load(gpa, arena, io, cfg.remap_rules_file, &rdiag);
+        var rules = rules_or catch |err| {
             if (err == error.InvalidRules and rdiag.line != 0)
                 diag.set("remap rules {s}:{d}:{d}: {s}", .{ cfg.remap_rules_file, rdiag.line, rdiag.column, rdiag.message })
             else
@@ -276,6 +299,20 @@ pub fn restartOnlyChanges(running: *const config.Config, new: *const config.Conf
         } else false;
         if (!skip and !deepEql(@field(running, name), @field(new, name))) f(ctx, name);
     }
+}
+
+/// The settings in effect: `loaded`'s reloadable keys, and the rest as
+/// burrow started (`running`), since those take a restart.
+pub fn inEffect(running: *const config.Config, loaded: *const config.Config) config.Config {
+    @setEvalBranchQuota(10_000);
+    var out = loaded.*;
+    inline for (@typeInfo(config.Config).@"struct".field_names) |name| {
+        const reloads = comptime for (reloadable) |n| {
+            if (std.mem.eql(u8, n, name)) break true;
+        } else false;
+        if (!reloads) @field(out, name) = @field(running, name);
+    }
+    return out;
 }
 
 fn deepEql(a: anytype, b: @TypeOf(a)) bool {
