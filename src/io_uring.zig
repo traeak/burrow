@@ -1270,7 +1270,9 @@ fn idle(ev: *Evented, thread: *Thread) void {
                 },
             };
         }
-        if (maybe_ready_queue) |ready_queue| _ = ev.spread(thread, ready_queue);
+        // Submit the wakeups now: left for the next submit_and_wait, this
+        // thread, emptying its queue first, steals the fibers back.
+        if (maybe_ready_queue) |ready_queue| if (ev.spread(thread, ready_queue)) thread.submit();
     }
 }
 
