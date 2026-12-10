@@ -874,6 +874,38 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   error.
 - **Size.** A value is at most 8 KiB, like any value rules build.
 
+## Calling plugins
+
+A rules file can run a plugin ([plugins.md](plugins.md)) where it
+chooses, in `remap`: declare it with `burrow.plugin(file, .{config})`,
+and call `run()` on it.
+
+```zig
+const auth = burrow.plugin("auth.so", .{"keys=/etc/burrow/keys"});
+const user = burrow.state("user");
+
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("private/")) {
+        auth.run();
+    }
+    req.setHeader("X-User", user);
+}
+```
+
+- **The file** is a file name in `plugin_dir`, as in remap.zon; the one
+  argument, if there is one, is the instance's config string.
+- **Each declaration is an instance**, made when the rules file loads,
+  and reloaded with it. A plugin that does not load, or refuses its
+  config, or has no `remap` hook, rejects the file.
+- **`run()` runs the plugin's `remap` hook**, on this request, then the
+  rules go on. Its other hooks run only where remap.zon lists it.
+- **What it sets, the rules see:** its changes to the client request,
+  the cache key, and the request's states (`burrow.state`).
+- **An answer ends the hook**, as a redirect does: if the plugin answers,
+  nothing after `run()` runs.
+- **A failure is an op that fails** ([When an operation
+  fails](#when-an-operation-fails)): under `.fail_closed`, a 500.
+
 ## Transaction controls
 
 `burrow.setHttpCntl(control, on)` sets one of a request's switches, as
@@ -997,15 +1029,14 @@ requests:
 The language has these, for Traffic Server; a rules file that uses one is
 rejected when it loads:
 
-- **Calling other plugins** (`burrow.plugin(...)`).
 - **Changing settings** (`burrow.setConfig(...)`).
 - **`setReason` in `read_response`**: burrow sends the standard reason
   for a parent's status, so only `send_response` can change it.
 - **The transaction controls `.req_cacheable`, `.resp_cacheable`,
   `.intercept_retry` and `.skip_remap`**: burrow caches only GET and HEAD,
-  has no plugins to intercept a request, and remaps every request.
+  has no plugins that intercept a request, and remaps every request.
 - **`setPluginCntl`'s other sources**: burrow reads no PROXY protocol
-  header, and has no plugins to verify an address, so only
+  header, and has no plugin hook that verifies an address, so only
   `.inbound_ip_source, .peer` loads; it changes nothing. A rules file
   gives a request another address with `setEffectiveAddress` (see
   [Client address](#client-address)). `.timezone` is refused too: times are always UTC.
@@ -1016,10 +1047,13 @@ rejected when it loads:
   `remap.zon`.
 - **Changing where a request goes** (`setUrl`, `setHost`, `setScheme`,
   `setPort`): only the path and query can change.
+- **A plugin with more than one argument**: a burrow plugin takes one
+  config string, so `overview.zig`'s two-argument `cachekey.so` is
+  refused.
 - **`read_request`**: use `remap`.
 
 ## Examples
 
 `src/rules/examples` has the language's examples. burrow runs all of them
-but `overview.zig` and `plugins.zig` (they call plugins), `settings.zig`
+but `overview.zig` (a plugin with two arguments), `settings.zig`
 (`setConfig`) and `urls.zig` (`setUrl`); a test checks which.

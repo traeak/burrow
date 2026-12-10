@@ -217,11 +217,11 @@ pub const Live = struct {
     fn loadRuleSets(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rules: *const remap.Rules, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, diag: *Diagnostic) (Error || error{OutOfMemory})![]rules_host.Set {
         const sets = try arena.alloc(rules_host.Set, rules.rules.len);
         var top_steps: std.ArrayList(rules_host.Set.Step) = .empty;
-        const top = if (rules.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, diag) else null;
+        const top = if (rules.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, plugins, diag) else null;
         if (top) |f| try top_steps.append(arena, .{ .file = f });
         for (rules.plugins) |ref| try top_steps.append(arena, .{ .plugin = try plugins.instance(gpa, io, ref, diag) });
         for (rules.rules, sets) |r, *set| {
-            const own = if (r.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, diag) else null;
+            const own = if (r.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, plugins, diag) else null;
             var list: std.ArrayList(rules_host.Set.Step) = .empty;
             try list.appendSlice(arena, top_steps.items);
             if (own) |f| if (f != top) try list.append(arena, .{ .file = f });
@@ -265,7 +265,7 @@ pub const Live = struct {
         }
     };
 
-    fn loadRulesFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []const u8, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), diag: *Diagnostic) (Error || error{OutOfMemory})!*rules_host.File {
+    fn loadRulesFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []const u8, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, diag: *Diagnostic) (Error || error{OutOfMemory})!*rules_host.File {
         for (files.items) |f| if (std.mem.eql(u8, f.path, path)) return f;
         const source = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(rules_host.max_source_len + 1)) catch |err| {
             diag.set("rules file '{s}': {s}", .{ path, @errorName(err) });
@@ -281,6 +281,18 @@ pub const Live = struct {
             else => |e| return e,
         };
         files.appendAssumeCapacity(f);
+        // The plugins it calls (`burrow.plugin`): an instance each, loaded
+        // as remap.zon's are, with the generation.
+        const instances = try arena.alloc(*plugin.Instance, f.rules.plugins.len);
+        for (f.rules.plugins, instances) |decl, *inst| {
+            const arg: []const u8 = if (decl.args.len != 0) decl.args[0] else "";
+            inst.* = try plugins.instance(gpa, io, .{ .file = decl.path, .config = arg }, diag);
+            if (!inst.*.has(.remap)) {
+                diag.set("rules file {s}:{d}:{d}: plugin '{s}' has no remap hook, so a rules file cannot run it", .{ path, decl.line, decl.column, decl.path });
+                return error.InvalidPlugin;
+            }
+        }
+        f.plugins = instances;
         return f;
     }
 

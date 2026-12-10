@@ -1,8 +1,9 @@
 #!/bin/sh
 # End-to-end check of plugins (docs/plugins.md), with the example plugin
 # (examples/plugins/stamp.zig): a global plugin and a rule's own run in
-# order, in every hook; a remap answer reaches the client, and a hook's
-# error is a 500; a
+# order, in every hook; a rules file calls one (burrow.plugin) and reads
+# what it set; a remap answer reaches the client, and a hook's error is a
+# 500; a
 # reload (SIGHUP) runs the rebuilt library for new requests, and burrow
 # unloads the old copy; a config whose plugin does not load is refused and
 # the running one kept; plugin_dir is taken up only by a restart.
@@ -84,9 +85,25 @@ cat > "$tmp/remap.zon" <<EOF
         .{ .name = "own", .from = "http://own.test:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }},
            .plugins = .{ .{ .file = "stamp.so", .config = "own" } } },
         .{ .name = "plain", .from = "http://plain.test:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "rules", .from = "http://rules.test:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }},
+           .rules_file = "$tmp/edge.zig" },
     },
 }
 EOF
+cat > "$tmp/edge.zig" <<'RULES'
+const burrow = @import("burrow");
+const stamp = burrow.plugin("stamp.so", .{"from-rules"});
+const seen = burrow.state("stamp");
+
+pub fn remap(req: burrow.ClientRequest) void {
+    stamp.run();
+    req.setHeader("X-Called", "yes");
+}
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    resp.setHeader("X-Seen", seen);
+}
+RULES
 "$burrow" -cfg "$tmp/burrow.zon" >> "$tmp/log" 2>&1 &
 bpid=$!
 for _ in $(seq 50); do
@@ -97,6 +114,8 @@ done
 expect "global, then the rule's own" "$(stamps own.test)" "a/global,a/own"
 expect "a rule without its own runs the global one" "$(stamps plain.test)" "a/global"
 expect "a cache hit is stamped too" "$(stamps own.test)" "a/global,a/own"
+expect "a rules file calls a plugin and reads its state" "$(stamps rules.test x-seen)" "from-rules"
+expect "which runs only its remap hook there" "$(stamps rules.test)" "a/global"
 expect "send_request and read_response ran on the miss" "$(stamps own.test x-stamp-read)" "global:a,own:a"
 expect "a hook's error is a 500" \
   "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Host: own.test:$port" -H 'X-Fail: 1' "http://127.0.0.1:$port/obj/10/2")" 500

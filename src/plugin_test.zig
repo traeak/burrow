@@ -49,6 +49,7 @@ const Req = struct {
     url: rules_host.ClientUrl,
     states: rules_host.States = .{},
     host: Host,
+    outcome: rules_host.Outcome = .done,
 
     fn init(r: *Req, arena: std.mem.Allocator, fields: []const burrow.http.Field) !void {
         r.* = .{
@@ -303,4 +304,104 @@ fn mappedAny() bool {
     var buf: [256 * 1024]u8 = undefined;
     const bytes = std.Io.Dir.cwd().readFile(testing.io, "/proc/self/maps", &buf) catch return true;
     return std.mem.indexOf(u8, bytes, "/memfd:burrow-plugin-") != null;
+}
+
+test "a rules file calls a plugin with burrow.plugin, in remap" {
+    const a = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var counters: burrow.stats.Counters = .init(a, testing.io);
+    defer counters.deinit();
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    // The plugin sets the state "stamp" to its config; the rules read it
+    // after the call.
+    try dir.tmp.dir.writeFile(testing.io, .{ .sub_path = "edge.zig", .data =
+        \\const burrow = @import("burrow");
+        \\const stamp = burrow.plugin("stamp.so", .{"from-rules"});
+        \\const seen = burrow.state("stamp");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("call")) {
+        \\        stamp.run();
+        \\    }
+        \\    req.setHeader("X-After", seen);
+        \\}
+    });
+    const remap = try std.fmt.allocPrint(arena,
+        \\.{{
+        \\    .retry_num = 0, .timeout_ms = 1000, .retry_codes = .{{}}, .parent_selection = .round_robin,
+        \\    .rules_file = "{s}/edge.zig",
+        \\    .rules = .{{ .{{ .name = "r", .from = "http://x/", .to = .{{ .{{ .url = "http://o/" }} }} }} }},
+        \\}}
+    , .{dir.path});
+    const l = try loadLive(a, &counters, dir.path, remap);
+    defer l.release();
+    try testing.expectEqual(@as(usize, 1), l.plugins.instances.items.len);
+    const set = l.rule_sets[0];
+    // Only remap: the plugin's other hooks run where remap.zon lists it.
+    try testing.expect(set.has(.remap) and !set.has(.send_response));
+
+    // Called: it ran, and the rules after it see its state.
+    var called: Req = undefined;
+    try runAt(arena, set, &called, "call", &.{});
+    try testing.expectEqual(rules_host.Outcome.done, called.outcome);
+    try testing.expectEqualStrings("a", (try called.header(&called.req, "X-Stamp-Seen")).?);
+    try testing.expectEqualStrings("from-rules", (try called.header(&called.req, "X-After")).?);
+    // Not called.
+    var skipped: Req = undefined;
+    try runAt(arena, set, &skipped, "other", &.{});
+    try testing.expect(try skipped.header(&skipped.req, "X-Stamp-Seen") == null);
+    const after = try skipped.header(&skipped.req, "X-After");
+    try testing.expect(after == null or after.?.len == 0);
+    // Its answer ends the hook: nothing after the call runs.
+    var denied: Req = undefined;
+    try runAt(arena, set, &denied, "call", &.{.{ .name = "X-Deny", .value = "1" }});
+    try testing.expectEqual(@as(u16, 403), denied.host.answer.?.respond.status);
+    try testing.expect(try denied.header(&denied.req, "X-After") == null);
+    // Its failure fails the op: under .fail_closed, the request.
+    var failed: Req = undefined;
+    try runAt(arena, set, &failed, "call", &.{.{ .name = "X-Fail", .value = "1" }});
+    try testing.expectEqual(rules_host.Outcome.failed, failed.outcome);
+}
+
+/// Runs `set`'s remap on a request for `path` with `fields`.
+fn runAt(arena: std.mem.Allocator, set: rules_host.Set, out: *Req, path: []const u8, fields: []const burrow.http.Field) !void {
+    try out.init(arena, fields);
+    out.url = rules_host.ClientUrl.parse(try std.fmt.allocPrint(arena, "http://o/{s}", .{path})).?;
+    out.outcome = rules_host.run(set, .remap, &out.host);
+}
+
+test "a rules file's plugin must load and have a remap hook" {
+    const a = testing.allocator;
+    var counters: burrow.stats.Counters = .init(a, testing.io);
+    defer counters.deinit();
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    try dir.tmp.dir.writeFile(testing.io, .{ .sub_path = "edge.zig", .data =
+        \\const burrow = @import("burrow");
+        \\const stamp = burrow.plugin("stamp.so", .{"fail"});
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    stamp.run();
+        \\    req.setHeader("X-A", "1");
+        \\}
+    });
+    const remap = try std.fmt.allocPrint(arena_state.allocator(),
+        \\.{{
+        \\    .retry_num = 0, .timeout_ms = 1000, .retry_codes = .{{}}, .parent_selection = .round_robin,
+        \\    .rules_file = "{s}/edge.zig",
+        \\    .rules = .{{ .{{ .name = "r", .from = "http://x/", .to = .{{ .{{ .url = "http://o/" }} }} }} }},
+        \\}}
+    , .{dir.path});
+    var diag: Live.Diagnostic = .{};
+    try testing.expectError(error.InvalidPlugin, Live.loadFrom(a, testing.io, .{
+        .cfg_path = "burrow.zon",
+        .cfg_bytes = ".{ .remap_rules_file = \"remap.zon\" }",
+        .remap_bytes = remap,
+        .plugin_dir = dir.path,
+    }, &.{""}, &counters, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "ConfigRefused") != null);
+    try testing.expect(!mappedAny());
 }

@@ -161,19 +161,14 @@ const burrow_framing_fields = [_][]const u8{ "Content-Length", "Transfer-Encodin
 const burrow_response_fields = [_][]const u8{"Content-Range"};
 const burrow_client_response_fields = [_][]const u8{ "Accept-Ranges", "Age" };
 
-/// Checks what burrow cannot run, though the language has it: plugins,
-/// setConfig, next-hop strategies, a change to where a request goes, the
+/// Checks what burrow cannot run, though the language has it: setConfig,
+/// next-hop strategies, a change to where a request goes, the
 /// read_request hook, a status without a body, the fields burrow writes
 /// itself, and the transaction controls it has no use for. On error.InvalidRules, diag says where and why.
 pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!void {
     if (rules.planFor(.read_request) != null) {
         const at = rules.hook_positions[@backingInt(Hook.read_request)];
         diag.set(at.line, at.column, "read_request runs before a rule is matched, so it never runs in burrow; use remap", .{});
-        return error.InvalidRules;
-    }
-    if (rules.plugins.len != 0) {
-        const p = rules.plugins[0];
-        diag.set(p.line, p.column, "burrow cannot call plugins", .{});
         return error.InvalidRules;
     }
     if (rules.config_decls.len != 0) {
@@ -228,7 +223,7 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
                         return error.InvalidRules;
                     },
                     .plugin => {
-                        diag.set(at.line, at.column, "burrow cannot call plugins, so no plugin can verify the client's address", .{});
+                        diag.set(at.line, at.column, "burrow has no plugin hook that verifies an address, so no plugin can verify the client's address", .{});
                         return error.InvalidRules;
                     },
                 },
@@ -246,7 +241,7 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
                         return error.InvalidRules;
                     },
                     .intercept_retry => {
-                        diag.set(at.line, at.column, "burrow cannot call plugins, so no intercept can fail and be retried", .{});
+                        diag.set(at.line, at.column, "burrow plugins do not intercept requests, so no intercept can fail and be retried", .{});
                         return error.InvalidRules;
                     },
                     .skip_remap => {

@@ -174,7 +174,8 @@ file in burrow.zon's `plugin_dir` with a config string for its instance:
 
 A reload loads a fresh copy of each library, so a rebuilt one takes effect
 for new requests; requests already running finish on the old copy, which
-is unloaded when the last of them ends. Writing one, the hooks and what
+is unloaded when the last of them ends. A rules file can also run one
+where its rules choose, with `burrow.plugin`. Writing one, the hooks and what
 they can do are in [docs/plugins.md](docs/plugins.md).
 
 ## HTTPS

@@ -36,6 +36,10 @@ pub const File = struct {
     rules: loader.Rules,
     /// The statistic behind each of `rules.counters`.
     counters: []const *std.atomic.Value(u64),
+    /// An instance of each plugin the file declares (`burrow.plugin`), in
+    /// declaration order: set by whoever loads the plugins (`live`), and
+    /// unloaded with them.
+    plugins: []const *plugin.Instance = &.{},
 
     /// Loads and checks the rules file at `path` (`source` is its text).
     /// On error.InvalidRules, `diag` says where and why.
@@ -43,12 +47,31 @@ pub const File = struct {
         var rules = try loader.load(gpa, source, diag);
         errdefer rules.deinit();
         try loader.checkBurrow(&rules, diag);
+        try checkPlugins(&rules, diag);
         const a = rules.arena.allocator();
         const counters = try a.alloc(*std.atomic.Value(u64), rules.counters.len);
         for (rules.counters, counters) |decl, *c| c.* = try registry.get(io, decl.name);
         const f = try gpa.create(File);
         f.* = .{ .path = try a.dupe(u8, path), .rules = rules, .counters = counters };
         return f;
+    }
+
+    /// A plugin a rules file declares is a file in `plugin_dir`, as in
+    /// remap.zon, given its config string as its one argument (or none).
+    fn checkPlugins(rules: *const loader.Rules, diag: *loader.Diagnostic) error{InvalidRules}!void {
+        for (rules.plugins) |p| {
+            const bad_name = p.path.len == 0 or std.mem.indexOfScalar(u8, p.path, '/') != null or
+                std.mem.eql(u8, p.path, ".") or std.mem.eql(u8, p.path, "..");
+            if (bad_name) return refuse(diag, p, "a plugin is a file name in plugin_dir, without a /");
+            if (p.args.len > 1) return refuse(diag, p, "a burrow plugin takes one argument, its config string");
+        }
+    }
+
+    fn refuse(diag: *loader.Diagnostic, p: loader.PluginDecl, msg: []const u8) error{InvalidRules} {
+        const n = @min(msg.len, diag.buf.len);
+        @memcpy(diag.buf[0..n], msg[0..n]);
+        diag.* = .{ .line = p.line, .column = p.column, .buf = diag.buf, .len = n };
+        return error.InvalidRules;
     }
 
     pub fn destroy(f: *File, gpa: std.mem.Allocator) void {
@@ -649,8 +672,15 @@ pub const Host = struct {
         m.changed = true;
     }
 
-    pub fn callPlugin(_: *Host, _: u16) Error!interp.PluginResult {
-        return error.HostFailure;
+    /// Runs the `index`th plugin the running file declares, in remap
+    /// (the plan allows calls nowhere else): its `remap` hook, on this
+    /// request. A plugin that fails is an op that fails. One that answers
+    /// ends the hook, as a redirect does.
+    pub fn callPlugin(h: *Host, index: u16) Error!interp.PluginResult {
+        const f = h.file orelse return error.HostFailure;
+        if (index >= f.plugins.len) return error.HostFailure;
+        if (!f.plugins[index].run(.remap, h)) return error.HostFailure;
+        return .{ .status = 0, .redirect = h.answer != null };
     }
 
     pub fn setConfig(_: *Host, _: u16, _: interp.ConfigArg) Error!void {
@@ -941,7 +971,8 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setStatus(206);\n}", .msg = "ranges burrow chose" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.respond(205, \"x\", \"text/plain\");\n}", .msg = "205 has no body" },
         .{ .src = "pub fn read_request(req: burrow.ClientRequest) void {\n    req.rmHeader(\"x\");\n}", .msg = "use remap" },
-        .{ .src = "const p = burrow.plugin(\"x.so\", .{});\n", .msg = "cannot call plugins" },
+        .{ .src = "const p = burrow.plugin(\"../x.so\", .{});\n", .msg = "file name in plugin_dir" },
+        .{ .src = "const p = burrow.plugin(\"x.so\", .{ \"a\", \"b\" });\n", .msg = "one argument" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.req_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .req_cacheable" },
         .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    burrow.setHttpCntl(.resp_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .resp_cacheable" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.intercept_retry, true);\n}", .msg = "no intercept can fail" },
@@ -978,9 +1009,9 @@ test "the examples burrow can run load, and the others say why not" {
         .{ .name = "hello", .source = @embedFile("rules/examples/hello.zig") },
         .{ .name = "origin_errors", .source = @embedFile("rules/examples/origin_errors.zig") },
         .{ .name = "origin_request", .source = @embedFile("rules/examples/origin_request.zig") },
-        .{ .name = "overview", .source = @embedFile("rules/examples/overview.zig"), .refused = "cannot call plugins" },
+        .{ .name = "overview", .source = @embedFile("rules/examples/overview.zig"), .refused = "one argument" },
         .{ .name = "patterns", .source = @embedFile("rules/examples/patterns.zig") },
-        .{ .name = "plugins", .source = @embedFile("rules/examples/plugins.zig"), .refused = "cannot call plugins" },
+        .{ .name = "plugins", .source = @embedFile("rules/examples/plugins.zig") },
         .{ .name = "redirects", .source = @embedFile("rules/examples/redirects.zig") },
         .{ .name = "security_headers", .source = @embedFile("rules/examples/security_headers.zig") },
         .{ .name = "settings", .source = @embedFile("rules/examples/settings.zig"), .refused = "no settings setConfig" },

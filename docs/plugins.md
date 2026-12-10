@@ -42,6 +42,11 @@ A hook runs, in order: the top-level rules file, the top-level plugins,
 the rule's rules file, the rule's plugins. An answer (a redirect or a
 response burrow gives itself) ends the hook there.
 
+A rules file can also run a plugin itself, in `remap`, where its rules
+choose: `burrow.plugin("auth.so", .{"config"})` and `run()` (see
+[rules.md](rules.md#calling-plugins)). That runs the plugin's `remap`
+hook only.
+
 Each place a plugin is listed gets its own instance, made from its config
 string when the config loads. A config whose plugin does not load, or
 refuses its config, is refused as a whole: burrow does not start, or a
