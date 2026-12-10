@@ -97,6 +97,16 @@ pub const Set = struct {
         };
         return false;
     }
+
+    /// Whether a plugin of the set can change response bodies, so
+    /// burrow asks parents for them unencoded and whole.
+    pub fn transforms(s: Set) bool {
+        for (s.steps) |step| switch (step) {
+            .file => {},
+            .plugin => |p| if (p.can_transform and p.has(.read_response)) return true,
+        };
+        return false;
+    }
 };
 
 /// The states a request's rules have set (`burrow.state`), by name, so the
@@ -153,6 +163,8 @@ pub fn run(set: Set, hook: Hook, host: *Host) Outcome {
                 if (!p.has(hook)) continue;
                 host.file = null;
                 host.positions = &.{};
+                host.plugin = p;
+                defer host.plugin = null;
                 if (!p.run(hook, host)) return .failed;
             },
         }
@@ -284,6 +296,12 @@ pub const Host = struct {
     arena: std.mem.Allocator,
     /// The hook running (set by `run`).
     hook: Hook = .remap,
+    /// The plugin running, if one is.
+    plugin: ?*const plugin.Instance = null,
+    /// In read_response: whether the response's body may be changed
+    /// (a plugin's `transform`), and the plugin that will.
+    transform_ok: bool = false,
+    transform: ?*const plugin.Instance = null,
     /// The messages the hook can read or change, indexed by Target.
     msgs: [4]?*Msg = @splat(null),
     url: ?*ClientUrl = null,

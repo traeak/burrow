@@ -66,11 +66,18 @@ pub fn isHopByHop(name: []const u8) bool {
     return false;
 }
 
+/// A field burrow keeps with a response whose body a plugin changed: the
+/// parent's strong ETag, which the stored (weak) one was made from, so a
+/// 304 to it still freshens the stored response. burrow's own: never sent
+/// to a client, and dropped from a parent's response.
+pub const transformed_from = "Burrow-Transformed-From";
+
 /// Whether a stored or received field may go to a client as it is: not
-/// hop-by-hop, not Content-Length (std's server writes its own), and no
-/// CR or LF that would split it.
+/// hop-by-hop, not Content-Length (std's server writes its own), not
+/// burrow's own (`transformed_from`), and no CR or LF that would split it.
 pub fn sendable(f: Field) bool {
     if (isHopByHop(f.name) or std.ascii.eqlIgnoreCase(f.name, "Content-Length")) return false;
+    if (std.ascii.eqlIgnoreCase(f.name, transformed_from)) return false;
     return std.mem.indexOfAny(u8, f.name, "\r\n") == null and std.mem.indexOfAny(u8, f.value, "\r\n") == null;
 }
 

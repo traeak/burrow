@@ -105,6 +105,26 @@ test "a plugin changes messages, answers in remap, and sets states" {
     try testing.expectEqual(@as(u16, 403), d.host.answer.?.respond.status);
     try testing.expectEqualStrings("denied by stamp\n", d.host.answer.?.respond.body);
 
+    // read_response: it chooses to change the body of a response that
+    // may be changed (`transform_ok`), for a request that asks.
+    var t: Req = undefined;
+    try t.init(arena, &.{.{ .name = "X-Transform", .value = "one" }});
+    var sresp = try Msg.init(arena, &.{}, 200);
+    t.host.msgs[@backingInt(rules_host.Target.server_response)] = &sresp;
+    t.host.transform_ok = true;
+    try testing.expect(inst.can_transform and set.transforms());
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .read_response, &t.host));
+    try testing.expectEqual(@as(?*const plugin.Instance, inst), t.host.transform);
+    // Not when burrow says the body may not be changed.
+    t.host.transform = null;
+    t.host.transform_ok = false;
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .read_response, &t.host));
+    try testing.expect(t.host.transform == null);
+    // Nor outside read_response, nor from outside a plugin.
+    t.host.transform_ok = true;
+    t.host.hook = .send_response;
+    try testing.expectEqual(.failed, plugin.host_api.transform_body(@ptrCast(&t.host)));
+
     // A hook's error fails the request.
     var f: Req = undefined;
     try f.init(arena, &.{.{ .name = "X-Fail", .value = "1" }});

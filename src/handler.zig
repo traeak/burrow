@@ -19,6 +19,7 @@ const udi = @import("udi.zig");
 const stats = @import("stats.zig");
 const Live = @import("live.zig").Live;
 const rules_host = @import("rules_host.zig");
+const plugin = @import("plugin.zig");
 const dscp = @import("dscp.zig");
 const access_log = @import("access_log.zig");
 const Counted = @import("counted.zig").Counted;
@@ -537,6 +538,12 @@ const Request = struct {
         }
         r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
+        // A plugin may change bodies: they are fetched unencoded (RFC 9110
+        // §12.5.3), so it can read them, and one stored body then stands
+        // for every encoding the client accepts. Stored and matched so
+        // too, so a `Vary: Accept-Encoding` does not split it per client.
+        if (cacheableMethod(r.method) and r.rule_set.transforms())
+            r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", "identity");
 
         // RFC 9111 §4: unsafe methods are written through, never answered
         // from or collapsed onto a cache entry.
@@ -572,6 +579,11 @@ const Request = struct {
             if (only_if_cached) return r.sendError(504);
             const fresh = switch (r.fetch(rule, cache, key, obj)) {
                 .obj => |o| o,
+                .sent => |failure| {
+                    r.result = .miss;
+                    if (failure) |err| return err;
+                    return;
+                },
                 .relay => |rl_in| {
                     var rl = rl_in;
                     // §4.2.4: a failing parent's large answer gives way
@@ -616,10 +628,13 @@ const Request = struct {
         r.cache_status = "miss";
         // Nothing stored will do: a Range request may go to the parent as
         // it is.
-        if (rule.range_miss == .forward and r.rangeRequested()) return r.forward(rule);
+        // (Not where a plugin may change the body: it is fetched whole, so
+        // the ranges are of the changed one.)
+        if (rule.range_miss == .forward and r.rangeRequested() and !r.rule_set.transforms()) return r.forward(rule);
         r.result = .miss;
         const obj = switch (r.fetch(rule, cache, key, null)) {
             .obj => |o| o,
+            .sent => |failure| if (failure) |err| return err else return,
             .relay => |rl| return r.sendRelay(rule, rl, false),
         };
         defer obj.release();
@@ -671,6 +686,7 @@ const Request = struct {
             r.result = .miss;
             const obj = switch (r.fetch(rule, cache, key, null)) {
                 .obj => |o| o,
+                .sent => |failure| if (failure) |err| return err else return,
                 .relay => |rl| return r.sendRelay(rule, rl, false),
             };
             defer obj.release();
@@ -711,6 +727,12 @@ const Request = struct {
         }
         const obj = switch (try r.settle(cache, key, &got, true, .{ .tier = rule }, null)) {
             .obj => |o| o,
+            .sent => |failure| {
+                r.dropStored(rule, cache, key);
+                r.result = .tier_refreshed;
+                if (failure) |err| return err;
+                return;
+            },
             .relay => |rl| {
                 r.dropStored(rule, cache, key);
                 r.result = .tier_refreshed;
@@ -800,12 +822,17 @@ const Request = struct {
         var f: Fetch = .{ .r = r, .rule = rule, .cache = cache, .key = key, .reval = reval };
         if (r.h.getter.get(key, &f, Fetch.run, Fetch.canUse)) |obj| return .{ .obj = obj };
         if (f.relay) |rl| return .{ .relay = rl };
+        if (f.sent) |failure| return .{ .sent = failure };
         return .{ .obj = f.failure() };
     }
 
     const Fetched = union(enum) {
         obj: *CacheObj,
         relay: Relay,
+        /// The client has its answer (a changed body too large to keep,
+        /// sent as it was made), or as much as could be sent: the error
+        /// that cut it short.
+        sent: ?anyerror,
     };
 
     /// A parent response being passed on as it arrives, not stored:
@@ -822,6 +849,7 @@ const Request = struct {
         key: []const u8,
         reval: ?*CacheObj,
         relay: ?Relay = null,
+        sent: ??anyerror = null,
 
         fn run(f: *Fetch, lease: *thread.Getter.Lease) ?*CacheObj {
             const r = f.r;
@@ -829,7 +857,7 @@ const Request = struct {
             var got = r.fetchFromParents(f.rule, vals, .{});
             if (f.reval) |old| if (got.status == 304) {
                 got.finish(r.h.io);
-                if (rfc.freshen(r.arena, old.resp_fields, got.fields, got.resp_time) catch return null) |fields| {
+                if (freshenStored(r.arena, old.resp_fields, got.fields, got.resp_time) catch return null) |fields| {
                     const obj = r.storeFreshened(f.cache, f.key, old, got, fields) catch return null;
                     r.dropSuperseded(f.rule, f.cache, f.key, obj);
                     return obj;
@@ -846,6 +874,11 @@ const Request = struct {
                 .relay => |rl| {
                     if (f.reval != null) r.dropStored(f.rule, f.cache, f.key);
                     f.relay = rl;
+                    return null;
+                },
+                .sent => |cut| {
+                    if (f.reval != null) r.dropStored(f.rule, f.cache, f.key);
+                    f.sent = cut;
                     return null;
                 },
             }
@@ -901,6 +934,9 @@ const Request = struct {
         /// The most a body read whole may take (0 for no limit): the
         /// parent's `timeout_ms`, or the rules' `.active`.
         whole_body_ms: u32 = 0,
+        /// The plugin that makes the body in place of `stream`'s
+        /// (`readResponseHook`).
+        transform: ?*const plugin.Instance = null,
 
         /// Closes the body (the connection is reused only if it was read
         /// to its end) and lets the rule's next request go.
@@ -922,6 +958,8 @@ const Request = struct {
         /// Read whole; stored if it may be.
         obj: *CacheObj,
         relay: Relay,
+        /// As `Fetched.sent`.
+        sent: ?anyerror,
     };
 
     /// Decides at the response head whether a streamed response is read
@@ -940,6 +978,7 @@ const Request = struct {
         // parent's failure (`Fetch.canUse`).
         if (!storable and !noParent(got.status)) if (lease) |l| l.release();
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.max_bytes);
+        if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
         if (body.content_length) |n| if (n > cap) {
             // Too large to keep, but shared with requests collapsed onto
             // this one, and those that come while it arrives.
@@ -985,6 +1024,157 @@ const Request = struct {
 
     /// Bodies up to this size are read whole before anything is sent.
     const fill_min_bytes = 256 * 1024;
+
+    /// A body a plugin makes (`Got.transform`), on this request's task:
+    /// kept whole, and stored as a parent's would be, up to `cap` bytes;
+    /// past that, passed on to this client as it is made, and not stored.
+    /// Its length is known only at its end, so it is never shared through
+    /// a fill while it is made: collapsed requests wait for it, or, past
+    /// the cap, are let go to fetch their own.
+    fn settleTransformed(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, revalidating: bool, replaces: Replaces, lease: ?*thread.Getter.Lease, cap: usize) !Settled {
+        const io = r.h.io;
+        const body = got.stream.?;
+        var x: Transforming = .{ .r = r, .got = got, .cap = cap, .lease = lease };
+        const raw: plugin.abi.BodyIo = .{
+            .handle = &x,
+            .read = Transforming.read,
+            .write = Transforming.write,
+            .field_get = Transforming.fieldGet,
+            .status = got.status,
+        };
+        // Kept whole, all of it within the parent's `timeout_ms`, as a body
+        // read whole is; no limit once passed on (`Transforming.write`).
+        r.deadline.disarm();
+        if (got.whole_body_ms != 0) body.read_until_ms = watchdog.nowMs(io) + got.whole_body_ms;
+        const ok = got.transform.?.transform(&raw);
+        body.read_until_ms = null;
+        r.armWrite();
+        // Read to its end or not: the connection is reused only if so.
+        got.finish(io);
+        const failure: ?anyerror = x.failure orelse if (ok) null else error.TransformFailed;
+        if (x.bw) |*bw| {
+            if (failure) |err| {
+                // Cut short: the client must not take it as whole (RFC
+                // 9112 §8).
+                std.debug.print("burrow: changing the body of {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+                r.keep_alive = false;
+                return .{ .sent = err };
+            }
+            bw.end() catch |err| return .{ .sent = err };
+            return .{ .sent = null };
+        }
+        if (x.answered) return .{ .sent = x.failure };
+        if (failure) |err| {
+            if (x.read_failure) |e| got.bodyFailed(e);
+            std.debug.print("burrow: changing the body of {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+            var failed = r.failedGot();
+            if (x.read_failure) |e| if (e == error.Timeout) {
+                failed.status = code_gateway_timeout;
+            };
+            return .{ .obj = try r.store(cache, key, failed, revalidating, replaces) };
+        }
+        got.body = x.out.items;
+        return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
+    }
+
+    /// The calls a plugin's `transform` makes (`plugin.abi.BodyIo`).
+    const Transforming = struct {
+        r: *Request,
+        got: *Got,
+        cap: usize,
+        lease: ?*thread.Getter.Lease,
+        /// The body so far, while it is within `cap`.
+        out: std.ArrayList(u8) = .empty,
+        /// Past `cap`: the client's response, being sent.
+        bw: ?std.http.BodyWriter = null,
+        /// The client had its answer without the body (a 304 to its
+        /// conditional, a rules failure, ...).
+        answered: bool = false,
+        /// What went wrong, whatever the plugin returns: a failed read of
+        /// the parent's body (`read_failure` too), or a failed write to the
+        /// client. Every call after one fails.
+        failure: ?anyerror = null,
+        read_failure: ?anyerror = null,
+
+        fn of(handle: *anyopaque) *Transforming {
+            return @ptrCast(@alignCast(handle));
+        }
+
+        fn read(handle: *anyopaque, buf: [*]u8, len: usize, n: *usize) callconv(.c) plugin.abi.Rc {
+            const x = of(handle);
+            n.* = 0;
+            if (x.failure != null or x.answered) return .failed;
+            // Waiting on the parent (its own deadline), not the client.
+            x.r.deadline.disarm();
+            n.* = x.got.stream.?.read(buf[0..len]) catch |err| {
+                x.failure = err;
+                x.read_failure = err;
+                return .failed;
+            };
+            return .ok;
+        }
+
+        fn write(handle: *anyopaque, bytes: plugin.abi.Str) callconv(.c) plugin.abi.Rc {
+            const x = of(handle);
+            if (x.failure != null or x.answered) return .failed;
+            const data = bytes.slice();
+            if (x.bw == null) {
+                if (x.out.items.len + data.len <= x.cap) {
+                    x.out.appendSlice(x.r.arena, data) catch |err| {
+                        x.failure = err;
+                        return .failed;
+                    };
+                    return .ok;
+                }
+                x.startSending() catch |err| {
+                    // Partway into the answer, perhaps: nothing more may
+                    // be sent on the connection.
+                    x.failure = err;
+                    x.answered = true;
+                    return .failed;
+                };
+                if (x.bw == null) {
+                    x.answered = true;
+                    return .failed;
+                }
+                x.send(x.out.items) catch return .failed;
+            }
+            x.send(data) catch return .failed;
+            return .ok;
+        }
+
+        /// Too large to keep: collapsed requests go to fetch their own,
+        /// and this client is answered now, without a length.
+        fn startSending(x: *Transforming) !void {
+            if (x.lease) |l| l.release();
+            x.lease = null;
+            // Bounded per read only, as a body passed on is.
+            x.got.stream.?.read_until_ms = null;
+            x.bw = try x.r.relayHead(x.got, false, null);
+        }
+
+        fn send(x: *Transforming, bytes: []const u8) !void {
+            x.r.armWrite();
+            defer x.r.deadline.disarm();
+            x.bw.?.writer.writeAll(bytes) catch |err| {
+                x.failure = err;
+                return err;
+            };
+        }
+
+        fn fieldGet(handle: *anyopaque, name: plugin.abi.Str, nth: u32, out: *plugin.abi.Str) callconv(.c) plugin.abi.Rc {
+            const x = of(handle);
+            var seen: u32 = 0;
+            for (x.got.fields) |f| if (std.ascii.eqlIgnoreCase(f.name, name.slice())) {
+                if (seen == nth) {
+                    out.* = .of(f.value);
+                    return .ok;
+                }
+                seen += 1;
+            };
+            return .absent;
+        }
+    };
 
     /// Whether a response too large to keep is shared through a window
     /// (`CacheObj.Fill.windowed`): a storable 200 to a whole GET, with a
@@ -1169,55 +1359,9 @@ const Request = struct {
             return r.forward(rule);
         };
         if (got.failed and got.stream == null) return r.sendGot(got.*, null);
-        // The client's own conditionals were not sent: burrow answers them
-        // (RFC 9111 §4.3.2), as for a stored response.
-        if (!as_sent) {
-            const s: rfc.Stored = .{
-                .code = got.status,
-                .fields = got.fields,
-                .cc = try rfc.parseCacheControl(r.arena, got.fields),
-                .request_time = got.req_time,
-                .response_time = got.resp_time,
-            };
-            if (try r.sendNotModified(s, null)) return;
-        }
-        var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeadersKeeping(got.fields, null, as_sent));
         const length: ?u64 = if (got.stream) |b| b.content_length else null;
-        // burrow asks the parent for ranges of it (see above).
-        if (!as_sent and got.status == 200 and got.stream != null and length != null and cacheableMethod(r.method))
-            try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
-        var head: Head = .{ .status = got.status, .headers = headers.items };
-        if (!try r.sendResponseHook(&head, got.failed and got.stream == null)) return r.sendRulesFailure();
-        r.responded = true;
-        r.status_sent = head.status;
-        const st = head.status;
-        if (st == 304 or st == 204 or (st >= 100 and st < 200))
-            return respondWithoutBody(r.request, st, head.reason, head.headers, r.keepAlive());
-        const stream = got.stream orelse {
-            if (head.body) |b| return r.respondWhole(head, b);
-            // Read whole already (a bodiless or failed answer).
-            var bw = try r.request.respondStreaming(r.body_buffer, .{
-                .content_length = got.body.len,
-                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, head.headers) },
-            });
-            try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
-            r.armWrite();
-            return bw.end();
-        };
-        // Without a length, an HTTP/1.0 client knows the end by the close
-        // (it has no chunked coding).
-        const http10 = r.request.head.version == .@"HTTP/1.0";
-        if (length == null and http10) r.keep_alive = false;
-        var bw = try r.request.respondStreaming(r.body_buffer, .{
-            .content_length = length,
-            .respond_options = .{
-                .status = @fromBackingInt(@intCast(st)),
-                .reason = head.reason,
-                .keep_alive = r.keepAlive(),
-                .extra_headers = try joinHeaders(r.arena, head.headers),
-                .transfer_encoding = if (length == null and http10) .none else null,
-            },
-        });
+        var bw = (try r.relayHead(got, as_sent, length)) orelse return;
+        const stream = got.stream.?;
         if (bw.isEliding()) {
             // HEAD: the fields only (the writer still counts the length).
             // The parent connection is dropped.
@@ -1248,6 +1392,70 @@ const Request = struct {
         }
         r.armWrite();
         try bw.end();
+    }
+
+    /// Answers the client with `got`'s head: burrow's answer to the
+    /// client's own conditionals (unless `as_sent`), or the response, as
+    /// `send_response` leaves it. The body writer for a body still to come
+    /// (of `length`, if known); null when the answer is whole.
+    fn relayHead(r: *Request, got: *const Got, as_sent: bool, length: ?u64) !?std.http.BodyWriter {
+        // The client's own conditionals were not sent: burrow answers them
+        // (RFC 9111 §4.3.2), as for a stored response.
+        if (!as_sent) {
+            const s: rfc.Stored = .{
+                .code = got.status,
+                .fields = got.fields,
+                .cc = try rfc.parseCacheControl(r.arena, got.fields),
+                .request_time = got.req_time,
+                .response_time = got.resp_time,
+            };
+            if (try r.sendNotModified(s, null)) return null;
+        }
+        var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(try r.responseHeadersKeeping(got.fields, null, as_sent));
+        // burrow asks the parent for ranges of it (`sendRelay`).
+        if (!as_sent and got.status == 200 and got.stream != null and length != null and cacheableMethod(r.method))
+            try headers.append(r.arena, .{ .name = "Accept-Ranges", .value = "bytes" });
+        var head: Head = .{ .status = got.status, .headers = headers.items };
+        if (!try r.sendResponseHook(&head, got.failed and got.stream == null)) {
+            try r.sendRulesFailure();
+            return null;
+        }
+        r.responded = true;
+        r.status_sent = head.status;
+        const st = head.status;
+        if (st == 304 or st == 204 or (st >= 100 and st < 200)) {
+            try respondWithoutBody(r.request, st, head.reason, head.headers, r.keepAlive());
+            return null;
+        }
+        if (got.stream == null) {
+            if (head.body) |b| {
+                try r.respondWhole(head, b);
+                return null;
+            }
+            // Read whole already (a bodiless or failed answer).
+            var bw = try r.request.respondStreaming(r.body_buffer, .{
+                .content_length = got.body.len,
+                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, head.headers) },
+            });
+            try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
+            r.armWrite();
+            try bw.end();
+            return null;
+        }
+        // Without a length, an HTTP/1.0 client knows the end by the close
+        // (it has no chunked coding).
+        const http10 = r.request.head.version == .@"HTTP/1.0";
+        if (length == null and http10) r.keep_alive = false;
+        return try r.request.respondStreaming(r.body_buffer, .{
+            .content_length = length,
+            .respond_options = .{
+                .status = @fromBackingInt(@intCast(st)),
+                .reason = head.reason,
+                .keep_alive = r.keepAlive(),
+                .extra_headers = try joinHeaders(r.arena, head.headers),
+                .transfer_encoding = if (length == null and http10) .none else null,
+            },
+        });
     }
 
     /// The stored response for `key` was superseded by one that is not
@@ -1367,14 +1575,18 @@ const Request = struct {
             if (streamed and resp.stream == null) out.destroy(h.pool);
             last = .{ .status = resp.status, .fields = &.{}, .body = resp.body, .req_time = resp.req_time, .resp_time = resp.resp_time, .proxy = if (to.proxy) |p| p.name else "", .stream = resp.stream, .pool = h.pool, .counters = counters, .parent_uses = resp.conn_uses, .whole_body_ms = opts.timeout_ms };
             if (resp.stream) |b| if (h.watchdog) |wd| b.watch(wd, ot.inactive orelse ot.active orelse to.timeout_ms);
-            last.fields = rfc.withDate(r.arena, resp.fields, resp.resp_time) catch {
+            const from_parent = if (http.has(resp.fields, http.transformed_from))
+                http.set(r.arena, resp.fields, http.transformed_from, null) catch return r.failedGot()
+            else
+                resp.fields;
+            last.fields = rfc.withDate(r.arena, from_parent, resp.resp_time) catch {
                 if (last.stream) |b| b.destroy(h.pool);
                 return r.failedGot();
             };
             if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
         }
         if (!last.failed and !fo.catch_up and r.rule_set.has(.read_response)) {
-            if (!(r.readResponseHook(&last) catch false)) {
+            if (!(r.readResponseHook(&last, fo.as_sent) catch false)) {
                 if (last.stream) |b| b.destroy(h.pool);
                 return r.rulesFailedGot();
             }
@@ -1622,9 +1834,13 @@ const Request = struct {
     /// Runs the rule's `read_response` rules on the parent's response
     /// head, before burrow decides whether to store it. False if they
     /// failed under `.fail_closed`.
-    fn readResponseHook(r: *Request, got: *Got) !bool {
+    fn readResponseHook(r: *Request, got: *Got, as_sent: bool) !bool {
         var host = try r.rulesHost();
         host.server_txn_count = if (got.parent_uses) |n| n else null;
+        // A plugin may choose to change the body (`Host.transform`) of a
+        // body burrow reads whole from the parent; whether it is changed
+        // is decided on the response as the hook leaves it.
+        host.transform_ok = !as_sent and got.stream != null and cacheableMethod(r.method);
         var resp = try rules_host.Msg.init(r.arena, got.fields, got.status);
         host.msgs[@backingInt(rules_host.Target.server_response)] = &resp;
         if (rules_host.run(r.rule_set, .read_response, &host) == .failed) return false;
@@ -1636,6 +1852,10 @@ const Request = struct {
             }
         }
         if (host.body_from) |from| try r.answerWithBodyFrom(got, from.url, from.content_type);
+        if (host.transform) |t| if (got.stream != null and try transformable(r.arena, got.status, got.fields)) {
+            got.transform = t;
+            got.fields = try transformedFields(r.arena, got.fields);
+        };
         return true;
     }
 
@@ -2317,6 +2537,53 @@ fn serverFailed(code: u16) bool {
 }
 
 /// The response fields worth keeping (RFC 9111 §3.1).
+/// Whether a proxy may change a response's body: a 200 (whose body is
+/// the representation), not marked `no-transform` (RFC 9111 §5.2.2.6),
+/// and not content-coded (a plugin reads it as the parent sent it).
+fn transformable(arena: std.mem.Allocator, status: u16, fields: []const Field) !bool {
+    if (status != 200) return false;
+    if ((try rfc.parseCacheControl(arena, fields)).has("no-transform")) return false;
+    if (http.get(fields, "Content-Encoding")) |ce| if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, ce, " \t"), "identity")) return false;
+    return true;
+}
+
+/// The fields of a response whose body a plugin changes: none that
+/// describe the parent's bytes (their length and digests), and its ETag
+/// weak (RFC 9110 §8.8.1: a strong one names those exact bytes; a weak
+/// one still matches the parent's, as `If-None-Match` compares weakly).
+/// The parent's strong ETag is kept, for burrow only
+/// (`http.transformed_from`).
+fn transformedFields(arena: std.mem.Allocator, fields: []const Field) ![]const Field {
+    const dropped = [_][]const u8{ "Content-Length", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", http.transformed_from };
+    var out: std.ArrayList(Field) = try .initCapacity(arena, fields.len + 1);
+    var strong: ?[]const u8 = null;
+    next: for (fields) |f| {
+        for (dropped) |d| if (std.ascii.eqlIgnoreCase(f.name, d)) continue :next;
+        if (std.ascii.eqlIgnoreCase(f.name, "ETag")) {
+            const v = std.mem.trim(u8, f.value, " \t");
+            if (!std.mem.startsWith(u8, v, "W/")) {
+                strong = v;
+                out.appendAssumeCapacity(.{ .name = f.name, .value = try std.mem.concat(arena, u8, &.{ "W/", v }) });
+                continue;
+            }
+        }
+        out.appendAssumeCapacity(f);
+    }
+    if (strong) |v| out.appendAssumeCapacity(.{ .name = http.transformed_from, .value = v });
+    return out.items;
+}
+
+/// A stored response freshened by a 304 (`rfc.freshen`). One whose body a
+/// plugin changed is freshened as the parent's response it was made from
+/// (its strong ETag, which the 304 names), and stays as changed: its ETag
+/// weak, no length or digests the 304 brings.
+fn freshenStored(arena: std.mem.Allocator, stored: []const Field, not_modified: []const Field, received: i64) !?[]const Field {
+    const from = http.get(stored, http.transformed_from) orelse return rfc.freshen(arena, stored, not_modified, received);
+    const as_parent = try http.set(arena, stored, "ETag", from);
+    const out = (try rfc.freshen(arena, as_parent, not_modified, received)) orelse return null;
+    return try transformedFields(arena, out);
+}
+
 fn storedFields(arena: std.mem.Allocator, fields: []const Field) ![]const Field {
     var out: std.ArrayList(Field) = try .initCapacity(arena, fields.len);
     for (fields) |f| if (rfc.storedField(f.name)) out.appendAssumeCapacity(f);
@@ -2394,4 +2661,39 @@ test pathOf {
     try std.testing.expectEqualStrings("/", pathOf("http://h"));
     try std.testing.expectEqualStrings("/", pathOf("http://h?x=/_stats"));
     try std.testing.expectEqualStrings("/_stats", pathOf("/_stats?u=http://x/y"));
+}
+
+test "a changed body's fields: a weak ETag, and a 304 to the parent's freshens it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const parent_fields = [_]Field{
+        .{ .name = "ETag", .value = "\"v1\"" },
+        .{ .name = "Content-Length", .value = "10" },
+        .{ .name = "Repr-Digest", .value = "sha-256=:x:" },
+        .{ .name = "Cache-Control", .value = "max-age=0" },
+    };
+    try std.testing.expect(try transformable(ar, 200, &parent_fields));
+    try std.testing.expect(!try transformable(ar, 206, &parent_fields));
+    try std.testing.expect(!try transformable(ar, 200, &.{.{ .name = "Cache-Control", .value = "max-age=60, no-transform" }}));
+    try std.testing.expect(!try transformable(ar, 200, &.{.{ .name = "Content-Encoding", .value = "gzip" }}));
+    try std.testing.expect(try transformable(ar, 200, &.{.{ .name = "Content-Encoding", .value = "identity" }}));
+
+    const stored = try transformedFields(ar, &parent_fields);
+    try std.testing.expectEqualStrings("W/\"v1\"", http.get(stored, "ETag").?);
+    try std.testing.expectEqualStrings("\"v1\"", http.get(stored, http.transformed_from).?);
+    try std.testing.expect(http.get(stored, "Content-Length") == null and http.get(stored, "Repr-Digest") == null);
+    // Never sent.
+    try std.testing.expect(!http.sendable(.{ .name = http.transformed_from, .value = "\"v1\"" }));
+
+    // The parent's 304, naming its strong ETag: the stored response is
+    // freshened, and stays as changed.
+    const nm = [_]Field{ .{ .name = "ETag", .value = "\"v1\"" }, .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Repr-Digest", .value = "sha-256=:x:" } };
+    const fresh = (try freshenStored(ar, stored, &nm, 1000)).?;
+    try std.testing.expectEqualStrings("W/\"v1\"", http.get(fresh, "ETag").?);
+    try std.testing.expectEqualStrings("max-age=60", http.get(fresh, "Cache-Control").?);
+    try std.testing.expect(http.get(fresh, "Repr-Digest") == null);
+    try std.testing.expectEqualStrings("\"v1\"", http.get(fresh, http.transformed_from).?);
+    // A 304 for another representation freshens nothing.
+    try std.testing.expect(try freshenStored(ar, stored, &.{.{ .name = "ETag", .value = "\"v2\"" }}, 1000) == null);
 }

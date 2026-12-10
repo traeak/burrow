@@ -95,7 +95,7 @@ pub const Library = struct {
         };
         const get: *const fn () callconv(.c) *const abi.Plugin = @ptrCast(sym);
         const desc = get();
-        if (desc.version != abi.version or desc.size < @sizeOf(abi.Plugin)) {
+        if (desc.version != abi.version or desc.size < abi.Plugin.first_size) {
             diag.set("plugin '{s}': plugin interface version {d}; burrow has {d}", .{ path, desc.version, abi.version });
             return error.InvalidPlugin;
         }
@@ -206,6 +206,8 @@ pub const Instance = struct {
     lib: *Library,
     state: ?*anyopaque,
     hooks: u32,
+    /// The plugin can make response bodies (`transform`).
+    can_transform: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, lib: *Library, config: []const u8, diag: *Diagnostic) (Error || error{OutOfMemory})!*Instance {
         var why: abi.Message = .{};
@@ -217,7 +219,12 @@ pub const Instance = struct {
             lib.desc.deinit(state);
             return err;
         };
-        inst.* = .{ .lib = lib, .state = state, .hooks = lib.desc.hooks };
+        inst.* = .{
+            .lib = lib,
+            .state = state,
+            .hooks = lib.desc.hooks,
+            .can_transform = lib.desc.has("transform") and lib.desc.transform != null,
+        };
         return inst;
     }
 
@@ -228,6 +235,12 @@ pub const Instance = struct {
 
     pub fn has(inst: *const Instance, hook: plan.Hook) bool {
         return inst.hooks & (@as(u32, 1) << @intCast(@backingInt(hook))) != 0;
+    }
+
+    /// Runs the plugin's `transform` on `body`; false if it failed.
+    pub fn transform(inst: *const Instance, body: *const abi.BodyIo) bool {
+        const f = inst.lib.desc.transform.?;
+        return f(inst.state, body) == .proceed;
     }
 
     /// Runs the plugin's `hook` on `host`'s request; false if it failed.
@@ -261,6 +274,7 @@ pub const host_api: abi.Host = .{
     .state_get = stateGet,
     .state_set = stateSet,
     .txn_id = txnId,
+    .transform_body = transformBody,
 };
 
 fn hostOf(txn: *abi.Handle) *Host {
@@ -496,6 +510,20 @@ fn stateSet(txn: *abi.Handle, name: abi.Str, value: ?*const abi.Str) callconv(.c
     const n = h.arena.dupe(u8, name.slice()) catch return .failed;
     const v = if (value) |p| h.arena.dupe(u8, p.slice()) catch return .failed else null;
     s.set(h.arena, n, v) catch return .failed;
+    return .ok;
+}
+
+/// Only the plugin running, in read_response, for a response the handler
+/// says may be changed (`Host.transform_ok`), and only one plugin per
+/// response.
+fn transformBody(txn: *abi.Handle) callconv(.c) abi.Rc {
+    const h = hostOf(txn);
+    if (h.hook != .read_response) return .failed;
+    const p = h.plugin orelse return .failed;
+    if (!p.can_transform) return .failed;
+    if (!h.transform_ok) return .absent;
+    if (h.transform) |t| return if (t == p) .ok else .absent;
+    h.transform = p;
     return .ok;
 }
 

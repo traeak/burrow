@@ -171,6 +171,73 @@ pub const Txn = struct {
     pub fn id(t: Txn) u64 {
         return host_api.txn_id(t.raw);
     }
+
+    /// In `readResponse`: this plugin's `transformBody` makes the body of
+    /// this response, which burrow then stores and serves as it would the
+    /// parent's. False when this response's body cannot be changed: not a
+    /// 200 with a body; `Cache-Control: no-transform`; a Content-Encoding
+    /// (remove Accept-Encoding in `sendRequest`, or let burrow, which asks
+    /// for identity where a plugin can transform); a Range request sent
+    /// on as it came; another plugin already chose to.
+    pub fn transformBody(t: Txn) bool {
+        if (!host_api.has("transform_body")) return false;
+        return host_api.transform_body(t.raw) == .ok;
+    }
+};
+
+/// A response body on its way through `transformBody`: `in` is the
+/// parent's body, `out` the body that replaces it. Reading waits for the
+/// parent; a failure to read or write means the parent failed or the
+/// client went, and the transform should return the error.
+pub const Body = struct {
+    raw: *const abi.BodyIo,
+    in: std.Io.Reader,
+    out: std.Io.Writer,
+
+    pub fn status(b: *const Body) u16 {
+        return b.raw.status;
+    }
+
+    /// The first value of the response's field `name`.
+    pub fn header(b: *const Body, name: []const u8) ?[]const u8 {
+        var out: abi.Str = .{};
+        return if (b.raw.field_get(b.raw.handle, .of(name), 0, &out) == .ok) out.slice() else null;
+    }
+
+    /// The rest of the parent's body, up to `limit` bytes (more is
+    /// `error.StreamTooLong`): for a transform that needs it whole.
+    pub fn readAll(b: *Body, gpa: std.mem.Allocator, limit: usize) ![]u8 {
+        return b.in.allocRemaining(gpa, .limited(limit));
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const b: *Body = @alignCast(@fieldParentPtr("in", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        var n: usize = 0;
+        if (b.raw.read(b.raw.handle, dest.ptr, dest.len, &n) != .ok) return error.ReadFailed;
+        if (n == 0) return error.EndOfStream;
+        w.advance(n);
+        return n;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const b: *Body = @alignCast(@fieldParentPtr("out", w));
+        try b.put(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try b.put(d);
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| try b.put(last);
+        return n + last.len * splat;
+    }
+
+    fn put(b: *Body, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        if (b.raw.write(b.raw.handle, .of(bytes)) != .ok) return error.WriteFailed;
+    }
 };
 
 /// A line in burrow's log (stderr), after the plugin's name.
@@ -197,6 +264,9 @@ const hook_methods = .{
 /// - Any of `pub fn remap`, `sendRequest`, `readResponse`, `sendResponse`,
 ///   each `fn (self: *T, txn: Txn) !void`. An error is logged and gives
 ///   the client a 500.
+/// - `pub fn transformBody(self: *T, body: *Body) !void`, to change the
+///   bodies of the responses `readResponse` chose (`Txn.transformBody`):
+///   read `body.in`, write `body.out`.
 ///
 /// Call it in a `comptime` block of the plugin's root file.
 pub fn exportPlugin(comptime T: type, comptime name: []const u8) void {
@@ -213,7 +283,26 @@ pub fn exportPlugin(comptime T: type, comptime name: []const u8) void {
             .init = init,
             .deinit = deinit,
             .run = run,
+            .transform = if (@hasDecl(T, "transformBody")) transform else null,
         };
+
+        fn transform(instance: ?*anyopaque, raw: *const abi.BodyIo) callconv(.c) abi.Result {
+            const self: *T = @ptrCast(@alignCast(instance.?));
+            var in_buf: [16 * 1024]u8 = undefined;
+            var out_buf: [16 * 1024]u8 = undefined;
+            var body: Body = .{
+                .raw = raw,
+                .in = .{ .vtable = &.{ .stream = Body.stream }, .buffer = &in_buf, .seek = 0, .end = 0 },
+                .out = .{ .vtable = &.{ .drain = Body.drain }, .buffer = &out_buf, .end = 0 },
+            };
+            T.transformBody(self, &body) catch |err| {
+                // burrow knows of a failed read or write itself.
+                if (err != error.ReadFailed and err != error.WriteFailed) log(.err, "transformBody: {s}", .{@errorName(err)});
+                return .fail;
+            };
+            body.out.flush() catch return .fail;
+            return .proceed;
+        }
 
         fn get() callconv(.c) *const abi.Plugin {
             return &desc;

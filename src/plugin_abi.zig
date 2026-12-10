@@ -123,6 +123,39 @@ pub const Host = extern struct {
     state_set: *const fn (txn: *Handle, name: Str, value: ?*const Str) callconv(.c) Rc,
     /// burrow's id for the request, as in the access log.
     txn_id: *const fn (txn: *Handle) callconv(.c) u64,
+
+    // Added after the first release of version 1: a plugin checks `size`
+    // before calling them (`has`).
+
+    /// In read_response: the plugin's `transform` makes the body of this
+    /// response. `absent` when this response's body cannot be changed:
+    /// not a 200 with a body, `no-transform`, a Content-Encoding, a
+    /// forwarded Range, another plugin's transform already chosen.
+    transform_body: *const fn (txn: *Handle) callconv(.c) Rc,
+
+    /// Whether burrow's `Host` has `field` (a burrow older than the plugin
+    /// may not).
+    pub fn has(h: *const Host, comptime field: []const u8) bool {
+        return h.size >= @offsetOf(Host, field) + @sizeOf(@FieldType(Host, field));
+    }
+};
+
+/// A response body on its way through a plugin's `transform`: the
+/// parent's body to read, and the body to write in its place. Valid only
+/// during the call.
+pub const BodyIo = extern struct {
+    handle: *anyopaque,
+    /// Reads up to `len` bytes of the parent's body into `buf`, waiting
+    /// for them; `n.*` 0 at its end. `failed` when the parent fails or
+    /// the request has gone.
+    read: *const fn (handle: *anyopaque, buf: [*]u8, len: usize, n: *usize) callconv(.c) Rc,
+    /// Appends to the new body. `failed` when it cannot be taken (the
+    /// client has gone): the plugin should stop.
+    write: *const fn (handle: *anyopaque, bytes: Str) callconv(.c) Rc,
+    /// The response's fields, as read_response left them: the `nth` value
+    /// of `name`.
+    field_get: *const fn (handle: *anyopaque, name: Str, nth: u32, out: *Str) callconv(.c) Rc,
+    status: u16,
 };
 
 pub const Message = extern struct {
@@ -144,4 +177,22 @@ pub const Plugin = extern struct {
     init: *const fn (host: *const Host, config: Str, why: *Message) callconv(.c) ?*anyopaque,
     deinit: *const fn (instance: ?*anyopaque) callconv(.c) void,
     run: *const fn (instance: ?*anyopaque, hook: Hook, txn: *Handle) callconv(.c) Result,
+
+    // Added after the first release of version 1: burrow checks `size`
+    // before reading them (`has`).
+
+    /// Makes a response's new body, for a response the plugin chose in
+    /// read_response (`Host.transform_body`); null for a plugin that
+    /// changes no bodies. On the request's own task, which waits for it.
+    transform: ?*const fn (instance: ?*anyopaque, body: *const BodyIo) callconv(.c) Result = null,
+
+    /// Whether the plugin's descriptor has `field` (a plugin built against
+    /// an older burrow may not).
+    pub fn has(p: *const Plugin, comptime field: []const u8) bool {
+        return p.size >= @offsetOf(Plugin, field) + @sizeOf(@FieldType(Plugin, field));
+    }
+
+    /// The size of the first release of version 1's descriptor: the least
+    /// burrow takes.
+    pub const first_size = @offsetOf(Plugin, "transform");
 };

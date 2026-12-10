@@ -143,13 +143,14 @@ A hook is a method of the plugin's type, `fn (self: *T, txn: bp.Txn) !void`:
 | `sendRequest` | on each request to a parent | and that request |
 | `readResponse` | on the parent's response head, before it is stored | and that response |
 | `sendResponse` | on every response to a client | and that response |
+| `transformBody` | for a response `readResponse` chose: its body (see [Changing bodies](#changing-bodies)) | |
 
 burrow runs no `read_request` hook (it would come before remap picks the
 rule). A hook that returns an error is logged, and the client gets a 500.
 
 Hooks run on whichever thread serves the request, many at once: an
 instance's state must be safe to share. A hook must not block; it has no
-way to wait on the network.
+way to wait on the network, but for `transformBody`'s reads of the body.
 
 ## What a hook can do
 
@@ -183,7 +184,91 @@ A call burrow refuses is `error.HostFailure`. Strings burrow gives a
 hook live until the request ends. Strings a hook
 gives burrow are copied, so a hook may pass its own buffers.
 
-Plugins cannot read or change response bodies yet.
+## Changing bodies
+
+A plugin can make a response's body in place of the parent's: every "a"
+doubled, a page rewritten, a format converted. It chooses to in
+`readResponse`, for that one response, and its `transformBody` makes the
+body:
+
+```zig
+pub fn readResponse(self: *T, txn: bp.Txn) !void {
+    const ct = txn.header(.server_response, "Content-Type") orelse return;
+    if (std.mem.startsWith(u8, ct, "text/html")) _ = txn.transformBody();
+}
+
+pub fn transformBody(self: *T, body: *bp.Body) !void {
+    while (true) {
+        const chunk = body.in.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        try rewrite(chunk, &body.out);
+        body.in.toss(chunk.len);
+    }
+}
+```
+
+`body.in` is the parent's body, as it arrives; `body.out` is the new one.
+Reading waits for the parent, on the request's own thread or fiber, as
+any of its reads do. A transform that needs the whole body reads it with
+`body.readAll(gpa, limit)`. `body.header(name)` and `body.status()` give
+the response as `readResponse` left it.
+
+`txn.transformBody()` is false, and the body is left alone, when burrow
+cannot change this response's body:
+
+- It is not a 200 with a body (a 304, a redirect, an error, a HEAD
+  answered without one).
+- It is marked `Cache-Control: no-transform` (RFC 9111 §5.2.2.6).
+- It has a Content-Encoding. Where a rule has a plugin that can change
+  bodies, burrow asks its parents for `Accept-Encoding: identity`, so this
+  is the parent's own choice. It also stores and matches responses as for
+  `identity`, so a parent's `Vary: Accept-Encoding` does not keep one
+  changed body per client encoding.
+- It answers a Range request sent on as it came (`range_miss = .forward`).
+  Where a rule has such a plugin, burrow fetches a missed Range request
+  whole instead, so ranges are of the changed body.
+- Another plugin already chose to change it: one per response.
+
+burrow can still leave the body alone after `transformBody()` was true,
+if a later step changes the response so that one of these holds.
+
+What burrow then does with the changed body:
+
+- **Its fields** lose what describes the parent's bytes: Content-Length,
+  and digests (Content-MD5, Digest, Content-Digest, Repr-Digest). A strong
+  ETag becomes weak (RFC 9110 §8.8.1): it no longer names these bytes.
+- **Up to `max_object_bytes`**, it is kept whole, then stored and served
+  as a parent's response is, with its new length; ranges are of it.
+  Requests collapsed onto the fetch wait for it, and get it too.
+- **Past `max_object_bytes`**, it goes to this client as it is made,
+  chunked, and is not stored; collapsed requests fetch their own.
+- **Revalidating** a stored changed body sends its weak ETag; the
+  parent's 304 to it freshens the stored response, which stays as
+  changed. burrow keeps the parent's strong ETag beside it for that, and
+  never sends it.
+- **If it fails** (the plugin returns an error, the parent fails), a
+  body not yet sent gives the client a 502 (a 504 if the parent timed
+  out) and nothing is stored; one being sent is cut off, the connection
+  closed, so the client cannot take it as whole.
+
+What a body depends on, the cache must too. A transform that depends on
+the request (who asks, what they accept) adds a `Vary` naming those fields,
+as examples/plugins/stamp.zig does for `X-Transform`. A stored body keeps
+the change it was stored with: after a plugin or its config changes,
+stored bodies are as before until they are fetched again.
+
+Bodies from Traffic Server's cache (cyclone), served as stored or after
+a parent's 304, are as Traffic Server stored them: no plugin sees them.
+
+A request's own `Cache-Control: no-transform` (RFC 9111 §5.2.1.6, which
+asks rather than requires) is not honoured: every client gets the one
+stored body. A response's is.
+
+Listing a plugin that can change bodies changes how burrow fetches for
+the rule even where the plugin leaves a body alone (`identity`, Range
+requests fetched whole): list it only on the rules that need it.
 
 ## What a plugin is trusted with
 
