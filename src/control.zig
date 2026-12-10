@@ -161,7 +161,9 @@ pub const Control = struct {
     /// then makes the result current.
     fn install(c: *Control, arena: std.mem.Allocator, sources: Live.Sources, write: ?Write) Outcome {
         var ldiag: Live.Diagnostic = .{};
-        const new = Live.loadFrom(c.gpa, c.io, sources, c.cache_names, c.counters, &ldiag) catch |err|
+        var from = sources;
+        from.plugin_dir = c.running.plugin_dir;
+        const new = Live.loadFrom(c.gpa, c.io, from, c.cache_names, c.counters, &ldiag) catch |err|
             return failed(arena, if (err == error.OutOfMemory) 500 else 400, "{s}", .{if (err == error.OutOfMemory) "out of memory" else ldiag.message});
         if (c.serving_https and new.certs == null) {
             new.release();

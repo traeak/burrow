@@ -1,0 +1,306 @@
+//! Plugins, loaded: the example plugin (examples/plugins/stamp.zig), built
+//! twice, as "a" and "b".
+
+const std = @import("std");
+const burrow = @import("burrow");
+const paths = @import("test_plugins");
+
+const plugin = burrow.plugin;
+const rules_host = burrow.rules_host;
+const Live = burrow.live.Live;
+const Host = rules_host.Host;
+const Msg = rules_host.Msg;
+
+const testing = std.testing;
+
+/// A plugin directory with `stamp.so`, built as `which`.
+const Dir = struct {
+    tmp: testing.TmpDir,
+    path: [:0]const u8,
+
+    fn init(a: std.mem.Allocator, which: []const u8) !Dir {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+        var d: Dir = .{ .tmp = tmp, .path = path };
+        try d.put(a, which);
+        return d;
+    }
+
+    /// Replaces `stamp.so` with the `which` build, as a rebuild would.
+    fn put(d: *Dir, a: std.mem.Allocator, which: []const u8) !void {
+        const src = if (std.mem.eql(u8, which, "a")) paths.stamp_a else paths.stamp_b;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, src, a, .limited(64 << 20));
+        defer a.free(bytes);
+        try d.tmp.dir.writeFile(testing.io, .{ .sub_path = "stamp.so.new", .data = bytes });
+        try d.tmp.dir.rename("stamp.so.new", d.tmp.dir, "stamp.so", testing.io);
+    }
+
+    fn deinit(d: *Dir, a: std.mem.Allocator) void {
+        a.free(d.path);
+        d.tmp.cleanup();
+    }
+};
+
+/// A request as a hook sees it.
+const Req = struct {
+    req: Msg,
+    resp: Msg,
+    url: rules_host.ClientUrl,
+    states: rules_host.States = .{},
+    host: Host,
+
+    fn init(r: *Req, arena: std.mem.Allocator, fields: []const burrow.http.Field) !void {
+        r.* = .{
+            .req = try .init(arena, fields, 0),
+            .resp = try .init(arena, &.{.{ .name = "Content-Type", .value = "text/plain" }}, 200),
+            .url = rules_host.ClientUrl.parse("http://o/a?q").?,
+            .host = .{ .arena = arena, .now_s = 0, .txn_id = 7 },
+        };
+        r.host.url = &r.url;
+        r.host.states = &r.states;
+        r.host.msgs[@backingInt(rules_host.Target.client_request)] = &r.req;
+        r.host.msgs[@backingInt(rules_host.Target.client_response)] = &r.resp;
+    }
+
+    fn header(r: *Req, m: *const Msg, name: []const u8) !?[]const u8 {
+        const fields = try m.fields(r.host.arena);
+        return burrow.http.get(fields, name);
+    }
+};
+
+test "a plugin changes messages, answers in remap, and sets states" {
+    const a = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+
+    var diag: plugin.Diagnostic = .{};
+    const lib = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+    defer lib.unload();
+    try testing.expectEqualStrings("stamp", lib.name());
+    const inst = try plugin.Instance.init(a, lib, "one", &diag);
+    defer inst.deinit(a);
+    inline for (.{ .remap, .send_request, .read_response, .send_response }) |hook| try testing.expect(inst.has(hook));
+    try testing.expect(!inst.has(.read_request));
+    const set: rules_host.Set = .{ .steps = &.{.{ .plugin = inst }} };
+    try testing.expect(set.has(.remap) and !(rules_host.Set{}).has(.remap));
+
+    var r: Req = undefined;
+    try r.init(arena, &.{.{ .name = "Host", .value = "h" }});
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .remap, &r.host));
+    try testing.expect(r.host.answer == null);
+    try testing.expectEqualStrings("a", (try r.header(&r.req, "X-Stamp-Seen")).?);
+    try testing.expectEqualStrings("one", r.states.get("stamp").?);
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .send_response, &r.host));
+    try testing.expectEqualStrings("a/one", (try r.header(&r.resp, "X-Stamp")).?);
+
+    // X-Deny: answered, in remap.
+    var d: Req = undefined;
+    try d.init(arena, &.{.{ .name = "X-Deny", .value = "1" }});
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .remap, &d.host));
+    try testing.expectEqual(@as(u16, 403), d.host.answer.?.respond.status);
+    try testing.expectEqualStrings("denied by stamp\n", d.host.answer.?.respond.body);
+
+    // A hook's error fails the request.
+    var f: Req = undefined;
+    try f.init(arena, &.{.{ .name = "X-Fail", .value = "1" }});
+    try testing.expectEqual(rules_host.Outcome.failed, rules_host.run(set, .remap, &f.host));
+}
+
+test "the host refuses what a hook cannot do" {
+    const a = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const api = &plugin.host_api;
+    var r: Req = undefined;
+    try r.init(arena, &.{ .{ .name = "A", .value = "1" }, .{ .name = "a", .value = "2" }, .{ .name = "B", .value = "3" } });
+    r.host.hook = .remap;
+    const txn: *burrow.plugin.abi.Handle = @ptrCast(&r.host);
+    const S = burrow.plugin.abi.Str;
+    var out: S = .{};
+    // The nth value, and the fields in order.
+    try testing.expectEqual(.ok, api.field_get(txn, .client_request, .of("a"), 1, &out));
+    try testing.expectEqualStrings("2", out.slice());
+    try testing.expectEqual(.absent, api.field_get(txn, .client_request, .of("a"), 2, &out));
+    var name: S = .{};
+    try testing.expectEqual(.ok, api.field_at(txn, .client_request, 2, &name, &out));
+    try testing.expectEqualStrings("B", name.slice());
+    try testing.expectEqual(.absent, api.field_at(txn, .client_request, 3, &name, &out));
+    // Set replaces every value; remove takes them all.
+    try testing.expectEqual(.ok, api.field_set(txn, .client_request, .of("A"), .of("x")));
+    try testing.expectEqual(.absent, api.field_get(txn, .client_request, .of("A"), 1, &out));
+    try testing.expectEqual(.ok, api.field_remove(txn, .client_request, .of("a")));
+    try testing.expectEqual(.absent, api.field_get(txn, .client_request, .of("A"), 0, &out));
+    // A value that would end the field, a name that is not a token.
+    try testing.expectEqual(.failed, api.field_set(txn, .client_request, .of("C"), .of("x\r\nEvil: 1")));
+    try testing.expectEqual(.failed, api.field_add(txn, .client_request, .of("C D"), .of("x")));
+    // In send_response, from here.
+    r.host.hook = .send_response;
+    // A message this hook does not have.
+    try testing.expectEqual(.failed, api.field_get(txn, .server_response, .of("A"), 0, &out));
+    // One it has but is not for: a change would reach no one.
+    try testing.expectEqual(.failed, api.field_set(txn, .client_request, .of("C"), .of("x")));
+    try testing.expectEqual(.failed, api.field_remove(txn, .client_request, .of("B")));
+    try testing.expectEqual(.failed, api.url_set(txn, .path, .of("b")));
+    // Fields burrow writes itself.
+    try testing.expectEqual(.ok, api.field_set(txn, .client_response, .of("X-Ok"), .of("1")));
+    for ([_][]const u8{ "Content-Length", "transfer-encoding", "Connection", "Age", "Accept-Ranges", "Content-Range" }) |n| {
+        try testing.expectEqual(.failed, api.field_set(txn, .client_response, .of(n), .of("1")));
+        try testing.expectEqual(.failed, api.field_remove(txn, .client_response, .of(n)));
+    }
+    // Statuses: the hook's response only; none without a body, no 206.
+    try testing.expectEqual(.ok, api.status_set(txn, .client_response, 503));
+    for ([_]u16{ 101, 204, 205, 206, 304, 600 }) |code| try testing.expectEqual(.failed, api.status_set(txn, .client_response, code));
+    try testing.expectEqual(.failed, api.status_set(txn, .client_request, 503));
+    // Answers are for remap.
+    try testing.expectEqual(.failed, api.respond(txn, 403, .of(""), .of("text/plain")));
+    try testing.expectEqual(.failed, api.redirect(txn, 302, .of("http://x/")));
+    r.host.hook = .remap;
+    try testing.expectEqual(.failed, api.respond(txn, 205, .of(""), .of("text/plain")));
+    try testing.expectEqual(.failed, api.field_set(txn, .client_request, .of("Content-Length"), .of("1")));
+    try testing.expectEqual(.ok, api.field_set(txn, .client_request, .of("C"), .of("x")));
+    try testing.expectEqual(.failed, api.redirect(txn, 200, .of("http://x/")));
+    try testing.expectEqual(.failed, api.redirect(txn, 302, .of("http://x/\r\nA: b")));
+    try testing.expectEqual(.ok, api.redirect(txn, 302, .of("http://x/")));
+    // Only the path and the query are set.
+    try testing.expectEqual(.failed, api.url_set(txn, .host, .of("evil")));
+    try testing.expectEqual(.ok, api.url_set(txn, .path, .of("b/c")));
+    try testing.expectEqualStrings("/b/c?q", try r.url.target(arena));
+    try testing.expectEqual(.ok, api.url_get(txn, .port, &out));
+    try testing.expectEqualStrings("80", out.slice());
+    try testing.expectEqual(@as(u64, 7), api.txn_id(txn));
+}
+
+test "plugins that cannot load are refused, with why" {
+    const a = testing.allocator;
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    var diag: plugin.Diagnostic = .{};
+    try testing.expectError(error.InvalidPlugin, plugin.Library.load(a, testing.io, "", "stamp.so", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "plugin_dir") != null);
+    try testing.expectError(error.InvalidPlugin, plugin.Library.load(a, testing.io, dir.path, "../stamp.so", &diag));
+    try testing.expectError(error.InvalidPlugin, plugin.Library.load(a, testing.io, dir.path, "nothing.so", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "FileNotFound") != null);
+    // Not a library.
+    try dir.tmp.dir.writeFile(testing.io, .{ .sub_path = "text.so", .data = "not a library" });
+    try testing.expectError(error.InvalidPlugin, plugin.Library.load(a, testing.io, dir.path, "text.so", &diag));
+
+    const lib = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+    defer lib.unload();
+    try testing.expectError(error.InvalidPlugin, plugin.Instance.init(a, lib, "fail", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "ConfigRefused") != null);
+}
+
+/// A config generation, with `remap` (ZON) as its rules.
+fn loadLive(a: std.mem.Allocator, counters: *burrow.stats.Counters, plugin_dir: []const u8, remap: []const u8) !*Live {
+    var diag: Live.Diagnostic = .{};
+    return Live.loadFrom(a, testing.io, .{
+        .cfg_path = "burrow.zon",
+        .cfg_bytes = ".{ .remap_rules_file = \"remap.zon\" }",
+        .remap_bytes = remap,
+        .plugin_dir = plugin_dir,
+    }, &.{""}, counters, &diag) catch |err| {
+        std.debug.print("loadLive: {s}\n", .{diag.message});
+        return err;
+    };
+}
+
+const remap_zon =
+    \\.{
+    \\    .retry_num = 0, .timeout_ms = 1000, .retry_codes = .{}, .parent_selection = .round_robin,
+    \\    .plugins = .{ .{ .file = "stamp.so", .config = "global" } },
+    \\    .rules = .{
+    \\        .{ .name = "r", .from = "http://x/", .to = .{ .{ .url = "http://o/" } },
+    \\           .plugins = .{ .{ .file = "stamp.so", .config = "own" } } },
+    \\        .{ .name = "s", .from = "http://y/", .to = .{ .{ .url = "http://o/" } } },
+    \\    },
+    \\}
+;
+
+/// The X-Stamp values `l`'s rule `rule` gives a response.
+fn stamps(arena: std.mem.Allocator, l: *Live, rule: usize) ![]const []const u8 {
+    var r: Req = undefined;
+    try r.init(arena, &.{});
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(l.rule_sets[rule], .send_response, &r.host));
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try r.resp.fields(arena)) |f| if (std.ascii.eqlIgnoreCase(f.name, "X-Stamp")) try out.append(arena, f.value);
+    return out.items;
+}
+
+test "a reload runs the rebuilt plugin; the old copy unloads when its last request ends" {
+    const a = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var counters: burrow.stats.Counters = .init(a, testing.io);
+    defer counters.deinit();
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+
+    const old = try loadLive(a, &counters, dir.path, remap_zon);
+    // One library, an instance per listing: global first, then the rule's.
+    try testing.expectEqual(@as(usize, 1), old.plugins.libs.items.len);
+    try testing.expectEqual(@as(usize, 2), old.plugins.instances.items.len);
+    const got = try stamps(arena, old, 0);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqualStrings("a/global", got[0]);
+    try testing.expectEqualStrings("a/own", got[1]);
+    try testing.expectEqualStrings("a/global", (try stamps(arena, old, 1))[0]);
+
+    // A request in flight on the old generation; the library is rebuilt
+    // and burrow reloads.
+    const in_flight = old.retain();
+    const old_name = try a.dupe(u8, old.plugins.libs.items[0].memfd_name);
+    defer a.free(old_name);
+    try dir.put(a, "b");
+    const new = try loadLive(a, &counters, dir.path, remap_zon);
+    defer new.release();
+    old.release();
+
+    // Each generation runs its own build.
+    try testing.expectEqualStrings("b/own", (try stamps(arena, new, 0))[1]);
+    try testing.expectEqualStrings("a/own", (try stamps(arena, in_flight, 0))[1]);
+    try testing.expect(plugin.mapped(old_name));
+    in_flight.release();
+    try testing.expect(!plugin.mapped(old_name));
+    try testing.expect(plugin.mapped(new.plugins.libs.items[0].memfd_name));
+    try testing.expectEqualStrings("b/global", (try stamps(arena, new, 1))[0]);
+}
+
+test "a config with plugins needs plugin_dir, and a plugin that loads" {
+    const a = testing.allocator;
+    var counters: burrow.stats.Counters = .init(a, testing.io);
+    defer counters.deinit();
+    var diag: Live.Diagnostic = .{};
+    const sources: Live.Sources = .{
+        .cfg_path = "burrow.zon",
+        .cfg_bytes = ".{ .remap_rules_file = \"remap.zon\" }",
+        .remap_bytes = remap_zon,
+        .plugin_dir = "",
+    };
+    try testing.expectError(error.InvalidPlugin, Live.loadFrom(a, testing.io, sources, &.{""}, &counters, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "plugin_dir") != null);
+
+    // The second instance refuses its config: the first, and the library,
+    // are unloaded again.
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    var refused = sources;
+    refused.plugin_dir = dir.path;
+    refused.remap_bytes = std.mem.replaceOwned(u8, a, remap_zon, "\"own\"", "\"fail\"") catch unreachable;
+    defer a.free(refused.remap_bytes.?);
+    try testing.expectError(error.InvalidPlugin, Live.loadFrom(a, testing.io, refused, &.{""}, &counters, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "ConfigRefused") != null);
+    try testing.expect(!mappedAny());
+}
+
+/// Whether any plugin copy is still loaded.
+fn mappedAny() bool {
+    var buf: [256 * 1024]u8 = undefined;
+    const bytes = std.Io.Dir.cwd().readFile(testing.io, "/proc/self/maps", &buf) catch return true;
+    return std.mem.indexOf(u8, bytes, "/memfd:burrow-plugin-") != null;
+}

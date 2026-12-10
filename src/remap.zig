@@ -75,6 +75,8 @@ pub const Rule = struct {
     /// The rule's own rules file (burrow rules), run after the top-level
     /// one; null for none.
     rules_file: ?[]const u8 = null,
+    /// The rule's own plugins, run after its rules file.
+    plugins: []const PluginRef = &.{},
 
     pub fn allowed(r: *const Rule, ip: Ip) bool {
         return allowedBy(r.allow, r.deny, ip);
@@ -147,6 +149,9 @@ pub const Rules = struct {
     rules: []const Rule,
     /// The rules file every rule runs first; null for none.
     rules_file: ?[]const u8 = null,
+    /// The plugins every rule runs, after that rules file and before the
+    /// rule's own.
+    plugins: []const PluginRef = &.{},
     /// Who may read the stats endpoints.
     stats_allow: []const Cidr = &.{},
     stats_deny: []const Cidr = &.{},
@@ -269,6 +274,14 @@ const RuleFile = struct {
     cache_name: ?[]const u8 = null,
     range_miss: ?RangeMiss = null,
     rules_file: ?[]const u8 = null,
+    plugins: []const PluginRef = &.{},
+};
+
+/// A plugin a rule runs (docs/plugins.md): a library in `plugin_dir`, and
+/// the string its instance is made with.
+pub const PluginRef = struct {
+    file: []const u8,
+    config: []const u8 = "",
 };
 
 const StatsFile = struct {
@@ -286,6 +299,7 @@ pub const RulesFile = struct {
     parent_selection: ?ParentSelection = null,
     range_miss: ?RangeMiss = null,
     rules_file: ?[]const u8 = null,
+    plugins: []const PluginRef = &.{},
     stats: StatsFile = .{},
 };
 
@@ -325,7 +339,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
 
     if (j.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "retry code invalid: {d}", .{c});
 
-    var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file) };
+    var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file), .plugins = j.plugins };
     out.stats_allow = try cidrs(arena, j.stats.allow, diag);
     out.stats_deny = try cidrs(arena, j.stats.deny, diag);
 
@@ -379,6 +393,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
             .rules_file = nonEmpty(jr.rules_file),
+            .plugins = jr.plugins,
         };
         if (ps == .round_robin) {
             r.rr_next = try arena.create(std.atomic.Value(usize));

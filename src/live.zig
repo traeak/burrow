@@ -17,6 +17,7 @@ const watchdog = @import("watchdog.zig");
 const stats = @import("stats.zig");
 const tls = @import("tls.zig");
 const rules_host = @import("rules_host.zig");
+const plugin = @import("plugin.zig");
 const access_log = @import("access_log.zig");
 
 pub const Live = struct {
@@ -35,6 +36,10 @@ pub const Live = struct {
     rule_sets: []rules_host.Set,
     /// Every rules file loaded, each once.
     rule_files: []*rules_host.File,
+    /// This generation's copy of each plugin library, each once, and an
+    /// instance per place a plugin is listed. Unloaded with the
+    /// generation, when the last request using it ends.
+    plugins: Plugins,
 
     request_cache_control: bool,
     heuristic: rfc.Heuristic,
@@ -52,7 +57,7 @@ pub const Live = struct {
     /// last request using this version ends.
     access_log: ?access_log.Sink,
 
-    pub const Error = error{ InvalidConfig, InvalidRules, UnknownCache, InvalidCertificate };
+    pub const Error = error{ InvalidConfig, InvalidRules, InvalidPlugin, UnknownCache, InvalidCertificate };
 
     /// Why `load` failed, in the returned `Live`'s place.
     pub const Diagnostic = struct {
@@ -78,6 +83,9 @@ pub const Live = struct {
         cfg_path: []const u8,
         cfg_bytes: ?[]const u8 = null,
         remap_bytes: ?[]const u8 = null,
+        /// Where plugins load from: burrow's at start (`plugin_dir` is
+        /// taken up only by a restart); null for the config's own.
+        plugin_dir: ?[]const u8 = null,
     };
 
     /// `load`, from `sources`.
@@ -131,7 +139,9 @@ pub const Live = struct {
 
         var files: std.ArrayList(*rules_host.File) = .empty;
         errdefer for (files.items) |f| f.destroy(gpa);
-        const rule_sets = try loadRuleSets(gpa, arena, io, &rules, &counters.rules, &files, diag);
+        var plugins: Plugins = .{ .dir = sources.plugin_dir orelse cfg.plugin_dir };
+        errdefer plugins.unload(gpa);
+        const rule_sets = try loadRuleSets(gpa, arena, io, &rules, &counters.rules, &files, &plugins, diag);
 
         const certs = try loadCerts(gpa, arena, &cfg, rules.rules, diag);
         errdefer if (certs) |c| c.deinit();
@@ -159,6 +169,7 @@ pub const Live = struct {
             .parents = parents,
             .rule_sets = rule_sets,
             .rule_files = files.items,
+            .plugins = plugins,
             .request_cache_control = cfg.request_cache_control,
             .heuristic = .{
                 .lm_factor = cfg.heuristic_lm_factor,
@@ -195,25 +206,64 @@ pub const Live = struct {
         if (l.certs) |c| c.deinit();
         if (l.access_log) |*s| s.close();
         for (l.rule_files) |f| f.destroy(l.gpa);
+        l.plugins.unload(l.gpa);
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
         l.gpa.destroy(l);
     }
 
-    /// The rules files each rule runs: the top-level one, then its own.
-    /// A file named more than once is loaded once.
-    fn loadRuleSets(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rules: *const remap.Rules, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), diag: *Diagnostic) (Error || error{OutOfMemory})![]rules_host.Set {
+    /// What each rule runs: the top-level rules file and plugins, then
+    /// its own. A rules file named more than once is loaded once.
+    fn loadRuleSets(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rules: *const remap.Rules, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), plugins: *Plugins, diag: *Diagnostic) (Error || error{OutOfMemory})![]rules_host.Set {
         const sets = try arena.alloc(rules_host.Set, rules.rules.len);
+        var top_steps: std.ArrayList(rules_host.Set.Step) = .empty;
         const top = if (rules.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, diag) else null;
+        if (top) |f| try top_steps.append(arena, .{ .file = f });
+        for (rules.plugins) |ref| try top_steps.append(arena, .{ .plugin = try plugins.instance(gpa, io, ref, diag) });
         for (rules.rules, sets) |r, *set| {
             const own = if (r.rules_file) |p| try loadRulesFile(gpa, arena, io, p, registry, files, diag) else null;
-            var list: std.ArrayList(*rules_host.File) = .empty;
-            if (top) |f| try list.append(arena, f);
-            if (own) |f| if (f != top) try list.append(arena, f);
-            set.* = .{ .files = list.items };
+            var list: std.ArrayList(rules_host.Set.Step) = .empty;
+            try list.appendSlice(arena, top_steps.items);
+            if (own) |f| if (f != top) try list.append(arena, .{ .file = f });
+            for (r.plugins) |ref| try list.append(arena, .{ .plugin = try plugins.instance(gpa, io, ref, diag) });
+            set.* = .{ .steps = list.items };
         }
         return sets;
     }
+
+    /// A generation's plugin libraries and instances, as they are loaded.
+    /// Lists in `gpa`, as they outlive the arena's move.
+    pub const Plugins = struct {
+        dir: []const u8,
+        libs: std.ArrayList(*plugin.Library) = .empty,
+        instances: std.ArrayList(*plugin.Instance) = .empty,
+
+        fn instance(p: *Plugins, gpa: std.mem.Allocator, io: Io, ref: remap.PluginRef, diag: *Diagnostic) (Error || error{OutOfMemory})!*plugin.Instance {
+            var pdiag: plugin.Diagnostic = .{};
+            errdefer diag.set("{s}", .{pdiag.message});
+            const lib = for (p.libs.items) |l| {
+                if (std.mem.eql(u8, l.file, ref.file)) break l;
+            } else blk: {
+                try p.libs.ensureUnusedCapacity(gpa, 1);
+                const l = try plugin.Library.load(gpa, io, p.dir, ref.file, &pdiag);
+                p.libs.appendAssumeCapacity(l);
+                break :blk l;
+            };
+            try p.instances.ensureUnusedCapacity(gpa, 1);
+            const inst = try plugin.Instance.init(gpa, lib, ref.config, &pdiag);
+            p.instances.appendAssumeCapacity(inst);
+            return inst;
+        }
+
+        /// Every instance first, then the libraries: no code of a library
+        /// may run once it is unloaded.
+        fn unload(p: *Plugins, gpa: std.mem.Allocator) void {
+            for (p.instances.items) |i| i.deinit(gpa);
+            for (p.libs.items) |l| l.unload();
+            p.instances.deinit(gpa);
+            p.libs.deinit(gpa);
+        }
+    };
 
     fn loadRulesFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, path: []const u8, registry: *stats.RuleCounters, files: *std.ArrayList(*rules_host.File), diag: *Diagnostic) (Error || error{OutOfMemory})!*rules_host.File {
         for (files.items) |f| if (std.mem.eql(u8, f.path, path)) return f;

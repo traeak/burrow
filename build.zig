@@ -21,6 +21,14 @@ pub fn build(b: *std.Build) void {
     });
     rules.linkSystemLibrary("pcre2-8", .{ .use_pkg_config = .no });
 
+    // What a plugin imports (docs/plugins.md), and burrow's side of the
+    // same interface.
+    const plugin_sdk = b.addModule("burrow_plugin", .{
+        .root_source_file = b.path("src/plugin_sdk.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const mod = b.addModule("burrow", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -28,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cyclone", .module = cyclone },
             .{ .name = "rules", .module = rules },
+            .{ .name = "burrow_plugin", .module = plugin_sdk },
         },
         // HTTPS serving: the system OpenSSL (libssl 3).
         .link_libc = true,
@@ -54,8 +63,52 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run burrow").dependOn(&run_cmd.step);
 
+    // The example plugin, built twice under different labels: the tests
+    // load one, then reload with the other, as a rebuilt library.
+    const stamp_a = stampPlugin(b, target, optimize, plugin_sdk, "a");
+    const stamp_b = stampPlugin(b, target, optimize, plugin_sdk, "b");
+    // zig-out/lib/libstamp.so, and the "b" build beside it for
+    // tools/check-plugins.sh.
+    const plugins_step = b.step("plugins", "Build the example plugin");
+    plugins_step.dependOn(&b.addInstallArtifact(stamp_a, .{}).step);
+    plugins_step.dependOn(&b.addInstallArtifact(stamp_b, .{ .dest_sub_path = "libstamp-b.so" }).step);
+    const test_plugins = b.addOptions();
+    test_plugins.addOptionPath("stamp_a", stamp_a.getEmittedBin());
+    test_plugins.addOptionPath("stamp_b", stamp_b.getEmittedBin());
+    const plugin_test = b.createModule(.{
+        .root_source_file = b.path("src/plugin_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "burrow", .module = mod },
+            .{ .name = "test_plugins", .module = test_plugins.createModule() },
+        },
+        .link_libc = true,
+    });
+
     const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plugin_test })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rules })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
+}
+
+/// examples/plugins/stamp.zig, as a shared library, labelled `label`.
+fn stampPlugin(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, sdk: *std.Build.Module, label: []const u8) *std.Build.Step.Compile {
+    const options = b.addOptions();
+    options.addOption([]const u8, "build", label);
+    return b.addLibrary(.{
+        .name = "stamp",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/plugins/stamp.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burrow_plugin", .module = sdk },
+                .{ .name = "options", .module = options.createModule() },
+            },
+            .link_libc = true,
+        }),
+    });
 }

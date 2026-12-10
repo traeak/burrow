@@ -18,6 +18,9 @@
     // .max_object_bytes = 33554432, // larger responses are streamed, not stored
     // .share_window_bytes = 4194304, // held for requests sharing a larger one
     .remap_rules_file = "conf/remap.zon", // relative to where burrow runs
+    // Where remap.zon's plugins load from (docs/plugins.md); taken up only
+    // at a restart. "" (the default): no plugins.
+    // .plugin_dir = "/usr/lib/burrow/plugins",
     // Stats and config over HTTP on 127.0.0.1 (docs/management.md);
     // 0 turns it off.
     // .management_port = 9900,

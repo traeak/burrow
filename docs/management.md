@@ -144,6 +144,9 @@ finishes with the rules it started with, and gets its answer.
 
 ## Not managed here yet
 
-The rules files a rule runs (`rules_file`), certificates and keys, and
-the access log's file are files of their own: change them on disk and
-`POST /reload`. There is no history beyond the one `FILE.prev`.
+The rules files a rule runs (`rules_file`), plugin libraries,
+certificates and keys, and the access log's file are files of their own:
+change them on disk and `POST /reload`. A change to remap rules can list
+plugins (docs/plugins.md), but only files in burrow.zon's `plugin_dir`,
+which this port can change only for the next restart: it cannot load code
+from anywhere else. There is no history beyond the one `FILE.prev`.

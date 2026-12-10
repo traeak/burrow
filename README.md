@@ -161,6 +161,22 @@ parent's response before it is stored (`read_response`), and on every
 response to a client (`send_response`). The language, its limits, and
 what burrow leaves out of it are in [docs/rules.md](docs/rules.md).
 
+## Plugins
+
+A plugin does what a rules file does, in Zig compiled to a shared library:
+for what the rules language cannot express. `plugins` in remap.zon lists
+them, at the top level for every rule or in a rule for that rule, each a
+file in burrow.zon's `plugin_dir` with a config string for its instance:
+
+```zig
+.plugins = .{.{ .file = "auth.so", .config = "keys=/etc/burrow/keys" }},
+```
+
+A reload loads a fresh copy of each library, so a rebuilt one takes effect
+for new requests; requests already running finish on the old copy, which
+is unloaded when the last of them ends. Writing one, the hooks and what
+they can do are in [docs/plugins.md](docs/plugins.md).
+
 ## HTTPS
 
 With `cert_file` and `key_file` in burrow.zon (PEM; both or neither),

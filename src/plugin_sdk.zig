@@ -1,0 +1,254 @@
+//! burrow plugins: what a plugin imports (`@import("burrow_plugin")`).
+//!
+//! A plugin is a shared library that exports `burrow_plugin_v1`, which
+//! returns its descriptor (`abi.Plugin`). burrow loads it per config
+//! generation: a reload loads a fresh copy of the library, new requests go
+//! to it, and the old copy is unloaded once the last request using it has
+//! ended. So a plugin must leave nothing running when `deinit` returns: no
+//! thread, no callback registered with a library, nothing pointing into
+//! its code.
+//!
+//! Everything that crosses between burrow and a plugin is in `abi`: extern
+//! structs and C calling convention, so a plugin built by another Zig
+//! version, or in another build mode, still fits. A plugin need not use
+//! `abi` itself: `exportPlugin` makes the descriptor from a Zig type, and
+//! `Txn` wraps burrow's functions.
+//!
+//! ```
+//! const bp = @import("burrow_plugin");
+//!
+//! const Auth = struct {
+//!     token: []const u8,
+//!
+//!     pub fn init(config: []const u8) !*Auth { ... }
+//!     pub fn deinit(a: *Auth) void { ... }
+//!     pub fn remap(a: *Auth, txn: bp.Txn) !void {
+//!         const got = txn.header(.client_request, "Authorization") orelse "";
+//!         if (!std.mem.eql(u8, got, a.token)) try txn.respond(401, "", "text/plain");
+//!     }
+//! };
+//!
+//! comptime {
+//!     bp.exportPlugin(Auth, "auth");
+//! }
+//! ```
+//!
+//! Hooks run in the request, on whichever thread or fiber serves it, many
+//! at once: a plugin's own state must be safe to share, and a hook must
+//! not block. Strings burrow gives a hook live until the request ends;
+//! strings a hook gives burrow are copied.
+
+const std = @import("std");
+
+/// The interface between burrow and a plugin.
+pub const abi = @import("plugin_abi.zig");
+
+/// burrow's functions, set when the first instance is made. Each loaded
+/// copy of a library has its own.
+var host_api: *const abi.Host = undefined;
+var descriptor: *const abi.Plugin = undefined;
+
+pub const Target = abi.Target;
+pub const UrlPart = abi.UrlPart;
+
+/// A call into burrow that could not be done here (see `abi.Rc.failed`).
+pub const Error = error{HostFailure};
+
+fn check(rc: abi.Rc) Error!void {
+    if (rc != .ok) return error.HostFailure;
+}
+
+/// A request, in a hook.
+pub const Txn = struct {
+    raw: *abi.Handle,
+
+    /// The first value of field `name`, if it has one.
+    pub fn header(t: Txn, target: Target, name: []const u8) ?[]const u8 {
+        return t.headerNth(target, name, 0);
+    }
+
+    /// The `n`th value (from 0) of field `name`.
+    pub fn headerNth(t: Txn, target: Target, name: []const u8, n: u32) ?[]const u8 {
+        var out: abi.Str = .{};
+        return if (host_api.field_get(t.raw, target, .of(name), n, &out) == .ok) out.slice() else null;
+    }
+
+    pub const Field = struct { name: []const u8, value: []const u8 };
+
+    pub const Fields = struct {
+        txn: Txn,
+        target: Target,
+        i: u32 = 0,
+
+        pub fn next(it: *Fields) ?Field {
+            var name: abi.Str = .{};
+            var value: abi.Str = .{};
+            if (host_api.field_at(it.txn.raw, it.target, it.i, &name, &value) != .ok) return null;
+            it.i += 1;
+            return .{ .name = name.slice(), .value = value.slice() };
+        }
+    };
+
+    /// The message's fields, in order.
+    pub fn headers(t: Txn, target: Target) Fields {
+        return .{ .txn = t, .target = target };
+    }
+
+    /// Replaces every value of `name` with `value`, or adds it.
+    pub fn setHeader(t: Txn, target: Target, name: []const u8, value: []const u8) Error!void {
+        return check(host_api.field_set(t.raw, target, .of(name), .of(value)));
+    }
+
+    pub fn addHeader(t: Txn, target: Target, name: []const u8, value: []const u8) Error!void {
+        return check(host_api.field_add(t.raw, target, .of(name), .of(value)));
+    }
+
+    pub fn removeHeader(t: Txn, target: Target, name: []const u8) Error!void {
+        return check(host_api.field_remove(t.raw, target, .of(name)));
+    }
+
+    /// A response's status.
+    pub fn status(t: Txn, target: Target) Error!u16 {
+        var out: u16 = 0;
+        try check(host_api.status_get(t.raw, target, &out));
+        return out;
+    }
+
+    pub fn setStatus(t: Txn, target: Target, code: u16) Error!void {
+        return check(host_api.status_set(t.raw, target, code));
+    }
+
+    pub fn method(t: Txn) []const u8 {
+        var out: abi.Str = .{};
+        return if (host_api.method(t.raw, &out) == .ok) out.slice() else "";
+    }
+
+    pub fn url(t: Txn, part: UrlPart) Error![]const u8 {
+        var out: abi.Str = .{};
+        try check(host_api.url_get(t.raw, part, &out));
+        return out.slice();
+    }
+
+    /// The path is without its leading slash, as in burrow rules (and
+    /// Traffic Server); the query is without its `?`.
+    pub fn setUrl(t: Txn, part: UrlPart, value: []const u8) Error!void {
+        return check(host_api.url_set(t.raw, part, .of(value)));
+    }
+
+    pub fn clientAddr(t: Txn) ?[]const u8 {
+        var out: abi.Str = .{};
+        return if (host_api.client_addr(t.raw, &out) == .ok) out.slice() else null;
+    }
+
+    pub fn cacheStatus(t: Txn) []const u8 {
+        var out: abi.Str = .{};
+        return if (host_api.cache_status(t.raw, &out) == .ok) out.slice() else "";
+    }
+
+    pub fn setCacheKey(t: Txn, key: []const u8) Error!void {
+        return check(host_api.set_cache_key(t.raw, .of(key)));
+    }
+
+    pub fn redirect(t: Txn, code: u16, location: []const u8) Error!void {
+        return check(host_api.redirect(t.raw, code, .of(location)));
+    }
+
+    pub fn respond(t: Txn, code: u16, body: []const u8, content_type: []const u8) Error!void {
+        return check(host_api.respond(t.raw, code, .of(body), .of(content_type)));
+    }
+
+    pub fn state(t: Txn, name: []const u8) ?[]const u8 {
+        var out: abi.Str = .{};
+        return if (host_api.state_get(t.raw, .of(name), &out) == .ok) out.slice() else null;
+    }
+
+    /// null clears it.
+    pub fn setState(t: Txn, name: []const u8, value: ?[]const u8) Error!void {
+        const v: abi.Str = if (value) |s| .of(s) else .{};
+        return check(host_api.state_set(t.raw, .of(name), if (value != null) &v else null));
+    }
+
+    pub fn id(t: Txn) u64 {
+        return host_api.txn_id(t.raw);
+    }
+};
+
+/// A line in burrow's log (stderr), after the plugin's name.
+pub fn log(level: abi.Level, comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+    host_api.log(descriptor, level, .of(msg));
+}
+
+/// The methods of `T` that are hooks, by name.
+const hook_methods = .{
+    .{ "remap", abi.Hook.remap },
+    .{ "sendRequest", abi.Hook.send_request },
+    .{ "readResponse", abi.Hook.read_response },
+    .{ "sendResponse", abi.Hook.send_response },
+};
+
+/// Exports `T` as the library's plugin, `name` in burrow's messages. `T`
+/// has:
+///
+/// - `pub fn init(config: []const u8) !*T`: an instance, for the config
+///   string remap.zon gives it.
+/// - `pub fn deinit(self: *T) void`.
+/// - Any of `pub fn remap`, `sendRequest`, `readResponse`, `sendResponse`,
+///   each `fn (self: *T, txn: Txn) !void`. An error is logged and gives
+///   the client a 500.
+///
+/// Call it in a `comptime` block of the plugin's root file.
+pub fn exportPlugin(comptime T: type, comptime name: []const u8) void {
+    const S = struct {
+        const desc: abi.Plugin = .{
+            .name = .{ .ptr = name.ptr, .len = name.len },
+            .hooks = blk: {
+                var bits: u32 = 0;
+                for (hook_methods) |m| {
+                    if (@hasDecl(T, m[0])) bits |= m[1].bit();
+                }
+                break :blk bits;
+            },
+            .init = init,
+            .deinit = deinit,
+            .run = run,
+        };
+
+        fn get() callconv(.c) *const abi.Plugin {
+            return &desc;
+        }
+
+        fn init(host: *const abi.Host, config: abi.Str, why: *abi.Message) callconv(.c) ?*anyopaque {
+            host_api = host;
+            descriptor = &desc;
+            const self = T.init(config.slice()) catch |err| {
+                const msg = std.fmt.bufPrint(&why.buf, "{s}", .{@errorName(err)}) catch why.buf[0..];
+                why.len = msg.len;
+                return null;
+            };
+            return self;
+        }
+
+        fn deinit(instance: ?*anyopaque) callconv(.c) void {
+            const self: *T = @ptrCast(@alignCast(instance.?));
+            self.deinit();
+        }
+
+        fn run(instance: ?*anyopaque, hook: abi.Hook, raw: *abi.Handle) callconv(.c) abi.Result {
+            const self: *T = @ptrCast(@alignCast(instance.?));
+            const txn: Txn = .{ .raw = raw };
+            inline for (hook_methods) |m| {
+                if (@hasDecl(T, m[0]) and hook == m[1]) {
+                    @field(T, m[0])(self, txn) catch |err| {
+                        log(.err, "{s}: {s}", .{ @tagName(m[1]), @errorName(err) });
+                        return .fail;
+                    };
+                    return .proceed;
+                }
+            }
+            return .proceed;
+        }
+    };
+    @export(&S.get, .{ .name = abi.symbol });
+}

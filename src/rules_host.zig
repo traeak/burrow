@@ -14,6 +14,7 @@ const http = @import("http.zig");
 const remap = @import("remap.zig");
 const dscp = @import("dscp.zig");
 const stats = @import("stats.zig");
+const plugin = @import("plugin.zig");
 
 const Field = http.Field;
 const plan = engine.plan;
@@ -56,13 +57,21 @@ pub const File = struct {
     }
 };
 
-/// The rules files a remap rule runs, in order: remap.zon's top-level
-/// one, then the rule's own.
+/// What a remap rule runs in its hooks, in order: remap.zon's top-level
+/// rules file and plugins, then the rule's own.
 pub const Set = struct {
-    files: []const *File = &.{},
+    steps: []const Step = &.{},
+
+    pub const Step = union(enum) {
+        file: *File,
+        plugin: *plugin.Instance,
+    };
 
     pub fn has(s: Set, hook: Hook) bool {
-        for (s.files) |f| if (f.rules.planFor(hook) != null) return true;
+        for (s.steps) |step| switch (step) {
+            .file => |f| if (f.rules.planFor(hook) != null) return true,
+            .plugin => |p| if (p.has(hook)) return true,
+        };
         return false;
     }
 };
@@ -80,8 +89,9 @@ pub const States = struct {
         return null;
     }
 
-    /// `value` must already be the request's own copy; null clears.
-    fn set(s: *States, arena: std.mem.Allocator, name: []const u8, value: ?[]const u8) !void {
+    /// `name` and `value` must already be the request's own copies; null
+    /// clears.
+    pub fn set(s: *States, arena: std.mem.Allocator, name: []const u8, value: ?[]const u8) !void {
         for (s.entries.items, 0..) |*e, i| if (std.mem.eql(u8, e.name, name)) {
             if (value) |v| e.value = v else _ = s.entries.swapRemove(i);
             return;
@@ -98,18 +108,31 @@ pub const Outcome = enum {
     failed,
 };
 
-/// Runs `hook`'s rules of every file in `set` against `host`, in order.
-/// A file whose rules fail under `.fail_open` skips the rest of its own
-/// rules only. An answer (a redirect or a respond) ends the hook.
+/// Runs `hook` of every step in `set` against `host`, in order: a rules
+/// file's rules, or a plugin. A file whose rules fail under `.fail_open`
+/// skips the rest of its own rules only; a plugin that fails fails the
+/// request, as `.fail_closed` rules do. An answer (a redirect or a
+/// respond) ends the hook.
 pub fn run(set: Set, hook: Hook, host: *Host) Outcome {
     // The interpreter only reads scratch bytes it has written.
     var scratch: [scratch_size]u8 = undefined;
-    for (set.files) |f| {
-        const p = f.rules.planFor(hook) orelse continue;
-        host.file = f;
-        host.positions = f.rules.op_positions[@backingInt(hook)];
-        const result = interp.run(Host, host, p, &scratch);
-        if (result.outcome == .failed_closed) return .failed;
+    host.hook = hook;
+    for (set.steps) |step| {
+        switch (step) {
+            .file => |f| {
+                const p = f.rules.planFor(hook) orelse continue;
+                host.file = f;
+                host.positions = f.rules.op_positions[@backingInt(hook)];
+                const result = interp.run(Host, host, p, &scratch);
+                if (result.outcome == .failed_closed) return .failed;
+            },
+            .plugin => |p| {
+                if (!p.has(hook)) continue;
+                host.file = null;
+                host.positions = &.{};
+                if (!p.run(hook, host)) return .failed;
+            },
+        }
         if (host.answer != null) break;
     }
     return .done;
@@ -236,6 +259,8 @@ pub const Answer = union(enum) {
 /// the messages their hook has.
 pub const Host = struct {
     arena: std.mem.Allocator,
+    /// The hook running (set by `run`).
+    hook: Hook = .remap,
     /// The messages the hook can read or change, indexed by Target.
     msgs: [4]?*Msg = @splat(null),
     url: ?*ClientUrl = null,
@@ -690,7 +715,7 @@ test "a hook's rules change a message" {
     var host: Host = .{ .arena = arena, .now_s = 0, .url = &url };
     host.msgs[@backingInt(Target.client_request)] = &req;
     host.msgs[@backingInt(Target.client_response)] = &resp;
-    try std.testing.expectEqual(Outcome.done, run(.{ .files = &.{f} }, .send_response, &host));
+    try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .send_response, &host));
     const out = try resp.fields(arena);
     try std.testing.expectEqual(@as(usize, 4), out.len);
     try std.testing.expectEqualStrings("Via", out[0].name);
@@ -737,7 +762,7 @@ test "rules files share a request's states across hooks" {
         \\}
     , std.testing.io, &registry, &diag);
     defer own.destroy(a);
-    const set: Set = .{ .files = &.{ top, own } };
+    const set: Set = .{ .steps = &.{ .{ .file = top }, .{ .file = own } } };
 
     for ([_]struct { []const u8, []const u8, bool }{
         .{ "http://o/free/a", "free", true },
@@ -792,7 +817,7 @@ test "rules read burrow's ids and counts, and draw numbers" {
         \\}
     , std.testing.io, &registry, &diag);
     defer f.destroy(a);
-    const set: Set = .{ .files = &.{f} };
+    const set: Set = .{ .steps = &.{.{ .file = f }} };
 
     var resp = try Msg.init(arena, &.{}, 200);
     var host: Host = .{

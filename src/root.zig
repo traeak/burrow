@@ -20,6 +20,7 @@ pub const live = @import("live.zig");
 pub const signals = @import("signals.zig");
 pub const tls = @import("tls.zig");
 pub const rules_host = @import("rules_host.zig");
+pub const plugin = @import("plugin.zig");
 pub const dscp = @import("dscp.zig");
 pub const access_log = @import("access_log.zig");
 pub const counted = @import("counted.zig");

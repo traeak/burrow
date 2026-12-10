@@ -47,6 +47,10 @@ pub const Config = struct {
     /// burrow on the machine needs another port (or 0).
     management_port: u16 = 9900,
     remap_rules_file: []const u8 = "remap.zon",
+    /// The directory remap.zon's plugins load from (docs/plugins.md); ""
+    /// for no plugins. Taken up only at a restart, so a change to the
+    /// rules over the management port cannot load code from elsewhere.
+    plugin_dir: []const u8 = "",
     /// Requests in flight to one remap rule's parents; a rule's own
     /// `concurrent_rule_requests` overrides it.
     concurrent_rule_requests: u32 = 100000,
