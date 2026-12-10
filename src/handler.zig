@@ -1944,10 +1944,6 @@ const Request = struct {
         }
     }
 
-    /// Bodies in memory are written `send_part` bytes at a time, each part
-    /// within the write timeout.
-    const send_part = 128 * 1024;
-
     /// Writes `bytes` past `w`'s buffer, with whatever it holds: `writeAll`
     /// would copy a part that fits the body writer's buffer (64 KiB) into
     /// it first. The connection's writer still gathers a small one with
@@ -1957,20 +1953,18 @@ const Request = struct {
         while (rest.len > 0) rest = rest[try w.vtable.drain(w, &.{rest}, 1)..];
     }
 
-    /// Writes bytes `range` of `content`, in parts, each within the write
-    /// timeout: a slow client that keeps reading is not cut off. Tier
+    /// Writes bytes `range` of `content`. What is in memory goes in one
+    /// write: its deadline is for progress (the watchdog extends it while
+    /// the client acknowledges data), so a slow client that keeps reading
+    /// is not cut off, and the kernel gets the whole body at once (eight
+    /// 128 KiB writes of a 1 MiB body cost a third more kernel time). Tier
     /// content is read from the fragment that holds the range's start.
     fn writeContent(r: *Request, bw: *std.http.BodyWriter, content: Content, range: rfc.ByteRange) !void {
         if (bw.isEliding()) return bw.writer.splatByteAll(0, @intCast(range.len()));
         switch (content) {
             .memory => |body| {
-                var rest = body[@intCast(range.start)..@intCast(range.end)];
-                while (rest.len > 0) {
-                    const n = @min(rest.len, send_part);
-                    r.armWrite();
-                    try passOn(&bw.writer, rest[0..n]);
-                    rest = rest[n..];
-                }
+                r.armWrite();
+                try passOn(&bw.writer, body[@intCast(range.start)..@intCast(range.end)]);
             },
             .filling => |obj| {
                 // Each part as it arrives: waiting on the parent, not the
@@ -1987,12 +1981,9 @@ const Request = struct {
                         return r.cutShort();
                     };
                     const upto = @min(there, end);
-                    while (pos < upto) {
-                        const n = @min(upto - pos, send_part);
-                        r.armWrite();
-                        try passOn(&bw.writer, f.buf[pos..][0..n]);
-                        pos += n;
-                    }
+                    r.armWrite();
+                    try passOn(&bw.writer, f.buf[pos..upto]);
+                    pos = upto;
                     // What is written is sent before waiting again.
                     r.armWrite();
                     try bw.writer.flush();

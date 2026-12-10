@@ -7,6 +7,12 @@
 //!
 //! A socket-level timeout (SO_RCVTIMEO) is not usable: `Io.Threaded`
 //! treats the EAGAIN it produces as a bug.
+//!
+//! A write's deadline is for progress, not the whole write: when it
+//! passes, the watchdog asks the kernel how much the client has
+//! acknowledged (TCP_INFO), and if that grew since the deadline was set,
+//! sets it again. So a response can be sent in one write, however long,
+//! and a slow client that keeps reading is not cut off.
 
 const std = @import("std");
 const Io = std.Io;
@@ -64,6 +70,13 @@ pub const Deadline = struct {
     state: std.atomic.Value(u64) = .init(0),
     /// The phase whose deadline passed, once one has.
     fired_phase: std.atomic.Value(u8) = .init(0),
+    /// A write's limit, for the watchdog to set it again on progress.
+    /// Written before `state`.
+    write_ms: u32 = 0,
+    /// The watchdog's own: the write deadline it last saw, and the bytes
+    /// the client had acknowledged then.
+    seen_state: u64 = 0,
+    acked: u64 = 0,
     node: std.DoublyLinkedList.Node = .{},
 
     pub fn init(io: Io, stream: net.Stream) Deadline {
@@ -73,6 +86,7 @@ pub const Deadline = struct {
     /// Waits on `phase` for at most `ms` from now (0: no limit, though a
     /// shutdown still ends an idle wait).
     pub fn arm(d: *Deadline, phase: Phase, ms: u32) void {
+        if (phase == .write) d.write_ms = ms;
         d.armAt(phase, if (ms == 0) never else nowMs(d.io) + ms);
     }
 
@@ -94,6 +108,17 @@ pub const Deadline = struct {
         return if (p == 0) null else @fromBackingInt(@intCast(p));
     }
 };
+
+/// The bytes the peer has acknowledged (TCP_INFO's tcpi_bytes_acked,
+/// Linux 4.1 on); null if the kernel won't say.
+fn bytesAcked(stream: net.Stream) ?u64 {
+    const linux = std.os.linux;
+    var info: [128]u8 align(8) = undefined;
+    var len: linux.socklen_t = info.len;
+    const rc = linux.getsockopt(stream.socket.handle, linux.IPPROTO.TCP, linux.TCP.INFO, &info, &len);
+    if (linux.errno(rc) != .SUCCESS or len < 128) return null;
+    return std.mem.readInt(u64, info[120..128], .little);
+}
 
 /// A deadline that never passes.
 const never: i64 = (1 << 60) - 1;
@@ -159,8 +184,24 @@ pub const Watchdog = struct {
             const s = d.state.load(.acquire);
             if (s == 0) continue;
             const waiting: Phase = @fromBackingInt(@intCast(@as(u3, @truncate(s))));
+            if (waiting == .write and s != d.seen_state) {
+                // A write deadline not seen before: what is acknowledged
+                // now is the mark progress is measured from.
+                d.seen_state = s;
+                d.acked = bytesAcked(d.stream) orelse 0;
+            }
             const close_idle = draining and (waiting == .idle or waiting == .first);
             if (now < s >> 3 and !close_idle) continue;
+            if (waiting == .write and d.write_ms != 0) {
+                if (bytesAcked(d.stream)) |acked| if (acked > d.acked) {
+                    const again: u64 = ((now + d.write_ms) << 3) | @backingInt(Phase.write);
+                    if (d.state.cmpxchgStrong(s, again, .acq_rel, .acquire) == null) {
+                        d.seen_state = again;
+                        d.acked = acked;
+                    }
+                    continue;
+                };
+            }
             // Only if the connection has not moved on meanwhile.
             if (d.state.cmpxchgStrong(s, 0, .acq_rel, .acquire) != null) continue;
             const phase: Phase = @fromBackingInt(@intCast(@as(u3, @truncate(s))));
@@ -227,4 +268,64 @@ test "draining closes a connection waiting for a request, even with no idle limi
     var r = conn.reader(io, &buf);
     try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
     try std.testing.expectEqual(Phase.idle, d.fired().?);
+}
+
+fn testReadSlowly(conn: net.Stream, io: Io, total: usize, stop_after: usize) !usize {
+    var rbuf: [64 * 1024]u8 = undefined;
+    var r = conn.reader(io, &rbuf);
+    var got: usize = 0;
+    while (got < total) {
+        if (got >= stop_after) return got;
+        // What is there, at least a byte.
+        const there = r.interface.peekGreedy(1) catch return got;
+        r.interface.toss(there.len);
+        got += there.len;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return got;
+}
+
+test "a write that keeps progressing outlives its deadline; a stalled one does not" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const conn = try listener.accept(io);
+    defer conn.close(io);
+    // A small send buffer, so the write waits on the reader.
+    const small: u32 = 64 * 1024;
+    try std.posix.setsockopt(conn.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small));
+
+    var w: Watchdog = .{ .io = io, .tick_ms = 10 };
+    var future = try io.concurrent(Watchdog.run, .{&w});
+    defer future.cancel(io);
+    var d: Deadline = .init(io, conn);
+    w.register(&d);
+    defer w.unregister(&d);
+
+    const body = try std.testing.allocator.alloc(u8, 8 << 20);
+    defer std.testing.allocator.free(body);
+    @memset(body, 'x');
+
+    // Read slowly throughout: about 0.7 s against a 100 ms limit.
+    {
+        var reading = try io.concurrent(testReadSlowly, .{ client, io, body.len, body.len });
+        d.arm(.write, 100);
+        var wr = conn.writer(io, &.{});
+        try wr.interface.writeAll(body);
+        d.disarm();
+        try std.testing.expectEqual(body.len, try reading.await(io));
+        try std.testing.expectEqual(@as(?Phase, null), d.fired());
+    }
+    // Stop reading partway: the write's deadline passes.
+    {
+        var reading = try io.concurrent(testReadSlowly, .{ client, io, body.len, 1 << 20 });
+        d.arm(.write, 100);
+        var wr = conn.writer(io, &.{});
+        try std.testing.expectError(error.WriteFailed, wr.interface.writeAll(body));
+        _ = try reading.await(io);
+        try std.testing.expectEqual(Phase.write, d.fired().?);
+    }
 }
