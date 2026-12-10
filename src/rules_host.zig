@@ -425,6 +425,12 @@ pub const Host = struct {
         h.body = .{ .body = try h.dupe(body), .content_type = try h.dupe(content_type) };
     }
 
+    /// Only `.peer`, the one source burrow has; `checkBurrow` refuses the
+    /// others.
+    pub fn setIpSource(_: *Host, source: plan.IpSource) Error!void {
+        if (source != .peer) return error.HostFailure;
+    }
+
     pub fn clientAddr(h: *Host) Error!?interp.ClientAddr {
         const ip = h.client_ip orelse return null;
         var addr: interp.ClientAddr = .{ .v4 = false, .bytes = ip.bytes, .text = "" };
@@ -883,6 +889,8 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.intercept_retry, true);\n}", .msg = "no intercept can fail" },
         .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setReason(\"Slow\");\n}", .msg = "only send_response can change it" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setOriginTimeout(.dns, 100);\n}", .msg = "use .connect" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setPluginCntl(.inbound_ip_source, .proxy);\n}", .msg = "reads no PROXY protocol header" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setPluginCntl(.inbound_ip_source, .plugin);\n}", .msg = "no plugin can verify" },
         .{ .src = "pub fn send_request(sreq: burrow.ServerRequest) void {\n    burrow.setOriginTimeout(.inactive, 100);\n}", .msg = "set it in remap" },
     };
     for (cases) |c| {

@@ -19,7 +19,8 @@
 //! A rules file is Zig syntax, parsed with std.zig.Ast, but only a small
 //! allowlist of constructs means anything: the burrow import, on_error, plugin
 //! declarations, and one pub fn per hook whose body is if/else, method calls
-//! on the hook's messages and burrow's setConfig, setDebug, setHttpCntl and setOriginTimeout. Everything else is rejected with a line and
+//! on the hook's messages and burrow's setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl. Everything
+//! else is rejected with a line and
 //! column, so a rule set either lowers completely or not at all.
 //!
 //! The source is untrusted text. Its size is capped, and a token pre-scan
@@ -219,6 +220,17 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
                 .set_reason => if (p.hook == .read_response) {
                     diag.set(at.line, at.column, "burrow sends the standard reason for a parent's status, so only send_response can change it", .{});
                     return error.InvalidRules;
+                },
+                .set_ip_source => |src| switch (src) {
+                    .peer => {},
+                    .proxy => {
+                        diag.set(at.line, at.column, "burrow reads no PROXY protocol header, so clientIp() is always the connection's address", .{});
+                        return error.InvalidRules;
+                    },
+                    .plugin => {
+                        diag.set(at.line, at.column, "burrow cannot call plugins, so no plugin can verify the client's address", .{});
+                        return error.InvalidRules;
+                    },
                 },
                 .set_origin_timeout => |t| if (t.kind == .dns) {
                     diag.set(at.line, at.column, "burrow looks a parent's name up as it connects, so use .connect", .{});
@@ -927,6 +939,14 @@ const Lowerer = struct {
             return self.failNode(node, "port {s} is outside 1-65535", .{text});
         }
         return port;
+    }
+
+    /// The name of an enum literal; expected says what belongs there.
+    fn enumArg(self: *Lowerer, node: Node.Index, comptime expected: []const u8) Error![]const u8 {
+        if (self.tree.nodeTag(node) != .enum_literal) {
+            return self.failNode(node, expected, .{});
+        }
+        return self.tokenText(self.tree.nodeMainToken(node));
     }
 
     /// A control for setHttpCntl, as an enum literal.
@@ -1806,6 +1826,22 @@ const Lowerer = struct {
             _ = try self.emit(.{ .set_http_cntl = .{ .cntl = cntl, .on = on } }, token);
             return;
         }
+        if (self.isDslMember(call.ast.fn_expr, "setPluginCntl")) {
+            try self.expectArgs(method_token, args, 2);
+            const controls = "setPluginCntl takes a control: .inbound_ip_source or .timezone";
+            const control = try self.enumArg(args[0], controls);
+            if (std.mem.eql(u8, control, "timezone")) {
+                return self.failNode(args[0], "burrow's times are always UTC, so .timezone has nothing to set; see burrow.now()", .{});
+            }
+            if (!std.mem.eql(u8, control, "inbound_ip_source")) {
+                return self.failNode(args[0], controls, .{});
+            }
+            const sources = ".inbound_ip_source is .peer, .proxy or .plugin";
+            const source = std.meta.stringToEnum(plan.IpSource, try self.enumArg(args[1], sources)) orelse
+                return self.failNode(args[1], sources, .{});
+            _ = try self.emit(.{ .set_ip_source = source }, token);
+            return;
+        }
         if (self.isDslMember(call.ast.fn_expr, "setOriginTimeout")) {
             try self.expectArgs(method_token, args, 2);
             const kind = try self.originTimeout(args[0]);
@@ -1817,7 +1853,7 @@ const Lowerer = struct {
             return;
         }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl and setOriginTimeout, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {

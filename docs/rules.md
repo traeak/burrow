@@ -924,6 +924,10 @@ rejected when it loads:
 - **The transaction controls `.req_cacheable`, `.resp_cacheable`,
   `.intercept_retry` and `.skip_remap`**: burrow caches only GET and HEAD,
   has no plugins to intercept a request, and remaps every request.
+- **`setPluginCntl`'s other sources**: `clientIp()` is always the client
+  connection's address. burrow reads no PROXY protocol header, and has no
+  plugins to verify an address, so only `.inbound_ip_source, .peer` loads;
+  it changes nothing. `.timezone` is refused too: times are always UTC.
 - **`setOriginTimeout(.dns, ...)`**: burrow looks a parent's name up as
   it connects, so `.connect` covers it. No timeout can be set in
   `send_request`.

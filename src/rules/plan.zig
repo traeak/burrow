@@ -665,6 +665,9 @@ pub const Op = union(enum) {
     /// log line to stderr as well. It stays on for the rest of the
     /// transaction.
     set_debug,
+    /// Makes clientIp() give the address from this source, from here to the
+    /// end of the transaction, in every zig_dsl instance it runs.
+    set_ip_source: IpSource,
     /// Adds 1 to the nth counter the rule set declared; n < Plan.counter_count.
     increment: u16,
     /// Sets the transaction's next-hop strategy to the nth the rule set
@@ -861,6 +864,18 @@ pub fn canWrite(hook: Hook, target: Target) bool {
         .send_response => target == .client_response,
     };
 }
+
+/// Where clientIp() takes the client's address from, as header_rewrite's
+/// set-plugin-cntl INBOUND_IP_SOURCE names it.
+pub const IpSource = enum(u8) {
+    /// The client connection's address, as core gives it.
+    peer = 0,
+    /// The source address in the connection's PROXY protocol header.
+    proxy = 1,
+    /// The address a plugin verified for the transaction
+    /// (TSHttpTxnVerifiedAddrSet).
+    plugin = 2,
+};
 
 /// A transaction control core keeps for plugins (TSHttpCntlType), named as
 /// header_rewrite's set-http-cntl names it. The values are core's.
@@ -1253,7 +1268,7 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
             }
         },
         // Any hook: the flag is the transaction's.
-        .set_debug => {},
+        .set_debug, .set_ip_source => {},
         .set_origin_timeout => |t| {
             if (!originTimeoutAvailable(t.kind, plan.hook)) {
                 return error.OriginTimeoutNotAllowed;

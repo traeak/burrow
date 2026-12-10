@@ -83,8 +83,12 @@ plugins_called: std.ArrayList(u16) = .empty,
 /// Copies of values URL setters stored, freed with the host.
 url_values: std.ArrayList([]u8) = .empty,
 
-/// What clientAddr returns.
+/// What clientAddr returns, by setIpSource's source: the connection's
+/// address, the PROXY protocol header's and a plugin's verified one.
 client_addr: ?interp.ClientAddr = null,
+proxy_addr: ?interp.ClientAddr = null,
+plugin_addr: ?interp.ClientAddr = null,
+ip_source: plan.IpSource = .peer,
 
 /// What now() returns: seconds since 1970 UTC; now_calls counts the reads.
 now_seconds: i64 = 0,
@@ -400,7 +404,16 @@ pub fn urlSet(self: *MockHost, hdr: Hdr, url: Url, part: plan.UrlPart, value: []
 
 pub fn clientAddr(self: *MockHost) Error!?interp.ClientAddr {
     try self.tick();
-    return self.client_addr;
+    return switch (self.ip_source) {
+        .peer => self.client_addr,
+        .proxy => self.proxy_addr,
+        .plugin => self.plugin_addr,
+    };
+}
+
+pub fn setIpSource(self: *MockHost, source: plan.IpSource) Error!void {
+    try self.tick();
+    self.ip_source = source;
 }
 
 pub fn now(self: *MockHost) Error!i64 {

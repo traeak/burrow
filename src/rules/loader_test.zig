@@ -1141,6 +1141,70 @@ test "clientIp: ranges, text tests and values" {
     try testing.expectEqualStrings("1", host.values(.client_response, "X-Lan", &buf)[0]);
 }
 
+test "setPluginCntl chooses where clientIp takes the address from" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Peer", req.clientIp());
+        \\    if (req.header("X-Source").eql("proxy")) {
+        \\        burrow.setPluginCntl(.inbound_ip_source, .proxy);
+        \\    }
+        \\    if (req.header("X-Source").eql("plugin")) {
+        \\        burrow.setPluginCntl(.inbound_ip_source, .plugin);
+        \\    }
+        \\    req.setHeader("X-Client", req.clientIp());
+        \\    if (req.clientIp().inCidr("10.0.0.0/8")) {
+        \\        req.setHeader("X-Ten", "1");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    resp.setHeader("X-Later", req.clientIp());
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    const Case = struct { description: []const u8, source: ?[]const u8, client: []const u8, is_ten: bool };
+    const cases = [_]Case{
+        .{ .description = "the connection's address by default", .source = null, .client = "192.0.2.7", .is_ten = false },
+        .{ .description = "the PROXY protocol header's", .source = "proxy", .client = "10.1.2.3", .is_ten = true },
+        .{ .description = "a plugin's verified address, here none", .source = "plugin", .client = "", .is_ten = false },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.client_addr = v4Client(192, 0, 2, 7, "192.0.2.7");
+        host.proxy_addr = v4Client(10, 1, 2, 3, "10.1.2.3");
+        if (c.source) |src| try host.addField(.client_request, "X-Source", src);
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqualStrings("192.0.2.7", host.values(.client_request, "X-Peer", &buf)[0]);
+        try testing.expectEqualStrings(c.client, host.values(.client_request, "X-Client", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.is_ten)), host.values(.client_request, "X-Ten", &buf).len);
+        // The source holds for the rest of the transaction.
+        var scratch: [64]u8 = undefined;
+        _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+        try testing.expectEqualStrings(c.client, host.values(.client_response, "X-Later", &buf)[0]);
+    }
+}
+
+test "setPluginCntl is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "burrow.setPluginCntl(.timezone, .gmt);\n}", 3, "burrow's times are always UTC" },
+        .{ head ++ "burrow.setPluginCntl(.inbound_ip_source, .forwarded);\n}", 3, ".inbound_ip_source is .peer, .proxy or .plugin" },
+        .{ head ++ "burrow.setPluginCntl(.inbound_ip_source, \"proxy\");\n}", 3, ".inbound_ip_source is .peer, .proxy or .plugin" },
+        .{ head ++ "burrow.setPluginCntl(.ip_source, .proxy);\n}", 3, "setPluginCntl takes a control: .inbound_ip_source or .timezone" },
+        .{ head ++ "burrow.setPluginCntl(.inbound_ip_source);\n}", 3, "takes 2 argument(s), not 1" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "clientIp and inCidr are checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
     const cases = [_]struct { []const u8, usize, []const u8 }{
@@ -2465,7 +2529,7 @@ test "setDebug is checked when the rules load" {
     const cases = [_]struct { []const u8, usize, []const u8 }{
         .{ remap ++ "    burrow.setDebug(true);\n}", 3, "takes 0 argument(s), not 1" },
         .{ remap ++ "    req.setDebug();\n}", 3, "unknown method 'setDebug'" },
-        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig, setDebug, setHttpCntl and setOriginTimeout" },
+        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl" },
     };
     for (cases) |c| {
         try expectRejected(c[0], c[1], c[2]);

@@ -47,6 +47,7 @@
 //!   setDscp(u6) Error!void                   (marks the response to the client)
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
 //!   setDebug() Error!void                    (turns on the transaction's debug flag)
+//!   setIpSource(plan.IpSource) Error!void   (where clientAddr takes the address from, from then on)
 //!   setHttpCntl(plan.HttpCntl, bool) Error!void
 //!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
@@ -263,6 +264,7 @@ fn Context(comptime Host: type) type {
                     },
                     .set_config => |n| try self.setConfig(n),
                     .set_debug => try self.host.setDebug(),
+                    .set_ip_source => |src| try self.host.setIpSource(src),
                     .set_http_cntl => |c| try self.host.setHttpCntl(c.cntl, c.on),
                     .set_origin_timeout => |t| try self.host.setOriginTimeout(t.kind, t.ms),
                     .increment => |n| try self.host.increment(n),
