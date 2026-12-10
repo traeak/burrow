@@ -389,23 +389,10 @@ pub const DiskTier = struct {
             return null;
         };
         if (f.body_len > t.opts.max_body) return t.readFailed();
-        const body = try arena.alloc(u8, @intCast(f.body_len));
-        var r = t.store.bodyReader(f);
-        var n: usize = 0;
-        while (n < body.len) {
-            const got = r.read(body[n..]) catch |err| switch (err) {
-                error.Overwritten, error.BodyCorrupt, error.Truncated => return t.readFailed(),
-                else => |e| return e,
-            };
-            if (got == 0) return t.readFailed();
-            n += got;
-        }
-        // An empty body's CRC is checked by no read.
-        if (body.len == 0 and f.body_crc != disk.format.Crc.hash("")) return t.readFailed();
-        const seq = f.seq;
         const m = f.meta;
-        const obj = try CacheObj.create(t.gpa, .{
-            .body = body,
+        // The body is read into the object itself: no copy after.
+        const made = try CacheObj.createUnfilled(t.gpa, .{
+            .body = "",
             .req_fields = m.req_fields,
             .resp_fields = m.resp_fields,
             .code = m.code,
@@ -414,7 +401,32 @@ pub const DiskTier = struct {
             .request_time = m.request_time,
             .response_time = m.response_time,
             .storable = m.storable,
-        });
+        }, @intCast(f.body_len));
+        const obj = made.obj;
+        errdefer obj.release();
+        const body = made.body;
+        var r = t.store.bodyReader(f);
+        var n: usize = 0;
+        while (n < body.len) {
+            const got = r.read(body[n..]) catch |err| switch (err) {
+                error.Overwritten, error.BodyCorrupt, error.Truncated => {
+                    obj.release();
+                    return t.readFailed();
+                },
+                else => |e| return e,
+            };
+            if (got == 0) {
+                obj.release();
+                return t.readFailed();
+            }
+            n += got;
+        }
+        // An empty body's CRC is checked by no read.
+        if (body.len == 0 and f.body_crc != disk.format.Crc.hash("")) {
+            obj.release();
+            return t.readFailed();
+        }
+        const seq = f.seq;
         _ = t.counters.hits.fetchAdd(1, .monotonic);
         return .{ .obj = obj, .from = .{ .seq = seq } };
     }

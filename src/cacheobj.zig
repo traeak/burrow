@@ -380,6 +380,20 @@ pub const CacheObj = struct {
         return obj;
     }
 
+    /// Like `create`, with a body of `len` bytes for the caller to fill
+    /// before the object is shared: returned as `body`, so it is read
+    /// where it stays instead of copied in. `in.body` is not used.
+    pub fn createUnfilled(gpa: std.mem.Allocator, in: Init, len: usize) !struct { obj: *CacheObj, body: []u8 } {
+        var init = in;
+        init.body = "";
+        const obj = try create(gpa, init);
+        errdefer obj.release();
+        const body = try obj.arena.allocator().alloc(u8, len);
+        obj.body = body;
+        obj.size += len;
+        return .{ .obj = obj, .body = body };
+    }
+
     /// Like `create`, with a body of `len` bytes still to come: write them
     /// where `Fill.reserve` says, saying so with `Fill.add`, then
     /// `Fill.end`. With a `window`, only that much is held at once
@@ -458,6 +472,26 @@ test "create, retain, release" {
     _ = obj.retain();
     obj.release();
     obj.release();
+}
+
+test "an unfilled body is counted as create counts it" {
+    const gpa = std.testing.allocator;
+    const in: CacheObj.Init = .{
+        .body = "hello",
+        .req_fields = &.{},
+        .resp_fields = &.{.{ .name = "Cache-Control", .value = "max-age=9" }},
+        .code = 200,
+        .origin_code = 200,
+        .request_time = 1,
+        .response_time = 2,
+    };
+    const whole = try CacheObj.create(gpa, in);
+    defer whole.release();
+    const made = try CacheObj.createUnfilled(gpa, in, 5);
+    defer made.obj.release();
+    @memcpy(made.body, "hello");
+    try std.testing.expectEqual(whole.size, made.obj.size);
+    try std.testing.expectEqualStrings("hello", made.obj.body);
 }
 
 test "a filling body: readers see bytes in order, and a failure wakes them" {

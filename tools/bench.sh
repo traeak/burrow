@@ -3,9 +3,12 @@
 # client (h2load, HTTP/1.1), cores and cache sizes.
 #
 #   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
-#                  [--work DIR] [--quick] [--rev REV]
+#                  [--work DIR] [--quick] [--rev REV | --burrow BIN]
+#                  [--proxies ats,burrow]
 #
-# --rev builds that commit of burrow (default HEAD).
+# --rev builds that commit of burrow (default HEAD); --burrow BIN uses a
+# binary already built instead (say, of uncommitted work: build it
+# ReleaseFast). --proxies burrow (or ats) runs only that one.
 # --quick sends a tenth of the requests, to check the setup.
 #
 # Each scenario warms the cache, then measures: requests per second,
@@ -13,8 +16,8 @@
 # requests, its RSS, and how many requests reached the origin while
 # measuring (0 for a hit scenario, or it isn't measuring hits).
 #
-# Cores: the proxy on 0..N-1, the origin on the next two, h2load on the
-# N after those. burrow is built ReleaseFast into the work directory;
+# CPUs: the proxy gets N, the origin the next two, h2load the N after
+# those, taken a physical core at a time (hyperthread siblings together). burrow is built ReleaseFast into the work directory;
 # ATS must be a release build (an -O0 one makes the comparison
 # meaningless). Both get a disk cache: ATS a span file, burrow a store.
 #
@@ -31,6 +34,8 @@ only=""
 work=""
 div=1
 build_rev=HEAD
+burrow_bin=""
+proxies="ats burrow"
 while [ $# -gt 0 ]; do
   case $1 in
     --ats) ats=$2; shift 2 ;;
@@ -39,7 +44,9 @@ while [ $# -gt 0 ]; do
     --work) work=$2; shift 2 ;;
     --quick) div=10; shift ;;
     --rev) build_rev=$2; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --burrow) burrow_bin=$2; shift 2 ;;
+    --proxies) proxies=${2//,/ }; shift 2 ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -51,9 +58,13 @@ ncpu=$(nproc)
 
 work=${work:-$(mktemp -d "${TMPDIR:-/tmp}/burrow-bench.XXXXXX")}
 mkdir -p "$work"
-proxy_cpus="0-$((cores - 1))"
-origin_cpus="$cores-$((cores + 1))"
-client_cpus="$((cores + 2))-$((cores * 2 + 1))"
+# CPUs in physical-core order (hyperthread siblings next to each other),
+# so the proxy, origin and client each get whole cores, never sharing one.
+mapfile -t order < <(lscpu -p=CPU,CORE | grep -v '^#' | sort -t, -k2,2n -k1,1n | cut -d, -f1)
+cpus() { local IFS=,; echo "${order[*]:$1:$2}"; } # FIRST COUNT
+proxy_cpus=$(cpus 0 "$cores")
+origin_cpus=$(cpus "$cores" 2)
+client_cpus=$(cpus $((cores + 2)) "$cores")
 origin_port=18901
 proxy_port=18900
 disk_size=2G
@@ -68,13 +79,19 @@ say() { echo "== $*" >&2; }
 
 # From the committed HEAD, not the working tree: the numbers belong to a
 # commit, and work in progress doesn't break the build.
-rev=$(git -C "$repo" rev-parse --short "$build_rev")
-say "building burrow $rev (ReleaseFast) into $work/burrow"
-rm -rf "$work/src" && mkdir -p "$work/src"
-git -C "$repo" archive "$rev" | tar -x -C "$work/src"
-ln -sfn "$(cd "$repo/../cyclone" && pwd)" "$work/cyclone" # build.zig.zon's ../cyclone
-(cd "$work/src" && zig build -Doptimize=ReleaseFast -p "$work/burrow") >&2
-burrow=$work/burrow/bin/burrow
+if [ -n "$burrow_bin" ]; then
+  [ -x "$burrow_bin" ] || { echo "no $burrow_bin" >&2; exit 2; }
+  rev="$burrow_bin"
+  burrow=$burrow_bin
+else
+  rev=$(git -C "$repo" rev-parse --short "$build_rev")
+  say "building burrow $rev (ReleaseFast) into $work/burrow"
+  rm -rf "$work/src" && mkdir -p "$work/src"
+  git -C "$repo" archive "$rev" | tar -x -C "$work/src"
+  ln -sfn "$(cd "$repo/../cyclone" && pwd)" "$work/cyclone" # build.zig.zon's ../cyclone
+  (cd "$work/src" && zig build -Doptimize=ReleaseFast -p "$work/burrow") >&2
+  burrow=$work/burrow/bin/burrow
+fi
 
 for port in $origin_port $proxy_port; do
   if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
@@ -205,8 +222,12 @@ scenarios=(
   "hit-1m 268435456 u-1m 32 5000 1"
   "hit-many-16k 268435456 u-many-16k 64 100000 1"
   "miss-1k 268435456 u-miss-1k 16 5000 0"
-  "disk-256k 8388608 u-disk-256k 32 20000 1"
+  "disk-256k 1048576 u-disk-256k 32 20000 1"
 )
+# disk-256k: a memory cache of 1 MiB holds a 256 KiB object (burrow
+# stores none larger than its memory cache) but only a few, so nearly
+# every request of the 2000 reads from disk. With a larger one, how many
+# are memory hits depends on timing, and varies run to run.
 
 ticks_per_s=$(getconf CLK_TCK)
 results=$work/results.tsv
@@ -258,7 +279,7 @@ PY
 
 selected() { [ -z "$only" ] || [[ ",$only," == *",$1,"* ]]; }
 
-for proxy in ats burrow; do
+for proxy in $proxies; do
   ram=""
   for s in "${scenarios[@]}"; do
     read -r name sram file c n warm <<< "$s"
