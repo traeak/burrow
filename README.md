@@ -44,7 +44,12 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-management.sh          # the management port, end to end
+tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
+zig build plugins && tools/check-plugins.sh   # plugins, end to end
 ```
+
+The checks run burrow as it would run (io_uring); `BURROW_IO=threaded`
+in their environment checks the threaded way.
 
 Configuration is ZON (Zig Object Notation, the syntax of `build.zig.zon`):
 `conf/burrow.zon` and `conf/remap.zon` are examples, with the rules
