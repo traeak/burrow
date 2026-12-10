@@ -261,7 +261,7 @@ pub const Handler = struct {
         var failure: ?anyerror = null;
         defer {
             const bytes = client.counted.count() - sent_before;
-            if (g.access_log) |*sink| ctx.logLine(sink, client, arrived_ms, start, bytes, failure);
+            if (ctx.logging) if (g.access_log) |*sink| ctx.logLine(sink, client, arrived_ms, start, bytes, failure);
             // With the access log's fields, if there is one, so the two
             // lines read alike.
             if (ctx.debug) ctx.logLine(&.{
@@ -438,6 +438,12 @@ const Request = struct {
     /// Set by a rules file's `setDebug`: the access log line goes to
     /// stderr as well.
     debug: bool = false,
+    /// Cleared by a rules file's `setHttpCntl(.logging, false)`: no access
+    /// log line.
+    logging: bool = true,
+    /// Set by a rules file's `setHttpCntl(.server_no_store, true)`: the
+    /// parent's response is treated as one marked no-store.
+    no_store: bool = false,
     status_sent: u16 = 0,
     result: Result = .none,
 
@@ -673,7 +679,7 @@ const Request = struct {
         r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
         if (reuse == .can) {
             r.result = .tier_hit;
-            const obj = try r.keepTier(cache, key, hit, stored, hit.resp_fields, hit.req_time, hit.resp_time);
+            const obj = try r.keepTier(cache, key, hit, stored, hit.resp_fields, hit.req_time, hit.resp_time, false);
             defer obj.release();
             return r.sendKept(cache.tier.?, hit, obj, rfc.currentAge(obj.stored(), r.now));
         }
@@ -684,7 +690,7 @@ const Request = struct {
             got.finish(h.io);
             if (try rfc.freshen(r.arena, hit.resp_fields, got.fields, got.resp_time)) |fields| {
                 r.result = .tier_revalidated;
-                const obj = try r.keepTier(cache, key, hit, stored, fields, got.req_time, got.resp_time);
+                const obj = try r.keepTier(cache, key, hit, stored, fields, got.req_time, got.resp_time, true);
                 defer obj.release();
                 r.dropSuperseded(rule, cache, key, obj);
                 return r.sendKept(cache.tier.?, hit, obj, null);
@@ -721,10 +727,11 @@ const Request = struct {
     /// Keeps a tier response in memory with `fields` and the times it was
     /// last validated: with its body when that is small enough, else as
     /// fields alone (`tier_body`), so it is not validated again on every
-    /// request. The body reader is left unread.
-    fn keepTier(r: *Request, cache: *const NamedCache, key: []const u8, hit: Tier.Hit, stored: rfc.Stored, fields: []const Field, request_time: i64, response_time: i64) !*CacheObj {
+    /// request. The body reader is left unread. `validated`: `fields` are
+    /// from a parent's 304, which `no_store` keeps out as it would its 200.
+    fn keepTier(r: *Request, cache: *const NamedCache, key: []const u8, hit: Tier.Hit, stored: rfc.Stored, fields: []const Field, request_time: i64, response_time: i64, validated: bool) !*CacheObj {
         const cc = try rfc.parseCacheControl(r.arena, fields);
-        const storable = rfc.canStore("GET", hit.req_fields, null, stored.code, fields, cc);
+        const storable = !(validated and r.no_store) and rfc.canStore("GET", hit.req_fields, null, stored.code, fields, cc);
         const small = hit.size <= cache.promote_max;
         var body: []u8 = &.{};
         if (small) {
@@ -916,7 +923,7 @@ const Request = struct {
         const body = got.stream orelse return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
         errdefer got.finish(io);
         const fields = try storedFields(r.arena, got.fields);
-        const storable = rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
+        const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
         // Collapsed requests can use only what may be stored, or a
         // parent's failure (`Fetch.canUse`).
         if (!storable and !noParent(got.status)) if (lease) |l| l.release();
@@ -1385,7 +1392,7 @@ const Request = struct {
     fn store(r: *Request, cache: *const NamedCache, key: []const u8, got: Got, revalidating: bool, replaces: Replaces) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
-        const storable = !got.failed and
+        const storable = !got.failed and !r.no_store and
             rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
         const obj = try CacheObj.create(h.gpa, .{
             .body = got.body,
@@ -1421,7 +1428,7 @@ const Request = struct {
     /// as that 304.
     fn storeFreshened(r: *Request, cache: *const NamedCache, key: []const u8, old: *CacheObj, got: Got, fields: []const Field) !*CacheObj {
         const cc = try rfc.parseCacheControl(r.arena, fields);
-        const storable = rfc.canStore("GET", old.req_fields, null, old.code, fields, cc);
+        const storable = !r.no_store and rfc.canStore("GET", old.req_fields, null, old.code, fields, cc);
         const obj = try CacheObj.create(r.h.gpa, .{
             .body = old.body,
             .req_fields = old.req_fields,
@@ -1494,6 +1501,8 @@ const Request = struct {
             .url = r.rules_url,
             .mark = r.mark,
             .debug = &r.debug,
+            .logging = &r.logging,
+            .no_store = &r.no_store,
             .states = &r.rules_states,
             .io = r.h.io,
             .txn_id = r.txn_id,

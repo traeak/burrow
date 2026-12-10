@@ -241,6 +241,12 @@ pub const Host = struct {
     mark: ?*dscp.Mark = null,
     /// The request's debug flag, for `setDebug`; null, it does nothing.
     debug: ?*bool = null,
+    /// Whether the request is logged, for `setHttpCntl(.logging, ...)`;
+    /// null, it does nothing.
+    logging: ?*bool = null,
+    /// Whether the parent's response is kept out of the cache, for
+    /// `setHttpCntl(.server_no_store, ...)`; null, it does nothing.
+    no_store: ?*bool = null,
     /// The request's states.
     states: ?*States = null,
     /// For `burrow.random`; without it, drawing fails.
@@ -506,6 +512,17 @@ pub const Host = struct {
         if (h.debug) |d| d.* = true;
     }
 
+    /// Only the controls `checkBurrow` lets a rules file have.
+    pub fn setHttpCntl(h: *Host, cntl: plan.HttpCntl, on: bool) Error!void {
+        const flag = switch (cntl) {
+            .logging => h.logging,
+            .txn_debug => h.debug,
+            .server_no_store => h.no_store,
+            .intercept_retry, .resp_cacheable, .req_cacheable, .skip_remap => return error.HostFailure,
+        };
+        if (flag) |f| f.* = on;
+    }
+
     /// The first key set stays, as in Traffic Server.
     pub fn setCacheKey(h: *Host, key: []const u8) Error!void {
         if (h.cache_key != null) return;
@@ -759,6 +776,22 @@ test "setDebug sets the request's flag, and without one does nothing" {
     try bare.setDebug();
 }
 
+test "setHttpCntl sets the request's flags burrow has" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var debug = false;
+    var logging = true;
+    var no_store = false;
+    var host: Host = .{ .arena = arena_state.allocator(), .now_s = 0, .debug = &debug, .logging = &logging, .no_store = &no_store };
+    try host.setHttpCntl(.logging, false);
+    try host.setHttpCntl(.txn_debug, true);
+    try host.setHttpCntl(.server_no_store, true);
+    try std.testing.expect(!logging and debug and no_store);
+    try host.setHttpCntl(.txn_debug, false);
+    try std.testing.expect(!debug);
+    try std.testing.expectError(error.HostFailure, host.setHttpCntl(.req_cacheable, true));
+}
+
 test "burrow refuses what it cannot run" {
     const a = std.testing.allocator;
     var registry: stats.RuleCounters = .init(a);
@@ -775,6 +808,9 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.respond(205, \"x\", \"text/plain\");\n}", .msg = "205 has no body" },
         .{ .src = "pub fn read_request(req: burrow.ClientRequest) void {\n    req.rmHeader(\"x\");\n}", .msg = "use remap" },
         .{ .src = "const p = burrow.plugin(\"x.so\", .{});\n", .msg = "cannot call plugins" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.req_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .req_cacheable" },
+        .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    burrow.setHttpCntl(.resp_cacheable, true);\n}", .msg = "caches only GET and HEAD, so .resp_cacheable" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setHttpCntl(.intercept_retry, true);\n}", .msg = "no intercept can fail" },
     };
     for (cases) |c| {
         var diag: loader.Diagnostic = .{};

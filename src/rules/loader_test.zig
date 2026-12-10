@@ -2418,7 +2418,69 @@ test "setDebug is checked when the rules load" {
     const cases = [_]struct { []const u8, usize, []const u8 }{
         .{ remap ++ "    burrow.setDebug(true);\n}", 3, "takes 0 argument(s), not 1" },
         .{ remap ++ "    req.setDebug();\n}", 3, "unknown method 'setDebug'" },
-        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig and setDebug" },
+        .{ remap ++ "    burrow.setDebg();\n}", 3, "burrow has setConfig, setDebug and setHttpCntl" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "setHttpCntl sets a transaction control where core still reads it" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().startsWith("health/")) {
+        \\        burrow.setHttpCntl(.logging, false);
+        \\    }
+        \\    burrow.setHttpCntl(.req_cacheable, true);
+        \\    burrow.setHttpCntl(.intercept_retry, true);
+        \\}
+        \\
+        \\pub fn read_response(resp: burrow.ServerResponse) void {
+        \\    if (resp.header("Set-Cookie").exists()) {
+        \\        burrow.setHttpCntl(.server_no_store, true);
+        \\    }
+        \\    burrow.setHttpCntl(.resp_cacheable, false);
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    burrow.setHttpCntl(.txn_debug, true);
+        \\    burrow.setHttpCntl(.logging, true);
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const Set = struct { plan.HttpCntl, bool };
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "health/live";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualSlices(Set, &.{ .{ .logging, false }, .{ .req_cacheable, true }, .{ .intercept_retry, true } }, host.http_cntls.items);
+
+    var resp_host = MockHost.init(testing.allocator);
+    defer resp_host.deinit();
+    try resp_host.addField(.server_response, "Set-Cookie", "a=1");
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.read_response).?, &scratch).outcome);
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqualSlices(Set, &.{ .{ .server_no_store, true }, .{ .resp_cacheable, false }, .{ .txn_debug, true }, .{ .logging, true } }, resp_host.http_cntls.items);
+}
+
+test "setHttpCntl is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    burrow.setHttpCntl(.skip_remap, true);\n}", 3, "before any remap plugin runs" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    burrow.setHttpCntl(.req_cacheable, true);\n}", 3, ".req_cacheable is only available in remap" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    burrow.setHttpCntl(.intercept_retry, true);\n}", 3, ".intercept_retry is only available in remap and send_request" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    burrow.setHttpCntl(.server_no_store, true);\n}", 3, ".server_no_store is not available in send_response" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    burrow.setHttpCntl(.resp_cacheable, true);\n}", 3, ".resp_cacheable is not available in send_response" },
+        .{ remap ++ "    burrow.setHttpCntl(.LOGGING, false);\n}", 3, "setHttpCntl takes a control" },
+        .{ remap ++ "    burrow.setHttpCntl(\"logging\", false);\n}", 3, "setHttpCntl takes a control" },
+        .{ remap ++ "    burrow.setHttpCntl(.logging, 0);\n}", 3, "setHttpCntl takes true or false" },
+        .{ remap ++ "    burrow.setHttpCntl(.logging);\n}", 3, "takes 2 argument(s), not 1" },
     };
     for (cases) |c| {
         try expectRejected(c[0], c[1], c[2]);

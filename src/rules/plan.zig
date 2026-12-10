@@ -650,6 +650,9 @@ pub const Op = union(enum) {
     set_body: struct { body: Value, content_type: StrId },
     /// Applies Plan.configs[n] to the transaction.
     set_config: u16,
+    /// Sets one of the transaction's controls, in a hook where
+    /// httpCntlAvailable says it still matters.
+    set_http_cntl: struct { cntl: HttpCntl, on: bool },
     /// Turns on the transaction's debug flag, so burrow writes its access
     /// log line to stderr as well. It stays on for the rest of the
     /// transaction.
@@ -786,6 +789,7 @@ pub const ValidationError = error{
     InvalidCacheKey,
     DscpNotAllowed,
     MarkNotAllowed,
+    HttpCntlNotAllowed,
     TargetNotReadable,
     TargetNotWritable,
     StatusNotAvailable,
@@ -845,6 +849,35 @@ pub fn canWrite(hook: Hook, target: Target) bool {
         .send_request => target == .server_request,
         .read_response => target == .server_response,
         .send_response => target == .client_response,
+    };
+}
+
+/// A transaction control core keeps for plugins (TSHttpCntlType), named as
+/// header_rewrite's set-http-cntl names it. The values are core's.
+pub const HttpCntl = enum(u8) {
+    logging = 0,
+    intercept_retry = 1,
+    resp_cacheable = 2,
+    req_cacheable = 3,
+    server_no_store = 4,
+    txn_debug = 5,
+    skip_remap = 6,
+};
+
+/// Whether setting cntl in hook can still matter: core reads each control
+/// at one point of the transaction, and a later change does nothing.
+pub fn httpCntlAvailable(cntl: HttpCntl, hook: Hook) bool {
+    return switch (cntl) {
+        // Read when the transaction is logged, and by every debug message.
+        .logging, .txn_debug => true,
+        // Read before remapping starts.
+        .skip_remap => hook == .read_request,
+        // Read for the cache lookup, right after remap.
+        .req_cacheable => hook == .read_request or hook == .remap,
+        // Read when a plugin's intercept fails, before any response.
+        .intercept_retry => hook != .read_response and hook != .send_response,
+        // Read when the response arrives, to decide whether to cache it.
+        .resp_cacheable, .server_no_store => hook != .send_response,
     };
 }
 
@@ -1173,6 +1206,9 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         },
         // Any hook: the flag is the transaction's.
         .set_debug => {},
+        .set_http_cntl => |c| if (!httpCntlAvailable(c.cntl, plan.hook)) {
+            return error.HttpCntlNotAllowed;
+        },
         .set_config => |n| {
             if (plan.configs.len <= n) {
                 return error.ConfigOutOfRange;
@@ -1725,6 +1761,31 @@ test "validate bounds states by the states declared, in any hook" {
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[1..2], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[2..], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
+}
+
+test "validate allows each transaction control only where core still reads it" {
+    var diag: Diagnostic = .{};
+    const hooks = std.enums.values(Hook);
+    const cases = [_]struct { HttpCntl, []const Hook }{
+        .{ .logging, hooks },
+        .{ .txn_debug, hooks },
+        .{ .skip_remap, &.{.read_request} },
+        .{ .req_cacheable, &.{ .read_request, .remap } },
+        .{ .intercept_retry, &.{ .read_request, .remap, .send_request } },
+        .{ .resp_cacheable, &.{ .read_request, .remap, .send_request, .read_response } },
+        .{ .server_no_store, &.{ .read_request, .remap, .send_request, .read_response } },
+    };
+    for (cases) |c| {
+        const ops = [_]Op{.{ .set_http_cntl = .{ .cntl = c[0], .on = true } }};
+        for (hooks) |hook| {
+            const p: Plan = .{ .hook = hook, .ops = &ops, .strings = &.{}, .parts = &.{} };
+            if (std.mem.indexOfScalar(Hook, c[1], hook) != null) {
+                try validate(p, &diag);
+            } else {
+                try expectInvalid(error.HttpCntlNotAllowed, p, 0);
+            }
+        }
+    }
 }
 
 test "validate allows setting a strategy only in remap, bounded by the strategies named" {

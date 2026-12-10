@@ -129,6 +129,8 @@ body_status: ?u16 = null,
 body: std.ArrayList(u8) = .empty,
 content_type: std.ArrayList(u8) = .empty,
 
+/// Each setHttpCntl call, in order.
+http_cntls: std.ArrayList(struct { plan.HttpCntl, bool }) = .empty,
 /// How many times setDebug was called.
 debug_calls: usize = 0,
 /// Each setConfig call, in order.
@@ -154,6 +156,7 @@ pub fn deinit(self: *MockHost) void {
     self.open_handles.deinit(self.gpa);
     self.dscps.deinit(self.gpa);
     self.marks.deinit(self.gpa);
+    self.http_cntls.deinit(self.gpa);
     for (self.state_copies.items) |c| self.gpa.free(c);
     self.state_copies.deinit(self.gpa);
     self.cache_key.deinit(self.gpa);
@@ -538,6 +541,11 @@ pub fn callPlugin(self: *MockHost, index: u16) Error!interp.PluginResult {
 pub fn setConfig(self: *MockHost, index: u16, value: interp.ConfigArg) Error!void {
     try self.tick();
     self.configs_set.append(self.gpa, .{ .index = index, .value = value }) catch return error.HostFailure;
+}
+
+pub fn setHttpCntl(self: *MockHost, cntl: plan.HttpCntl, on: bool) Error!void {
+    try self.tick();
+    self.http_cntls.append(self.gpa, .{ cntl, on }) catch return error.HostFailure;
 }
 
 pub fn setDebug(self: *MockHost) Error!void {

@@ -793,6 +793,36 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   error.
 - **Size.** A value is at most 8 KiB, like any value rules build.
 
+## Transaction controls
+
+`burrow.setHttpCntl(control, on)` sets one of a request's switches, as
+Traffic Server's `set-http-cntl` does; `on` is `true` or `false`. burrow
+has three:
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("healthz")) {
+        burrow.setHttpCntl(.logging, false); // keep probes out of the log
+    }
+}
+
+pub fn read_response(resp: burrow.ServerResponse) void {
+    if (resp.header("Set-Cookie").exists()) {
+        burrow.setHttpCntl(.server_no_store, true);
+    }
+}
+```
+
+| Control | Hooks | When `true` |
+|---|---|---|
+| `.logging` | any | The request has an access log line; `false` leaves it out. On by default. |
+| `.txn_debug` | any | As `setDebug()` (see [Debugging a request](#debugging-a-request)); `false` turns it off again. |
+| `.server_no_store` | `remap`, `send_request`, `read_response` | The parent's response is treated as one marked `Cache-Control: no-store`: it isn't stored, and if it answers a revalidation, the stored copy is dropped. Traffic Server leaves that copy. |
+
+A control used in a hook after the one where it still matters is an error
+when the rules load. So are the language's others, which burrow has no
+use for (see [What burrow leaves out](#what-burrow-leaves-out)).
+
 ## Debugging a request
 
 `burrow.setDebug()` flags the request: burrow then writes its access log
@@ -863,6 +893,9 @@ rejected when it loads:
 
 - **Calling other plugins** (`burrow.plugin(...)`).
 - **Changing settings** (`burrow.setConfig(...)`).
+- **The transaction controls `.req_cacheable`, `.resp_cacheable`,
+  `.intercept_retry` and `.skip_remap`**: burrow caches only GET and HEAD,
+  has no plugins to intercept a request, and remaps every request.
 - **Next-hop strategies** (`setNextHopStrategy`): a rule's parents are in
   `remap.zon`.
 - **Changing where a request goes** (`setUrl`, `setHost`, `setScheme`,

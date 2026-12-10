@@ -19,7 +19,7 @@
 //! A rules file is Zig syntax, parsed with std.zig.Ast, but only a small
 //! allowlist of constructs means anything: the burrow import, on_error, plugin
 //! declarations, and one pub fn per hook whose body is if/else, method calls
-//! on the hook's messages, burrow.setConfig and burrow.setDebug. Everything else is rejected with a line and
+//! on the hook's messages, burrow.setConfig, burrow.setDebug and burrow.setHttpCntl. Everything else is rejected with a line and
 //! column, so a rule set either lowers completely or not at all.
 //!
 //! The source is untrusted text. Its size is capped, and a token pre-scan
@@ -162,8 +162,8 @@ const burrow_client_response_fields = [_][]const u8{ "Accept-Ranges", "Age" };
 
 /// Checks what burrow cannot run, though the language has it: plugins,
 /// setConfig, next-hop strategies, a change to where a request goes, the
-/// read_request hook, a status without a body, and the fields burrow
-/// writes itself. On error.InvalidRules, diag says where and why.
+/// read_request hook, a status without a body, the fields burrow writes
+/// itself, and the transaction controls it has no use for. On error.InvalidRules, diag says where and why.
 pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!void {
     if (rules.planFor(.read_request) != null) {
         const at = rules.hook_positions[@backingInt(Hook.read_request)];
@@ -216,6 +216,21 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
                 .set_header => |h| try checkField(p, h.target, h.name, at, diag),
                 .add_header => |h| try checkField(p, h.target, h.name, at, diag),
                 .rm_header => |h| try checkField(p, h.target, h.name, at, diag),
+                .set_http_cntl => |c| switch (c.cntl) {
+                    .logging, .txn_debug, .server_no_store => {},
+                    .req_cacheable, .resp_cacheable => {
+                        diag.set(at.line, at.column, "burrow caches only GET and HEAD, so .{s} has nothing to change", .{@tagName(c.cntl)});
+                        return error.InvalidRules;
+                    },
+                    .intercept_retry => {
+                        diag.set(at.line, at.column, "burrow cannot call plugins, so no intercept can fail and be retried", .{});
+                        return error.InvalidRules;
+                    },
+                    .skip_remap => {
+                        diag.set(at.line, at.column, "every request in burrow goes through its remap rules", .{});
+                        return error.InvalidRules;
+                    },
+                },
                 else => {},
             }
         }
@@ -901,6 +916,29 @@ const Lowerer = struct {
             return self.failNode(node, "port {s} is outside 1-65535", .{text});
         }
         return port;
+    }
+
+    /// A control for setHttpCntl, as an enum literal.
+    fn httpCntl(self: *Lowerer, node: Node.Index) Error!plan.HttpCntl {
+        const expected = "setHttpCntl takes a control: .logging, .intercept_retry, .resp_cacheable, .req_cacheable, .server_no_store, .txn_debug or .skip_remap";
+        if (self.tree.nodeTag(node) != .enum_literal) {
+            return self.failNode(node, expected, .{});
+        }
+        return std.meta.stringToEnum(plan.HttpCntl, self.tokenText(self.tree.nodeMainToken(node))) orelse
+            self.failNode(node, expected, .{});
+    }
+
+    fn boolLiteral(self: *Lowerer, node: Node.Index, comptime what: []const u8) Error!bool {
+        if (self.tree.nodeTag(node) == .identifier) {
+            const text = self.tokenText(self.tree.nodeMainToken(node));
+            if (std.mem.eql(u8, text, "true")) {
+                return true;
+            }
+            if (std.mem.eql(u8, text, "false")) {
+                return false;
+            }
+        }
+        return self.failNode(node, what ++ " takes true or false", .{});
     }
 
     /// A socket mark, in decimal or with 0x in hex as netfilter rules
@@ -1718,8 +1756,18 @@ const Lowerer = struct {
             _ = try self.emit(.set_debug, token);
             return;
         }
+        if (self.isDslMember(call.ast.fn_expr, "setHttpCntl")) {
+            try self.expectArgs(method_token, args, 2);
+            const cntl = try self.httpCntl(args[0]);
+            const on = try self.boolLiteral(args[1], "setHttpCntl");
+            if (!plan.httpCntlAvailable(cntl, self.hook)) {
+                return self.failNode(args[0], ".{s} {s}", .{ @tagName(cntl), httpCntlTooLate(cntl) });
+            }
+            _ = try self.emit(.{ .set_http_cntl = .{ .cntl = cntl, .on = on } }, token);
+            return;
+        }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig and setDebug, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug and setHttpCntl, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
@@ -2228,6 +2276,17 @@ fn targetName(target: Target) []const u8 {
     };
 }
 
+/// Why setting cntl in a hook httpCntlAvailable refuses would do nothing.
+fn httpCntlTooLate(cntl: plan.HttpCntl) []const u8 {
+    return switch (cntl) {
+        .skip_remap => "can't be set by remap rules: core decides whether to remap before any remap plugin runs",
+        .req_cacheable => "is only available in remap: core reads it right after remap",
+        .intercept_retry => "is only available in remap and send_request: core reads it when an intercept fails, before any response",
+        .resp_cacheable, .server_no_store => "is not available in send_response: core decided whether to cache the response before it",
+        .logging, .txn_debug => unreachable,
+    };
+}
+
 fn validationMessage(err: plan.ValidationError) []const u8 {
     return switch (err) {
         error.TooManyOps => "too many operations",
@@ -2238,6 +2297,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidCacheKey => "a cache key has no spaces or control characters",
         error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",
         error.MarkNotAllowed => "setMark marks the connection to the client, so it is only available in remap and send_response",
+        error.HttpCntlNotAllowed => "setHttpCntl's control is read before this hook runs",
         error.TooManyParts => "a value joins too many parts",
         error.TargetNotReadable => "this hook cannot read that message",
         error.TargetNotWritable => "this hook cannot change that message",
