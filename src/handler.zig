@@ -176,6 +176,9 @@ pub const Handler = struct {
         secure: bool,
         /// Its DSCP mark.
         mark: *dscp.Mark,
+        /// Its rules' session fields (`burrow.sessionFlag` and the like),
+        /// 0 on a new connection.
+        session_word: *u64,
         /// Everything written to it, counted.
         counted: *const Counted,
         /// Its id, for rules, and the requests it has carried, the one
@@ -249,6 +252,7 @@ pub const Handler = struct {
             .body_buffer = body_buffer,
             .deadline = deadline,
             .mark = mark,
+            .session_word = client.session_word,
             .request_id = "",
             .keep_alive = request.head.keep_alive and !g.connection_close and !h.isDraining(),
             .txn_id = h.next_txn_id.fetchAdd(1, .monotonic),
@@ -418,6 +422,8 @@ const Request = struct {
     deadline: *Deadline,
     /// The client connection's DSCP mark.
     mark: *dscp.Mark,
+    /// The client connection's session fields, for rules.
+    session_word: *u64,
     /// What the rules files remember for this request (`burrow.state`).
     rules_states: rules_host.States = .{},
     /// For rules: this request's id, its client connection's, and the
@@ -1731,6 +1737,7 @@ const Request = struct {
             .lookup_key = r.lookup_key,
             .url = r.rules_url,
             .mark = r.mark,
+            .session_word = r.session_word,
             .debug = &r.debug,
             .logging = &r.logging,
             .no_store = &r.no_store,

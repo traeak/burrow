@@ -65,6 +65,8 @@ A rules file contains, in any order:
   See [Counters](#counters).
 - State declarations, such as `const tier = burrow.state("tier");`. See
   [Request state](#request-state).
+- Session field declarations, such as `const vip = burrow.sessionFlag(3);`.
+  See [Session fields](#session-fields).
 - One `pub fn` for each hook the rules use, such as
   `pub fn send_response(resp: burrow.ClientResponse) void { ... }`.
 
@@ -918,6 +920,52 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   `burrow.state("tier")`. Two declarations of one name in a file are an
   error.
 - **Size.** A value is at most 8 KiB, like any value rules build.
+
+## Session fields
+
+A session field is a small number every request on one client connection
+shares, as Traffic Server's header_rewrite `SESSION-FLAG`, `SESSION-INT8`
+and `SESSION-INT16` are: set in one request, a later request on the same
+kept-alive connection sees it. A connection has 16 flags, four 8-bit
+numbers and one 16-bit number. Declare the ones the rules use at the top
+of the file:
+
+```zig
+const burrow = @import("burrow");
+const logged_in = burrow.sessionFlag(0);
+const user = burrow.sessionInt16();
+
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().eql("login") and req.header("X-User-Id").exists()) {
+        logged_in.set(true);
+        user.set(req.header("X-User-Id"));
+    } else if (!logged_in.isSet() and req.path().startsWith("account/")) {
+        req.respond(403, "log in first\n", "text/plain");
+    }
+}
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    if (logged_in.isSet()) {
+        resp.setHeader("X-User-Id", user);
+    }
+}
+```
+
+| Declaration and operation | What it does |
+| --- | --- |
+| `burrow.sessionFlag(n)`, `n` 0-15 | A flag, 0 or 1. `f.set(true)` and `f.set(false)` set it, and `f.isSet()` tests it. |
+| `burrow.sessionInt8(n)`, `n` 0-3 | A number, 0-255. |
+| `burrow.sessionInt16()` | A number, 0-65535. |
+| `f.set(value)` on a number | Sets it to a number literal, checked when the rules load, or to a value built as a header's is, which must be a plain decimal number in the field's range when it is built, or the operation fails. |
+| `f.eql(n)`, `f.in(lo, hi)` | Tests it, as `burrow.txnCount()`. |
+| `f` in a value, as in `setHeader("X-User-Id", user)` | Its value, in decimal. |
+
+- **It lasts the connection.** A new connection's fields are all 0, and
+  burrow keeps them, in any hook, until the connection closes.
+- **`send_request` and `read_response`** see and set the fields of the
+  connection of the request that asks the parent, as they do its states.
+- **Fields are numbered, not named.** The top-level rules file and a rule's
+  own mean the same field by the same number, whatever each calls it.
 
 ## Calling plugins
 

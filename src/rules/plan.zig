@@ -590,12 +590,64 @@ pub const TxnNumber = enum(u8) {
     server_txn_count,
 };
 
+/// A field of the client session's word, a number every transaction on the
+/// connection shares, as header_rewrite's SESSION-FLAG, SESSION-INT8 and
+/// SESSION-INT16 are: in its layout, 16 flags in bits 0-15, four int8s in
+/// bits 16-47 and one int16 in bits 48-63. A field never set is 0.
+pub const SessionField = packed struct(u8) {
+    kind: Kind,
+    index: u4 = 0,
+    _: u2 = 0,
+
+    pub const Kind = enum(u2) { flag, int8, int16, _ };
+
+    pub const flag_count = 16;
+    pub const int8_count = 4;
+
+    pub fn valid(f: SessionField) bool {
+        return switch (f.kind) {
+            .flag => true,
+            .int8 => f.index < int8_count,
+            .int16 => f.index == 0,
+            _ => false,
+        } and f._ == 0;
+    }
+
+    /// The largest value the field holds: a flag is 0 or 1.
+    pub fn max(f: SessionField) u16 {
+        return switch (f.kind) {
+            .flag => 1,
+            .int8 => 0xff,
+            else => 0xffff,
+        };
+    }
+
+    pub fn shift(f: SessionField) u6 {
+        return switch (f.kind) {
+            .flag => f.index,
+            .int8 => @as(u6, flag_count) + @as(u6, f.index) * 8,
+            else => 48,
+        };
+    }
+
+    /// The field's bits in the word.
+    pub fn mask(f: SessionField) u64 {
+        return @as(u64, f.max()) << f.shift();
+    }
+
+    /// The field's value in word.
+    pub fn get(f: SessionField, word: u64) u16 {
+        return @intCast((word >> f.shift()) & f.max());
+    }
+};
+
 /// A number rules can test with in(lo, hi) or use in a value.
 pub const Number = union(enum) {
     txn: TxnNumber,
     /// A random number from 0 to n - 1, drawn again each time it is read;
     /// 1 <= n.
     random: u16,
+    session: SessionField,
 };
 
 /// Whether a hook can read number: the origin connection's count only
@@ -603,7 +655,7 @@ pub const Number = union(enum) {
 pub fn numberAvailable(hook: Hook, number: Number) bool {
     return switch (number) {
         .txn => |t| t != .server_txn_count or hook == .send_request or hook == .read_response,
-        .random => true,
+        .random, .session => true,
     };
 }
 
@@ -710,6 +762,9 @@ pub const Op = union(enum) {
     /// null clears it. A state lasts the request, in every hook, and is
     /// never part of a message.
     set_state: struct { index: u16, value: ?Value },
+    /// Sets a field of the client session's word to the built value, a
+    /// plain decimal number from 0 to the field's max; in any hook.
+    set_session: struct { field: SessionField, value: Value },
     /// Marks the packets of the response to the client with this DSCP
     /// (RFC 2474), in remap and send_response only. The last mark set
     /// before the response goes out wins.
@@ -842,6 +897,8 @@ pub const ValidationError = error{
     InvalidAddress,
     DscpNotAllowed,
     MarkNotAllowed,
+    InvalidSessionField,
+    InvalidSessionValue,
     CongestionControlNotAllowed,
     InvalidCongestionControl,
     HttpCntlNotAllowed,
@@ -1087,6 +1144,9 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
             if (n.number == .random and n.number.random <= n.hi) {
                 return error.InvalidNumberRange;
             }
+            if (n.number == .session and n.number.session.max() < n.hi) {
+                return error.InvalidNumberRange;
+            }
         },
         .time_in => |t| {
             const min, const max = t.field.range();
@@ -1179,6 +1239,19 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         },
         .increment => |n| if (plan.counter_count <= n) {
             return error.CounterOutOfRange;
+        },
+        .set_session => |s| {
+            if (!s.field.valid()) {
+                return error.InvalidSessionField;
+            }
+            const parts = try valueParts(plan, s.value);
+            for (parts) |part| {
+                try validatePart(plan, part);
+            }
+            // A value of one literal is known now; others are checked as built.
+            if (parts.len == 1 and parts[0] == .literal and sessionValue(s.field, try string(plan, parts[0].literal)) == null) {
+                return error.InvalidSessionValue;
+            }
         },
         .set_state => |s| {
             if (plan.state_count <= s.index) {
@@ -1438,6 +1511,24 @@ fn validateNumber(plan: Plan, number: Number) ValidationError!void {
     if (number == .random and number.random == 0) {
         return error.InvalidNumberRange;
     }
+    if (number == .session and !number.session.valid()) {
+        return error.InvalidSessionField;
+    }
+}
+
+/// The value text holds for field, a plain decimal number from 0 to its
+/// max, or null.
+pub fn sessionValue(field: SessionField, text: []const u8) ?u16 {
+    if (text.len == 0) {
+        return null;
+    }
+    for (text) |ch| {
+        if (!std.ascii.isDigit(ch)) {
+            return null;
+        }
+    }
+    const value = std.fmt.parseInt(u16, text, 10) catch return null;
+    return if (value <= field.max()) value else null;
 }
 
 fn validateWrite(plan: Plan, target: Target, name: StrId, value: Value) ValidationError!void {
@@ -2137,6 +2228,49 @@ test "respond only in remap and setBody only in send_response, with a status tha
         try expectInvalid(error.InvalidContentType, .{ .hook = .send_response, .ops = &bad, .strings = &strings, .parts = &parts }, 0);
     }
     try testing.expect(isRespondStatus(200) and isRespondStatus(403) and isRespondStatus(599));
+}
+
+test "session fields use header_rewrite's layout, and validate checks fields and values" {
+    const Case = struct { field: SessionField, max: u16, mask: u64 };
+    const cases = [_]Case{
+        .{ .field = .{ .kind = .flag, .index = 0 }, .max = 1, .mask = 1 },
+        .{ .field = .{ .kind = .flag, .index = 15 }, .max = 1, .mask = 1 << 15 },
+        .{ .field = .{ .kind = .int8, .index = 0 }, .max = 0xff, .mask = 0xff << 16 },
+        .{ .field = .{ .kind = .int8, .index = 3 }, .max = 0xff, .mask = 0xff << 40 },
+        .{ .field = .{ .kind = .int16 }, .max = 0xffff, .mask = 0xffff << 48 },
+    };
+    for (cases) |c| {
+        try testing.expect(c.field.valid());
+        try testing.expectEqual(c.max, c.field.max());
+        try testing.expectEqual(c.mask, c.field.mask());
+        try testing.expectEqual(c.max, c.field.get(c.mask));
+        try testing.expectEqual(@as(u16, 0), c.field.get(~c.mask));
+    }
+    const bad_fields = [_]SessionField{ .{ .kind = .int8, .index = 4 }, .{ .kind = .int16, .index = 1 }, .{ .kind = @fromBackingInt(@intCast(3)) }, .{ .kind = .flag, ._ = 1 } };
+    for (bad_fields) |f| {
+        try testing.expect(!f.valid());
+    }
+    try testing.expectEqual(@as(?u16, 255), sessionValue(.{ .kind = .int8 }, "255"));
+    for ([_][]const u8{ "", "256", "-1", "+1", "1.0", " 1", "99999" }) |text| {
+        try testing.expectEqual(@as(?u16, null), sessionValue(.{ .kind = .int8 }, text));
+    }
+
+    var diag: Diagnostic = .{};
+    const strings = [_][]const u8{ "1", "2" };
+    const parts = [_]Part{ .{ .literal = 0 }, .{ .literal = 1 } };
+    const flag: SessionField = .{ .kind = .flag, .index = 3 };
+    const set_one = [_]Op{.{ .set_session = .{ .field = flag, .value = .{ .start = 0, .len = 1 } } }};
+    try validate(.{ .hook = .send_request, .ops = &set_one, .strings = &strings, .parts = &parts }, &diag);
+    const set_two = [_]Op{.{ .set_session = .{ .field = flag, .value = .{ .start = 1, .len = 1 } } }};
+    try expectInvalid(error.InvalidSessionValue, .{ .hook = .remap, .ops = &set_two, .strings = &strings, .parts = &parts }, 0);
+    for (bad_fields) |f| {
+        const bad_set = [_]Op{.{ .set_session = .{ .field = f, .value = .{ .start = 0, .len = 1 } } }};
+        try expectInvalid(error.InvalidSessionField, .{ .hook = .remap, .ops = &bad_set, .strings = &strings, .parts = &parts }, 0);
+        const bad_test = [_]Op{.{ .number_in = .{ .number = .{ .session = f }, .lo = 0, .hi = 0 } }};
+        try expectInvalid(error.InvalidSessionField, .{ .hook = .remap, .ops = &bad_test, .strings = &strings, .parts = &parts }, 0);
+    }
+    const over = [_]Op{.{ .number_in = .{ .number = .{ .session = flag }, .lo = 0, .hi = 2 } }};
+    try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &over, .strings = &strings, .parts = &parts }, 0);
 }
 
 test "validate keeps setCongestionControl to the client connection, with a kernel-shaped name" {

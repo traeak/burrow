@@ -88,6 +88,9 @@ pub const Rules = struct {
     counters: []const CounterDecl,
     /// The states every plan's set_state ops and state reads index.
     states: []const StateDecl,
+    /// The session fields the file declares; the caller provides the
+    /// session's word when there is any.
+    sessions: []const SessionDecl,
     /// The next-hop strategies every plan's set_strategy ops index, each
     /// name once.
     strategies: []const StrategyDecl,
@@ -131,6 +134,10 @@ pub const CounterDecl = struct { decl_name: []const u8, name: []const u8, line: 
 /// A burrow.state("name") declaration: name is what the rules files of a
 /// request share the state by, decl_name the constant the rules use.
 pub const StateDecl = struct { decl_name: []const u8, name: []const u8 };
+
+/// A field of the client session's word, burrow.sessionFlag(n),
+/// burrow.sessionInt8(n) or burrow.sessionInt16(), declared as decl_name.
+pub const SessionDecl = struct { decl_name: []const u8, field: plan.SessionField };
 
 /// A file whose contents are a body, from burrow.file(path): Rules.strings
 /// holds them at `string`, empty until whoever loads the rules reads the
@@ -373,6 +380,7 @@ pub fn load(gpa: Allocator, source: []const u8, diag: *Diagnostic) Error!Rules {
         .config_decls = lowerer.config_decls.items,
         .counters = lowerer.counters.items,
         .states = lowerer.states.items,
+        .sessions = lowerer.sessions.items,
         .strategies = lowerer.strategies.items,
         .regexes = lowerer.regexes.items,
         .op_positions = op_positions,
@@ -566,6 +574,7 @@ const Lowerer = struct {
     config_decls: std.ArrayList(ConfigDecl) = .empty,
     counters: std.ArrayList(CounterDecl) = .empty,
     states: std.ArrayList(StateDecl) = .empty,
+    sessions: std.ArrayList(SessionDecl) = .empty,
     strategies: std.ArrayList(StrategyDecl) = .empty,
     files: std.ArrayList(FileDecl) = .empty,
     regexes: std.ArrayList(plan.Regex) = .empty,
@@ -717,8 +726,14 @@ const Lowerer = struct {
             if (self.isDslMember(call.ast.fn_expr, "state")) {
                 return self.lowerStateDecl(name, name_token, init, call.ast.params);
             }
+            const kinds = [_]struct { []const u8, plan.SessionField.Kind }{ .{ "sessionFlag", .flag }, .{ "sessionInt8", .int8 }, .{ "sessionInt16", .int16 } };
+            for (kinds) |k| {
+                if (self.isDslMember(call.ast.fn_expr, k[0])) {
+                    return self.lowerSessionDecl(name, init, k[1], call.ast.params);
+                }
+            }
         }
-        return self.failNode(init, "a declaration must be @import(\"burrow\"), burrow.plugin(...), burrow.counter(...), burrow.state(...) or on_error", .{});
+        return self.failNode(init, "a declaration must be @import(\"burrow\"), burrow.plugin(...), burrow.counter(...), burrow.state(...), burrow.sessionFlag(n), burrow.sessionInt8(n), burrow.sessionInt16() or on_error", .{});
     }
 
     fn isNameTaken(self: *const Lowerer, name: []const u8) bool {
@@ -727,7 +742,52 @@ const Lowerer = struct {
                 return true;
             }
         }
-        return self.pluginIndex(name) != null or self.counterIndex(name) != null or self.stateIndex(name) != null;
+        return self.pluginIndex(name) != null or self.counterIndex(name) != null or self.stateIndex(name) != null or self.sessionIndex(name) != null;
+    }
+
+    fn sessionIndex(self: *const Lowerer, name: []const u8) ?usize {
+        for (self.sessions.items, 0..) |s, i| {
+            if (std.mem.eql(u8, s.decl_name, name)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// The session field an identifier names, if it names one.
+    fn sessionRef(self: *const Lowerer, node: Node.Index) ?plan.SessionField {
+        if (self.tree.nodeTag(node) != .identifier) {
+            return null;
+        }
+        const i = self.sessionIndex(self.tokenText(self.tree.nodeMainToken(node))) orelse return null;
+        return self.sessions.items[i].field;
+    }
+
+    fn lowerSessionDecl(self: *Lowerer, name: []const u8, call: Node.Index, kind: plan.SessionField.Kind, args: []const Node.Index) Error!void {
+        var field: plan.SessionField = .{ .kind = kind };
+        switch (kind) {
+            .flag, .int8 => {
+                const count: u16 = if (kind == .flag) plan.SessionField.flag_count else plan.SessionField.int8_count;
+                const what = if (kind == .flag) "burrow.sessionFlag(n)" else "burrow.sessionInt8(n)";
+                if (args.len != 1) {
+                    return self.failNode(call, "{s} takes which one, 0-{d}", .{ what, count - 1 });
+                }
+                const n = try self.numberBound(args[0], what);
+                if (count <= n) {
+                    return self.failNode(args[0], "{s} takes which one, 0-{d}", .{ what, count - 1 });
+                }
+                field.index = @intCast(n);
+            },
+            else => if (args.len != 0) {
+                return self.failNode(call, "burrow.sessionInt16() takes no argument: a session has one", .{});
+            },
+        }
+        for (self.sessions.items) |s| {
+            if (s.field == field) {
+                return self.failNode(call, "this session field is already declared, as {s}", .{s.decl_name});
+            }
+        }
+        try self.sessions.append(self.a, .{ .decl_name = name, .field = field });
     }
 
     fn stateIndex(self: *const Lowerer, name: []const u8) ?usize {
@@ -1013,6 +1073,14 @@ const Lowerer = struct {
 
     fn isNull(self: *Lowerer, node: Node.Index) bool {
         return self.tree.nodeTag(node) == .identifier and std.mem.eql(u8, self.tokenText(self.tree.nodeMainToken(node)), "null");
+    }
+
+    fn isBoolLiteral(self: *Lowerer, node: Node.Index) bool {
+        if (self.tree.nodeTag(node) != .identifier) {
+            return false;
+        }
+        const text = self.tokenText(self.tree.nodeMainToken(node));
+        return std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false");
     }
 
     fn boolLiteral(self: *Lowerer, node: Node.Index, comptime what: []const u8) Error!bool {
@@ -1350,7 +1418,7 @@ const Lowerer = struct {
         const subject_node, const method_token = try self.methodCall(call.ast.fn_expr);
         const method = self.tokenText(method_token);
         // req.header("A") alone reads a value but tests nothing.
-        if (self.tree.nodeTag(subject_node) == .identifier and self.stateRef(subject_node) == null) {
+        if (self.tree.nodeTag(subject_node) == .identifier and self.stateRef(subject_node) == null and self.sessionRef(subject_node) == null) {
             return self.failNode(node, "a condition is a test such as req.header(\"X\").exists(), not a value", .{});
         }
         if (try self.timeField(subject_node)) |field| {
@@ -1535,13 +1603,41 @@ const Lowerer = struct {
         return null;
     }
 
-    /// Lowers in(lo, hi) and eql(n) on a number. A transaction's ids are
-    /// for values: no range of them means anything.
+    /// A session field's new value: true or false for a flag, a number
+    /// literal checked now, or a value checked as it is built.
+    fn lowerSessionValue(self: *Lowerer, field: plan.SessionField, node: Node.Index) Error!plan.Value {
+        const text: []const u8 = if (field.kind == .flag)
+            (if (try self.boolLiteral(node, "a session flag's set")) "1" else "0")
+        else if (self.tree.nodeTag(node) == .number_literal) blk: {
+            const n = try self.numberBound(node, "a session field's set");
+            if (field.max() < n) {
+                return self.failNode(node, "this session field holds 0-{d}", .{field.max()});
+            }
+            break :blk self.tokenText(self.tree.nodeMainToken(node));
+        } else if (self.isBoolLiteral(node))
+            return self.failNode(node, "this session field holds a number, 0-{d}; only a flag is true or false", .{field.max()})
+        else
+            return self.lowerValue(node);
+        const start = std.math.cast(u16, self.parts.items.len) orelse return self.failNode(node, "too many value parts", .{});
+        try self.parts.append(self.a, .{ .literal = try self.internText(text, node) });
+        if (std.math.maxInt(u16) < self.parts.items.len) {
+            return self.failNode(node, "too many value parts", .{});
+        }
+        return .{ .start = start, .len = 1 };
+    }
+
+    /// Lowers in(lo, hi) and eql(n) on a number, and isSet() on a session
+    /// flag. A transaction's ids are for values: no range of them means
+    /// anything.
     fn lowerNumberTest(self: *Lowerer, number: plan.Number, method_token: TokenIndex, args: []const Node.Index) Error!Op {
         if (number == .txn and (number.txn == .txn_id or number.txn == .session_id)) {
             return self.fail(method_token, "{s} is part of a value, such as a header's, and can't be tested", .{if (number.txn == .txn_id) "burrow.txnId()" else "burrow.sessionId()"});
         }
         const method = self.tokenText(method_token);
+        if (number == .session and number.session.kind == .flag and std.mem.eql(u8, method, "isSet")) {
+            try self.expectArgs(method_token, args, 0);
+            return .{ .number_in = .{ .number = number, .lo = 1, .hi = 1 } };
+        }
         var lo: u16 = undefined;
         var hi: u16 = undefined;
         if (std.mem.eql(u8, method, "eql")) {
@@ -1560,6 +1656,9 @@ const Lowerer = struct {
         }
         if (number == .random and number.random <= hi) {
             return self.failNode(args[args.len - 1], "burrow.random({d}) is 0-{d}, so {d} is outside it", .{ number.random, number.random - 1, hi });
+        }
+        if (number == .session and number.session.max() < hi) {
+            return self.failNode(args[args.len - 1], "this session field holds 0-{d}, so {d} is outside it", .{ number.session.max(), hi });
         }
         return .{ .number_in = .{ .number = number, .lo = lo, .hi = hi } };
     }
@@ -1734,6 +1833,9 @@ const Lowerer = struct {
         if (self.stateRef(node)) |i| {
             return .{ .{ .state = i }, false };
         }
+        if (self.sessionRef(node)) |f| {
+            return .{ .{ .number = .{ .session = f } }, false };
+        }
         var buf: [1]Node.Index = undefined;
         if (self.tree.fullCall(&buf, node)) |call| {
             if (self.tree.nodeTag(call.ast.fn_expr) == .field_access) {
@@ -1880,7 +1982,7 @@ const Lowerer = struct {
             return;
         }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl, and burrow.plugin, burrow.counter and burrow.state are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl, and burrow.plugin, burrow.counter, burrow.state and the session fields such as burrow.sessionFlag(n) are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
@@ -1903,6 +2005,14 @@ const Lowerer = struct {
                     return;
                 }
                 return self.fail(method_token, "a state has set(value) and clear(), and is tested and used in values as it is: if (tier.eql(\"gold\")), setHeader(\"X\", tier)", .{});
+            }
+            if (self.sessionRef(recv)) |field| {
+                if (!std.mem.eql(u8, method, "set")) {
+                    return self.fail(method_token, "a session field has set(value), and is tested with eql, in and, for a flag, isSet()", .{});
+                }
+                try self.expectArgs(method_token, args, 1);
+                _ = try self.emit(.{ .set_session = .{ .field = field, .value = try self.lowerSessionValue(field, args[0]) } }, token);
+                return;
             }
             if (self.pluginIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
                 if (!std.mem.eql(u8, method, "run")) {
@@ -2567,7 +2677,9 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidHeaderValue => "header value may not contain CR, LF or NUL",
         error.InvalidStatusRange => "status range is empty",
         error.InvalidTimeRange => "time range is empty or outside the field's values",
-        error.InvalidNumberRange => "number range is empty or outside burrow.random(n)'s values",
+        error.InvalidNumberRange => "number range is empty or outside burrow.random(n)'s values or a session field's",
+        error.InvalidSessionField => "no such session field",
+        error.InvalidSessionValue => "a session field holds a plain decimal number from 0 to its max: 1 for a flag, 255 for an int8, 65535 for the int16",
         error.NumberNotAvailable => "burrow.serverTxnCount() is only available in send_request and read_response",
         error.InvalidStatus => "status code is outside 100-599",
         error.ConfigOutOfRange => "internal error: setting out of range",

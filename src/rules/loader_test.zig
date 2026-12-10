@@ -2152,7 +2152,7 @@ test "counters are checked when the rules load" {
         .{ head ++ "const c = burrow.counter(\"a\");\nconst c = burrow.counter(\"b\");\n" ++ remap, 3, "'c' is already declared" },
         .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap() void {\n    c.add(2);\n}", 4, "a counter only has increment()" },
         .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap() void {\n    c.increment(2);\n}", 4, "takes 0 argument(s), not 1" },
-        .{ head ++ "pub fn remap() void {\n    burrow.counter(\"a\");\n}", 3, "burrow.state are declared at the top level" },
+        .{ head ++ "pub fn remap() void {\n    burrow.counter(\"a\");\n}", 3, "session fields such as burrow.sessionFlag(n) are declared at the top level" },
         .{ head ++ "const c = burrow.counter(\"a\");\npub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", c);\n}", 4, "" },
     };
     for (cases) |c| {
@@ -2708,6 +2708,98 @@ test "setMark sets the client connection's mark in remap and send_response" {
     var scratch: [64]u8 = undefined;
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.send_response).?, &scratch).outcome);
     try testing.expectEqualSlices(u32, &.{0x1f00}, resp_host.marks.items);
+}
+
+test "session fields last the client session, in header_rewrite's layout" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const vip = burrow.sessionFlag(3);
+        \\const tries = burrow.sessionInt8(1);
+        \\const total = burrow.sessionInt16();
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-Vip").exists()) {
+        \\        vip.set(true);
+        \\    }
+        \\    if (req.header("X-Reset").exists()) {
+        \\        vip.set(false);
+        \\        tries.set(0);
+        \\    } else if (tries.eql(0)) {
+        \\        tries.set(1);
+        \\    } else if (tries.in(1, 2)) {
+        \\        tries.set(3);
+        \\    }
+        \\    if (req.header("X-Total").exists()) {
+        \\        total.set(req.header("X-Total"));
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setHeader("X-Session", .{ vip, "-", tries, "-", total });
+        \\    if (vip.isSet()) {
+        \\        resp.setHeader("X-Vip", "yes");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    // One session's transactions in turn, its word carried from each to
+    // the next.
+    const Txn = struct { headers: []const [2][]const u8, outcome: interp.Outcome, session: []const u8, vip: bool, word: u64 };
+    const txns = [_]Txn{
+        .{ .headers = &.{}, .outcome = .completed, .session = "0-1-0", .vip = false, .word = 1 << 24 },
+        .{ .headers = &.{.{ "X-Vip", "1" }}, .outcome = .completed, .session = "1-3-0", .vip = true, .word = 1 << 3 | 3 << 24 },
+        .{ .headers = &.{.{ "X-Total", "65535" }}, .outcome = .completed, .session = "1-3-65535", .vip = true, .word = 1 << 3 | 3 << 24 | 0xffff << 48 },
+        .{ .headers = &.{.{ "X-Total", "65536" }}, .outcome = .failed_closed, .session = "", .vip = false, .word = 1 << 3 | 3 << 24 | 0xffff << 48 },
+        .{ .headers = &.{.{ "X-Total", "-1" }}, .outcome = .failed_closed, .session = "", .vip = false, .word = 1 << 3 | 3 << 24 | 0xffff << 48 },
+        .{ .headers = &.{.{ "X-Reset", "1" }}, .outcome = .completed, .session = "0-0-65535", .vip = false, .word = 0xffff << 48 },
+    };
+    var word: u64 = 0;
+    var scratch: [64]u8 = undefined;
+    for (txns, 0..) |t, i| {
+        errdefer std.debug.print("transaction {d}\n", .{i});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.session_word = word;
+        for (t.headers) |h| {
+            try host.addField(.client_request, h[0], h[1]);
+        }
+        try testing.expectEqual(t.outcome, runRemap(&rules, &host).outcome);
+        try testing.expectEqual(t.word, host.session_word);
+        word = host.session_word;
+        if (t.outcome != .completed) {
+            continue;
+        }
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try expectHeader(&host, .client_response, "X-Session", &.{t.session});
+        const vip_header: []const []const u8 = if (t.vip) &.{"yes"} else &.{};
+        try expectHeader(&host, .client_response, "X-Vip", vip_header);
+    }
+}
+
+test "session fields are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const fields = head ++ "const vip = burrow.sessionFlag(15);\nconst tries = burrow.sessionInt8(3);\n";
+    const remap = fields ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "const a = burrow.sessionFlag(16);\n", 2, "burrow.sessionFlag(n) takes which one, 0-15" },
+        .{ head ++ "const a = burrow.sessionInt8(4);\n", 2, "burrow.sessionInt8(n) takes which one, 0-3" },
+        .{ head ++ "const a = burrow.sessionFlag();\n", 2, "burrow.sessionFlag(n) takes which one" },
+        .{ head ++ "const a = burrow.sessionInt16(0);\n", 2, "takes no argument" },
+        .{ head ++ "const a = burrow.sessionInt8(1);\nconst b = burrow.sessionInt8(1);\n", 3, "already declared, as a" },
+        .{ remap ++ "    vip.set(1);\n}", 5, "a session flag's set takes true or false" },
+        .{ remap ++ "    vip.set(req.path());\n}", 5, "a session flag's set takes true or false" },
+        .{ remap ++ "    tries.set(256);\n}", 5, "this session field holds 0-255" },
+        .{ remap ++ "    tries.set(true);\n}", 5, "holds a number, 0-255; only a flag is true or false" },
+        .{ remap ++ "    tries.clear();\n}", 5, "a session field has set(value)" },
+        .{ remap ++ "    if (tries.isSet()) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "a number supports in(lo, hi) and eql(n)" },
+        .{ remap ++ "    if (tries.in(1, 256)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "holds 0-255, so 256 is outside it" },
+        .{ remap ++ "    if (vip.eql(2)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 5, "holds 0-1, so 2 is outside it" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
 }
 
 test "setCongestionControl sets the client connection's algorithm in remap and send_response" {

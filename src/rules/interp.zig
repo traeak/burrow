@@ -58,6 +58,8 @@
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
 //!   txnNumber(plan.TxnNumber) Error!?u64     (null when the transaction has none)
+//!   sessionGet(plan.SessionField) Error!u16  (a field of the client session's word; 0 never set)
+//!   sessionSet(plan.SessionField, u16) Error!void (sets it, leaving the other fields)
 //!   processId() Error![]const u8             random(n) Error!u16 (0 to n - 1)
 //!   cacheKey(dst) Error!?usize               (copies the lookup's key into dst; null if none)
 //!   method(Hdr) Error![]const u8
@@ -201,7 +203,7 @@ inline fn runWith(comptime Host: type, host: *Host, plan: Plan, scratch: []u8, s
 fn Context(comptime Host: type) type {
     return struct {
         const Self = @This();
-        const Error = Host.Error || error{ ScratchOverflow, InvalidPlan, InvalidPluginStatus, InvalidUrlValue, InvalidHeaderValue, InvalidCookieValue, InvalidQueryValue, RegexMatchFailed };
+        const Error = Host.Error || error{ ScratchOverflow, InvalidPlan, InvalidPluginStatus, InvalidUrlValue, InvalidSessionValue, InvalidHeaderValue, InvalidCookieValue, InvalidQueryValue, RegexMatchFailed };
 
         host: *Host,
         plan: Plan,
@@ -278,6 +280,10 @@ fn Context(comptime Host: type) type {
                     .set_dscp => |v| try self.host.setDscp(v),
                     .set_mark => |v| try self.host.setMark(v),
                     .set_congestion_control => |id| try self.host.setCongestionControl(try self.str(id)),
+                    .set_session => |s| {
+                        const value = plan_mod.sessionValue(s.field, try self.buildValue(s.value)) orelse return error.InvalidSessionValue;
+                        try self.host.sessionSet(s.field, value);
+                    },
                     .set_state => |s| try self.host.stateSet(s.index, if (s.value) |v| try self.buildValue(v) else null),
                     .set_cache_key => |v| {
                         const key = try self.buildValue(v);
@@ -755,6 +761,7 @@ fn Context(comptime Host: type) type {
             return switch (n) {
                 .txn => |t| try self.host.txnNumber(t),
                 .random => |limit| if (limit == 0) error.InvalidPlan else try self.host.random(limit),
+                .session => |f| try self.host.sessionGet(f),
             };
         }
 

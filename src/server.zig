@@ -233,6 +233,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
     defer arena_state.deinit();
     const client_ip: remap.Ip = .fromAddress(stream.socket.address);
     var mark: dscp.Mark = .{ .handle = stream.socket.handle };
+    var session_word: u64 = 0;
 
     // Closing runs in this order: TLS's close_notify (unless a response
     // was cut short: its absence is then the client's sign of it), the
@@ -273,6 +274,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         .ip = client_ip,
         .secure = secure,
         .mark = &mark,
+        .session_word = &session_word,
         .counted = &counted,
         .session_id = h.next_session_id.fetchAdd(1, .monotonic),
     };

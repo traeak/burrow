@@ -122,6 +122,9 @@ lookup_key: ?[]const u8 = null,
 /// What txnNumber() returns, by plan.TxnNumber; null for one the
 /// transaction lacks.
 txn_numbers: [4]?u64 = .{ 7, 3, 1, 0 },
+/// The client session's word of session fields, which a test can carry
+/// from one transaction's host to the next.
+session_word: u64 = 0,
 /// What processId() returns.
 process_id: []const u8 = "8f0e7a52-5d1c-4a8e-9b1a-2c3d4e5f6a7b",
 /// What random() returns, in order, each reduced below its n; 0 once they
@@ -483,6 +486,16 @@ pub fn random(self: *MockHost, n: u16) Error!u16 {
         return 0;
     }
     return self.random_values[self.random_calls] % n;
+}
+
+pub fn sessionGet(self: *MockHost, field: plan.SessionField) Error!u16 {
+    try self.tick();
+    return field.get(self.session_word);
+}
+
+pub fn sessionSet(self: *MockHost, field: plan.SessionField, value: u16) Error!void {
+    try self.tick();
+    self.session_word = (self.session_word & ~field.mask()) | (@as(u64, value) << field.shift());
 }
 
 pub fn stateGet(self: *MockHost, index: u16) Error!?[]const u8 {

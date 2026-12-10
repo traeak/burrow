@@ -347,6 +347,9 @@ pub const Host = struct {
 
     /// The client connection's mark, for `setDscp` and `setMark`.
     mark: ?*dscp.Mark = null,
+    /// The client connection's word of session fields: requests on one
+    /// connection are served one at a time, so it needs no lock.
+    session_word: ?*u64 = null,
     /// The request's debug flag, for `setDebug`; null, it does nothing.
     debug: ?*bool = null,
     /// Whether the request is logged, for `setHttpCntl(.logging, ...)`;
@@ -593,6 +596,16 @@ pub const Host = struct {
             .txn_count => h.txn_count,
             .server_txn_count => h.server_txn_count,
         };
+    }
+
+    pub fn sessionGet(h: *Host, field: plan.SessionField) Error!u16 {
+        const w = h.session_word orelse return error.HostFailure;
+        return field.get(w.*);
+    }
+
+    pub fn sessionSet(h: *Host, field: plan.SessionField, value: u16) Error!void {
+        const w = h.session_word orelse return error.HostFailure;
+        w.* = (w.* & ~field.mask()) | (@as(u64, value) << field.shift());
     }
 
     pub fn processId(h: *Host) Error![]const u8 {
@@ -865,6 +878,51 @@ test "burrow.file answers with a file read from the rules file's directory, and 
     defer missing.destroy(a);
     try std.testing.expectError(error.InvalidRules, missing.readBodies(a, io, big.len, &diag));
     try std.testing.expect(std.mem.endsWith(u8, diag.message(), "/rules/no.html: FileNotFound"));
+}
+
+test "session fields last the connection's word, from one request to the next" {
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, "s.zig",
+        \\const burrow = @import("burrow");
+        \\const seen = burrow.sessionFlag(2);
+        \\const count = burrow.sessionInt8(0);
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (count.eql(0)) {
+        \\        count.set(1);
+        \\    } else {
+        \\        count.set(2);
+        \\        seen.set(true);
+        \\    }
+        \\    req.setHeader("X-Count", count);
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer f.destroy(a);
+    const set: Set = .{ .steps = &.{.{ .file = f }} };
+
+    var word: u64 = 0;
+    for ([_]struct { []const u8, u64 }{ .{ "1", 1 << 16 }, .{ "2", 1 << 2 | 2 << 16 } }) |c| {
+        var req = try Msg.init(arena, &.{.{ .name = "Host", .value = "h" }}, 0);
+        var url = ClientUrl.parse("http://o/a").?;
+        var host: Host = .{ .arena = arena, .now_s = 0, .url = &url, .session_word = &word };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        try std.testing.expectEqual(Outcome.done, run(set, .remap, &host));
+        try std.testing.expectEqual(c[1], word);
+        const out = try req.fields(arena);
+        try std.testing.expectEqualStrings(c[0], out[1].value);
+    }
+
+    // No connection to keep them: the rules fail, as the error policy says.
+    var req = try Msg.init(arena, &.{.{ .name = "Host", .value = "h" }}, 0);
+    var url = ClientUrl.parse("http://o/a").?;
+    var host: Host = .{ .arena = arena, .now_s = 0, .url = &url };
+    host.msgs[@backingInt(Target.client_request)] = &req;
+    try std.testing.expectEqual(Outcome.failed, run(set, .remap, &host));
 }
 
 test "rules files share a request's states across hooks" {
