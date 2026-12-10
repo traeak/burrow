@@ -2001,6 +2001,20 @@ const Lowerer = struct {
             _ = try self.emit(.{ .set_body = .{ .body = try self.lowerValue(args[0]), .content_type = content_type } }, token);
             return;
         }
+        if (std.mem.eql(u8, method, "setBodyFrom")) {
+            if (args.len < 1 or 2 < args.len) {
+                return self.fail(method_token, "setBodyFrom takes a URL and an optional content type", .{});
+            }
+            if (self.hook != .read_response or target != .server_response) {
+                return self.fail(method_token, "setBodyFrom() answers with another URL's body in place of the origin's response, so it is only available on the server response in read_response", .{});
+            }
+            if (self.tree.nodeTag(args[0]) == .string_literal and plan.splitUrl(try self.stringLiteral(args[0])) == null) {
+                return self.failNode(args[0], "setBodyFrom takes an absolute http or https URL with no user, fragment, spaces or controls", .{});
+            }
+            const content_type: ?plan.StrId = if (args.len == 2) try self.contentType(args[1]) else null;
+            _ = try self.emit(.{ .set_body_from = .{ .url = try self.lowerUrlValue(args[0]), .content_type = content_type } }, token);
+            return;
+        }
         if (std.mem.eql(u8, method, "setNextHopStrategy")) {
             try self.expectArgs(method_token, args, 1);
             if (self.hook != .remap or target != .client_request) {
@@ -2099,7 +2113,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, respond, setBody, setBodyFrom, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2495,7 +2509,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidDecode => "internal error: decoding a value that can't be decoded",
         error.InvalidCookie => "invalid cookie name or value",
         error.InvalidQueryParam => "invalid query parameter name or value",
-        error.BodyNotAllowed => "a body can only be set in remap (respond) or send_response (setBody)",
+        error.BodyNotAllowed => "a body can only be set in remap (respond), read_response (setBodyFrom) or send_response (setBody)",
         error.InvalidContentType => "invalid content type",
         error.CacheStatusNotAvailable => "cacheStatus() is only available after the cache lookup: in send_request, read_response and send_response",
         error.InvalidCacheStatus => "cacheStatus() is miss, hit-stale, hit-fresh, skipped or none, and has no exists()",

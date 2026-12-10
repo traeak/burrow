@@ -1835,6 +1835,74 @@ test "respond and setBody are checked when the rules load" {
     }
 }
 
+test "setBodyFrom asks for a URL's body in read_response, and a later call replaces an earlier one" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn read_response(resp: burrow.ServerResponse, req: burrow.ClientRequest) void {
+        \\    if (resp.status().eql(404)) {
+        \\        resp.setBodyFrom("http://errors.example/404.html");
+        \\        resp.setBodyFrom(.{ "http://errors.example/", req.path() }, "application/json");
+        \\    } else if (resp.status().eql(410)) {
+        \\        resp.setBodyFrom("https://errors.example:8443/gone.html");
+        \\    } else if (resp.status().eql(503)) {
+        \\        resp.setBodyFrom(.{ "/errors/", req.path() });
+        \\    }
+        \\    resp.setHeader("X-After", "1");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var scratch: [64]u8 = undefined;
+
+    const cases = [_]struct { u16, []const u8, ?[]const u8 }{
+        .{ 404, "http://errors.example/a/b", "application/json" },
+        .{ 410, "https://errors.example:8443/gone.html", null },
+        .{ 200, "", null },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].path = "a/b";
+        host.messages[@backingInt(Target.server_response)].status = c[0];
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.read_response).?, &scratch).outcome);
+        try testing.expectEqualStrings(c[1], host.body_from.items);
+        if (c[2]) |content_type| {
+            try testing.expectEqualStrings(content_type, host.body_from_type.?.items);
+        } else {
+            try testing.expectEqual(null, host.body_from_type);
+        }
+        // The fetch waits for the rules, so the ones after it still run.
+        try expectHeader(&host, .server_response, "X-After", &.{"1"});
+    }
+
+    // A built value that isn't an absolute URL fails the rules, as the
+    // default policy fails closed, and asks for no fetch.
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "a/b";
+    host.messages[@backingInt(Target.server_response)].status = 503;
+    try testing.expectEqual(interp.Outcome.failed_closed, interp.run(MockHost, &host, rules.planFor(.read_response).?, &scratch).outcome);
+    try testing.expectEqualStrings("", host.body_from.items);
+}
+
+test "setBodyFrom is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const read = head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setBodyFrom(\"http://e.example/\");\n}", 3, "only available on the server response in read_response" },
+        .{ head ++ "pub fn remap(req: burrow.ClientRequest) void {\n    req.setBodyFrom(\"http://e.example/\");\n}", 3, "only available on the server response in read_response" },
+        .{ read ++ "resp.setBodyFrom(\"/404.html\");\n}", 3, "absolute" },
+        .{ read ++ "resp.setBodyFrom(\"ftp://e.example/404.html\");\n}", 3, "absolute" },
+        .{ read ++ "resp.setBodyFrom(\"http://e.example/\", \"\");\n}", 3, "a content type is a non-empty string literal" },
+        .{ read ++ "resp.setBodyFrom();\n}", 3, "setBodyFrom takes a URL and an optional content type" },
+        .{ read ++ "resp.setBodyFrom(\"http://e.example/\", \"text/html\", \"x\");\n}", 3, "setBodyFrom takes a URL and an optional content type" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "burrow.now() tests the current UTC time, read once per run" {
     const source =
         \\const burrow = @import("burrow");

@@ -136,6 +136,11 @@ body_status: ?u16 = null,
 body: std.ArrayList(u8) = .empty,
 content_type: std.ArrayList(u8) = .empty,
 
+/// The last setBodyFrom, with its URL and type copied; null type when
+/// the call had none.
+body_from: std.ArrayList(u8) = .empty,
+body_from_type: ?std.ArrayList(u8) = null,
+
 /// Each setOriginTimeout call, in order.
 origin_timeouts: std.ArrayList(struct { plan.OriginTimeout, u32 }) = .empty,
 /// Each setHttpCntl call, in order.
@@ -179,6 +184,10 @@ pub fn deinit(self: *MockHost) void {
     self.redirect_location.deinit(self.gpa);
     self.body.deinit(self.gpa);
     self.content_type.deinit(self.gpa);
+    self.body_from.deinit(self.gpa);
+    if (self.body_from_type) |*t| {
+        t.deinit(self.gpa);
+    }
 }
 
 /// Adds a linked field, as if the message arrived with it.
@@ -532,6 +541,21 @@ pub fn redirect(self: *MockHost, status_code: u16, location: []const u8) Error!v
     self.redirect_location.clearRetainingCapacity();
     self.redirect_location.appendSlice(self.gpa, location) catch return error.HostFailure;
     self.redirect_status = status_code;
+}
+
+pub fn setBodyFrom(self: *MockHost, url: []const u8, content_type: ?[]const u8) Error!void {
+    try self.tick();
+    self.body_from.clearRetainingCapacity();
+    self.body_from.appendSlice(self.gpa, url) catch return error.HostFailure;
+    if (self.body_from_type) |*t| {
+        t.deinit(self.gpa);
+        self.body_from_type = null;
+    }
+    if (content_type) |t| {
+        var copy: std.ArrayList(u8) = .empty;
+        copy.appendSlice(self.gpa, t) catch return error.HostFailure;
+        self.body_from_type = copy;
+    }
 }
 
 pub fn setBody(self: *MockHost, status_code: u16, body: []const u8, content_type: []const u8) Error!void {

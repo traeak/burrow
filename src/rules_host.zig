@@ -310,6 +310,9 @@ pub const Host = struct {
     cache_key: ?[]const u8 = null,
     answer: ?Answer = null,
     body: ?struct { body: []const u8, content_type: []const u8 } = null,
+    /// From `setBodyFrom`: the URL whose body answers in place of the
+    /// parent's response, and the type that replaces the fetched one.
+    body_from: ?struct { url: []const u8, content_type: ?[]const u8 } = null,
     failed: bool = false,
 
     /// The file running, for messages.
@@ -451,6 +454,12 @@ pub const Host = struct {
         // A response from a parent or a cache keeps its body.
         if (!h.generated) return;
         h.body = .{ .body = try h.dupe(body), .content_type = try h.dupe(content_type) };
+    }
+
+    /// The handler fetches `url` once the rules finish; a later call
+    /// replaces an earlier one.
+    pub fn setBodyFrom(h: *Host, url: []const u8, content_type: ?[]const u8) Error!void {
+        h.body_from = .{ .url = try h.dupe(url), .content_type = if (content_type) |t| try h.dupe(t) else null };
     }
 
     /// Only `.peer`, the one source burrow has; `checkBurrow` refuses the

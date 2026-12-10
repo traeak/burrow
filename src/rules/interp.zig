@@ -38,6 +38,9 @@
 //!   redirect(status, location) Error!void
 //!   setBody(status, body, content_type) Error!void
 //!     (the body of the response core generates; status 0 keeps its status)
+//!   setBodyFrom(url, ?content_type) Error!void
+//!     (fetches url once the hook's rules finish, for the response's body;
+//!     a later call replaces an earlier one)
 //!   clientAddr() Error!?ClientAddr
 //!   now() Error!i64                          (seconds since 1970, UTC)
 //!   cacheStatus() Error![]const u8           (one of plan.cache_statuses)
@@ -309,6 +312,7 @@ fn Context(comptime Host: type) type {
                         return;
                     },
                     .replace_url => |v| try self.replaceUrl(v),
+                    .set_body_from => |b| try self.setBodyFrom(b.url, b.content_type),
                     .set_port => |port| {
                         const hd = try self.hdr(.client_request);
                         const url = try self.host.urlGet(hd);
@@ -387,6 +391,16 @@ fn Context(comptime Host: type) type {
             };
             try self.host.setBody(code, try self.buildValue(body), try self.str(content_type));
             return code != 0;
+        }
+
+        /// The URL is checked as built, since the fetch sends it to core as
+        /// a request line.
+        noinline fn setBodyFrom(self: *Self, value: Value, content_type: ?plan_mod.StrId) Error!void {
+            const url = try self.buildValue(value);
+            if (plan_mod.splitUrl(url) == null) {
+                return error.InvalidUrlValue;
+            }
+            try self.host.setBodyFrom(url, if (content_type) |id| try self.str(id) else null);
         }
 
         /// Built and checked whole before any part changes, so a bad value

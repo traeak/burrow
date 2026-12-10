@@ -677,6 +677,11 @@ pub const Op = union(enum) {
     /// such as an error or a redirect, in send_response only; core ignores
     /// it for a response from the origin or the cache. Empty removes it.
     set_body: struct { body: Value, content_type: StrId },
+    /// Fetches the built URL, an absolute http or https URL, through
+    /// Traffic Server once the rules finish, and answers the client with
+    /// its body in place of the origin's, in read_response only. A
+    /// content type overrides the fetched response's.
+    set_body_from: struct { url: Value, content_type: ?StrId },
     /// Applies Plan.configs[n] to the transaction.
     set_config: u16,
     /// Sets one of the transaction's controls, in a hook where
@@ -1312,6 +1317,24 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                 return error.BodyNotAllowed;
             }
             try validateBody(plan, b.body, b.content_type);
+        },
+        .set_body_from => |b| {
+            if (plan.hook != .read_response) {
+                return error.BodyNotAllowed;
+            }
+            const parts = try valueParts(plan, b.url);
+            for (parts) |part| {
+                try validatePart(plan, part);
+            }
+            // A value of one literal is known now; others are checked as built.
+            if (parts.len == 1 and parts[0] == .literal and splitUrl(try string(plan, parts[0].literal)) == null) {
+                return error.InvalidUrlValue;
+            }
+            if (b.content_type) |content_type| {
+                if (!contentTypeAllowed(try string(plan, content_type))) {
+                    return error.InvalidContentType;
+                }
+            }
         },
         .replace_url => |v| {
             if (plan.hook != .remap) {

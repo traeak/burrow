@@ -884,6 +884,9 @@ const Request = struct {
         failed: bool = false,
         /// The parent's status, when `read_response` rules changed it.
         origin_status: ?u16 = null,
+        /// burrow made it in place of the parent's response
+        /// (`setBodyFrom`), so it is not stored.
+        generated: bool = false,
         proxy: []const u8 = "",
         /// The body, still on the parent connection (GET and HEAD); `body`
         /// is empty meanwhile. Holds the rule's throttler until finished.
@@ -1407,7 +1410,7 @@ const Request = struct {
     fn store(r: *Request, cache: *const NamedCache, key: []const u8, got: Got, revalidating: bool, replaces: Replaces) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
-        const storable = !got.failed and !r.no_store and
+        const storable = !got.failed and !got.generated and !r.no_store and
             rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
         const obj = try CacheObj.create(h.gpa, .{
             .body = got.body,
@@ -1625,13 +1628,60 @@ const Request = struct {
         var resp = try rules_host.Msg.init(r.arena, got.fields, got.status);
         host.msgs[@backingInt(rules_host.Target.server_response)] = &resp;
         if (rules_host.run(r.rule_set, .read_response, &host) == .failed) return false;
-        if (!resp.changed) return true;
-        got.fields = try resp.fields(r.arena);
-        if (resp.status != got.status) {
-            got.origin_status = got.status;
-            got.status = resp.status;
+        if (resp.changed) {
+            got.fields = try resp.fields(r.arena);
+            if (resp.status != got.status) {
+                got.origin_status = got.status;
+                got.status = resp.status;
+            }
         }
+        if (host.body_from) |from| try r.answerWithBodyFrom(got, from.url, from.content_type);
         return true;
+    }
+
+    /// `setBodyFrom`: the body of `url` in place of the parent's
+    /// response, as a response burrow made, with the response's status if
+    /// an error and otherwise 500, since the body now stands for one. A
+    /// fetch that fails, or answers other than 200 with a body, leaves the
+    /// parent's response.
+    fn answerWithBodyFrom(r: *Request, got: *Got, url: []const u8, content_type: ?[]const u8) !void {
+        const fetched = r.fetchBodyFrom(url) orelse return;
+        var fields: std.ArrayList(Field) = .empty;
+        if (content_type orelse http.get(fetched.fields, "Content-Type")) |t|
+            try fields.append(r.arena, .{ .name = "Content-Type", .value = t });
+        const out = try rfc.withDate(r.arena, fields.items, got.resp_time);
+        // Not read to its end, so the connection is not reused.
+        if (got.stream) |b| b.destroy(r.h.pool);
+        got.stream = null;
+        if (got.origin_status == null) got.origin_status = got.status;
+        if (got.status < 400 or 599 < got.status) got.status = 500;
+        got.fields = out;
+        got.body = fetched.body;
+        got.generated = true;
+    }
+
+    /// The response to `url` for `setBodyFrom`, if a 200 with a body,
+    /// from a parent of the remap rule it matches. Neither the cache nor
+    /// that rule's rules take part, so a page under the same rules can't
+    /// fetch itself; nor its throttler, which this request may hold.
+    fn fetchBodyFrom(r: *Request, url: []const u8) ?parent.Response {
+        const g = r.g;
+        const rule = g.rules.find(url) orelse return null;
+        const authority = url[(std.mem.indexOf(u8, url, "://") orelse return null) + 3 ..];
+        const target = authority[std.mem.indexOfAny(u8, authority, "/?") orelse authority.len ..];
+        const q = std.mem.indexOfScalar(u8, target, '?');
+        const to = rule.parent(target[0 .. q orelse target.len], if (q) |i| target[i + 1 ..] else "", 0, rule.firstParent());
+        const uri = std.mem.concat(r.arena, u8, &.{ to.url, url[rule.from.len..] }) catch return null;
+        var opts = g.parent_options;
+        opts.timeout_ms = to.timeout_ms;
+        if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
+        if (to.proxy) |*p| opts.proxy = p;
+        const resp = parent.request(r.h.pool, r.arena, "GET", uri, &.{}, null, opts) catch |err| {
+            std.debug.print("burrow: setBodyFrom fetch of {s}: {s}\n", .{ uri, @errorName(err) });
+            return null;
+        };
+        if (resp.status != 200 or resp.body.len == 0) return null;
+        return resp;
     }
 
     /// A response head on its way to the client.

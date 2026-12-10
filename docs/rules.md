@@ -494,6 +494,7 @@ These are methods of the message the hook can change:
 | `resp.setReason(value)` | In `send_response`, sets the reason phrase after the status, as in `HTTP/1.1 503 Down For Maintenance`. An empty value leaves the standard one; a later `setStatus` puts it back. |
 | `req.respond(403, body, "text/plain")` | In `remap`, answers the client with this status and body instead of asking a parent. See [Answering without the parent](#answering-without-the-parent). |
 | `resp.setBody(body, "text/plain")` | In `send_response`, replaces the body of a response burrow made itself. See [Answering without the parent](#answering-without-the-parent). |
+| `sresp.setBodyFrom(url)` | In `read_response`, answers with the body fetched from `url` in place of the parent's response. See [Answering without the parent](#answering-without-the-parent). |
 | `req.setDscp(34)`, `resp.setDscp(34)` | Marks the packets of the response to the client with a DSCP. See [Marking packets](#marking-packets). |
 | `req.setMark(0x100)`, `resp.setMark(0x100)` | Sets the client connection's socket mark (`SO_MARK`) for the response. See [Marking packets](#marking-packets). |
 
@@ -702,6 +703,35 @@ a response burrow made itself: a `respond`, a redirect, or one of its own
 errors, such as the 502 when no parent could be reached, or a 416. A
 response from a parent or a cache keeps its body, so the operation does
 nothing there. An empty body removes the body and its `Content-Type`.
+
+`sresp.setBodyFrom(url)` in `read_response` answers the client with the
+body of another URL in place of the parent's response, for example a
+custom error page kept on another server:
+
+```zig
+pub fn read_response(sresp: burrow.ServerResponse, req: burrow.ClientRequest) void {
+    if (sresp.status().eql(404)) {
+        sresp.setBodyFrom(.{ "http://errors.example/", req.host(), "/404.html" });
+    }
+}
+```
+
+- **The fetch** happens once the hook's rules finish, so the rules after
+  it still run, and a later `setBodyFrom` replaces an earlier one.
+- **The URL** is an absolute `http` or `https` URL that a remap rule
+  matches. burrow fetches it with a `GET` from a parent of that rule,
+  without the cache, the rule's rules files or its
+  `concurrent_rule_requests` limit, so a page under the same rules can't
+  fetch itself again. A built value that isn't such a URL fails the
+  operation as `on_error` says.
+- **The answer** keeps the response's status if it is 400 or more; any
+  other becomes 500, since the body now stands for an error. Its
+  `Content-Type` is the fetched response's, or the optional second
+  argument, `sresp.setBodyFrom(url, "text/html")`, a string literal. It
+  is not stored, and unlike in ATS, `setBody` in `send_response` does not
+  replace its body.
+- **When the fetch fails,** times out, or answers other than 200 with a
+  body, the parent's response goes to the client unchanged.
 
 ## Marking packets
 
