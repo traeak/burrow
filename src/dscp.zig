@@ -9,6 +9,8 @@
 //! A connection can also carry a Linux socket mark (SO_MARK), which never
 //! leaves the host: routing and netfilter rules match it. Setting one
 //! needs CAP_NET_ADMIN.
+//!
+//! And its TCP congestion control algorithm can be chosen by name.
 
 const std = @import("std");
 const posix = std.posix;
@@ -51,6 +53,18 @@ pub const Mark = struct {
             return;
         };
         m.so_mark = value;
+    }
+
+    /// Sets the socket's TCP congestion control algorithm (TCP_CONGESTION)
+    /// to `name`. error.Refused when the kernel has no such algorithm, or
+    /// won't let this process use it: unlike a mark, the rules asked for
+    /// something the system can't give, so their error policy decides.
+    pub fn setCongestion(m: *Mark, name: []const u8) error{Refused}!void {
+        const h = m.handle orelse return;
+        // Not posix.setsockopt, which takes EINVAL for a bug and an
+        // unknown algorithm's ENOENT for an unexpected one.
+        const rc = linux.setsockopt(h, posix.IPPROTO.TCP, linux.TCP.CONGESTION, name.ptr, @intCast(name.len));
+        if (linux.errno(rc) != .SUCCESS) return error.Refused;
     }
 };
 
@@ -114,6 +128,25 @@ test "an SO_MARK is set when the process may, and kept as the value" {
     try std.testing.expectEqual(@as(c_int, -1), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
     m.setSoMark(0);
     try std.testing.expectEqual(@as(c_int, 0), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+}
+
+test "a congestion control algorithm is set by name, and one the kernel lacks is refused" {
+    const rc = linux.socket(linux.AF.INET6, linux.SOCK.STREAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fd: posix.socket_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var m: Mark = .{ .handle = fd };
+    // Reno is built into every Linux kernel and allowed to any process.
+    try m.setCongestion("reno");
+    var name: [16]u8 = @splat(0);
+    var len: posix.socklen_t = name.len;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, posix.IPPROTO.TCP, linux.TCP.CONGESTION, &name, &len)));
+    try std.testing.expectEqualStrings("reno", std.mem.sliceTo(&name, 0));
+    try std.testing.expectError(error.Refused, m.setCongestion("nosuchalg"));
+
+    var none: Mark = .{ .handle = null };
+    try none.setCongestion("nosuchalg");
 }
 
 test "without a socket only the SO_MARK value changes" {

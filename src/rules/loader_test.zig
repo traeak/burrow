@@ -2710,6 +2710,66 @@ test "setMark sets the client connection's mark in remap and send_response" {
     try testing.expectEqualSlices(u32, &.{0x1f00}, resp_host.marks.items);
 }
 
+test "setCongestionControl sets the client connection's algorithm in remap and send_response" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setCongestionControl("cubic");
+        \\    if (req.path().startsWith("video/")) {
+        \\        req.setCongestionControl("bbr");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (resp.status().in(500, 599)) {
+        \\        resp.setCongestionControl("new_reno-2");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "video/a.mp4";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqual(@as(usize, 2), host.congestion_controls.items.len);
+    try testing.expectEqualStrings("cubic", host.congestion_controls.items[0]);
+    try testing.expectEqualStrings("bbr", host.congestion_controls.items[1]);
+
+    var resp_host = MockHost.init(testing.allocator);
+    defer resp_host.deinit();
+    resp_host.messages[@backingInt(Target.client_response)].status = 503;
+    var scratch: [64]u8 = undefined;
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.send_response).?, &scratch).outcome);
+    try testing.expectEqual(@as(usize, 1), resp_host.congestion_controls.items.len);
+    try testing.expectEqualStrings("new_reno-2", resp_host.congestion_controls.items[0]);
+}
+
+test "setCongestionControl is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const name_rule = "an algorithm's name as a string literal";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setCongestionControl(\"\");\n}", 3, name_rule },
+        .{ remap ++ "    req.setCongestionControl(\"Cubic\");\n}", 3, name_rule },
+        .{ remap ++ "    req.setCongestionControl(\"cu bic\");\n}", 3, name_rule },
+        .{ remap ++ "    req.setCongestionControl(\"abcdefghijklmnop\");\n}", 3, name_rule },
+        .{ remap ++ "    req.setCongestionControl(req.header(\"X-Cc\"));\n}", 3, name_rule },
+        .{ remap ++ "    req.setCongestionControl();\n}", 3, "takes 1 argument(s), not 0" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setCongestionControl(\"bbr\");\n}", 3, "only available in remap and send_response" },
+        .{ head ++ "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setCongestionControl(\"bbr\");\n}", 3, "only available in remap and send_response" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {\n    req.setCongestionControl(\"bbr\");\n    resp.setHeader(\"X\", \"1\");\n}", 3, "setCongestionControl is on the client response" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+    // The longest name the kernels take.
+    var rules = try loadOk(remap ++ "    req.setCongestionControl(\"abcdefghijklmno\");\n}");
+    rules.deinit();
+}
+
 test "setMark is checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\n";
     const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";

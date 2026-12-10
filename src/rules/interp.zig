@@ -49,6 +49,7 @@
 //!   setCacheKey(key) Error!void              (core keeps the first key set)
 //!   setDscp(u6) Error!void                   (marks the response to the client)
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
+//!   setCongestionControl([]const u8) Error!void (sets TCP_CONGESTION on the client connection)
 //!   setDebug() Error!void                    (turns on the transaction's debug flag)
 //!   setIpSource(plan.IpSource) Error!void   (where clientAddr takes the address from, from then on)
 //!   setEffectiveAddress(plan.Address) Error!void  (the verified address, and clientAddr's source)
@@ -276,6 +277,7 @@ fn Context(comptime Host: type) type {
                     .set_strategy => |n| try self.host.setStrategy(n),
                     .set_dscp => |v| try self.host.setDscp(v),
                     .set_mark => |v| try self.host.setMark(v),
+                    .set_congestion_control => |id| try self.host.setCongestionControl(try self.str(id)),
                     .set_state => |s| try self.host.stateSet(s.index, if (s.value) |v| try self.buildValue(v) else null),
                     .set_cache_key => |v| {
                         const key = try self.buildValue(v);

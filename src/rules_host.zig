@@ -643,6 +643,12 @@ pub const Host = struct {
         m.setSoMark(value);
     }
 
+    /// Applied at once, as `setDscp` is; a name the kernel refuses fails.
+    pub fn setCongestionControl(h: *Host, name: []const u8) Error!void {
+        const m = h.mark orelse return error.HostFailure;
+        m.setCongestion(name) catch return error.HostFailure;
+    }
+
     /// Never fails: the rules that call it are valid in every hook, so
     /// a rules file that runs under Traffic Server runs here too.
     pub fn setDebug(h: *Host) Error!void {

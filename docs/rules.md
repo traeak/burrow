@@ -498,6 +498,7 @@ These are methods of the message the hook can change:
 | `sresp.setBodyFrom(url)` | In `read_response`, answers with the body fetched from `url` in place of the parent's response. See [Answering without the parent](#answering-without-the-parent). |
 | `req.setDscp(34)`, `resp.setDscp(34)` | Marks the packets of the response to the client with a DSCP. See [Marking packets](#marking-packets). |
 | `req.setMark(0x100)`, `resp.setMark(0x100)` | Sets the client connection's socket mark (`SO_MARK`) for the response. See [Marking packets](#marking-packets). |
+| `req.setCongestionControl("bbr")`, `resp.setCongestionControl("bbr")` | Sets the client connection's TCP congestion control algorithm. See [Marking packets](#marking-packets). |
 
 A value is a string literal, an accessor, or a tuple of them, joined in order:
 
@@ -812,6 +813,32 @@ an answer. It differs in two ways:
   connections stay unmarked.
 - **The value** is 0-4294967295, in decimal or in hex with `0x`, checked
   when the rules load.
+
+`setCongestionControl(name)` sets the TCP congestion control algorithm of
+the client connection, for example to send large objects with BBR:
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("video/")) {
+        req.setCongestionControl("bbr");
+    }
+}
+```
+
+- **In `remap` and `send_response` only,** as `setDscp` is, and before an
+  answer.
+- **It stays with the connection.** Unlike a mark, it has no default in
+  `remap.zon` and doesn't start again with each request: later requests on
+  a kept-alive connection keep it until a rule sets another.
+- **The name** is a string literal of lowercase letters, digits, `_` and
+  `-`, at most 15, checked when the rules load. Which algorithms there are
+  depends on the kernel: `/proc/sys/net/ipv4/tcp_available_congestion_control`
+  lists them, and a process without `CAP_NET_ADMIN` may only set those in
+  `tcp_allowed_congestion_control`.
+- **A name the kernel refuses fails the operation,** as `on_error` says
+  (see [When an operation fails](#when-an-operation-fails)), so with the
+  default `.fail_closed` the client gets a 500. Unlike a mark, the rules
+  asked for something the system can't give.
 
 ## Counters
 

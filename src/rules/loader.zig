@@ -1988,6 +1988,21 @@ const Lowerer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "setCongestionControl")) {
+            try self.expectArgs(method_token, args, 1);
+            const want = plan.dscpTarget(self.hook) orelse
+                return self.fail(method_token, "setCongestionControl is on the connection to the client, so it is only available in remap and send_response", .{});
+            if (target != want) {
+                return self.fail(method_token, "in {s}, setCongestionControl is on the {s}", .{ @tagName(self.hook), targetName(want) });
+            }
+            const name = args[0];
+            if (self.tree.nodeTag(name) != .string_literal or !plan.congestionControlAllowed(try self.stringLiteral(name))) {
+                return self.failNode(name, "setCongestionControl takes an algorithm's name as a string literal, such as \"cubic\" or \"bbr\": lowercase letters, digits, _ and -, at most {d}", .{plan.max_congestion_control_len});
+            }
+            _ = try self.emit(.{ .set_congestion_control = try self.intern(name) }, token);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "redirect")) {
             try self.expectArgs(method_token, args, 2);
             return self.lowerRedirect(target, method_token, args[0], args[1], token);
@@ -2126,7 +2141,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, respond, setBody, setBodyFrom, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, setCongestionControl, respond, setBody, setBodyFrom, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2537,6 +2552,8 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidAddress => "an effective address is an IPv4 or IPv6 address",
         error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",
         error.MarkNotAllowed => "setMark marks the connection to the client, so it is only available in remap and send_response",
+        error.CongestionControlNotAllowed => "setCongestionControl is on the connection to the client, so it is only available in remap and send_response",
+        error.InvalidCongestionControl => "invalid congestion control algorithm name",
         error.HttpCntlNotAllowed => "setHttpCntl's control is read before this hook runs",
         error.OriginTimeoutNotAllowed => "setOriginTimeout's timeout is applied before this hook runs",
         error.InvalidTimeout => "timeout is outside 1 to 2147483647 milliseconds",

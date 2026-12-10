@@ -115,6 +115,8 @@ state_copies: std.ArrayList([]u8) = .empty,
 dscps: std.ArrayList(u6) = .empty,
 /// Every mark setMark set, in order.
 marks: std.ArrayList(u32) = .empty,
+/// Every algorithm setCongestionControl set, in order; the plan's strings.
+congestion_controls: std.ArrayList([]const u8) = .empty,
 /// What cacheKey() returns: the key the cache lookup used, or null.
 lookup_key: ?[]const u8 = null,
 /// What txnNumber() returns, by plan.TxnNumber; null for one the
@@ -170,6 +172,7 @@ pub fn deinit(self: *MockHost) void {
     self.open_handles.deinit(self.gpa);
     self.dscps.deinit(self.gpa);
     self.marks.deinit(self.gpa);
+    self.congestion_controls.deinit(self.gpa);
     self.http_cntls.deinit(self.gpa);
     self.origin_timeouts.deinit(self.gpa);
     for (self.state_copies.items) |c| self.gpa.free(c);
@@ -511,6 +514,11 @@ pub fn setDscp(self: *MockHost, value: u6) Error!void {
 pub fn setMark(self: *MockHost, value: u32) Error!void {
     try self.tick();
     self.marks.append(self.gpa, value) catch return error.HostFailure;
+}
+
+pub fn setCongestionControl(self: *MockHost, name: []const u8) Error!void {
+    try self.tick();
+    self.congestion_controls.append(self.gpa, name) catch return error.HostFailure;
 }
 
 pub fn setCacheKey(self: *MockHost, key: []const u8) Error!void {

@@ -718,6 +718,10 @@ pub const Op = union(enum) {
     /// client, which routing and netfilter rules can match, in remap and
     /// send_response only. Aligned to 2 so that Op stays 14 bytes.
     set_mark: u32 align(2),
+    /// Sets the TCP congestion control algorithm (TCP_CONGESTION) of the
+    /// connection to the client, by name, in remap and send_response only.
+    /// The name passes congestionControlAllowed.
+    set_congestion_control: StrId,
     /// Sets the key the cache looks the transaction up and stores it under,
     /// in place of its URL; in remap only, as the lookup follows. Core keeps
     /// the first key a transaction sets. A built value failing
@@ -838,6 +842,8 @@ pub const ValidationError = error{
     InvalidAddress,
     DscpNotAllowed,
     MarkNotAllowed,
+    CongestionControlNotAllowed,
+    InvalidCongestionControl,
     HttpCntlNotAllowed,
     OriginTimeoutNotAllowed,
     InvalidTimeout,
@@ -1200,6 +1206,14 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         .set_mark => if (!dscpAvailable(plan.hook)) {
             return error.MarkNotAllowed;
         },
+        .set_congestion_control => |name| {
+            if (!dscpAvailable(plan.hook)) {
+                return error.CongestionControlNotAllowed;
+            }
+            if (!congestionControlAllowed(try string(plan, name))) {
+                return error.InvalidCongestionControl;
+            }
+        },
         .set_cache_key => |v| {
             if (plan.hook != .remap) {
                 return error.CacheKeyNotAllowed;
@@ -1552,6 +1566,25 @@ fn validateHeaderName(name: []const u8) ValidationError!void {
 pub fn configStringAllowed(value: []const u8) bool {
     for (value) |ch| {
         if ((ch < ' ' and ch != '\t') or ch == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The longest congestion control name Linux and FreeBSD take: their
+/// TCP_CA_NAME_MAX, 16, holds the terminating NUL.
+pub const max_congestion_control_len = 15;
+
+/// Whether a congestion control algorithm's name has the shape the kernels'
+/// names do, such as "cubic", "bbr" or "newreno"; which ones a server has
+/// is only known when it is set.
+pub fn congestionControlAllowed(name: []const u8) bool {
+    if (name.len == 0 or max_congestion_control_len < name.len) {
+        return false;
+    }
+    for (name) |ch| {
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) {
             return false;
         }
     }
@@ -2104,6 +2137,22 @@ test "respond only in remap and setBody only in send_response, with a status tha
         try expectInvalid(error.InvalidContentType, .{ .hook = .send_response, .ops = &bad, .strings = &strings, .parts = &parts }, 0);
     }
     try testing.expect(isRespondStatus(200) and isRespondStatus(403) and isRespondStatus(599));
+}
+
+test "validate keeps setCongestionControl to the client connection, with a kernel-shaped name" {
+    var diag: Diagnostic = .{};
+    const strings = [_][]const u8{ "cubic", "", "Bbr", "abcdefghijklmnop", "bb\x00r" };
+    const set = [_]Op{.{ .set_congestion_control = 0 }};
+    try validate(.{ .hook = .remap, .ops = &set, .strings = &strings, .parts = &.{} }, &diag);
+    try validate(.{ .hook = .send_response, .ops = &set, .strings = &strings, .parts = &.{} }, &diag);
+    try expectInvalid(error.CongestionControlNotAllowed, .{ .hook = .send_request, .ops = &set, .strings = &strings, .parts = &.{} }, 0);
+    try expectInvalid(error.CongestionControlNotAllowed, .{ .hook = .read_response, .ops = &set, .strings = &strings, .parts = &.{} }, 0);
+    for ([_]StrId{ 1, 2, 3, 4 }) |id| {
+        const bad = [_]Op{.{ .set_congestion_control = id }};
+        try expectInvalid(error.InvalidCongestionControl, .{ .hook = .remap, .ops = &bad, .strings = &strings, .parts = &.{} }, 0);
+    }
+    const out_of_range = [_]Op{.{ .set_congestion_control = 5 }};
+    try expectInvalid(error.StringOutOfRange, .{ .hook = .remap, .ops = &out_of_range, .strings = &strings, .parts = &.{} }, 0);
 }
 
 test "utcFromEpoch agrees with std.time.epoch and clamps a clock out of range" {
