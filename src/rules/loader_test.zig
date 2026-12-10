@@ -1191,6 +1191,58 @@ test "setPluginCntl chooses where clientIp takes the address from" {
     }
 }
 
+test "setEffectiveAddress gives clientIp the address, when it is one" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setEffectiveAddress(req.header("X-Real-IP"));
+        \\    req.setHeader("X-Client", .{ "ip=", req.clientIp() });
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    resp.setHeader("X-Later", .{ "ip=", req.clientIp() });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    const Case = struct { description: []const u8, real_ip: ?[]const u8, client: []const u8 };
+    const cases = [_]Case{
+        .{ .description = "an IPv4 address", .real_ip = "198.51.100.9", .client = "ip=198.51.100.9" },
+        .{ .description = "an IPv6 address", .real_ip = "2001:db8::9", .client = "ip=2001:db8::9" },
+        .{ .description = "no header leaves the connection's", .real_ip = null, .client = "ip=192.0.2.7" },
+        .{ .description = "not an address leaves the connection's", .real_ip = "198.51.100.9:443", .client = "ip=192.0.2.7" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.client_addr = v4Client(192, 0, 2, 7, "192.0.2.7");
+        if (c.real_ip) |ip| try host.addField(.client_request, "X-Real-IP", ip);
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqualStrings(c.client, host.values(.client_request, "X-Client", &buf)[0]);
+        var scratch: [64]u8 = undefined;
+        _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
+        try testing.expectEqualStrings(c.client, host.values(.client_response, "X-Later", &buf)[0]);
+    }
+}
+
+test "setEffectiveAddress is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setEffectiveAddress(\"10.0.0.0/8\");\n}", 3, "an IPv4 or IPv6 address, without a port or prefix" },
+        .{ remap ++ "    req.setEffectiveAddress(\"localhost\");\n}", 3, "an IPv4 or IPv6 address, without a port or prefix" },
+        .{ head ++ "pub fn send_request(req: burrow.ClientRequest) void {\n    req.setEffectiveAddress(\"10.0.0.1\");\n}", 3, "only available on the client request in remap" },
+        .{ head ++ "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setEffectiveAddress(\"10.0.0.1\");\n}", 3, "only available on the client request in remap" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "setPluginCntl is checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
     const cases = [_]struct { []const u8, usize, []const u8 }{

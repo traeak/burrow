@@ -89,6 +89,8 @@ client_addr: ?interp.ClientAddr = null,
 proxy_addr: ?interp.ClientAddr = null,
 plugin_addr: ?interp.ClientAddr = null,
 ip_source: plan.IpSource = .peer,
+/// Backs plugin_addr's text after setEffectiveAddress.
+effective_text: [64]u8 = undefined,
 
 /// What now() returns: seconds since 1970 UTC; now_calls counts the reads.
 now_seconds: i64 = 0,
@@ -409,6 +411,22 @@ pub fn clientAddr(self: *MockHost) Error!?interp.ClientAddr {
         .proxy => self.proxy_addr,
         .plugin => self.plugin_addr,
     };
+}
+
+pub fn setEffectiveAddress(self: *MockHost, addr: plan.Address) Error!void {
+    try self.tick();
+    var text: std.Io.Writer = .fixed(&self.effective_text);
+    if (addr.v4) {
+        text.print("{d}.{d}.{d}.{d}", .{ addr.bytes[0], addr.bytes[1], addr.bytes[2], addr.bytes[3] }) catch return error.HostFailure;
+    } else {
+        const a: std.Io.net.Ip6Address = .{ .bytes = addr.bytes, .port = 0 };
+        text.print("{f}", .{a}) catch return error.HostFailure;
+    }
+    // Ip6Address formats as [address]:port.
+    const written = text.buffered();
+    const shown = if (addr.v4) written else written[1 .. std.mem.lastIndexOfScalar(u8, written, ']') orelse written.len];
+    self.plugin_addr = .{ .v4 = addr.v4, .bytes = addr.bytes, .text = shown };
+    self.ip_source = .plugin;
 }
 
 pub fn setIpSource(self: *MockHost, source: plan.IpSource) Error!void {

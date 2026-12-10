@@ -96,7 +96,7 @@ fn warnOnce(e: linux.E) void {
 }
 
 /// The keys every line can have, in order.
-const fixed_keys = [_][]const u8{ "ts", "id", "client", "tls", "method", "host", "path", "query", "status", "result", "rule", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "ms", "error" };
+const fixed_keys = [_][]const u8{ "ts", "id", "client", "effective", "tls", "method", "host", "path", "query", "status", "result", "rule", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "ms", "error" };
 
 /// `User-Agent` -> `user_agent`. A key that would repeat a fixed one is
 /// refused, so a line never has a key twice.
@@ -111,6 +111,21 @@ fn headerKey(arena: std.mem.Allocator, name: []const u8) error{ InvalidHeaderNam
     return key;
 }
 
+/// `a` without its port (and an IPv6 one without brackets).
+fn writeAddress(w: *Io.Writer, a: Io.net.IpAddress) Io.Writer.Error!void {
+    switch (a) {
+        .ip4 => |v4| try w.print("{d}.{d}.{d}.{d}", .{ v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3] }),
+        .ip6 => |v6| {
+            var buf: [64]u8 = undefined;
+            var t: Io.Writer = .fixed(&buf);
+            try t.print("{f}", .{v6});
+            const text = t.buffered();
+            const close = std.mem.lastIndexOfScalar(u8, text, ']') orelse text.len;
+            try w.writeAll(text[@intFromBool(text.len != 0 and text[0] == '[')..close]);
+        },
+    }
+}
+
 /// RFC 9110 §5.6.2.
 fn isTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
@@ -122,6 +137,8 @@ pub const Entry = struct {
     ts_ms: i64,
     id: []const u8,
     client: ?Io.net.IpAddress = null,
+    /// The address a rules file's `setEffectiveAddress` gave the request.
+    effective: ?Io.net.IpAddress = null,
     tls: bool,
     method: []const u8,
     host: []const u8,
@@ -160,6 +177,10 @@ pub fn format(w: *Io.Writer, sink: *const Sink, e: Entry) Io.Writer.Error!void {
     try w.writeAll(" id=");
     try writeValue(w, e.id);
     if (e.client) |c| try w.print(" client={f}", .{c});
+    if (e.effective) |a| {
+        try w.writeAll(" effective=");
+        try writeAddress(w, a);
+    }
     try w.print(" tls={}", .{e.tls});
     try pair(w, "method", e.method);
     try pair(w, "host", e.host);
@@ -315,6 +336,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .ts_ms = 1796825002418,
         .id = "0a1b2c3d00000001",
         .client = try Io.net.IpAddress.parse("10.0.0.7", 51234),
+        .effective = try Io.net.IpAddress.parse("2001:db8::9", 0),
         .tls = true,
         .method = "GET",
         .host = "www.example.com",
@@ -335,8 +357,8 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .fields = &.{ .{ .name = "user-agent", .value = "curl/8.9 (x86_64)" }, .{ .name = "Host", .value = "x" } },
     });
     try testing.expectEqualStrings(
-        "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 tls=true method=GET host=www.example.com " ++
-            "path=/v1/items query=\"id=7\" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 " ++
+        "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 effective=2001:db8::9 tls=true " ++
+            "method=GET host=www.example.com path=/v1/items query=\"id=7\" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 " ++
             "attempts=1 bytes=5123 dscp=10 mark=0x1f00 debug=true parent_ms=12.400 ms=13.104 user_agent=\"curl/8.9 (x86_64)\"\n",
         w.buffered(),
     );

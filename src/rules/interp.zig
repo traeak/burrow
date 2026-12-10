@@ -48,6 +48,7 @@
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
 //!   setDebug() Error!void                    (turns on the transaction's debug flag)
 //!   setIpSource(plan.IpSource) Error!void   (where clientAddr takes the address from, from then on)
+//!   setEffectiveAddress(plan.Address) Error!void  (the verified address, and clientAddr's source)
 //!   setHttpCntl(plan.HttpCntl, bool) Error!void
 //!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
@@ -278,6 +279,11 @@ fn Context(comptime Host: type) type {
                             return error.InvalidUrlValue;
                         }
                         try self.host.setCacheKey(key);
+                    },
+                    .set_effective_address => |v| {
+                        if (plan_mod.parseAddress(try self.buildValue(v))) |addr| {
+                            try self.host.setEffectiveAddress(addr);
+                        }
                     },
                     .set_url => |u| try self.setUrl(u.part, u.value),
                     .set_query_param => |q| try self.setQueryParam(q.name, q.value),

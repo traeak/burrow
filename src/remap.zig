@@ -185,7 +185,14 @@ pub const Ip = struct {
         };
     }
 
-    fn fromV4(b: [4]u8) Ip {
+    /// The address an IPv4-mapped one stands for, or the IPv6 one.
+    pub fn toAddress(ip: Ip) std.Io.net.IpAddress {
+        const mapped = std.mem.eql(u8, ip.bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
+        if (mapped) return .{ .ip4 = .{ .bytes = ip.bytes[12..16].*, .port = 0 } };
+        return .{ .ip6 = .{ .bytes = ip.bytes, .port = 0 } };
+    }
+
+    pub fn fromV4(b: [4]u8) Ip {
         var ip: Ip = .{ .bytes = @splat(0) };
         ip.bytes[10] = 0xff;
         ip.bytes[11] = 0xff;

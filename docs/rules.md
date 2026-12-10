@@ -137,11 +137,12 @@ but `zig ast-check` reports them as errors.
 | `req.scheme()` | The URL scheme of the rule's first parent, such as `http`. |
 | `req.port()` | The URL port in decimal, or the scheme's default port when the URL names none. |
 | `req.cookie("name")` | The value of the cookie `name` in the request's `Cookie` header. See [Cookies](#cookies). |
-| `req.clientIp()` | The address of the client's connection, such as `192.0.2.7` or `2001:db8::1`. An IPv4 client on an IPv6 socket (`::ffff:192.0.2.7`) is given as IPv4. Behind a load balancer it is the load balancer's. |
+| `req.clientIp()` | The address of the client's connection, such as `192.0.2.7` or `2001:db8::1`. An IPv4 client on an IPv6 socket (`::ffff:192.0.2.7`) is given as IPv4. Behind a load balancer it is the load balancer's, unless the rules give it another (see [Client address](#client-address)). |
 | `resp.status()` | The status of the response the hook is processing. Only in `read_response` and `send_response`. Usable only in conditions. |
 
 `method()`, `clientIp()` and the URL parts are only available on the
-client request. `clientIp()` is the same in every hook.
+client request. `clientIp()` is the same in every hook, until
+`setEffectiveAddress` changes it.
 
 ### Cookies
 
@@ -545,6 +546,28 @@ req.setPath(.{ "v3/", req.path() });
   `setHost`, `setScheme` and `setPort` are rejected when the rules load.
   To send some requests elsewhere, write another rule.
 
+## Client address
+
+In `remap`, `req.setEffectiveAddress(value)` gives the request a client
+address of the rules' choosing, as Traffic Server's `set-effective-address`
+does. `clientIp()` gives it from then on, in that hook and the request's
+later ones, and the access log shows it as `effective`:
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.clientIp().inCidr("10.0.0.0/8")) { // our own load balancers
+        req.setEffectiveAddress(req.header("X-Real-IP"));
+    }
+}
+```
+
+The value is an IPv4 or IPv6 address, without a port or prefix. A built
+value that is empty or not an address, such as a client's malformed header,
+changes nothing; a literal that isn't one is an error when the rules load.
+The address is the request's own: the next request on the connection starts
+from the connection's address again. A rule's `allow` list is checked
+before any rules run, so it always sees the connection's address.
+
 ## Cache key
 
 burrow stores a response under its key: the method and the URL at the
@@ -924,10 +947,11 @@ rejected when it loads:
 - **The transaction controls `.req_cacheable`, `.resp_cacheable`,
   `.intercept_retry` and `.skip_remap`**: burrow caches only GET and HEAD,
   has no plugins to intercept a request, and remaps every request.
-- **`setPluginCntl`'s other sources**: `clientIp()` is always the client
-  connection's address. burrow reads no PROXY protocol header, and has no
-  plugins to verify an address, so only `.inbound_ip_source, .peer` loads;
-  it changes nothing. `.timezone` is refused too: times are always UTC.
+- **`setPluginCntl`'s other sources**: burrow reads no PROXY protocol
+  header, and has no plugins to verify an address, so only
+  `.inbound_ip_source, .peer` loads; it changes nothing. A rules file
+  gives a request another address with `setEffectiveAddress` (see
+  [Client address](#client-address)). `.timezone` is refused too: times are always UTC.
 - **`setOriginTimeout(.dns, ...)`**: burrow looks a parent's name up as
   it connects, so `.connect` covers it. No timeout can be set in
   `send_request`.

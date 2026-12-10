@@ -1976,6 +1976,17 @@ const Lowerer = struct {
             _ = try self.emit(.{ .set_cache_key = try self.lowerUrlValue(args[0]) }, token);
             return;
         }
+        if (std.mem.eql(u8, method, "setEffectiveAddress")) {
+            try self.expectArgs(method_token, args, 1);
+            if (self.hook != .remap or target != .client_request) {
+                return self.fail(method_token, "setEffectiveAddress() is only available on the client request in remap, so every later hook and plugin sees the same client", .{});
+            }
+            if (self.tree.nodeTag(args[0]) == .string_literal and plan.parseAddress(try self.stringLiteral(args[0])) == null) {
+                return self.failNode(args[0], "an effective address is an IPv4 or IPv6 address, without a port or prefix", .{});
+            }
+            _ = try self.emit(.{ .set_effective_address = try self.lowerValue(args[0]) }, token);
+            return;
+        }
         if (std.mem.eql(u8, method, "setUrl")) {
             try self.expectArgs(method_token, args, 1);
             if (self.hook != .remap or target != .client_request) {
@@ -2044,7 +2055,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setReason, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy and setCacheKey", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setStatus, setReason, setDscp, setMark, respond, setBody, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2399,6 +2410,8 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",
+        error.EffectiveAddressNotAllowed => "setEffectiveAddress is only available in remap",
+        error.InvalidAddress => "an effective address is an IPv4 or IPv6 address",
         error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",
         error.MarkNotAllowed => "setMark marks the connection to the client, so it is only available in remap and send_response",
         error.HttpCntlNotAllowed => "setHttpCntl's control is read before this hook runs",

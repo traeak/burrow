@@ -261,6 +261,9 @@ pub const Host = struct {
     /// Whether the parent's response is kept out of the cache, for
     /// `setHttpCntl(.server_no_store, ...)`; null, it does nothing.
     no_store: ?*bool = null,
+    /// Where `setEffectiveAddress` keeps the request's address; null, it
+    /// changes only this hook's `clientIp()`.
+    effective_ip: ?*?remap.Ip = null,
     /// The request's own timeouts to its parents, for `setOriginTimeout`;
     /// null, it does nothing.
     origin_timeouts: ?*OriginTimeouts = null,
@@ -429,6 +432,14 @@ pub const Host = struct {
     /// others.
     pub fn setIpSource(_: *Host, source: plan.IpSource) Error!void {
         if (source != .peer) return error.HostFailure;
+    }
+
+    /// `clientIp()` gives it from here on, in this hook and the request's
+    /// later ones.
+    pub fn setEffectiveAddress(h: *Host, addr: plan.Address) Error!void {
+        const ip: remap.Ip = if (addr.v4) .fromV4(addr.bytes[0..4].*) else .{ .bytes = addr.bytes };
+        h.client_ip = ip;
+        if (h.effective_ip) |e| e.* = ip;
     }
 
     pub fn clientAddr(h: *Host) Error!?interp.ClientAddr {
@@ -821,6 +832,19 @@ test "setDebug sets the request's flag, and without one does nothing" {
     try std.testing.expect(flag);
     var bare: Host = .{ .arena = arena_state.allocator(), .now_s = 0 };
     try bare.setDebug();
+}
+
+test "setEffectiveAddress becomes clientIp, and is kept for the request" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var effective: ?remap.Ip = null;
+    var host: Host = .{ .arena = arena_state.allocator(), .now_s = 0, .client_ip = .fromV4(.{ 192, 0, 2, 7 }), .effective_ip = &effective };
+    try std.testing.expectEqualStrings("192.0.2.7", (try host.clientAddr()).?.text);
+    try host.setEffectiveAddress(plan.parseAddress("198.51.100.9").?);
+    try std.testing.expectEqualStrings("198.51.100.9", (try host.clientAddr()).?.text);
+    try std.testing.expectEqual(remap.Ip.fromV4(.{ 198, 51, 100, 9 }), effective.?);
+    try host.setEffectiveAddress(plan.parseAddress("2001:db8::9").?);
+    try std.testing.expectEqualStrings("2001:db8::9", (try host.clientAddr()).?.text);
 }
 
 test "setOriginTimeout keeps each timeout the rules set" {

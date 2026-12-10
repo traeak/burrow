@@ -444,6 +444,9 @@ const Request = struct {
     /// Set by a rules file's `setHttpCntl(.server_no_store, true)`: the
     /// parent's response is treated as one marked no-store.
     no_store: bool = false,
+    /// Set by a rules file's `setEffectiveAddress`: `clientIp()` from then
+    /// on, and logged as `effective`.
+    effective_ip: ?remap.Ip = null,
     /// Set by a rules file's `setOriginTimeout`.
     origin_timeouts: rules_host.OriginTimeouts = .{},
     status_sent: u16 = 0,
@@ -476,6 +479,7 @@ const Request = struct {
             .ts_ms = arrived_ms,
             .id = r.request_id,
             .client = client.address,
+            .effective = if (r.effective_ip) |ip| ip.toAddress() else null,
             .tls = client.secure,
             .method = r.method,
             .host = host,
@@ -1505,7 +1509,8 @@ const Request = struct {
         var host: rules_host.Host = .{
             .arena = r.arena,
             .request_method = r.method,
-            .client_ip = r.client_ip,
+            .client_ip = r.effective_ip orelse r.client_ip,
+            .effective_ip = &r.effective_ip,
             .now_s = r.now,
             .cache_status = r.cache_status,
             .lookup_key = r.lookup_key,

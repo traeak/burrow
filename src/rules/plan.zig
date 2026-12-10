@@ -77,6 +77,27 @@ pub const MatchKind = enum(u8) {
 };
 
 /// An address range: an IPv4 or IPv6 network and its prefix length.
+/// A client address setEffectiveAddress was given.
+pub const Address = struct {
+    v4: bool,
+    /// Network byte order; an IPv4 address uses the first 4 bytes.
+    bytes: [16]u8,
+};
+
+/// Parses an IPv4 or IPv6 address, without a port or prefix; null for
+/// anything else.
+pub fn parseAddress(text: []const u8) ?Address {
+    var addr: Address = .{ .v4 = true, .bytes = @splat(0) };
+    if (std.Io.net.Ip4Address.parse(text, 0)) |a| {
+        @memcpy(addr.bytes[0..4], &a.bytes);
+        return addr;
+    } else |_| {}
+    const a = std.Io.net.Ip6Address.parse(text, 0) catch return null;
+    addr.v4 = false;
+    addr.bytes = a.bytes;
+    return addr;
+}
+
 pub const Cidr = struct {
     v4: bool,
     /// Network byte order; an IPv4 address uses the first 4 bytes.
@@ -692,6 +713,11 @@ pub const Op = union(enum) {
     /// the first key a transaction sets. A built value failing
     /// cacheKeyAllowed fails the op.
     set_cache_key: Value,
+    /// Gives the transaction the built address as the one a plugin verified
+    /// for it (TSHttpTxnVerifiedAddrSet), and makes clientIp() give it from
+    /// then on; in remap only, as header_rewrite's set-effective-address.
+    /// A built value that is empty or not an address changes nothing.
+    set_effective_address: Value,
 };
 
 /// Whether key may be a cache key: core parses it as a URL, so it is not
@@ -798,6 +824,8 @@ pub const ValidationError = error{
     StrategyNotAllowed,
     CacheKeyNotAllowed,
     InvalidCacheKey,
+    EffectiveAddressNotAllowed,
+    InvalidAddress,
     DscpNotAllowed,
     MarkNotAllowed,
     HttpCntlNotAllowed,
@@ -1150,6 +1178,18 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                 if (part == .literal and !cacheKeyAllowed(try string(plan, part.literal))) {
                     return error.InvalidCacheKey;
                 }
+            }
+        },
+        .set_effective_address => |v| {
+            if (plan.hook != .remap) {
+                return error.EffectiveAddressNotAllowed;
+            }
+            const parts = try valueParts(plan, v);
+            for (parts) |part| {
+                try validatePart(plan, part);
+            }
+            if (parts.len == 1 and parts[0] == .literal and parseAddress(try string(plan, parts[0].literal)) == null) {
+                return error.InvalidAddress;
             }
         },
         .set_url => |u| {
@@ -1832,6 +1872,17 @@ test "validate bounds states by the states declared, in any hook" {
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[1..2], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = ops[2..], .strings = &strings, .parts = &parts, .state_count = 1 }, 0);
+}
+
+test "validate allows setEffectiveAddress in remap, with a literal only an address" {
+    const strings = [_][]const u8{ "10.0.0.1", "10.0.0.0/8" };
+    const parts = [_]Part{ .{ .literal = 0 }, .{ .literal = 1 } };
+    const good = [_]Op{.{ .set_effective_address = .{ .start = 0, .len = 1 } }};
+    const bad = [_]Op{.{ .set_effective_address = .{ .start = 1, .len = 1 } }};
+    var diag: Diagnostic = .{};
+    try validate(.{ .hook = .remap, .ops = &good, .strings = &strings, .parts = &parts }, &diag);
+    try expectInvalid(error.EffectiveAddressNotAllowed, .{ .hook = .send_request, .ops = &good, .strings = &strings, .parts = &parts }, 0);
+    try expectInvalid(error.InvalidAddress, .{ .hook = .remap, .ops = &bad, .strings = &strings, .parts = &parts }, 0);
 }
 
 test "validate allows each origin timeout only where core still applies it, within an int" {

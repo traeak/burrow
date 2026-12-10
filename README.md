@@ -602,6 +602,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 | `ts` | When the request arrived, UTC (RFC 3339, milliseconds). |
 | `id` | The request's id, also sent to the parent as `X-Request-Id` (see below). |
 | `client` | The client's address and port; IPv4 clients show as `[::ffff:a.b.c.d]`. |
+| `effective` | The address a rules file's `setEffectiveAddress` gave the request, without a port; left out when none did. |
 | `tls` | Whether it came over HTTPS. |
 | `method`, `host`, `path`, `query` | As the client sent them; `query` is left out without one, or with `.query = false`. |
 | `status` | The status sent; left out if no response was. |
