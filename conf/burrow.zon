@@ -38,6 +38,7 @@
     //     .queue_bytes = 67108864, // waiting to be written; more is not written
     //     .checkpoint_interval_s = 60,
     //     .rewrite_window_pct = 25, // hits this close to being overwritten are written again
+    //     .verify_bodies = true, // check each body's CRC on a hit; false is cheaper, unchecked
     // },
 
     // One logfmt line per request (README.md, "Access log"). SIGHUP opens

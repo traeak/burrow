@@ -4,6 +4,7 @@
 pub const format = @import("format.zig");
 pub const meta = @import("meta.zig");
 pub const store = @import("store.zig");
+pub const crc = @import("crc.zig");
 
 pub const Store = store.Store;
 pub const Meta = meta.Meta;

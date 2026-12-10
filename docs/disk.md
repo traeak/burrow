@@ -133,6 +133,12 @@ before anything is sent. A record the writer reached, or that fails a
 check, is a miss (and a damaged one is dropped from the index), so a
 client never gets other bytes than the object's, after a power cut too.
 
+`verify_bodies = false` skips the body's CRC (it was about two thirds of
+the CPU a 256 KiB disk hit spends outside the kernel). The header, key,
+metadata and the `oldest_live` check stay, so a lapped or torn record is
+still a miss; what gets through is damage inside a body whose header
+checks, including the power-cut case below.
+
 ## Updates and invalidations
 
 - **A 304 that freshens a stored object** writes an `update` record: the
@@ -213,7 +219,8 @@ they are dropped only when a read reaches the end of the body and its
 CRC: a response already started is cut short after some wrong bytes.
 Reading the whole body and checking it before sending (bodies are at most
 `max_object_bytes`, and a hit is promoted to memory anyway) closes that;
-step 3 decides.
+step 3 decides. With `verify_bodies` off it stays open: such a body is
+served.
 
 ## Eviction
 

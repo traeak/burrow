@@ -256,6 +256,10 @@ pub const Recovery = struct {
 };
 
 pub const OpenOptions = struct {
+    /// Check each body read against its CRC (`BodyReader`). Off, a body
+    /// is served as read: headers, keys and metadata are still checked,
+    /// and replay at start checks bodies either way.
+    verify_bodies: bool = true,
     hooks: Hooks = .{},
 };
 
@@ -268,6 +272,8 @@ pub const Store = struct {
     write_lock: Io.Mutex = .init,
     ckpt_lock: Io.Mutex = .init,
     lock: Io.Mutex = .init,
+    /// `OpenOptions.verify_bodies`.
+    verify_bodies: bool = true,
     index: std.AutoHashMapUnmanaged(KeyHash, Entry) = .empty,
     /// Every record from the oldest live one on, in write order:
     /// `order.items[front..]`.
@@ -318,7 +324,7 @@ pub const Store = struct {
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
         if (try file.length(io) < sb.size) return error.Truncated;
-        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks };
+        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies };
         errdefer s.freeMemory();
         try s.recover();
         return s;
@@ -1085,7 +1091,8 @@ pub const BodyReader = struct {
         /// The writer reached the record while it was read: what was read
         /// may be another record's bytes. Nothing more can be sent.
         Overwritten,
-        /// The body's CRC does not match (found at its end).
+        /// The body's CRC does not match (found at its end; checked only
+        /// with `verify_bodies`).
         BodyCorrupt,
         Truncated,
     } || Io.File.ReadPositionalError;
@@ -1101,9 +1108,10 @@ pub const BodyReader = struct {
         const got = try r.store.file.readPositionalAll(r.store.io, dest[0..n], r.at);
         if (!r.store.stillValid(r.body_seq)) return error.Overwritten;
         if (got != n) return error.Truncated;
-        r.crc.update(dest[0..n]);
+        const verify = r.store.verify_bodies and !r.store.hooks.skip_header_check;
+        if (verify) r.crc.update(dest[0..n]);
         r.at += n;
-        if (r.at == r.end and r.crc.final() != r.want_crc and !r.store.hooks.skip_header_check) {
+        if (verify and r.at == r.end and r.crc.final() != r.want_crc) {
             r.store.dropIfSeq(r.hash, r.seq);
             _ = r.store.corrupt.fetchAdd(1, .monotonic);
             return error.BodyCorrupt;
@@ -1443,6 +1451,31 @@ test "damaged records are dropped, never served" {
             try testing.expectEqualStrings("Xody two", bytes);
         }
     }
+}
+
+test "verify_bodies off: a damaged body is served, its header still checked" {
+    const io = testing.io;
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    t.store.verify_bodies = false;
+    _ = try t.store.put("GET http://d/meta", testMeta(200), "body one");
+    _ = try t.store.put("GET http://d/body", testMeta(200), "body two");
+    const fm = (try t.store.get(arena, "GET http://d/meta")).?;
+    const fb = (try t.store.get(arena, "GET http://d/body")).?;
+    try t.store.file.writePositionalAll(io, "q", fm.body_off - fm.meta.encodedLen() + 1 + 2 + 2 + 1 + 8 + 8 + 4);
+    try t.store.file.writePositionalAll(io, "X", fb.body_off);
+    // The metadata is still checked: that record is dropped.
+    try testing.expectEqual(null, try t.store.get(arena, "GET http://d/meta"));
+    // The body is not.
+    var r = t.store.bodyReader((try t.store.get(arena, "GET http://d/body")).?);
+    const bytes = try readAll(gpa, &r);
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings("Xody two", bytes);
+    try testing.expectEqual(1, t.store.corrupt.load(.monotonic));
 }
 
 test "a clean restart keeps every object" {

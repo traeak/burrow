@@ -98,6 +98,7 @@ pub fn main(init: std.process.Init) !void {
             .queue_bytes = dc.queue_bytes,
             .checkpoint_interval_s = dc.checkpoint_interval_s,
             .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
+            .verify_bodies = dc.verify_bodies,
             .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         }) catch |err| fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) });
         disk_tier = t;

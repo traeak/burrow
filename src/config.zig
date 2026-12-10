@@ -129,6 +129,11 @@ pub const Disk = struct {
     /// ahead of the writer (soon overwritten: eviction is oldest written
     /// first) is written again (0: never).
     rewrite_window_pct: u8 = 25,
+    /// Check every body read from the store against its CRC before it is
+    /// sent. Off, disk hits cost less CPU (about a sixth less for 256 KiB
+    /// bodies), but a body damaged on disk, or overwritten by a write torn
+    /// in a power cut, is served as it reads.
+    verify_bodies: bool = true,
 };
 
 pub const Cyclone = struct {

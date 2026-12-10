@@ -7,7 +7,7 @@ const std = @import("std");
 /// Everything on disk starts on a block boundary.
 pub const block: u64 = 4096;
 
-pub const Crc = std.hash.crc.@"CRC-32/ISCSI";
+pub const Crc = @import("crc.zig").Crc;
 
 pub const StoreId = [16]u8;
 

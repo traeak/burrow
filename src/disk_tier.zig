@@ -36,6 +36,9 @@ pub const Options = struct {
     /// The largest body a lookup reads: anything longer is not one this
     /// burrow could have stored.
     max_body: u64 = 1 << 30,
+    /// Check each body read from the store against its CRC
+    /// (`Store.OpenOptions.verify_bodies`).
+    verify_bodies: bool = true,
     hooks: disk.store.Hooks = .{},
     /// A negative control: a store dropped for a full queue leaves the
     /// key's older entry in the store.
@@ -138,7 +141,7 @@ pub const DiskTier = struct {
     pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !*DiskTier {
         const t = try gpa.create(DiskTier);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .io = io, .opts = opts, .store = try Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks }) };
+        t.* = .{ .gpa = gpa, .io = io, .opts = opts, .store = try Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies }) };
         errdefer t.store.close();
         t.writer = try io.concurrent(writeLoop, .{t});
         errdefer {
@@ -422,7 +425,7 @@ pub const DiskTier = struct {
             n += got;
         }
         // An empty body's CRC is checked by no read.
-        if (body.len == 0 and f.body_crc != disk.format.Crc.hash("")) {
+        if (body.len == 0 and t.opts.verify_bodies and f.body_crc != disk.format.Crc.hash("")) {
             obj.release();
             return t.readFailed();
         }
