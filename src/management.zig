@@ -56,30 +56,12 @@ pub const Management = struct {
     conns: Io.Group = .init,
     accept_future: ?Io.Future(void) = null,
 
-    /// Listens on 127.0.0.1:`port`. With SO_REUSEADDR (a restart can bind
-    /// while old connections linger in TIME_WAIT) but not SO_REUSEPORT,
-    /// which std's `reuse_address` sets too: with it, a second burrow
-    /// would share the port, and changes would go to either at random.
-    /// A port in use is `error.AddressInUse`.
+    /// Listens on 127.0.0.1:`port`, refusing a port another process
+    /// holds (see `listen.exclusive`): two burrows sharing it would take
+    /// changes at random. A port in use is `error.AddressInUse`.
     pub fn listen(io: Io, port: u16) !net.Server {
         _ = io;
-        const c = std.c;
-        const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
-        if (fd < 0) return error.SystemResources;
-        errdefer _ = c.close(fd);
-        const one: c_int = 1;
-        if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.SystemResources;
-        const sa: c.sockaddr.in = .{
-            .port = std.mem.nativeToBig(u16, port),
-            .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
-        };
-        if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.in)) != 0) return switch (std.posix.errno(-1)) {
-            .ADDRINUSE => error.AddressInUse,
-            .ACCES => error.AccessDenied,
-            else => error.Unexpected,
-        };
-        if (c.listen(fd, 128) != 0) return error.Unexpected;
-        return .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(port) } }, .options = {} };
+        return @import("listen.zig").exclusive(.{ .ip4 = .loopback(port) }, 128);
     }
 
     pub fn start(m: *Management, io: Io) !void {

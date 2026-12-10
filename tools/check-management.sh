@@ -89,6 +89,14 @@ cat > "$tmp/remap.zon" <<EOF
 EOF
 start "$tmp/burrow.zon"
 
+# One burrow per port: a second is refused, rather than handed half the
+# connections (std's reuse_address would set SO_REUSEPORT).
+if timeout 5 "$burrow" -cfg "$tmp/burrow.zon" > "$tmp/second" 2>&1; then
+  problem "a second burrow on the same ports started"
+else
+  contains "a second burrow on the same ports is refused" "$(cat "$tmp/second")" "listening on port $port: AddressInUse"
+fi
+
 # Only 127.0.0.1.
 bound=$(ss -ltnH "sport = :$mport" | awk '{print $4}' | sort -u | tr '\n' ' ')
 expect "the management port listens on 127.0.0.1 only" "$bound" "127.0.0.1:$mport "
@@ -194,7 +202,13 @@ expect "the rule is gone" "$(p GET /stats | status)" 404
 # SIGHUP still reloads; and the written files load from scratch.
 kill -HUP "$bpid"; sleep 0.3
 contains "SIGHUP reloads" "$(tail -1 "$tmp/log")" "reloaded: 1 remap rule(s)"
+# burrow closes these first, so they linger in TIME_WAIT on its port:
+# the restart must bind regardless (SO_REUSEADDR).
+for _ in 1 2 3; do
+  curl -s -o /dev/null -H "Host: site.test:$port" -H 'Connection: close' "http://127.0.0.1:$port/obj/10/x"
+done
 stop
+[ -n "$(ss -tanH state time-wait "sport = :$port")" ] || echo "note: no TIME_WAIT left on port $port to restart over"
 start "$tmp/burrow.zon"
 expect "the written files load after a restart" "$(m GET /config/effective | body | json 'd["client_idle_timeout_ms"]')" 8000
 expect "with the moved rules file" "$(m GET /remap | body | json 'd["timeout_ms"]')" 6000

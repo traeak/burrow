@@ -242,6 +242,13 @@ When it passes, or on a second `SIGTERM` or `SIGINT`, every client
 connection is shut down; if requests are still waiting on a parent a
 second later, burrow exits 1 without waiting for them.
 
+Each port is burrow's alone. A second burrow started on a port another
+process listens on (`port`, `https_port` or `management_port`) exits
+with `AddressInUse` rather than silently taking half the connections. A
+restart binds at once, even while the old process's connections linger
+in TIME_WAIT. So a restart is stop, then start: there is no overlap
+where both serve.
+
 ## Timeouts
 
 Parent timeouts:

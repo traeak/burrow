@@ -28,6 +28,7 @@ pub const disk_tier = @import("disk_tier.zig");
 pub const doc = @import("doc.zig");
 pub const control = @import("control.zig");
 pub const management = @import("management.zig");
+pub const listen = @import("listen.zig");
 
 test {
     _ = @import("golden_test.zig");
