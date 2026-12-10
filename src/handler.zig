@@ -1916,10 +1916,17 @@ const Request = struct {
     }
 
     /// Bodies in memory are written `send_part` bytes at a time, each part
-    /// within the write timeout. A part larger than the body writer's and
-    /// the connection's buffers (64 KiB each) goes out as it is, by
-    /// writev: one that fits in them is copied into each first.
+    /// within the write timeout.
     const send_part = 128 * 1024;
+
+    /// Writes `bytes` past `w`'s buffer, with whatever it holds: `writeAll`
+    /// would copy a part that fits the body writer's buffer (64 KiB) into
+    /// it first. The connection's writer still gathers a small one with
+    /// the head, and sends a large one with it in one syscall.
+    fn passOn(w: *std.Io.Writer, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len > 0) rest = rest[try w.vtable.drain(w, &.{rest}, 1)..];
+    }
 
     /// Writes bytes `range` of `content`, in parts, each within the write
     /// timeout: a slow client that keeps reading is not cut off. Tier
@@ -1932,7 +1939,7 @@ const Request = struct {
                 while (rest.len > 0) {
                     const n = @min(rest.len, send_part);
                     r.armWrite();
-                    try bw.writer.writeAll(rest[0..n]);
+                    try passOn(&bw.writer, rest[0..n]);
                     rest = rest[n..];
                 }
             },
@@ -1954,7 +1961,7 @@ const Request = struct {
                     while (pos < upto) {
                         const n = @min(upto - pos, send_part);
                         r.armWrite();
-                        try bw.writer.writeAll(f.buf[pos..][0..n]);
+                        try passOn(&bw.writer, f.buf[pos..][0..n]);
                         pos += n;
                     }
                     // What is written is sent before waiting again.
