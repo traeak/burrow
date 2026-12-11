@@ -272,14 +272,18 @@ urls "$work/u-disk-256k" obj 262144 2000
 echo "http://127.0.0.1:$proxy_port/r3/clip.ts" > "$work/u-heavy"
 
 # name ram urls connections requests warm(0/1) client(n: N CPUs, w: 2N)
+# The request counts give the faster proxy about 2 s of measuring on a
+# Ryzen 7 5700X. In 0.2 s, a stall of a few tens of ms on one thread's
+# connections (a worker sharing a CPU for a while) was enough to set
+# p99: hit-64k's went from 0.35 to 1.2 ms in about one round in ten.
 scenarios=(
-  "hit-1k 268435456 u-1k 64 200000 1 n"
-  "hit-64k 268435456 u-64k 64 50000 1 n"
-  "hit-1m 268435456 u-1m 32 5000 1 w"
-  "hit-many-16k 268435456 u-many-16k 64 100000 1 n"
-  "miss-1k 268435456 u-miss-1k 16 5000 0 n"
-  "disk-256k 1048576 u-disk-256k 32 20000 1 n"
-  "heavy-1k 268435456 u-heavy 64 200000 1 n"
+  "hit-1k 268435456 u-1k 64 1200000 1 n"
+  "hit-64k 268435456 u-64k 64 500000 1 n"
+  "hit-1m 268435456 u-1m 32 50000 1 w"
+  "hit-many-16k 268435456 u-many-16k 64 800000 1 n"
+  "miss-1k 268435456 u-miss-1k 16 30000 0 n"
+  "disk-256k 1048576 u-disk-256k 32 100000 1 n"
+  "heavy-1k 268435456 u-heavy 64 550000 1 n"
 )
 # heavy-1k: hit-1k with rules, heavy.rw4u's 46 (tools/bench-rules), as
 # burrow rules and as ATS's header_rewrite, on a host of its own. The
