@@ -170,6 +170,9 @@ pub const Cyclone = struct {
     /// records.yaml settings alternate selection follows, as
     /// `cyclone-d --record NAME=VALUE`.
     records: []const []const u8 = &.{},
+    /// records.yaml `proxy.config.cache.shm.name_prefix`: burrow warns at
+    /// start when ATS's shared-memory directories (/dev/shm/PREFIX-*) exist.
+    shm_prefix: []const u8 = "ats",
     /// Bodies up to this size are copied into the memory cache on a hit;
     /// larger ones are always streamed from disk.
     promote_max_bytes: u64 = mib,

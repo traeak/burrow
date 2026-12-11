@@ -117,9 +117,16 @@ The ATS tier is the `cyclone` field:
 | `volumes` | The volumes the host record uses; all of them if absent. |
 | `hash` | `md5`, the only layout cyclone reads (it refuses the FIPS Doc layout). |
 | `records` | records.yaml settings alternate selection follows: the `ignore_accept_*_mismatch` settings, `normalize_ae`, `global_user_agent_header`. |
+| `shm_prefix` | records.yaml `proxy.config.cache.shm.name_prefix` (default `ats`), for the check below. |
 | `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. |
 | `promote_max_bytes` | Bodies up to this size are copied into memory on a hit; larger ones are streamed from disk each time. |
 | `load_directories` | Keep stripe directories in memory (default true). |
+
+ATS must be stopped while burrow reads its spans. At start burrow refuses
+a span another process has open, naming the process; it sees only the
+processes of its own user, or all of them as root. When it cannot see
+the open files of a running `traffic_server`, or ATS's shared-memory
+directories (`/dev/shm/<shm_prefix>-*`) exist, it warns and starts.
 
 The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query_string.cache` is set), which is what
