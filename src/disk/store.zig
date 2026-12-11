@@ -31,6 +31,10 @@ pub const FormatOptions = struct {
     avg_object_bytes: u64 = 64 * 1024,
     /// Format over whatever is there.
     force: bool = false,
+    /// The cache the store is for (`Superblock.label`): "" the default.
+    label: []const u8 = "",
+    /// The set to join (`Superblock.set_id`); null makes a new one.
+    set_id: ?format.StoreId = null,
 };
 
 pub const FormatError = error{
@@ -73,7 +77,9 @@ fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
 pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: FormatOptions) FormatError!Superblock {
     var id: format.StoreId = undefined;
     io.random(&id);
-    const sb = try Superblock.layout(id, size, opts.avg_object_bytes);
+    var sb = try Superblock.layout(id, size, opts.avg_object_bytes);
+    try sb.setLabel(opts.label);
+    if (opts.set_id) |set| sb.set_id = set else io.random(&sb.set_id);
 
     const file = try openLocked(io, dir, path, true);
     defer file.close(io);
@@ -93,6 +99,16 @@ pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: Forma
     try file.writePositionalAll(io, &b, 0);
     try file.sync(io);
     return sb;
+}
+
+/// The superblock of the store at `path`, read without opening the store
+/// (a running burrow may have it open).
+pub fn readSuperblock(io: Io, dir: Io.Dir, path: []const u8) (Superblock.DecodeError || Io.File.OpenError || Io.File.ReadPositionalError)!Superblock {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    var b: [block]u8 = undefined;
+    if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
+    return Superblock.decode(&b);
 }
 
 /// An empty checkpoint (generation 1) in A, nothing in B, and nothing at

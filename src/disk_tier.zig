@@ -42,6 +42,8 @@ pub const Options = struct {
     /// Check each body read from the store against its CRC
     /// (`Store.OpenOptions.verify_bodies`).
     verify_bodies: bool = true,
+    /// The cache this tier serves: the store's label must be it.
+    cache_name: []const u8 = "",
     hooks: disk.store.Hooks = .{},
     /// A negative control: a store dropped for a full queue leaves the
     /// key's older entry in the store.
@@ -155,8 +157,12 @@ pub const DiskTier = struct {
     counters: Counters = .{},
 
     /// Opens the store at `path` (recovering it) and starts the writer
-    /// and the checkpoints.
+    /// and the checkpoints. A store labelled for another cache than
+    /// `opts.cache_name` is refused (`error.WrongCache`), before its index
+    /// is read.
     pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !*DiskTier {
+        const sb = try disk.store.readSuperblock(io, Io.Dir.cwd(), path);
+        if (!std.mem.eql(u8, sb.label(), opts.cache_name)) return error.WrongCache;
         const t = try gpa.create(DiskTier);
         errdefer gpa.destroy(t);
         t.* = .{ .gpa = gpa, .io = io, .opts = opts, .store = try Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies }) };
@@ -744,6 +750,28 @@ fn waitWritten(t: *DiskTier, n: u64) !void {
         try testing.io.sleep(.fromMilliseconds(5), .awake);
     }
     return error.NeverWritten;
+}
+
+test "a store is opened only for the cache its label names" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const sb = try disk.store.formatStore(io, tmp.dir, "media", 4 << 20, .{ .avg_object_bytes = 4096, .label = "media" });
+    const set = sb.set_id;
+    // Another store joins its set: a new store id, the same set.
+    const other = try disk.store.formatStore(io, tmp.dir, "media2", 4 << 20, .{ .avg_object_bytes = 4096, .label = "media", .set_id = set });
+    try testing.expectEqual(set, other.set_id);
+    try testing.expect(!std.mem.eql(u8, &sb.store_id, &other.store_id));
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "media" });
+    defer testing.allocator.free(path);
+    try testing.expectError(error.WrongCache, DiskTier.open(testing.allocator, io, path, .{}));
+    try testing.expectError(error.WrongCache, DiskTier.open(testing.allocator, io, path, .{ .cache_name = "video" }));
+    const t = try DiskTier.open(testing.allocator, io, path, .{ .cache_name = "media", .checkpoint_interval_s = 0 });
+    defer t.stop();
+    try testing.expectEqualStrings("media", t.store.sb.label());
+    try testing.expectEqual(set, t.store.sb.set_id);
 }
 
 test "objects kept are written, and read back after a restart" {

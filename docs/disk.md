@@ -67,9 +67,11 @@ span header), a filesystem signature, or any non-zero byte in the first
 1 MiB, unless told `-force`.
 
 ```
-superblock (4 KiB)   magic "BURROWD1", version, store id (128 bits, random
-                     at format), block size (4096), region offsets, the
-                     avg object size the checkpoints were sized for
+superblock (4 KiB)   magic "BURROWD1", version (2), store id (128 bits,
+                     random at format), block size (4096), region
+                     offsets, the avg object size the checkpoints were
+                     sized for, set id (128 bits), label (the cache
+                     name, up to 64 bytes), CRC
 checkpoint A, B      the index as of a moment (below), each with a CRC
 log                  records, appended at the head, wrapping at the end
 ```
@@ -91,6 +93,15 @@ metadata burrow's stored fields: code, origin code, request and response
 body     contiguous
 pad      to 4 KiB
 ```
+
+The label says which cache the store is for (`-format-disk -cache NAME`;
+none, the default cache): burrow refuses to start on a store whose label
+is not the config's `.disk.name`, so a disk moved or renamed can't serve
+the wrong cache. The set id is random at format, or another store's
+(`-set`): stores serving one cache from several disks share it. Nothing
+reads it yet; one store serves one cache. Records carry the store id,
+not the label or the set id, so either could be rewritten without the
+data.
 
 Every record proves itself: the store id rules out an old store's bytes,
 the seq the previous lap's, the CRCs a torn write, and the key string a

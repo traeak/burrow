@@ -14,8 +14,11 @@ pub const StoreId = [16]u8;
 // ---------------------------------------------------------------- superblock
 
 pub const super_magic = "BURROWD1";
-pub const super_version: u32 = 1;
-const super_used = 100;
+pub const super_version: u32 = 2;
+const super_crc_at = 180;
+
+/// The longest label a store may have.
+pub const max_label = 64;
 
 /// Bytes a checkpoint spends on its header and on each index entry.
 pub const checkpoint_header_len = 64;
@@ -23,6 +26,14 @@ pub const checkpoint_entry_len = 56;
 
 pub const Superblock = struct {
     store_id: StoreId,
+    /// The set of stores this one belongs to: random at format, or the
+    /// set's it joins. Stores serving one cache from several disks share
+    /// it; nothing reads it yet.
+    set_id: StoreId = @splat(0),
+    /// The name of the cache the store is for (remap's `cache_name`; ""
+    /// the default cache): `label()`.
+    label_len: u8 = 0,
+    label_buf: [max_label]u8 = @splat(0),
     /// The store's size in bytes, as formatted.
     size: u64,
     /// What the index (and so each checkpoint) was sized for.
@@ -36,7 +47,25 @@ pub const Superblock = struct {
     log_start: u64,
     log_end: u64,
 
-    pub const Error = error{ TooSmall, BadAvgObjectBytes };
+    pub const Error = error{ TooSmall, BadAvgObjectBytes, BadLabel };
+
+    pub fn label(sb: *const Superblock) []const u8 {
+        return sb.label_buf[0..sb.label_len];
+    }
+
+    /// Sets the label: at most `max_label` bytes, with no control bytes.
+    pub fn setLabel(sb: *Superblock, text: []const u8) Error!void {
+        if (!validLabel(text)) return error.BadLabel;
+        sb.label_buf = @splat(0);
+        @memcpy(sb.label_buf[0..text.len], text);
+        sb.label_len = @intCast(text.len);
+    }
+
+    pub fn validLabel(text: []const u8) bool {
+        if (text.len > max_label) return false;
+        for (text) |ch| if (ch < 0x20 or ch == 0x7f) return false;
+        return true;
+    }
 
     /// The layout of a store of `size` bytes: the superblock, checkpoints
     /// A and B sized for `size / avg_object_bytes` entries, then the log.
@@ -75,17 +104,25 @@ pub const Superblock = struct {
         put(u64, out, 72, sb.checkpoint_len);
         put(u64, out, 80, sb.log_start);
         put(u64, out, 88, sb.log_end);
-        put(u32, out, 96, Crc.hash(out[0..96]));
+        @memcpy(out[96..112], &sb.set_id);
+        put(u32, out, 112, sb.label_len);
+        @memcpy(out[116..][0..max_label], &sb.label_buf);
+        put(u32, out, super_crc_at, Crc.hash(out[0..super_crc_at]));
     }
 
     pub const DecodeError = error{ NotABurrowStore, UnknownVersion, BadSuperblock };
 
     pub fn decode(b: *const [block]u8) DecodeError!Superblock {
         if (!std.mem.eql(u8, b[0..8], super_magic)) return error.NotABurrowStore;
-        if (get(u32, b, 96) != Crc.hash(b[0..96])) return error.BadSuperblock;
+        if (get(u32, b, super_crc_at) != Crc.hash(b[0..super_crc_at])) {
+            // Version 1's CRC was at 96: name it, rather than a damaged
+            // store.
+            if (get(u32, b, 8) != super_version) return error.UnknownVersion;
+            return error.BadSuperblock;
+        }
         if (get(u32, b, 8) != super_version) return error.UnknownVersion;
         if (get(u32, b, 12) != block) return error.BadSuperblock;
-        const sb: Superblock = .{
+        var sb: Superblock = .{
             .store_id = b[16..32].*,
             .size = get(u64, b, 32),
             .avg_object_bytes = get(u64, b, 40),
@@ -95,9 +132,20 @@ pub const Superblock = struct {
             .checkpoint_len = get(u64, b, 72),
             .log_start = get(u64, b, 80),
             .log_end = get(u64, b, 88),
+            .set_id = b[96..112].*,
+            .label_buf = b[116..][0..max_label].*,
         };
+        const len = get(u32, b, 112);
+        if (len > max_label) return error.BadSuperblock;
+        sb.label_len = @intCast(len);
+        // A label as `setLabel` writes it: valid, zero past its end.
+        if (!validLabel(sb.label())) return error.BadSuperblock;
+        for (sb.label_buf[len..]) |ch| if (ch != 0) return error.BadSuperblock;
         // The layout must be the one `layout` gives.
-        const want = layout(sb.store_id, sb.size, sb.avg_object_bytes) catch return error.BadSuperblock;
+        var want = layout(sb.store_id, sb.size, sb.avg_object_bytes) catch return error.BadSuperblock;
+        want.set_id = sb.set_id;
+        want.label_len = sb.label_len;
+        want.label_buf = sb.label_buf;
         if (!std.meta.eql(want, sb)) return error.BadSuperblock;
         return sb;
     }
@@ -354,12 +402,43 @@ const testing = std.testing;
 
 test "superblock round trip, and what it refuses" {
     const id: StoreId = @splat(7);
-    const sb = try Superblock.layout(id, 64 << 20, 16 << 10);
+    var sb = try Superblock.layout(id, 64 << 20, 16 << 10);
+    sb.set_id = @splat(3);
+    try sb.setLabel("media");
     try testing.expectEqual(block, sb.checkpoint_a);
     try testing.expect(sb.log_start < sb.log_end and sb.log_start % block == 0);
     var b: [block]u8 = undefined;
     sb.encode(&b);
-    try testing.expectEqual(sb, try Superblock.decode(&b));
+    const got = try Superblock.decode(&b);
+    try testing.expectEqual(sb, got);
+    try testing.expectEqualStrings("media", got.label());
+    try testing.expectEqual(@as(StoreId, @splat(3)), got.set_id);
+    // The label and set id are under the CRC.
+    for ([_]usize{ 100, 117 }) |at| {
+        var c = b;
+        c[at] ^= 1;
+        try testing.expectError(error.BadSuperblock, Superblock.decode(&c));
+    }
+    // Labels: no control bytes, at most max_label.
+    try testing.expectError(error.BadLabel, sb.setLabel("a\nb"));
+    try testing.expectError(error.BadLabel, sb.setLabel(&@as([max_label + 1]u8, @splat('x'))));
+    try sb.setLabel(&@as([max_label]u8, @splat('x')));
+    try sb.setLabel("");
+    // A label longer than its bytes say, CRC and all, is refused.
+    {
+        var c = b;
+        put(u32, &c, 112, max_label + 1);
+        put(u32, &c, super_crc_at, Crc.hash(c[0..super_crc_at]));
+        try testing.expectError(error.BadSuperblock, Superblock.decode(&c));
+    }
+    // A version 1 superblock: its CRC at 96.
+    {
+        var c = b;
+        put(u32, &c, 8, 1);
+        @memset(c[96..], 0);
+        put(u32, &c, 96, Crc.hash(c[0..96]));
+        try testing.expectError(error.UnknownVersion, Superblock.decode(&c));
+    }
     b[40] ^= 1;
     try testing.expectError(error.BadSuperblock, Superblock.decode(&b));
     b[0] = 'X';

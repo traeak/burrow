@@ -4,8 +4,9 @@
 # origin, after burrow is killed (SIGKILL) and after a clean stop; an
 # invalidation reaches the origin, and still does after a SIGKILL (its
 # tombstone replayed); a stale object from disk is revalidated with a
-# 304, written as an update, and read back after a restart. Negative
-# control: restarted on an empty store, the same check fails.
+# 304, written as an update, and read back after a restart; a store is
+# opened only for the cache its label names. Negative control:
+# restarted on an empty store, the same check fails.
 #
 # usage: tools/check-disk.sh   (after `zig build`; needs python3 and curl)
 set -eu
@@ -122,8 +123,22 @@ if "$burrow" -format-disk "$T/store" 64M 2> "$T/err"; then
     echo "FAIL: formatting a store again was not refused" >&2; exit 1
 fi
 
+# Labels: a store for another cache is refused, naming both.
+"$burrow" -format-disk "$T/media" 64M -avg-object 16K -cache media > "$T/fmt.out" 2>&1
+set_id=$(sed -n "s/.*cache 'media', set \([0-9a-f]*\).*/\1/p" "$T/fmt.out")
+[ ${#set_id} -eq 32 ] || { echo "FAIL: no set id printed: $(cat "$T/fmt.out")" >&2; exit 1; }
+"$burrow" -format-disk "$T/media2" 64M -avg-object 16K -cache media -set "$set_id" > "$T/fmt2.out" 2>&1
+grep -q "set $set_id" "$T/fmt2.out" || { echo "FAIL: -set not kept: $(cat "$T/fmt2.out")" >&2; exit 1; }
+write_config "$T/media"
+if "$burrow" -cfg "$T/burrow.zon" > "$T/err" 2>&1; then
+    echo "FAIL: a store labelled for another cache was opened" >&2; exit 1
+fi
+grep -q "the store is for cache 'media', the config's .disk.name is ''" "$T/err" || { cat "$T/err" >&2; echo "FAIL: wrong refusal" >&2; exit 1; }
+echo "ok: a store labelled for another cache is refused"
+
 write_config "$T/store"
 start
+grep -q "(cache '', set [0-9a-f]\{32\})" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: label not reported" >&2; exit 1; }
 fetch_all
 [ "$(origin_gets)" -eq $n ] || { echo "FAIL: expected $n origin fetches" >&2; exit 1; }
 i=0

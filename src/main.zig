@@ -8,7 +8,8 @@ const burrow = @import("burrow");
 
 const usage =
     \\usage: burrow -cfg FILE
-    \\       burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]
+    \\       burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME]
+    \\                          [-set SET_ID] [-force]
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
@@ -18,7 +19,10 @@ const usage =
     \\file PATH, created if missing. It refuses a file with anything in its
     \\first MiB, or a store, unless -force; and anything but a regular file.
     \\-avg-object sizes the index (default 64K): the store holds at most
-    \\SIZE / BYTES objects.
+    \\SIZE / BYTES objects. -cache labels the store for the cache it serves
+    \\(remap's cache_name; the default cache if not given): the config's
+    \\.disk.name must be it. -set joins a set of stores (32 hex digits, as
+    \\a format of the set printed); without it the store starts a new set.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -137,10 +141,17 @@ pub fn main(init: std.process.Init) !void {
             .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
             .verify_bodies = dc.verify_bodies,
             .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
-        }) catch |err| fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) });
+            .cache_name = dc.name,
+        }) catch |err| switch (err) {
+            error.WrongCache => {
+                const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), dc.path) catch |e| fatal("disk '{s}': {s}", .{ dc.path, @errorName(e) });
+                fatal("disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ dc.path, sb.label(), dc.name });
+            },
+            else => fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) }),
+        };
         disk_tier = t;
         const rec = t.store.recovery;
-        std.debug.print("burrow: disk '{s}': {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}\n", .{ dc.path, t.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}\n", .{ dc.path, t.store.sb.label(), &t.store.sb.set_id, t.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
         for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, dc.name)) {
                 c.disk = t;
@@ -297,7 +308,8 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// `burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]`.
+/// `burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME]
+/// [-set SET_ID] [-force]`.
 fn formatDisk(io: Io, args: []const []const u8) !void {
     var path: ?[]const u8 = null;
     var size: ?u64 = null;
@@ -311,6 +323,17 @@ fn formatDisk(io: Io, args: []const []const u8) !void {
             i += 1;
             if (i == args.len) fatal("-avg-object needs a size", .{});
             opts.avg_object_bytes = parseSize(args[i]) orelse fatal("bad size '{s}'", .{args[i]});
+        } else if (std.mem.eql(u8, a, "-cache")) {
+            i += 1;
+            if (i == args.len) fatal("-cache needs a name", .{});
+            opts.label = args[i];
+        } else if (std.mem.eql(u8, a, "-set")) {
+            i += 1;
+            if (i == args.len) fatal("-set needs a set id", .{});
+            var set: burrow.disk.format.StoreId = undefined;
+            const got = std.fmt.hexToBytes(&set, args[i]) catch fatal("bad set id '{s}': 32 hex digits", .{args[i]});
+            if (got.len != set.len) fatal("bad set id '{s}': 32 hex digits", .{args[i]});
+            opts.set_id = set;
         } else if (path == null) {
             path = a;
         } else if (size == null) {
@@ -325,9 +348,10 @@ fn formatDisk(io: Io, args: []const []const u8) !void {
         error.InUse => fatal("'{s}' is in use (a running burrow?)", .{p}),
         error.NotAFile => fatal("'{s}' is not a regular file (only files are supported yet)", .{p}),
         error.TooSmall => fatal("{d} bytes is too small for a store", .{n}),
+        error.BadLabel => fatal("bad cache name '{s}': at most {d} bytes, no control characters", .{ opts.label, burrow.disk.format.max_label }),
         else => fatal("formatting '{s}': {s}", .{ p, @errorName(err) }),
     };
-    std.debug.print("burrow: formatted '{s}': {d} bytes, up to {d} objects\n", .{ p, sb.size, sb.max_entries });
+    std.debug.print("burrow: formatted '{s}': {d} bytes, up to {d} objects, cache '{s}', set {x}\n", .{ p, sb.size, sb.max_entries, sb.label(), &sb.set_id });
 }
 
 /// A byte count, with an optional K, M, G or T suffix (powers of 1024).

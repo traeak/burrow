@@ -65,10 +65,13 @@ column too, and name the key:
     burrow: config conf/burrow.json:3:9: unknown field 'prot'
 
 burrow's own disk tier is the `disk` field, on a store made by
-`burrow -format-disk PATH SIZE [-avg-object BYTES] [-force]` (a regular
-file; SIZE takes K, M, G or T). Formatting refuses a file with anything in
-its first MiB, or a store, unless `-force`, and a store a running burrow
-has open:
+`burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME] [-set SET_ID]
+[-force]` (a regular file; SIZE takes K, M, G or T). Formatting refuses a
+file with anything in its first MiB, or a store, unless `-force`, and a
+store a running burrow has open. `-cache` labels the store with the cache
+it serves (without it, the default cache); `-set` gives it another
+store's set id, printed when that one was formatted, for a cache on
+several disks later ([docs/disk.md](docs/disk.md#on-disk)):
 
 ```zig
 .disk = .{ .path = "/var/cache/burrow/store" },
@@ -77,7 +80,7 @@ has open:
 | Key | Description |
 | --- | --- |
 | `path` | The store. |
-| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`). |
+| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`). It must be the store's label (`-format-disk -cache`): burrow refuses to start otherwise. |
 | `queue_bytes` | Objects waiting to be written (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |

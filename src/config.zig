@@ -131,7 +131,8 @@ pub const Config = struct {
 
 pub const Disk = struct {
     /// The cache name remap rules use for this tier (`cache_name`). The
-    /// default, "", puts it behind the default memory cache.
+    /// default, "", puts it behind the default memory cache. It must be
+    /// the store's label (`-format-disk -cache NAME`).
     name: []const u8 = "",
     /// The store: a file made by `burrow -format-disk PATH SIZE`.
     path: []const u8,
