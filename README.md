@@ -445,6 +445,14 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   answers 5xx while validating, and never with `no-cache`,
   `must-revalidate`, `proxy-revalidate` or `s-maxage` (the 5xx is passed on
   instead). A client's `max-stale` is honoured.
+- **CDN-Cache-Control (RFC 9213):** when a response has a valid, non-empty
+  `CDN-Cache-Control` (a Structured Fields Dictionary), burrow follows its
+  directives in place of `Cache-Control`'s, and ignores `Expires`: say,
+  `CDN-Cache-Control: max-age=600` with `Cache-Control: no-store` is kept
+  for ten minutes. One that does not parse, or gives `max-age` (or
+  another delta-seconds directive) anything but a non-negative Integer,
+  is ignored, and `Cache-Control` applies. The field is passed on to
+  clients as received, for CDN caches further on; `Age` is still sent.
 - **Request directives (§5.2.1):** `no-cache`, `no-store`, `max-age`,
   `min-fresh`, `max-stale` and `only-if-cached` (504 when nothing stored
   will do), unless `request_cache_control = false`. `Pragma` is deprecated

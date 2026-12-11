@@ -793,7 +793,7 @@ const Request = struct {
         const body = got.stream orelse return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
         errdefer got.finish(io);
         const fields = try storedFields(r.arena, got.fields);
-        const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
+        const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.responseCacheControl(r.arena, fields));
         // Collapsed requests can use only what may be stored, or a
         // parent's failure (`Fetch.canUse`).
         if (!storable and !noParent(got.status)) if (lease) |l| l.release();
@@ -1008,7 +1008,7 @@ const Request = struct {
         const s: rfc.Stored = .{
             .code = got.status,
             .fields = fields,
-            .cc = try rfc.parseCacheControl(r.arena, fields),
+            .cc = try rfc.responseCacheControl(r.arena, fields),
             .request_time = got.req_time,
             .response_time = got.resp_time,
         };
@@ -1224,7 +1224,7 @@ const Request = struct {
             const s: rfc.Stored = .{
                 .code = got.status,
                 .fields = got.fields,
-                .cc = try rfc.parseCacheControl(r.arena, got.fields),
+                .cc = try rfc.responseCacheControl(r.arena, got.fields),
                 .request_time = got.req_time,
                 .response_time = got.resp_time,
             };
@@ -1418,7 +1418,7 @@ const Request = struct {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
         const storable = !got.failed and !got.generated and !r.no_store and
-            rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.parseCacheControl(r.arena, fields));
+            rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.responseCacheControl(r.arena, fields));
         const obj = try CacheObj.create(h.gpa, .{
             .body = got.body,
             .req_fields = r.fields,
@@ -1443,7 +1443,7 @@ const Request = struct {
     /// A stored response freshened by a 304 (RFC 9111 §4.3.4), now as old
     /// as that 304.
     fn storeFreshened(r: *Request, cache: *const NamedCache, key: []const u8, old: *CacheObj, got: Got, fields: []const Field) !*CacheObj {
-        const cc = try rfc.parseCacheControl(r.arena, fields);
+        const cc = try rfc.responseCacheControl(r.arena, fields);
         const storable = !r.no_store and rfc.canStore("GET", old.req_fields, null, old.code, fields, cc);
         const obj = try CacheObj.create(r.h.gpa, .{
             .body = old.body,
@@ -2255,7 +2255,10 @@ fn serverFailed(code: u16) bool {
 /// and not content-coded (a plugin reads it as the parent sent it).
 fn transformable(arena: std.mem.Allocator, status: u16, fields: []const Field) !bool {
     if (status != 200) return false;
+    // no-transform in either field: CDN-Cache-Control's targets burrow's
+    // caching, and the origin's wish not to transform holds either way.
     if ((try rfc.parseCacheControl(arena, fields)).has("no-transform")) return false;
+    if ((try rfc.parseTargeted(arena, fields, rfc.targeted_field) orelse rfc.CacheControl{}).has("no-transform")) return false;
     if (http.get(fields, "Content-Encoding")) |ce| if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, ce, " \t"), "identity")) return false;
     return true;
 }

@@ -51,6 +51,9 @@ pub fn understood(code: u16) bool {
 /// arguments are unquoted.
 pub const CacheControl = struct {
     entries: []const Entry = &.{},
+    /// From a targeted field (`responseCacheControl`): the response's
+    /// Cache-Control and Expires do not apply (RFC 9213 §2.2).
+    targeted: bool = false,
 
     pub const Entry = struct { name: []const u8, value: ?[]const u8 };
 
@@ -188,6 +191,234 @@ fn isTchar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
 }
 
+// Targeted cache control (RFC 9213).
+
+/// The targeted field burrow, a CDN cache, follows (RFC 9213 §3).
+pub const targeted_field = "CDN-Cache-Control";
+
+/// The cache directives of a response for burrow: CDN-Cache-Control's if
+/// it is valid and not empty (and then Cache-Control and Expires are
+/// ignored), else Cache-Control's (RFC 9213 §2.2). CDN-Cache-Control is
+/// passed on as received (§3), for caches further on.
+pub fn responseCacheControl(arena: std.mem.Allocator, fields: []const Field) !CacheControl {
+    if (try parseTargeted(arena, fields, targeted_field)) |cc| return cc;
+    return parseCacheControl(arena, fields);
+}
+
+/// Directives whose argument is delta-seconds: in a targeted field, an
+/// Integer (RFC 9213 §2.1).
+const delta_directives = [_][]const u8{ "max-age", "s-maxage", "stale-while-revalidate", "stale-if-error" };
+
+/// A targeted field's directives: a Structured Fields Dictionary (RFC
+/// 8941 §3.2) of its field lines combined. Null, so that the field is
+/// ignored, when it is absent or empty, does not parse, or gives a
+/// delta-seconds directive anything but a non-negative Integer (RFC 9213
+/// §2.1: values violating a directive's constraints are not consumed).
+/// A Boolean true is a directive without an argument, a false one is
+/// left out; parameters are ignored.
+pub fn parseTargeted(arena: std.mem.Allocator, fields: []const Field, name: []const u8) !?CacheControl {
+    var joined: std.ArrayList(u8) = .empty;
+    var it = http.values(fields, name);
+    while (it.next()) |line| {
+        if (joined.items.len > 0) try joined.append(arena, ',');
+        try joined.appendSlice(arena, line);
+    }
+    var p: SfParser = .{ .in = joined.items };
+    const members = (p.dictionary(arena) catch |err| switch (err) {
+        error.Invalid => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+    }) orelse return null;
+    var list: std.ArrayList(CacheControl.Entry) = .empty;
+    for (members) |m| {
+        const delta = for (delta_directives) |d| {
+            if (std.mem.eql(u8, m.key, d)) break true;
+        } else false;
+        if (delta and (m.kind != .integer or m.text[0] == '-')) return null;
+        switch (m.kind) {
+            .boolean => if (std.mem.eql(u8, m.text, "1")) try list.append(arena, .{ .name = m.key, .value = null }),
+            .integer, .string, .token => try list.append(arena, .{ .name = m.key, .value = m.text }),
+            // Not an argument any directive burrow knows takes.
+            .decimal, .bytes, .inner_list => try list.append(arena, .{ .name = m.key, .value = "" }),
+        }
+    }
+    return .{ .entries = list.items, .targeted = true };
+}
+
+/// RFC 8941's parsing, enough for a Dictionary: each member's key, and
+/// its value's type and text (a String's unescaped). Inner lists and
+/// parameters are checked, then dropped.
+const SfParser = struct {
+    in: []const u8,
+    i: usize = 0,
+
+    const Kind = enum { integer, decimal, string, token, bytes, boolean, inner_list };
+    const Member = struct { key: []const u8, kind: Kind, text: []const u8 };
+    const Error = error{ Invalid, OutOfMemory };
+
+    /// §4.2: the whole input; null if empty.
+    fn dictionary(p: *SfParser, arena: std.mem.Allocator) Error!?[]Member {
+        p.skipSp();
+        if (p.i == p.in.len) return null;
+        var members: std.ArrayList(Member) = .empty;
+        while (true) {
+            const k = try p.key();
+            var m: Member = .{ .key = k, .kind = .boolean, .text = "1" };
+            if (p.peek() == '=') {
+                p.i += 1;
+                if (p.peek() == '(') {
+                    try p.innerList(arena);
+                    m.kind = .inner_list;
+                    m.text = "";
+                } else {
+                    m.kind, m.text = try p.bareItem(arena);
+                    try p.parameters(arena);
+                }
+            } else try p.parameters(arena);
+            // §4.2.2: a later member with the key overwrites the value.
+            for (members.items) |*o| {
+                if (std.mem.eql(u8, o.key, k)) {
+                    o.* = m;
+                    break;
+                }
+            } else try members.append(arena, m);
+            p.skipOws();
+            if (p.i == p.in.len) return members.items;
+            if (p.peek() != ',') return error.Invalid;
+            p.i += 1;
+            p.skipOws();
+            if (p.i == p.in.len) return error.Invalid;
+        }
+    }
+
+    fn peek(p: *SfParser) u8 {
+        return if (p.i < p.in.len) p.in[p.i] else 0;
+    }
+
+    fn skipSp(p: *SfParser) void {
+        while (p.peek() == ' ') p.i += 1;
+    }
+
+    fn skipOws(p: *SfParser) void {
+        while (p.peek() == ' ' or p.peek() == '\t') p.i += 1;
+    }
+
+    /// §4.2.3.3.
+    fn key(p: *SfParser) Error![]const u8 {
+        const start = p.i;
+        const c = p.peek();
+        if (!(std.ascii.isLower(c) or c == '*')) return error.Invalid;
+        p.i += 1;
+        while (p.i < p.in.len) : (p.i += 1) {
+            const d = p.in[p.i];
+            if (!(std.ascii.isLower(d) or std.ascii.isDigit(d) or d == '_' or d == '-' or d == '.' or d == '*')) break;
+        }
+        return p.in[start..p.i];
+    }
+
+    /// §4.2.3.2.
+    fn parameters(p: *SfParser, arena: std.mem.Allocator) Error!void {
+        while (p.peek() == ';') {
+            p.i += 1;
+            p.skipSp();
+            _ = try p.key();
+            if (p.peek() == '=') {
+                p.i += 1;
+                _ = try p.bareItem(arena);
+            }
+        }
+    }
+
+    /// §4.2.1.2.
+    fn innerList(p: *SfParser, arena: std.mem.Allocator) Error!void {
+        p.i += 1;
+        while (p.i < p.in.len) {
+            p.skipSp();
+            if (p.peek() == ')') {
+                p.i += 1;
+                return p.parameters(arena);
+            }
+            _ = try p.bareItem(arena);
+            try p.parameters(arena);
+            if (p.peek() != ' ' and p.peek() != ')') return error.Invalid;
+        }
+        return error.Invalid;
+    }
+
+    /// §4.2.3.1.
+    fn bareItem(p: *SfParser, arena: std.mem.Allocator) Error!struct { Kind, []const u8 } {
+        const c = p.peek();
+        if (c == '-' or std.ascii.isDigit(c)) return p.number();
+        if (c == '"') return .{ .string, try p.string(arena) };
+        if (c == '*' or std.ascii.isAlphabetic(c)) {
+            const start = p.i;
+            p.i += 1;
+            while (p.i < p.in.len and (isTchar(p.in[p.i]) or p.in[p.i] == ':' or p.in[p.i] == '/')) p.i += 1;
+            return .{ .token, p.in[start..p.i] };
+        }
+        if (c == ':') {
+            p.i += 1;
+            const start = p.i;
+            while (p.i < p.in.len and p.in[p.i] != ':') : (p.i += 1) {
+                const b = p.in[p.i];
+                if (!(std.ascii.isAlphanumeric(b) or b == '+' or b == '/' or b == '=')) return error.Invalid;
+            }
+            if (p.i == p.in.len) return error.Invalid;
+            p.i += 1;
+            return .{ .bytes, p.in[start .. p.i - 1] };
+        }
+        if (c == '?') {
+            p.i += 1;
+            const b = p.peek();
+            if (b != '0' and b != '1') return error.Invalid;
+            p.i += 1;
+            return .{ .boolean, p.in[p.i - 1 .. p.i] };
+        }
+        return error.Invalid;
+    }
+
+    /// §4.2.4: at most 15 digits, or 12 then at most 3 after the point.
+    fn number(p: *SfParser) Error!struct { Kind, []const u8 } {
+        const start = p.i;
+        if (p.peek() == '-') p.i += 1;
+        const int_start = p.i;
+        while (std.ascii.isDigit(p.peek())) p.i += 1;
+        const int_len = p.i - int_start;
+        if (int_len == 0) return error.Invalid;
+        if (p.peek() != '.') {
+            if (int_len > 15) return error.Invalid;
+            return .{ .integer, p.in[start..p.i] };
+        }
+        if (int_len > 12) return error.Invalid;
+        p.i += 1;
+        const frac = p.i;
+        while (std.ascii.isDigit(p.peek())) p.i += 1;
+        if (p.i == frac or p.i - frac > 3) return error.Invalid;
+        return .{ .decimal, p.in[start..p.i] };
+    }
+
+    /// §4.2.5.
+    fn string(p: *SfParser, arena: std.mem.Allocator) Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        p.i += 1;
+        while (p.i < p.in.len) : (p.i += 1) {
+            const c = p.in[p.i];
+            if (c == '"') {
+                p.i += 1;
+                return out.items;
+            }
+            if (c == '\\') {
+                p.i += 1;
+                const e = p.peek();
+                if (e != '"' and e != '\\') return error.Invalid;
+                try out.append(arena, e);
+            } else if (c < 0x20 or c > 0x7e) {
+                return error.Invalid;
+            } else try out.append(arena, c);
+        }
+        return error.Invalid;
+    }
+};
+
 // Storing (§3).
 
 /// Whether a response may be stored by burrow, a shared cache (§3, §3.5,
@@ -206,7 +437,8 @@ pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, c
     // §3.5: a request with Authorization only with an explicit allowance.
     if (http.has(req, "Authorization") and
         !(resp_cc.has("must-revalidate") or resp_cc.has("public") or resp_cc.has("s-maxage"))) return false;
-    return resp_cc.has("public") or http.has(resp, "Expires") or resp_cc.has("max-age") or
+    // RFC 9213 §2.2: with targeted directives, Expires does not count.
+    return resp_cc.has("public") or (!resp_cc.targeted and http.has(resp, "Expires")) or resp_cc.has("max-age") or
         resp_cc.has("s-maxage") or heuristicallyCacheable(code);
 }
 
@@ -267,10 +499,11 @@ pub fn freshnessLifetime(s: Stored, h: Heuristic) i64 {
         .invalid => return 0,
         .absent => {},
     }
-    if (http.get(s.fields, "Expires")) |e| {
+    // RFC 9213 §2.2: with targeted directives, Expires does not count.
+    if (!s.cc.targeted) if (http.get(s.fields, "Expires")) |e| {
         const expires = http.parseDate(e) orelse return 0;
         return std.math.clamp(expires - s.date(), 0, max_delta);
-    }
+    };
     // §4.2.2: only for heuristically cacheable statuses, or ones marked
     // cacheable with public.
     if (!heuristicallyCacheable(s.code) and !s.cc.has("public")) return 0;
@@ -755,7 +988,68 @@ fn date(arena: std.mem.Allocator, secs: i64) ![]const u8 {
 
 /// A 200 received at `t0` for a request sent at `t0`.
 fn storedAt(arena: std.mem.Allocator, fields: []const Field) !Stored {
-    return .{ .code = 200, .fields = fields, .cc = try parseCacheControl(arena, fields), .request_time = t0, .response_time = t0 };
+    return .{ .code = 200, .fields = fields, .cc = try responseCacheControl(arena, fields), .request_time = t0, .response_time = t0 };
+}
+
+test "RFC 9213: CDN-Cache-Control, a Dictionary, in place of Cache-Control and Expires" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const T = struct {
+        fn cdn(ar_: std.mem.Allocator, v: []const u8) !?CacheControl {
+            return parseTargeted(ar_, &.{.{ .name = "cdn-cache-control", .value = v }}, targeted_field);
+        }
+    };
+    // Valid: directives as Cache-Control's; parameters ignored; a later
+    // key overwrites; ?0 is absent; an extension's value kept.
+    const cc = (try T.cdn(ar, "foobar, max-age=3600;x=1, private, no-cache=?0, max-age=60, ext=\"a\\\"b\", t=tok/1")).?;
+    try testing.expect(cc.targeted);
+    try testing.expectEqual(CacheControl.Delta{ .value = 60 }, cc.delta("max-age"));
+    try testing.expect(cc.has("private") and cc.has("foobar") and !cc.has("no-cache"));
+    try testing.expectEqualStrings("a\"b", cc.get("ext").?);
+    try testing.expectEqualStrings("tok/1", cc.get("t").?);
+    // Saturating, as delta-seconds do (RFC 9111 §1.2.2).
+    try testing.expectEqual(CacheControl.Delta{ .value = max_delta }, (try T.cdn(ar, "max-age=99999999999")).?.delta("max-age"));
+    try testing.expect((try T.cdn(ar, "a=(1 2);p, b=1.5, c=:AAE=:")) != null);
+    // Ignored: empty, not a Dictionary, or a delta that is not an Integer.
+    for ([_][]const u8{
+        "",                         "   ",              "max-age=10000, &&&&&", "max-age =100",
+        "max-age= 100",             "MaX-aGe=3600",     "max-age=\"10000\"",    "max-age",
+        "max-age=-1",               "max-age=1.5",      "a,",                   "a=1 b=2",
+        "max-age=1234567890123456", "a=\"unterminated", "a=(1 2",               "a=?2",
+    }) |bad| try testing.expectEqual(@as(?CacheControl, null), try T.cdn(ar, bad));
+
+    // Present and valid: Cache-Control and Expires do not count (§2.2).
+    const h: Heuristic = .{};
+    const nostore_cc = [_]Field{ .{ .name = "Cache-Control", .value = "no-store" }, .{ .name = "CDN-Cache-Control", .value = "max-age=10000" } };
+    try testing.expect(canStore("GET", &.{}, null, 200, &nostore_cc, try responseCacheControl(ar, &nostore_cc)));
+    try testing.expectEqual(@as(i64, 10000), freshnessLifetime(try storedAt(ar, &nostore_cc), h));
+    const private = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "private" }, .{ .name = "Cache-Control", .value = "max-age=10000" }, .{ .name = "Expires", .value = try date(ar, t0 + 10000) } };
+    try testing.expect(!canStore("GET", &.{}, null, 200, &private, try responseCacheControl(ar, &private)));
+    const cdn_nostore = [_]Field{ .{ .name = "Cache-Control", .value = "max-age=10000" }, .{ .name = "CDN-Cache-Control", .value = "no-store" } };
+    try testing.expect(!canStore("GET", &.{}, null, 200, &cdn_nostore, try responseCacheControl(ar, &cdn_nostore)));
+    // A short CDN max-age wins over a long Cache-Control one; a future
+    // Expires does not extend max-age=0; nor does a past one shorten it.
+    const short = [_]Field{ .{ .name = "Cache-Control", .value = "max-age=3600" }, .{ .name = "CDN-Cache-Control", .value = "max-age=1" } };
+    try testing.expectEqual(@as(i64, 1), freshnessLifetime(try storedAt(ar, &short), h));
+    const zero = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "max-age=0" }, .{ .name = "Expires", .value = try date(ar, t0 + 10000) } };
+    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &zero), h));
+    const past = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "max-age=3600" }, .{ .name = "Expires", .value = try date(ar, t0 - 10000) } };
+    try testing.expectEqual(@as(i64, 3600), freshnessLifetime(try storedAt(ar, &past), h));
+    // Without max-age either, Expires still does not count: no explicit
+    // freshness, nor a reason to store a status that needs one.
+    const exp = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "must-revalidate" }, .{ .name = "Expires", .value = try date(ar, t0 + 100) } };
+    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &exp), h));
+    const plain_exp = exp[1..];
+    try testing.expect(!canStore("GET", &.{}, null, 302, &exp, try responseCacheControl(ar, &exp)));
+    try testing.expect(canStore("GET", &.{}, null, 302, plain_exp, try parseCacheControl(ar, plain_exp)));
+    try testing.expectEqual(@as(i64, 100), freshnessLifetime(try storedAt(ar, plain_exp), h));
+    // no-cache: stored, but revalidated each time.
+    const nc = [_]Field{ .{ .name = "Date", .value = try date(ar, t0) }, .{ .name = "CDN-Cache-Control", .value = "no-cache" }, .{ .name = "Cache-Control", .value = "max-age=10000" } };
+    try testing.expect(reuse(null, try storedAt(ar, &nc), t0 + 1, .{}) != .can);
+    // Invalid: Cache-Control applies, as without it.
+    const invalid = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "max-age=10000, &&&&&" }, .{ .name = "Cache-Control", .value = "no-store" } };
+    try testing.expect(!canStore("GET", &.{}, null, 200, &invalid, try responseCacheControl(ar, &invalid)));
 }
 
 test "§5.2: cache-control syntax" {
