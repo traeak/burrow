@@ -8,6 +8,7 @@
     // .cert_file = "/etc/burrow/default.pem",
     // .key_file = "/etc/burrow/default.key",
     // .ktls = true, // the kernel encrypts responses, where it can (README: HTTPS)
+    // .http2 = false, // HTTP/2 to clients: ALPN h2, or prior knowledge (README: HTTP/2)
     // CAs for https parents, trusted as well as the system's (a restart takes a change).
     // .parent_ca_file = "/etc/burrow/parents-ca.pem",
     .cache_size_bytes = 50000,

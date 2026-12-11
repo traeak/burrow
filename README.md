@@ -160,11 +160,11 @@ the hooks and what they can do are in [docs/plugins.md](docs/plugins.md).
 With `cert_file` and `key_file` in burrow.zon (PEM; both or neither),
 burrow also serves HTTPS on `https_port` (default 443; 0 turns it off),
 with the same rules: a rule's `from` names the scheme it matches
-(`https://host:port`). TLS 1.2 and 1.3; no renegotiation; HTTP/1.1 only
-so far. ALPN (RFC 7301) picks `http/1.1` when the client offers it; a
-client offering only protocols burrow doesn't serve (say, only `h2`) is
-refused with a `no_application_protocol` alert, and one offering none
-gets HTTP/1.1.
+(`https://host:port`). TLS 1.2 and 1.3; no renegotiation. ALPN (RFC
+7301) picks `h2` when [HTTP/2](#http2) is on and the client offers it,
+else `http/1.1`; a client offering only protocols burrow doesn't serve
+(say, only `h2` with HTTP/2 off) is refused with a
+`no_application_protocol` alert, and one offering none gets HTTP/1.1.
 
 ```zig
 .https_port = 443,
@@ -209,6 +209,30 @@ certificate again, so a renewed one takes effect on SIGHUP; a certificate
 that does not load, or a key that does not match, keeps the running
 config. Connections keep the certificate they started with. Turning
 HTTPS on or off, or changing `https_port`, takes a restart.
+
+## HTTP/2
+
+`.http2 = true` serves HTTP/2 (RFC 9113) to clients: over HTTPS to those
+that ask for it (ALPN `h2`), and over plain HTTP to those that start with
+its preface (prior knowledge, §3.3; there is no `Upgrade: h2c`). It is
+off by default; a reload turns it on or off for new connections.
+Requests go through the same rules and cache as HTTP/1.1's; parents are
+still asked over HTTP/1.1, with `Host` from `:authority` and cookies
+joined into one field (§8.2.3).
+
+Each request (stream) is served on a task of its own, at most 100 at
+once per connection (more are refused, `REFUSED_STREAM`, for the client
+to retry). Malformed requests (§8.1.1: upper-case names, connection
+fields, a body unlike its `content-length` and the rest) are reset, and
+broken frames end the connection with RFC 9113's error codes. Header
+lists over 64 KiB are answered 431. The client timeouts apply per
+stream (`client_body_timeout_ms`, `client_write_timeout_ms`: a response
+stalled on the client's flow-control window is reset) and per connection
+(`client_idle_timeout_ms` while no stream is open,
+`client_header_timeout_ms` for the preface). A shutdown sends GOAWAY
+once the streams in progress finish. DSCP and SO_MARK are the
+connection's: the last stream to set them wins. `tools/check-h2.sh`
+checks it end to end, with curl, nghttp, h2load and frames of its own.
 
 ## Reload and shutdown
 
@@ -805,7 +829,8 @@ The response is `no-store`; other methods get 405.
 
 ## Not ported yet
 
-- **HTTP/2**: burrow speaks HTTP/1.1 to clients and parents.
+- **HTTP/2 to parents**: burrow asks parents over HTTP/1.1 ([HTTP/2](#http2)
+  is for clients). No server push.
 - **WebSocket** and other `Upgrade` pass-through.
 - **Go grove's cache inspector** (`http_cacheinspector`), a page listing
   what the cache holds.

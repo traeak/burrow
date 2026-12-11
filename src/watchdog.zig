@@ -63,7 +63,10 @@ pub const Phase = enum(u3) {
 /// One connection's deadline.
 pub const Deadline = struct {
     io: Io,
-    stream: net.Stream,
+    /// What a passed deadline does: shut a socket down (a connection's), or
+    /// call `wake` (an HTTP/2 stream's, which must not end its
+    /// connection's other streams).
+    target: Target,
     /// `(deadline_ms << 3) | phase` on the awake clock; 0 when disarmed.
     /// One word, so the watchdog never pairs a deadline with another
     /// phase.
@@ -79,8 +82,34 @@ pub const Deadline = struct {
     acked: u64 = 0,
     node: std.DoublyLinkedList.Node = .{},
 
+    pub const Target = union(enum) {
+        socket: net.Stream,
+        wake: Wake,
+    };
+
+    /// Called by the watchdog, under its lock, when `phase` passed (or,
+    /// `phase` none, at the end of a shutdown that took too long): must
+    /// not block, nor touch the watchdog. Writes in the `write` phase are
+    /// not given more time for progress, as a socket's are: the waiter
+    /// arms the deadline again when it makes some.
+    pub const Wake = struct {
+        context: *anyopaque,
+        call: *const fn (context: *anyopaque, phase: Phase) void,
+    };
+
     pub fn init(io: Io, stream: net.Stream) Deadline {
-        return .{ .io = io, .stream = stream };
+        return .{ .io = io, .target = .{ .socket = stream } };
+    }
+
+    pub fn initWake(io: Io, wake: Wake) Deadline {
+        return .{ .io = io, .target = .{ .wake = wake } };
+    }
+
+    fn fire(d: *Deadline, io: Io, phase: Phase) void {
+        switch (d.target) {
+            .socket => |s| s.shutdown(io, if (phase == .none) .both else phase.shutdownHow()) catch {},
+            .wake => |w| w.call(w.context, phase),
+        }
     }
 
     /// Waits on `phase` for at most `ms` from now (0: no limit, though a
@@ -94,6 +123,14 @@ pub const Deadline = struct {
     pub fn armAt(d: *Deadline, phase: Phase, at_ms: i64) void {
         const at: u64 = @intCast(@max(at_ms, 1));
         d.state.store((at << 3) | @backingInt(phase), .release);
+    }
+
+    /// A write made progress: if waiting on one, its time starts again
+    /// (what the watchdog does for a socket's, from TCP's acknowledgments).
+    pub fn renew(d: *Deadline) void {
+        const s = d.state.load(.acquire);
+        if (s != 0 and @as(u3, @truncate(s)) == @backingInt(Phase.write) and d.write_ms != 0)
+            _ = d.state.cmpxchgStrong(s, (@as(u64, @intCast(nowMs(d.io) + d.write_ms)) << 3) | @backingInt(Phase.write), .acq_rel, .acquire);
     }
 
     /// Waits without a limit: while the request waits on a parent, which
@@ -169,7 +206,7 @@ pub const Watchdog = struct {
         var it = w.list.first;
         while (it) |node| : (it = node.next) {
             const d: *Deadline = @fieldParentPtr("node", node);
-            d.stream.shutdown(w.io, .both) catch {};
+            d.fire(w.io, .none);
         }
     }
 
@@ -184,16 +221,20 @@ pub const Watchdog = struct {
             const s = d.state.load(.acquire);
             if (s == 0) continue;
             const waiting: Phase = @fromBackingInt(@intCast(@as(u3, @truncate(s))));
-            if (waiting == .write and s != d.seen_state) {
+            const socket: ?net.Stream = switch (d.target) {
+                .socket => |x| x,
+                .wake => null,
+            };
+            if (waiting == .write and s != d.seen_state) if (socket) |sock| {
                 // A write deadline not seen before: what is acknowledged
                 // now is the mark progress is measured from.
                 d.seen_state = s;
-                d.acked = bytesAcked(d.stream) orelse 0;
-            }
+                d.acked = bytesAcked(sock) orelse 0;
+            };
             const close_idle = draining and (waiting == .idle or waiting == .first);
             if (now < s >> 3 and !close_idle) continue;
-            if (waiting == .write and d.write_ms != 0) {
-                if (bytesAcked(d.stream)) |acked| if (acked > d.acked) {
+            if (waiting == .write and d.write_ms != 0) if (socket) |sock| {
+                if (bytesAcked(sock)) |acked| if (acked > d.acked) {
                     const again: u64 = ((now + d.write_ms) << 3) | @backingInt(Phase.write);
                     if (d.state.cmpxchgStrong(s, again, .acq_rel, .acquire) == null) {
                         d.seen_state = again;
@@ -201,12 +242,12 @@ pub const Watchdog = struct {
                     }
                     continue;
                 };
-            }
+            };
             // Only if the connection has not moved on meanwhile.
             if (d.state.cmpxchgStrong(s, 0, .acq_rel, .acquire) != null) continue;
             const phase: Phase = @fromBackingInt(@intCast(@as(u3, @truncate(s))));
             d.fired_phase.store(@backingInt(phase), .release);
-            d.stream.shutdown(w.io, phase.shutdownHow()) catch {};
+            d.fire(w.io, phase);
         }
     }
 };
@@ -268,6 +309,39 @@ test "draining closes a connection waiting for a request, even with no idle limi
     var r = conn.reader(io, &buf);
     try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
     try std.testing.expectEqual(Phase.idle, d.fired().?);
+}
+
+test "a deadline with a wake calls it, not a shutdown; a write's is not extended" {
+    const io = std.testing.io;
+    var w: Watchdog = .{ .io = io, .tick_ms = 10 };
+    var future = try io.concurrent(Watchdog.run, .{&w});
+    defer future.cancel(io);
+    const Woken = struct {
+        phase: std.atomic.Value(u8) = .init(0xff),
+        fn call(ctx: *anyopaque, phase: Phase) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.phase.store(@backingInt(phase), .release);
+        }
+        fn wait(self: *@This()) !Phase {
+            for (0..200) |_| {
+                const p = self.phase.load(.acquire);
+                if (p != 0xff) return @fromBackingInt(@intCast(p));
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+    var woken: Woken = .{};
+    var d: Deadline = .initWake(io, .{ .context = &woken, .call = Woken.call });
+    w.register(&d);
+    defer w.unregister(&d);
+    d.arm(.write, 30);
+    try std.testing.expectEqual(Phase.write, try woken.wait());
+    try std.testing.expectEqual(Phase.write, d.fired().?);
+    // A shutdown that took too long wakes it too, with no phase.
+    woken.phase.store(0xff, .release);
+    w.shutdownAll();
+    try std.testing.expectEqual(Phase.none, try woken.wait());
 }
 
 fn testReadSlowly(conn: net.Stream, io: Io, total: usize, stop_after: usize) !usize {

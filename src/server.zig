@@ -1,6 +1,8 @@
-//! The HTTP/1.1 listeners, plain and TLS: one task per connection (on
+//! The listeners, plain and TLS: one task per connection (on
 //! `Io.Threaded`, an OS thread), keep-alive, and a limit on connections
-//! served at once (both listeners together). Modelled on cyclone-d's.
+//! served at once (both listeners together). Connections are HTTP/1.1,
+//! or HTTP/2 where enabled (src/h2/conn.zig): chosen by ALPN over TLS, or
+//! by the client's preface over plain HTTP. Modelled on cyclone-d's.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,6 +16,7 @@ const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
 const tls = @import("tls.zig");
 const io_uring = @import("io_uring.zig");
+const h2 = @import("h2/conn.zig");
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
@@ -267,6 +270,8 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         };
         in = &conn.reader;
         out = &conn.writer;
+        // HTTP/2's streams write while its reader waits.
+        if (conn.protocol() == .h2) conn.share(io);
     }
     // Everything written to the client passes through here, counted for
     // the access log.
@@ -282,6 +287,27 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         .counted = &counted,
         .session_id = h.next_session_id.fetchAdd(1, .monotonic),
     };
+
+    const http2 = if (secured) conn.protocol() == .h2 else plain: {
+        // Prior knowledge (RFC 9113 §3.3): the preface, where enabled. An
+        // HTTP/1.1 request is longer than its first four bytes.
+        const g = h.acquire();
+        defer g.release();
+        if (!g.http2) break :plain false;
+        const b = in.peek(1) catch return;
+        if (b[0] != 'P') break :plain false;
+        break :plain std.mem.eql(u8, in.peek(4) catch return, "PRI ");
+    };
+    if (http2) {
+        var c: h2.Conn = undefined;
+        c.init(gpa, io, in, out, &client, deadline, h.watchdog, .{ .context = h, .call = serveErased }, &h.draining, body_buffer, .{
+            .timeouts = t,
+            .first_by = first_head_by,
+        }) catch return;
+        defer c.deinit();
+        c.run();
+        return;
+    }
 
     var first = true;
     while (true) {
@@ -328,6 +354,11 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         };
         if (!keep_alive) return;
     }
+}
+
+fn serveErased(context: *anyopaque, arena: std.mem.Allocator, ex: *Exchange, client: *const Handler.Client, deadline: *Deadline) anyerror!bool {
+    const h: *Handler = @ptrCast(@alignCast(context));
+    return h.serve(arena, ex, client, deadline);
 }
 
 /// Closes in stages (RFC 9112 §9.6): the send side first, then whatever

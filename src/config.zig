@@ -59,6 +59,10 @@ pub const Config = struct {
     /// HTTPS responses encrypted by the kernel (kTLS) where it can: Linux's
     /// `tls` module loaded and a cipher it has. Otherwise OpenSSL does it.
     ktls: bool = true,
+    /// Serve HTTP/2 (RFC 9113): over HTTPS to clients that ask for it
+    /// (ALPN), and over plain HTTP to clients that start with its
+    /// preface (prior knowledge). Off, every connection is HTTP/1.1.
+    http2: bool = false,
     /// PEM certificates of CAs that https parents' certificates may chain
     /// to, trusted as well as the system's.
     parent_ca_file: []const u8 = "",

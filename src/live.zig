@@ -44,6 +44,8 @@ pub const Live = struct {
     request_cache_control: bool,
     heuristic: rfc.Heuristic,
     connection_close: bool,
+    /// HTTP/2 served (`Config.http2`).
+    http2: bool,
     parent_options: parent.Options,
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
@@ -177,6 +179,7 @@ pub const Live = struct {
                 .no_last_modified = cfg.heuristic_no_last_modified_s,
             },
             .connection_close = cfg.connection_close,
+            .http2 = cfg.http2,
             .parent_options = .{
                 .connect_timeout_ms = cfg.parent_request_timeout_ms,
                 .header_timeout_ms = cfg.parent_response_header_timeout_ms,
@@ -322,7 +325,7 @@ pub const Live = struct {
         }
         if (cfg.cert_file.len == 0) return null;
         var tdiag: tls.Diagnostic = .{};
-        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, cfg.ktls, &tdiag) catch |err| {
+        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2 }, &tdiag) catch |err| {
             if (err == error.InvalidCertificate) diag.set("{s}", .{tdiag.message});
             return err;
         };
@@ -345,6 +348,7 @@ const reloadable = [_][]const u8{
     "concurrent_rule_requests",
     "ktls",
     "connection_close",
+    "http2",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",
     "client_idle_timeout_ms",

@@ -598,14 +598,17 @@ pub const Host = struct {
         };
     }
 
+    /// The session word is the connection's: under HTTP/2 its requests
+    /// run at once, so it is read and changed atomically.
     pub fn sessionGet(h: *Host, field: plan.SessionField) Error!u16 {
         const w = h.session_word orelse return error.HostFailure;
-        return field.get(w.*);
+        return field.get(@atomicLoad(u64, w, .monotonic));
     }
 
     pub fn sessionSet(h: *Host, field: plan.SessionField, value: u16) Error!void {
         const w = h.session_word orelse return error.HostFailure;
-        w.* = (w.* & ~field.mask()) | (@as(u64, value) << field.shift());
+        var old = @atomicLoad(u64, w, .monotonic);
+        while (@cmpxchgWeak(u64, w, old, (old & ~field.mask()) | (@as(u64, value) << field.shift()), .monotonic, .monotonic)) |seen| old = seen;
     }
 
     pub fn processId(h: *Host) Error![]const u8 {

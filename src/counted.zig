@@ -15,6 +15,16 @@ pub const Counted = struct {
         return .{ .inner = inner, .writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = buffer } };
     }
 
+    /// A count with no writer behind it, of what `add` is told: an HTTP/2
+    /// stream's bytes, whose frames go out through the connection's.
+    pub fn tally() Counted {
+        return .{ .inner = undefined, .writer = .{ .vtable = &.{ .drain = Io.Writer.failingDrain }, .buffer = &.{} } };
+    }
+
+    pub fn add(c: *Counted, n: u64) void {
+        c.passed += n;
+    }
+
     /// Everything written so far, buffered bytes included.
     pub fn count(c: *const Counted) u64 {
         return c.passed + c.writer.end;

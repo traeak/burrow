@@ -2,23 +2,28 @@
 //! protocol carries them: the request's method, target, fields and body,
 //! and the ways to answer it (whole, without a body, or streamed). The
 //! handler decides what to send; an `Exchange` decides how it goes on
-//! the wire. Only HTTP/1.1 (and 1.0) so far (`H1`).
+//! the wire: HTTP/1.1 (and 1.0, `H1`), or an HTTP/2 stream (`h2`,
+//! src/h2/conn.zig).
 //!
 //! Keep-alive is still the handler's to decide, passed to each response:
 //! for HTTP/1.1 it is the `Connection` field and whether the connection
-//! is reused.
+//! is reused. HTTP/2 has no use for it: a stream ends with its response,
+//! and its connection goes on.
 
 const std = @import("std");
 const Io = std.Io;
 const Header = std.http.Header;
+const h2 = @import("h2/conn.zig");
 
 pub const Exchange = union(enum) {
     h1: H1,
+    h2: *h2.Stream,
 
     /// The request method, as sent.
     pub fn method(x: *const Exchange) []const u8 {
         return switch (x.*) {
             .h1 => |*e| @tagName(e.request.head.method),
+            .h2 => |s| s.method,
         };
     }
 
@@ -26,6 +31,7 @@ pub const Exchange = union(enum) {
     pub fn target(x: *const Exchange) []const u8 {
         return switch (x.*) {
             .h1 => |*e| e.request.head.target,
+            .h2 => |s| s.target,
         };
     }
 
@@ -34,6 +40,7 @@ pub const Exchange = union(enum) {
     pub fn fields(x: *Exchange) FieldIterator {
         return switch (x.*) {
             .h1 => |*e| .{ .h1 = e.request.iterateHeaders() },
+            .h2 => |s| .{ .h2 = .{ .fields = s.fields } },
         };
     }
 
@@ -41,6 +48,7 @@ pub const Exchange = union(enum) {
     pub fn clientKeepAlive(x: *const Exchange) bool {
         return switch (x.*) {
             .h1 => |*e| e.request.head.keep_alive,
+            .h2 => true,
         };
     }
 
@@ -48,6 +56,7 @@ pub const Exchange = union(enum) {
     pub fn hasBody(x: *const Exchange) bool {
         return switch (x.*) {
             .h1 => |*e| e.request.head.content_length != null or e.request.head.transfer_encoding != .none,
+            .h2 => |s| s.has_body,
         };
     }
 
@@ -55,6 +64,7 @@ pub const Exchange = union(enum) {
     pub fn bodyLength(x: *const Exchange) ?u64 {
         return switch (x.*) {
             .h1 => |*e| e.request.head.content_length,
+            .h2 => |s| s.content_length,
         };
     }
 
@@ -63,6 +73,7 @@ pub const Exchange = union(enum) {
     pub fn bodyReader(x: *Exchange) !*Io.Reader {
         return switch (x.*) {
             .h1 => |*e| e.request.readerExpectContinue(e.buffer),
+            .h2 => |s| s.bodyReader(),
         };
     }
 
@@ -71,6 +82,7 @@ pub const Exchange = union(enum) {
     pub fn endsByClose(x: *const Exchange) bool {
         return switch (x.*) {
             .h1 => |*e| e.request.head.version == .@"HTTP/1.0",
+            .h2 => false,
         };
     }
 
@@ -85,6 +97,7 @@ pub const Exchange = union(enum) {
                 // checks are on, which a joined one has.
                 .extra_headers = if (std.debug.runtime_safety) headers else try joinHeaders(e.arena, headers),
             }),
+            .h2 => |s| s.respond(status, headers, body),
         };
     }
 
@@ -92,6 +105,7 @@ pub const Exchange = union(enum) {
     pub fn respondNoBody(x: *Exchange, status: u16, reason: ?[]const u8, headers: []const Header, keep_alive: bool) !void {
         return switch (x.*) {
             .h1 => |*e| respondWithoutBody(e.request, status, reason, headers, keep_alive),
+            .h2 => |s| s.respondNoBody(status, headers),
         };
     }
 
@@ -110,6 +124,7 @@ pub const Exchange = union(enum) {
                     .transfer_encoding = if (length == null and e.request.head.version == .@"HTTP/1.0") .none else null,
                 },
             }) },
+            .h2 => |s| .{ .h2 = try s.respondStreaming(status, headers, length) },
         };
     }
 };
@@ -126,10 +141,19 @@ pub const H1 = struct {
 
 pub const FieldIterator = union(enum) {
     h1: std.http.HeaderIterator,
+    h2: struct {
+        fields: []const Header,
+        i: usize = 0,
+    },
 
     pub fn next(it: *FieldIterator) ?Header {
         return switch (it.*) {
             .h1 => |*i| i.next(),
+            .h2 => |*i| {
+                if (i.i == i.fields.len) return null;
+                defer i.i += 1;
+                return i.fields[i.i];
+            },
         };
     }
 };
@@ -138,10 +162,12 @@ pub const FieldIterator = union(enum) {
 /// writer is part of it.
 pub const Body = union(enum) {
     h1: std.http.BodyWriter,
+    h2: h2.BodyWriter,
 
     pub fn writer(b: *Body) *Io.Writer {
         return switch (b.*) {
             .h1 => |*w| &w.writer,
+            .h2 => |*w| &w.writer,
         };
     }
 
@@ -150,6 +176,7 @@ pub const Body = union(enum) {
     pub fn isEliding(b: *const Body) bool {
         return switch (b.*) {
             .h1 => |*w| w.isEliding(),
+            .h2 => |*w| w.isEliding(),
         };
     }
 
@@ -157,6 +184,7 @@ pub const Body = union(enum) {
     pub fn end(b: *Body) !void {
         return switch (b.*) {
             .h1 => |*w| w.end(),
+            .h2 => |*w| w.end(),
         };
     }
 };

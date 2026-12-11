@@ -13,10 +13,10 @@
 //! at every handshake.
 //!
 //! Only TLS 1.2 and 1.3; no renegotiation. ALPN (RFC 7301) chooses the
-//! application protocol from those burrow serves (`served`): only
-//! HTTP/1.1 so far. A client that offers none of them is refused, with
-//! a `no_application_protocol` alert; one that offers no ALPN at all gets
-//! HTTP/1.1.
+//! application protocol from those burrow serves: HTTP/2 first, where
+//! enabled (`Options.h2`), then HTTP/1.1. A client that offers none of
+//! them is refused, with a `no_application_protocol` alert; one that
+//! offers no ALPN at all gets HTTP/1.1.
 
 const std = @import("std");
 const Io = std.Io;
@@ -97,6 +97,7 @@ const TLSEXT_NAMETYPE_host_name = 0;
 const SSL_TLSEXT_ERR_OK = 0;
 const SSL_TLSEXT_ERR_ALERT_FATAL = 2;
 const SSL_FILETYPE_PEM = 1;
+const SSL_ERROR_WANT_READ = 2;
 const SSL_ERROR_ZERO_RETURN = 6;
 const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
 const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
@@ -185,7 +186,9 @@ pub const Protocol = enum {
 };
 
 /// The protocols burrow serves, in its order of preference.
-const served = [_]Protocol{.http1_1};
+/// What ALPN may choose, in burrow's order of preference.
+const served_h1 = [_]Protocol{.http1_1};
+const served_h2 = [_]Protocol{ .h2, .http1_1 };
 
 /// The first of `ours` that the client's ALPN list `offered` (each name
 /// with a length byte before it) holds, or null. Null too if the list
@@ -211,17 +214,25 @@ pub const Certs = struct {
     /// client's server name is used.
     named: []*SSL_CTX,
     gpa: std.mem.Allocator,
+    options: Options,
+
+    pub const Options = struct {
+        /// Offer OpenSSL the kernel's TLS for sending (see `Conn`).
+        ktls: bool = false,
+        /// Serve HTTP/2 to clients that ask for it (ALPN).
+        h2: bool = false,
+    };
 
     pub const Error = error{ InvalidCertificate, OutOfMemory };
 
     /// Loads `default` and each of `named` (a pair given twice is loaded
     /// once). The result must not move: OpenSSL keeps a pointer to it.
-    /// `ktls`: offer OpenSSL the kernel's TLS for sending (see `Conn`).
-    pub fn load(gpa: std.mem.Allocator, default: Pair, named: []const Pair, ktls: bool, diag: *Diagnostic) Error!*Certs {
+    pub fn load(gpa: std.mem.Allocator, default: Pair, named: []const Pair, options: Options, diag: *Diagnostic) Error!*Certs {
         ERR_clear_error();
         const c = try gpa.create(Certs);
         errdefer gpa.destroy(c);
-        const d = try newCtx(gpa, default, ktls, diag);
+        c.options = options;
+        const d = try newCtx(gpa, c, default, diag);
         errdefer SSL_CTX_free(d);
         var list: std.ArrayList(*SSL_CTX) = .empty;
         errdefer {
@@ -234,9 +245,9 @@ pub const Certs = struct {
             } else false;
             if (seen) continue;
             try list.ensureUnusedCapacity(gpa, 1);
-            list.appendAssumeCapacity(try newCtx(gpa, p, ktls, diag));
+            list.appendAssumeCapacity(try newCtx(gpa, c, p, diag));
         }
-        c.* = .{ .default = d, .named = try list.toOwnedSlice(gpa), .gpa = gpa };
+        c.* = .{ .default = d, .named = try list.toOwnedSlice(gpa), .gpa = gpa, .options = options };
         _ = SSL_CTX_callback_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, @ptrCast(&serverName));
         _ = SSL_CTX_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, c);
         return c;
@@ -250,7 +261,7 @@ pub const Certs = struct {
         c.gpa.destroy(c);
     }
 
-    fn newCtx(gpa: std.mem.Allocator, p: Pair, ktls: bool, diag: *Diagnostic) Error!*SSL_CTX {
+    fn newCtx(gpa: std.mem.Allocator, c: *const Certs, p: Pair, diag: *Diagnostic) Error!*SSL_CTX {
         const cert = try gpa.dupeSentinel(u8, p.cert_file, 0);
         defer gpa.free(cert);
         const key = try gpa.dupeSentinel(u8, p.key_file, 0);
@@ -266,10 +277,10 @@ pub const Certs = struct {
         // An EOF without close_notify reads as the end of the stream:
         // HTTP's own framing shows whether a request was cut short.
         _ = SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_IGNORE_UNEXPECTED_EOF | SSL_OP_CIPHER_SERVER_PREFERENCE);
-        if (ktls) _ = SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
+        if (c.options.ktls) _ = SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
         // On every context: the servername callback may switch to
         // another before ALPN is chosen.
-        SSL_CTX_set_alpn_select_cb(ctx, alpnSelect, null);
+        SSL_CTX_set_alpn_select_cb(ctx, alpnSelect, @constCast(c));
         // The chain, so intermediates are sent too.
         if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
             diag.setSsl("certificate '{s}'", .{p.cert_file});
@@ -291,12 +302,14 @@ pub const Certs = struct {
         return 0;
     }
 
-    /// The ALPN callback: the first of `served` the client offers. None
-    /// of them is a fatal `no_application_protocol` alert (RFC 7301
+    /// The ALPN callback: the first of those served the client offers.
+    /// None of them is a fatal `no_application_protocol` alert (RFC 7301
     /// §3.2).
     fn alpnSelect(ssl: *SSL, out: *[*]const u8, outlen: *u8, in: [*]const u8, inlen: c_uint, arg: ?*anyopaque) callconv(.c) c_int {
-        _ = .{ ssl, arg };
-        const p = choose(&served, in[0..inlen]) orelse return SSL_TLSEXT_ERR_ALERT_FATAL;
+        _ = ssl;
+        const c: *const Certs = @ptrCast(@alignCast(arg.?));
+        const served: []const Protocol = if (c.options.h2) &served_h2 else &served_h1;
+        const p = choose(served, in[0..inlen]) orelse return SSL_TLSEXT_ERR_ALERT_FATAL;
         const name = p.id();
         out.* = name.ptr;
         outlen.* = @intCast(name.len);
@@ -383,6 +396,15 @@ pub const Conn = struct {
     /// Plaintext, for HTTP.
     reader: Io.Reader,
     writer: Io.Writer,
+    /// Shared (`share`): one task reads while others write, and every
+    /// OpenSSL call on the connection holds `mutex`.
+    shared: ?Io = null,
+    mutex: Io.Mutex = .init,
+    /// The reader is inside `SSL_read`: only it may take ciphertext from
+    /// `in`.
+    reading: bool = false,
+    /// `SSL_read` wants more ciphertext than `in` holds (shared only).
+    want_more: bool = false,
 
     /// Starts a connection with `certs`' default certificate. `rbuf` and
     /// `wbuf` buffer the plaintext.
@@ -481,16 +503,64 @@ pub const Conn = struct {
         return std.mem.span(SSL_get_version(c.ssl));
     }
 
+    /// From here on, one task may read the plaintext while another writes
+    /// it (HTTP/2: a connection's reader and its streams' writers). Each
+    /// side is still one task at a time. OpenSSL allows one call at a time
+    /// on a connection, so each holds `mutex`; and the reader waits for
+    /// ciphertext without it, so writes go on meanwhile: `SSL_read` takes
+    /// only what is buffered, and reports it wants more (the BIO says
+    /// retry) instead of waiting in the BIO.
+    pub fn share(c: *Conn, io: Io) void {
+        c.shared = io;
+    }
+
+    fn lock(c: *Conn) void {
+        if (c.shared) |io| c.mutex.lockUncancelable(io);
+    }
+
+    fn unlock(c: *Conn) void {
+        if (c.shared) |io| c.mutex.unlock(io);
+    }
+
     /// Sends close_notify (RFC 8446 §6.1), after what was written.
     pub fn close(c: *Conn) void {
+        c.lock();
+        defer c.unlock();
         if (c.failed) return;
-        flush(&c.writer) catch return;
+        c.flushLocked(&c.writer) catch return;
         ERR_clear_error();
         _ = SSL_shutdown(c.ssl);
         ERR_clear_error();
     }
 
     fn readSome(c: *Conn, dest: []u8) Io.Reader.Error!usize {
+        if (c.shared == null) return c.readLocked(dest);
+        while (true) {
+            c.lock();
+            c.reading = true;
+            const got = c.readLocked(dest);
+            c.reading = false;
+            const want_more = c.want_more;
+            c.want_more = false;
+            c.unlock();
+            if (!want_more) return got;
+            // Wait for ciphertext outside the lock. What `in` held was
+            // taken, so this reads at least a byte more.
+            c.in.fillMore() catch |err| {
+                c.lock();
+                defer c.unlock();
+                switch (err) {
+                    error.EndOfStream => c.eof = true,
+                    error.ReadFailed => {
+                        c.failed = true;
+                        return error.ReadFailed;
+                    },
+                }
+            };
+        }
+    }
+
+    fn readLocked(c: *Conn, dest: []u8) Io.Reader.Error!usize {
         ERR_clear_error();
         var got: usize = 0;
         const rc = SSL_read_ex(c.ssl, dest.ptr, dest.len, &got);
@@ -499,6 +569,10 @@ pub const Conn = struct {
         ERR_clear_error();
         // close_notify, or (SSL_OP_IGNORE_UNEXPECTED_EOF) the socket's end.
         if (e == SSL_ERROR_ZERO_RETURN) return error.EndOfStream;
+        if (e == SSL_ERROR_WANT_READ and c.shared != null) {
+            c.want_more = true;
+            return 0;
+        }
         c.failed = true;
         return error.ReadFailed;
     }
@@ -537,6 +611,8 @@ pub const Conn = struct {
 
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const c: *Conn = @alignCast(@fieldParentPtr("writer", w));
+        c.lock();
+        defer c.unlock();
         if (c.ktls_tx) return c.drainPlain(w, data, splat);
         const buffered = w.buffered();
         try c.writeAll(buffered);
@@ -578,6 +654,12 @@ pub const Conn = struct {
 
     fn flush(w: *Io.Writer) Io.Writer.Error!void {
         const c: *Conn = @alignCast(@fieldParentPtr("writer", w));
+        c.lock();
+        defer c.unlock();
+        return c.flushLocked(w);
+    }
+
+    fn flushLocked(c: *Conn, w: *Io.Writer) Io.Writer.Error!void {
         if (c.ktls_tx) {
             while (w.end > 0) _ = try c.drainPlain(w, &.{""}, 1);
             return;
@@ -594,6 +676,14 @@ pub const Conn = struct {
         const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return -1));
         BIO_clear_flags(b, BIO_FLAGS_READ | BIO_FLAGS_WRITE | BIO_FLAGS_IO_SPECIAL | BIO_FLAGS_SHOULD_RETRY);
         if (len <= 0) return 0;
+        if (c.shared != null) {
+            // Only the reader takes ciphertext, and never waits for it
+            // here (see `share`).
+            if (c.reading and c.in.bufferedLen() > 0) return c.bioTake(buf, len);
+            if (c.reading and c.eof) return 0;
+            BIO_set_flags(b, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY);
+            return -1;
+        }
         c.in.fill(1) catch |err| switch (err) {
             error.EndOfStream => {
                 c.eof = true;
@@ -601,6 +691,11 @@ pub const Conn = struct {
             },
             error.ReadFailed => return -1,
         };
+        return c.bioTake(buf, len);
+    }
+
+    /// What `in` holds, at most `len` bytes of it.
+    fn bioTake(c: *Conn, buf: [*]u8, len: c_int) c_int {
         const avail = c.in.buffered();
         const k = @min(avail.len, @as(usize, @intCast(len)));
         @memcpy(buf[0..k], avail[0..k]);
@@ -724,12 +819,12 @@ test "certificates load; a key that does not match is refused" {
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, false, &diag);
+    const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, .{}, &diag);
     try std.testing.expectEqual(@as(usize, 1), c.named.len);
     c.deinit();
-    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, false, &diag));
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, .{}, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "key values mismatch") != null);
-    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = "/nonexistent.pem", .key_file = t.default.key_file }, &.{}, false, &diag));
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = "/nonexistent.pem", .key_file = t.default.key_file }, &.{}, .{}, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "/nonexistent.pem") != null);
 }
 
@@ -780,7 +875,7 @@ fn testCarries(ktls: bool) !void {
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, ktls, &diag);
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .ktls = ktls }, &diag);
     defer certs.deinit();
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{});
@@ -822,6 +917,105 @@ fn testCarries(ktls: bool) !void {
     const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
     try std.testing.expectEqual(ktls and have_module, ktls_used);
     // The connection's BIO went with it.
+    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+}
+
+fn testSharedRead(c: *Conn) ![]const u8 {
+    return c.reader.takeDelimiterInclusive('\n');
+}
+
+fn testSharedServe(io: Io, listener: *Io.net.Server, certs: *const Certs, ktls_used: *bool) !void {
+    const s = try listener.accept(io);
+    defer s.close(io);
+    var raw_rbuf: [17 * 1024 + 512]u8 = undefined;
+    var raw_wbuf: [17 * 1024 + 512]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var c: Conn = undefined;
+    try c.init(certs, &raw_in.interface, &raw_out.interface, &rbuf, &wbuf);
+    defer c.deinit();
+    c.sock = &raw_out;
+    try c.handshake();
+    ktls_used.* = c.ktls_tx;
+    c.share(io);
+    // The reader waits for a line the client sends only once it has had
+    // all of what is written meanwhile: a reader that held the connection
+    // while it waited would stop the writing, and neither would end.
+    var reading = try io.concurrent(testSharedRead, .{&c});
+    defer _ = reading.cancel(io) catch {};
+    // Long enough for the reader to be waiting before the writes.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    for (0..3) |_| {
+        try c.writer.writeAll(&test_body);
+        try c.writer.flush();
+    }
+    const line = try reading.await(io);
+    try c.writer.print("you said {s}", .{line});
+    c.close();
+}
+
+test "a shared TLS connection writes while its reader waits" {
+    try testShared(false);
+    try testShared(true);
+}
+
+fn testShared(ktls: bool) !void {
+    try init();
+    const io = std.testing.io;
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{}, .{ .ktls = ktls }, &diag);
+    defer certs.deinit();
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var ktls_used = false;
+    var server = try io.concurrent(testSharedServe, .{ io, &listener, certs, &ktls_used });
+    defer _ = server.cancel(io) catch {};
+
+    const s = try Io.net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream });
+    defer s.close(io);
+    const T = std.crypto.tls.Client;
+    var raw_rbuf: [T.min_buffer_len]u8 = undefined;
+    var raw_wbuf: [T.min_buffer_len]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var rbuf: [T.min_buffer_len]u8 = undefined;
+    var wbuf: [T.min_buffer_len]u8 = undefined;
+    var entropy: [T.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    var client = try T.init(&raw_in.interface, &raw_out.interface, .{
+        .host = .no_verification,
+        .ca = .no_verification,
+        .read_buffer = &rbuf,
+        .write_buffer = &wbuf,
+        .entropy = &entropy,
+        .realtime_now = Io.Clock.real.now(io),
+    });
+    var got: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer got.deinit();
+    for (0..3) |_| {
+        try client.reader.streamExact(&got.writer, test_body.len);
+        try std.testing.expectEqualSlices(u8, &test_body, got.written()[got.written().len - test_body.len ..]);
+    }
+    // A line in two records, so the reader waits between them.
+    try client.writer.writeAll("hel");
+    try client.writer.flush();
+    try raw_out.interface.flush();
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try client.writer.writeAll("lo\n");
+    try client.writer.flush();
+    try raw_out.interface.flush();
+    got.clearRetainingCapacity();
+    _ = try client.reader.streamRemaining(&got.writer);
+    try std.testing.expectEqualStrings("you said hello\n", got.written());
+    try server.await(io);
+    const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
+    try std.testing.expectEqual(ktls and have_module, ktls_used);
     try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
 }
 
@@ -875,7 +1069,7 @@ test "the certificate for the name asked for, else the default" {
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, false, &diag);
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{}, &diag);
     defer certs.deinit();
     try std.testing.expect(try testServedFor(certs, "named.test"));
     try std.testing.expect(try testServedFor(certs, "localhost"));
@@ -957,7 +1151,7 @@ test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {
     try t.make();
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
-    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, false, &diag);
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{}, &diag);
     defer certs.deinit();
     const ca = t.default.cert_file;
     // h2 offered first: burrow serves only HTTP/1.1, and says so.
@@ -988,6 +1182,21 @@ test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {
         defer if (told) |x| std.testing.allocator.free(x);
         try std.testing.expect(r.ok);
         try std.testing.expectEqualStrings("http/1.1", told.?);
+    }
+    // With HTTP/2 served: chosen over HTTP/1.1 whatever the client's order,
+    // on the named certificate too; HTTP/1.1 still for those not offering it.
+    const certs2 = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .h2 = true }, &diag);
+    defer certs2.deinit();
+    for ([_]struct { []const u8, []const u8, []const u8, Protocol }{
+        .{ ca, "localhost", "\x08http/1.1\x02h2", .h2 },
+        .{ t.named.cert_file, "named.test", "\x02h2\x08http/1.1", .h2 },
+        .{ ca, "localhost", "\x08http/1.1", .http1_1 },
+    }) |case| {
+        const r, const told = try testAlpn(certs2, case[0], case[1], case[2]);
+        defer if (told) |x| std.testing.allocator.free(x);
+        try std.testing.expect(r.ok);
+        try std.testing.expectEqual(case[3], r.protocol);
+        try std.testing.expectEqualStrings(case[3].id(), told.?);
     }
     try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
 }
