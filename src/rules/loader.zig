@@ -1446,6 +1446,13 @@ const Lowerer = struct {
         if (accessor == .number) {
             return self.lowerNumberTest(accessor.number, method_token, args);
         }
+        // A state tested against a number reads its text as one; eql of
+        // a string stays a text test.
+        if (accessor == .state and (std.mem.eql(u8, method, "lt") or std.mem.eql(u8, method, "gt") or std.mem.eql(u8, method, "in") or
+            (std.mem.eql(u8, method, "eql") and args.len == 1 and self.tree.nodeTag(args[0]) == .number_literal)))
+        {
+            return self.lowerNumberTest(.{ .state = accessor.state }, method_token, args);
+        }
 
         const subject: plan.Subject = switch (accessor) {
             .header => |h| if (decode) .{ .header_decoded = .{ .target = h.target, .name = h.name } } else .{ .header = .{ .target = h.target, .name = h.name } },
@@ -1627,8 +1634,9 @@ const Lowerer = struct {
     }
 
     /// Lowers in(lo, hi), eql(n), lt(n) and gt(n) on a number, and isSet()
-    /// on a session flag, as one range. A transaction's ids are for values:
-    /// no range of them means anything.
+    /// on a session flag, as one range; gt on a number with no largest
+    /// value is every number above n. A transaction's ids are for values: no range of them
+    /// means anything.
     fn lowerNumberTest(self: *Lowerer, number: plan.Number, method_token: TokenIndex, args: []const Node.Index) Error!Op {
         if (number == .txn and (number.txn == .txn_id or number.txn == .session_id)) {
             return self.fail(method_token, "{s} is part of a value, such as a header's, and can't be tested", .{if (number.txn == .txn_id) "burrow.txnId()" else "burrow.sessionId()"});
@@ -1662,12 +1670,10 @@ const Lowerer = struct {
         } else if (std.mem.eql(u8, method, "gt")) {
             try self.expectArgs(method_token, args, 1);
             const n = try self.numberBound(args[0], "a number");
-            // A range's ends are 16 bits; a transaction's counts can be
-            // larger, so only a number with a largest value has a gt.
             const max: u16 = switch (number) {
                 .session => |f| f.max(),
                 .random => |limit| limit - 1,
-                .txn => return self.fail(method_token, "a transaction's count has no largest value to test up to; test !{s}.in(0, {d})", .{ if (number.txn == .txn_count) "burrow.txnCount()" else "burrow.serverTxnCount()", n }),
+                .txn, .state => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
             };
             if (max <= n) {
                 return self.failNode(args[0], "{s} is at most {d}, so nothing is greater than {d}", .{ if (number == .random) "burrow.random(n)" else "this session field", max, n });

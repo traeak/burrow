@@ -2797,6 +2797,9 @@ test "lt and gt test a number against one end, as header_rewrite's < and >" {
         \\    if (burrow.txnCount().lt(2)) {
         \\        req.setHeader("X-First", "1");
         \\    }
+        \\    if (burrow.txnCount().gt(65535)) {
+        \\        req.setHeader("X-Lots", "1");
+        \\    }
         \\}
     ;
     var rules = try loadOk(source);
@@ -2806,11 +2809,11 @@ test "lt and gt test a number against one end, as header_rewrite's < and >" {
     const cases = [_]Case{
         .{ .tries = 0, .user = 0, .txn_count = 1, .set = &.{ "X-Few", "X-First" } },
         .{ .tries = 2, .user = 65534, .txn_count = 2, .set = &.{"X-Few"} },
-        .{ .tries = 3, .user = 0, .txn_count = 70000, .set = &.{} },
+        .{ .tries = 3, .user = 0, .txn_count = 70000, .set = &.{"X-Lots"} },
         .{ .tries = 4, .user = 65535, .txn_count = 2, .set = &.{ "X-Many", "X-Top" } },
         .{ .tries = 255, .user = 0, .txn_count = 2, .set = &.{"X-Many"} },
     };
-    const names = [_][]const u8{ "X-Few", "X-Many", "X-Top", "X-First" };
+    const names = [_][]const u8{ "X-Few", "X-Many", "X-Top", "X-First", "X-Lots" };
     for (cases) |c| {
         errdefer std.debug.print("tries {d}, user {d}, txn_count {d}\n", .{ c.tries, c.user, c.txn_count });
         var host = MockHost.init(testing.allocator);
@@ -2827,20 +2830,82 @@ test "lt and gt test a number against one end, as header_rewrite's < and >" {
     }
 }
 
+test "a state tested against a number reads its text as one, 0 while unset" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const level = burrow.state("level");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-Level").exists()) {
+        \\        level.set(req.header("X-Level"));
+        \\    }
+        \\    if (level.eql(2)) {
+        \\        req.setHeader("X-Two", "1");
+        \\    }
+        \\    if (level.lt(2)) {
+        \\        req.setHeader("X-Low", "1");
+        \\    }
+        \\    if (level.gt(65535)) {
+        \\        req.setHeader("X-Huge", "1");
+        \\    }
+        \\    if (level.in(2, 9)) {
+        \\        req.setHeader("X-Mid", "1");
+        \\    }
+        \\    if (level.eql("2")) {
+        \\        req.setHeader("X-Text", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const Case = struct { level: ?[]const u8, set: []const []const u8 };
+    const cases = [_]Case{
+        .{ .level = null, .set = &.{"X-Low"} },
+        .{ .level = "0", .set = &.{"X-Low"} },
+        .{ .level = "2", .set = &.{ "X-Two", "X-Mid", "X-Text" } },
+        .{ .level = "02", .set = &.{ "X-Two", "X-Mid" } },
+        .{ .level = "9", .set = &.{"X-Mid"} },
+        .{ .level = "70000", .set = &.{"X-Huge"} },
+        .{ .level = "", .set = &.{} },
+        .{ .level = "-1", .set = &.{} },
+        .{ .level = "2a", .set = &.{} },
+        .{ .level = "99999999999999999999999", .set = &.{} },
+    };
+    const names = [_][]const u8{ "X-Two", "X-Low", "X-Huge", "X-Mid", "X-Text" };
+    for (cases) |c| {
+        errdefer std.debug.print("level {?s}\n", .{c.level});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        if (c.level) |l| {
+            try host.addField(.client_request, "X-Level", l);
+        }
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        for (names) |name| {
+            const want: []const []const u8 = for (c.set) |n| {
+                if (std.mem.eql(u8, n, name)) break &.{"1"};
+            } else &.{};
+            try expectHeader(&host, .client_request, name, want);
+        }
+    }
+}
+
 test "lt and gt are checked when the rules load" {
-    const head = "const burrow = @import(\"burrow\");\nconst tries = burrow.sessionInt8(0);\nconst vip = burrow.sessionFlag(0);\npub fn remap(req: burrow.ClientRequest) void {\n    if (";
+    const head = "const burrow = @import(\"burrow\");\nconst tries = burrow.sessionInt8(0);\nconst vip = burrow.sessionFlag(0);\nconst level = burrow.state(\"level\");\npub fn remap(req: burrow.ClientRequest) void {\n    if (";
     const tail = ") {\n        req.setHeader(\"X\", \"1\");\n    }\n}";
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "tries.lt(0)", "no number is less than 0" },
         .{ "tries.gt(255)", "this session field is at most 255, so nothing is greater than 255" },
         .{ "vip.gt(1)", "this session field is at most 1, so nothing is greater than 1" },
         .{ "burrow.random(10).gt(9)", "burrow.random(n) is at most 9, so nothing is greater than 9" },
-        .{ "burrow.txnCount().gt(5)", "test !burrow.txnCount().in(0, 5)" },
         .{ "tries.lt(65536)", "at most 65535" },
         .{ "tries.gt()", "takes 1 argument(s), not 0" },
+        .{ "level.lt(0)", "no number is less than 0" },
+        .{ "level.in(5, 2)", "range 5-2 is empty" },
+        .{ "level.gt(\"2\")", "a number takes a plain decimal number" },
     };
     inline for (cases) |c| {
-        try expectRejected(head ++ c[0] ++ tail, 5, c[1]);
+        try expectRejected(head ++ c[0] ++ tail, 6, c[1]);
     }
 }
 

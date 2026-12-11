@@ -648,6 +648,10 @@ pub const Number = union(enum) {
     /// 1 <= n.
     random: u16,
     session: SessionField,
+    /// A state's text read as a plain decimal number, as header_rewrite's
+    /// STATE-INT8 is tested: 0 while unset, and no number, so no range
+    /// holds it, when the text isn't one.
+    state: u16,
 };
 
 /// Whether a hook can read number: the origin connection's count only
@@ -655,7 +659,7 @@ pub const Number = union(enum) {
 pub fn numberAvailable(hook: Hook, number: Number) bool {
     return switch (number) {
         .txn => |t| t != .server_txn_count or hook == .send_request or hook == .read_response,
-        .random, .session => true,
+        .random, .session, .state => true,
     };
 }
 
@@ -669,7 +673,9 @@ pub const Op = union(enum) {
     time_in: struct { field: TimeField, lo: u16, hi: u16, negate: bool = false },
     /// flag = (lo <= number <= hi) != negate. A number the transaction
     /// lacks is in no range.
-    number_in: struct { number: Number, lo: u16, hi: u16, negate: bool = false },
+    /// With greater, the range is every number above hi, and lo is 0: a
+    /// count or a state has no largest value for a 16-bit hi to reach.
+    number_in: struct { number: Number, lo: u16, hi: u16, negate: bool = false, greater: bool = false },
     jump: u16,
     jump_if_true: u16,
     jump_if_false: u16,
@@ -1138,6 +1144,12 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
         },
         .number_in => |n| {
             try validateNumber(plan, n.number);
+            if (n.greater) {
+                if (n.lo != 0 or n.number == .random or n.number == .session) {
+                    return error.InvalidNumberRange;
+                }
+                return;
+            }
             if (n.hi < n.lo) {
                 return error.InvalidNumberRange;
             }
@@ -1513,6 +1525,9 @@ fn validateNumber(plan: Plan, number: Number) ValidationError!void {
     }
     if (number == .session and !number.session.valid()) {
         return error.InvalidSessionField;
+    }
+    if (number == .state and plan.state_count <= number.state) {
+        return error.StateOutOfRange;
     }
 }
 
@@ -2029,6 +2044,18 @@ test "validate checks number ranges and where the origin count is read" {
     try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &empty, .strings = &.{}, .parts = &.{} }, 0);
     const zero = [_]Op{.{ .number_in = .{ .number = .{ .random = 0 }, .lo = 0, .hi = 0 } }};
     try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &zero, .strings = &.{}, .parts = &.{} }, 0);
+
+    // Above hi has no upper end, so it is for a number without a largest
+    // value, and lo has no part in it.
+    const above = [_]Op{.{ .number_in = .{ .number = .{ .txn = .txn_count }, .lo = 0, .hi = 65535, .greater = true } }};
+    try validate(.{ .hook = .remap, .ops = &above, .strings = &.{}, .parts = &.{} }, &diag);
+    const above_lo = [_]Op{.{ .number_in = .{ .number = .{ .txn = .txn_count }, .lo = 1, .hi = 5, .greater = true } }};
+    try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &above_lo, .strings = &.{}, .parts = &.{} }, 0);
+    const above_random = [_]Op{.{ .number_in = .{ .number = .{ .random = 10 }, .lo = 0, .hi = 5, .greater = true } }};
+    try expectInvalid(error.InvalidNumberRange, .{ .hook = .remap, .ops = &above_random, .strings = &.{}, .parts = &.{} }, 0);
+    const state = [_]Op{.{ .number_in = .{ .number = .{ .state = 1 }, .lo = 0, .hi = 3 } }};
+    try validate(.{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 2 }, &diag);
+    try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 1 }, 0);
 }
 
 test "validate bounds states by the states declared, in any hook" {

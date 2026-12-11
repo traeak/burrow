@@ -415,13 +415,13 @@ pub fn send_request(sreq: burrow.ServerRequest) void {
   `burrow.random(n)` can't reach, such as `burrow.random(10).in(0, 10)`, is
   an error when the rules load. So is `serverTxnCount()` in `remap` or
   `send_response`.
-- **`gt` needs a largest value,** which `burrow.random(n)` and session
-  fields have and a count doesn't: for more than 5 requests, test
-  `!burrow.txnCount().in(0, 5)`.
+- **`gt` has no upper end** on a count, so `burrow.txnCount().gt(5)` holds
+  for any count past 5, however large. On `burrow.random(n)` or a session
+  field it stops at the largest value, and one past it is an error.
 - **Each read draws again.** `burrow.random(100)` in a condition and again
   in a value are two numbers. To put one draw in several values, keep it
-  in a state with `roll.set(burrow.random(100))` and use `roll`; a state
-  is text, so it is tested with `eql` and the other text tests, not `in`.
+  in a state with `roll.set(burrow.random(100))` and use `roll`, tested
+  with `roll.lt(10)` and the like, as [Request state](#request-state) says.
 - **send_request runs once the connection is chosen**, so it sees that
   connection's count. A GET or HEAD that burrow sends again on another
   connection, because a reused one closed before answering, runs
@@ -908,6 +908,7 @@ pub fn send_response(resp: burrow.ClientResponse) void {
 | `tier.set(value)` | Sets the state to a value, built as a header's is. |
 | `tier.clear()` | Unsets it. |
 | `tier.exists()`, `tier.eql("gold")`, `tier.matches(...)`, ... | Tests it, as a header's value; one not set doesn't exist and matches nothing. |
+| `level.eql(2)`, `level.lt(n)`, `level.gt(n)`, `level.in(lo, hi)` | Tests it as a number, as Traffic Server's header_rewrite `STATE-INT8` and `STATE-INT16`: one not set is 0, so `level.lt(1)` holds, and one that isn't plain decimal digits, such as `"-1"` or `"2a"`, is no number and passes none of them. `eql` with a number compares numbers, so `"02"` is 2; with a string, as `eql("2")`, it compares text. |
 | `tier` in a value, as in `setHeader("X-Tier", tier)` | Its value, or nothing when it isn't set. |
 
 - **It lasts one request.** Every request starts with no states set, and a

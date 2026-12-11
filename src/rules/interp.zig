@@ -251,7 +251,7 @@ fn Context(comptime Host: type) type {
                         self.flag = (t.lo <= value and value <= t.hi) != t.negate;
                     },
                     .number_in => |n| {
-                        const hit = if (try self.number(n.number)) |value| n.lo <= value and value <= n.hi else false;
+                        const hit = if (try self.number(n.number)) |value| (if (n.greater) n.hi < value else n.lo <= value and value <= n.hi) else false;
                         self.flag = hit != n.negate;
                     },
                     .jump => |t| try self.jumpTo(pc, t),
@@ -762,7 +762,23 @@ fn Context(comptime Host: type) type {
                 .txn => |t| try self.host.txnNumber(t),
                 .random => |limit| if (limit == 0) error.InvalidPlan else try self.host.random(limit),
                 .session => |f| try self.host.sessionGet(f),
+                .state => |i| stateNumber(try self.host.stateGet(i)),
             };
+        }
+
+        /// A state's text as a number: 0 while unset, null unless it is
+        /// plain decimal digits that fit.
+        fn stateNumber(stored: ?[]const u8) ?u64 {
+            const text = stored orelse return 0;
+            if (text.len == 0) {
+                return null;
+            }
+            for (text) |ch| {
+                if (!std.ascii.isDigit(ch)) {
+                    return null;
+                }
+            }
+            return std.fmt.parseInt(u64, text, 10) catch null;
         }
 
         fn appendDecimal(self: *Self, len: *usize, value: u64) Error!void {
