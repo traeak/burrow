@@ -12,7 +12,11 @@
 //! against its certificate, and the certificate's dates against the clock
 //! at every handshake.
 //!
-//! Only TLS 1.2 and 1.3; no renegotiation; no ALPN (HTTP/1.1 only).
+//! Only TLS 1.2 and 1.3; no renegotiation. ALPN (RFC 7301) chooses the
+//! application protocol from those burrow serves (`served`): only
+//! HTTP/1.1 so far. A client that offers none of them is refused, with
+//! a `no_application_protocol` alert; one that offers no ALPN at all gets
+//! HTTP/1.1.
 
 const std = @import("std");
 const Io = std.Io;
@@ -59,6 +63,10 @@ extern fn SSL_get_error(ssl: *const SSL, ret: c_int) c_int;
 extern fn SSL_get_servername(ssl: *const SSL, type: c_int) ?[*:0]const u8;
 extern fn SSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
 extern fn SSL_get_version(ssl: *const SSL) [*:0]const u8;
+const AlpnSelect = fn (ssl: *SSL, out: *[*]const u8, outlen: *u8, in: [*]const u8, inlen: c_uint, arg: ?*anyopaque) callconv(.c) c_int;
+extern fn SSL_CTX_set_alpn_select_cb(ctx: *SSL_CTX, cb: *const AlpnSelect, arg: ?*anyopaque) void;
+extern fn SSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
+extern fn SSL_set_alpn_protos(ssl: *SSL, protos: [*]const u8, len: c_uint) c_int;
 extern fn X509_check_host(x: *X509, chk: [*]const u8, chklen: usize, flags: c_uint, peername: ?*?[*:0]u8) c_int;
 extern fn ERR_clear_error() void;
 extern fn ERR_get_error() c_ulong;
@@ -87,6 +95,7 @@ const SSL_VERIFY_PEER = 1;
 const TLS1_2_VERSION = 0x0303;
 const TLSEXT_NAMETYPE_host_name = 0;
 const SSL_TLSEXT_ERR_OK = 0;
+const SSL_TLSEXT_ERR_ALERT_FATAL = 2;
 const SSL_FILETYPE_PEM = 1;
 const SSL_ERROR_ZERO_RETURN = 6;
 const SSL_OP_ENABLE_KTLS: u64 = 1 << 3;
@@ -156,6 +165,44 @@ pub const Diagnostic = struct {
 /// A certificate and its key, as files.
 pub const Pair = struct { cert_file: []const u8, key_file: []const u8 };
 
+/// The application protocols ALPN can choose (RFC 7301 §6 names them).
+pub const Protocol = enum {
+    http1_1,
+    h2,
+
+    /// The protocol's ALPN identifier.
+    pub fn id(p: Protocol) []const u8 {
+        return switch (p) {
+            .http1_1 => "http/1.1",
+            .h2 => "h2",
+        };
+    }
+
+    fn ofId(name: []const u8) ?Protocol {
+        for (std.enums.values(Protocol)) |p| if (std.mem.eql(u8, name, p.id())) return p;
+        return null;
+    }
+};
+
+/// The protocols burrow serves, in its order of preference.
+const served = [_]Protocol{.http1_1};
+
+/// The first of `ours` that the client's ALPN list `offered` (each name
+/// with a length byte before it) holds, or null. Null too if the list
+/// is malformed.
+fn choose(ours: []const Protocol, offered: []const u8) ?Protocol {
+    for (ours) |p| {
+        var rest = offered;
+        while (rest.len > 0) {
+            const n = rest[0];
+            if (n == 0 or n >= rest.len) return null;
+            if (std.mem.eql(u8, rest[1..][0..n], p.id())) return p;
+            rest = rest[1 + n ..];
+        }
+    }
+    return null;
+}
+
 /// The server's certificates: one default, and others chosen by the
 /// client's server name.
 pub const Certs = struct {
@@ -220,6 +267,9 @@ pub const Certs = struct {
         // HTTP's own framing shows whether a request was cut short.
         _ = SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_IGNORE_UNEXPECTED_EOF | SSL_OP_CIPHER_SERVER_PREFERENCE);
         if (ktls) _ = SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS);
+        // On every context: the servername callback may switch to
+        // another before ALPN is chosen.
+        SSL_CTX_set_alpn_select_cb(ctx, alpnSelect, null);
         // The chain, so intermediates are sent too.
         if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
             diag.setSsl("certificate '{s}'", .{p.cert_file});
@@ -239,6 +289,18 @@ pub const Certs = struct {
     fn noPassword(buf: [*]u8, size: c_int, rwflag: c_int, arg: ?*anyopaque) callconv(.c) c_int {
         _ = .{ buf, size, rwflag, arg };
         return 0;
+    }
+
+    /// The ALPN callback: the first of `served` the client offers. None
+    /// of them is a fatal `no_application_protocol` alert (RFC 7301
+    /// §3.2).
+    fn alpnSelect(ssl: *SSL, out: *[*]const u8, outlen: *u8, in: [*]const u8, inlen: c_uint, arg: ?*anyopaque) callconv(.c) c_int {
+        _ = .{ ssl, arg };
+        const p = choose(&served, in[0..inlen]) orelse return SSL_TLSEXT_ERR_ALERT_FATAL;
+        const name = p.id();
+        out.* = name.ptr;
+        outlen.* = @intCast(name.len);
+        return SSL_TLSEXT_ERR_OK;
     }
 
     /// The servername callback: switches to the first named certificate
@@ -402,6 +464,16 @@ pub const Conn = struct {
             c.failed = true;
             return error.Handshake;
         }
+    }
+
+    /// The application protocol ALPN chose: HTTP/1.1 when the client
+    /// offered none (RFC 7301 §3.1 leaves the protocol to it then).
+    pub fn protocol(c: *const Conn) Protocol {
+        var data: ?[*]const u8 = null;
+        var len: c_uint = 0;
+        SSL_get0_alpn_selected(c.ssl, &data, &len);
+        const d = data orelse return .http1_1;
+        return Protocol.ofId(d[0..len]) orelse .http1_1;
     }
 
     /// The negotiated version, e.g. "TLSv1.3".
@@ -809,5 +881,113 @@ test "the certificate for the name asked for, else the default" {
     try std.testing.expect(try testServedFor(certs, "localhost"));
     // Another name gets the default, which does not name it.
     try std.testing.expect(!try testServedFor(certs, "other.test"));
+    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+}
+
+test "ALPN: the first protocol of ours the client offers" {
+    const both = "\x02h2\x08http/1.1";
+    try std.testing.expectEqual(Protocol.http1_1, choose(&.{.http1_1}, both).?);
+    try std.testing.expectEqual(Protocol.h2, choose(&.{ .h2, .http1_1 }, both).?);
+    try std.testing.expectEqual(Protocol.http1_1, choose(&.{ .h2, .http1_1 }, "\x08http/1.1").?);
+    try std.testing.expectEqual(@as(?Protocol, null), choose(&.{.http1_1}, "\x02h2"));
+    // Malformed lists choose nothing: a name past the end, or empty.
+    try std.testing.expectEqual(@as(?Protocol, null), choose(&.{.http1_1}, "\x09http/1.1"));
+    try std.testing.expectEqual(@as(?Protocol, null), choose(&.{.http1_1}, "\x00\x08http/1.1"));
+    // A prefix is not a match.
+    try std.testing.expectEqual(@as(?Protocol, null), choose(&.{.http1_1}, "\x04http"));
+}
+
+const AlpnResult = struct { ok: bool = false, protocol: Protocol = .h2 };
+
+fn testAlpnServe(io: Io, listener: *Io.net.Server, certs: *const Certs, result: *AlpnResult) !void {
+    const s = try listener.accept(io);
+    defer s.close(io);
+    var raw_rbuf: [16 * 1024]u8 = undefined;
+    var raw_wbuf: [16 * 1024]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var c: Conn = undefined;
+    try c.init(certs, &raw_in.interface, &raw_out.interface, &.{}, &.{});
+    defer c.deinit();
+    c.handshake() catch return;
+    result.* = .{ .ok = true, .protocol = c.protocol() };
+}
+
+/// A handshake for `name`, trusting `ca_file`, offering `offer` (an ALPN list; null for no extension).
+/// Whether it succeeded, the server's protocol, and what the client was
+/// told (null: no ALPN in the answer).
+fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?[]const u8) !struct { AlpnResult, ?[]const u8 } {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var result: AlpnResult = .{};
+    var server = try io.concurrent(testAlpnServe, .{ io, &listener, certs, &result });
+    const s = try Io.net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream });
+    var raw_rbuf: [16 * 1024]u8 = undefined;
+    var raw_wbuf: [16 * 1024]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &raw_wbuf);
+    var diag: Diagnostic = .{};
+    var client = try Client.init(ca_file, &diag);
+    defer client.deinit();
+    var c: Conn = undefined;
+    try c.initClient(&client, name, &raw_in.interface, &raw_out.interface, &.{}, &.{});
+    defer c.deinit();
+    // OpenSSL's one inverted return: 0 is success.
+    if (offer) |o| try std.testing.expectEqual(@as(c_int, 0), SSL_set_alpn_protos(c.ssl, o.ptr, @intCast(o.len)));
+    var why: []const u8 = "";
+    const connected = if (c.connect(&why)) true else |_| false;
+    var told: ?[]const u8 = null;
+    if (connected) {
+        var data: ?[*]const u8 = null;
+        var len: c_uint = 0;
+        SSL_get0_alpn_selected(c.ssl, &data, &len);
+        if (data) |d| told = try std.testing.allocator.dupe(u8, d[0..len]);
+    }
+    s.close(io);
+    try server.await(io);
+    try std.testing.expectEqual(connected, result.ok);
+    return .{ result, told };
+}
+
+test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, false, &diag);
+    defer certs.deinit();
+    const ca = t.default.cert_file;
+    // h2 offered first: burrow serves only HTTP/1.1, and says so.
+    {
+        const r, const told = try testAlpn(certs, ca, "localhost", "\x02h2\x08http/1.1");
+        defer if (told) |x| std.testing.allocator.free(x);
+        try std.testing.expect(r.ok);
+        try std.testing.expectEqual(Protocol.http1_1, r.protocol);
+        try std.testing.expectEqualStrings("http/1.1", told.?);
+    }
+    // No ALPN: HTTP/1.1, and no ALPN in the answer.
+    {
+        const r, const told = try testAlpn(certs, ca, "localhost", null);
+        try std.testing.expect(r.ok);
+        try std.testing.expectEqual(Protocol.http1_1, r.protocol);
+        try std.testing.expectEqual(@as(?[]const u8, null), told);
+    }
+    // Nothing burrow serves: refused (RFC 7301 §3.2).
+    {
+        const r, const told = try testAlpn(certs, ca, "localhost", "\x02h2\x06spdy/3");
+        try std.testing.expect(!r.ok);
+        try std.testing.expectEqual(@as(?[]const u8, null), told);
+    }
+    // After the servername callback switched to the named certificate
+    // (trusted alone here, so the handshake shows it was served).
+    {
+        const r, const told = try testAlpn(certs, t.named.cert_file, "named.test", "\x08http/1.1");
+        defer if (told) |x| std.testing.allocator.free(x);
+        try std.testing.expect(r.ok);
+        try std.testing.expectEqualStrings("http/1.1", told.?);
+    }
     try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
 }

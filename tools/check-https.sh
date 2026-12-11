@@ -1,8 +1,8 @@
 #!/bin/sh
 # End-to-end check of HTTPS (src/tls.zig, src/parent.zig): burrow serves
 # its default certificate, or a rule's chosen by SNI (wildcards too);
-# a rule's scheme is part of what it matches; TLS 1.2 and 1.3, HTTP/1.1
-# only (no ALPN); bodies whole, hits and misses, kept-alive connections;
+# a rule's scheme is part of what it matches; TLS 1.2 and 1.3; ALPN
+# chooses HTTP/1.1, or refuses a client offering only other protocols; bodies whole, hits and misses, kept-alive connections;
 # a response ends with close_notify; the kernel encrypts (kTLS) where its
 # tls module is loaded, and doesn't with .ktls = false; a SIGHUP takes up
 # a renewed certificate and refuses one that doesn't match its key; a
@@ -120,7 +120,8 @@ cat > "$tmp/probe.py" <<'PY'
 # probe.py CA PORT WHAT ...
 #   cert SNI          the certificate's subject CN (SNI "-": none sent)
 #   version MAX       the version made, the client allowing at most MAX
-#   alpn              the protocol chosen when h2 and http/1.1 are offered
+#   alpn [P,...]      the protocol ALPN chose (None: none) for those offered
+#                     (none: no ALPN), or "refused: REASON"
 #   close HOST PATH   how a Connection: close response ends: "close_notify",
 #                     or what went wrong
 #   idle              seconds until burrow closes a connection that never
@@ -147,8 +148,11 @@ elif what == "version":
     print(connect(ctx, "default.test").version())
 elif what == "alpn":
     ctx = context()
-    ctx.set_alpn_protocols(["h2", "http/1.1"])
-    print(connect(ctx, "default.test").selected_alpn_protocol())
+    if args: ctx.set_alpn_protocols(args[0].split(","))
+    try:
+        print(connect(ctx, "default.test").selected_alpn_protocol())
+    except ssl.SSLError as e:
+        print("refused:", e.reason)
 elif what == "close":
     s = connect(context(), args[0], ragged=False)
     s.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n" % (args[1], args[0], port)).encode())
@@ -240,7 +244,10 @@ expect "curl trusts the chain for the name" "$(get media.test /obj/100/1)" 200
 # Versions and protocols.
 expect "TLS 1.3" "$(probe version 1.3)" TLSv1.3
 expect "TLS 1.2" "$(probe version 1.2)" TLSv1.2
-expect "no ALPN: HTTP/1.1 only" "$(probe alpn)" None
+expect "ALPN: HTTP/1.1 chosen over h2" "$(probe alpn h2,http/1.1)" http/1.1
+expect "ALPN: HTTP/1.1 alone" "$(probe alpn http/1.1)" http/1.1
+expect "no ALPN offered: none in the answer" "$(probe alpn)" None
+expect "ALPN: only protocols burrow doesn't serve: refused (RFC 7301)" "$(probe alpn h2,spdy/3)" "refused: TLSV1_ALERT_NO_APPLICATION_PROTOCOL"
 expect "curl asking for HTTP/2 gets 1.1" \
   "$(curl -s -m 10 --http2 --cacert "$tmp/ca.pem" --resolve "default.test:$sport:127.0.0.1" -o /dev/null -w '%{http_version}' "https://default.test:$sport/obj/100/1")" 1.1
 

@@ -161,7 +161,10 @@ With `cert_file` and `key_file` in burrow.zon (PEM; both or neither),
 burrow also serves HTTPS on `https_port` (default 443; 0 turns it off),
 with the same rules: a rule's `from` names the scheme it matches
 (`https://host:port`). TLS 1.2 and 1.3; no renegotiation; HTTP/1.1 only
-(no ALPN, so no HTTP/2).
+so far. ALPN (RFC 7301) picks `http/1.1` when the client offers it; a
+client offering only protocols burrow doesn't serve (say, only `h2`) is
+refused with a `no_application_protocol` alert, and one offering none
+gets HTTP/1.1.
 
 ```zig
 .https_port = 443,
