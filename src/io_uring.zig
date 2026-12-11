@@ -130,7 +130,7 @@ const Thread = struct {
         var next_fiber = thread.free_queue;
         while (next_fiber) |free_fiber| {
             next_fiber = free_fiber.status.free_next;
-            gpa.free(free_fiber.allocatedSlice());
+            free_fiber.free(gpa);
         }
         thread.io_uring.deinit();
     }
@@ -345,7 +345,17 @@ const Fiber = struct {
             return free_fiber;
         }
         @atomicStore(?*Fiber, &thread.free_queue, null, .monotonic);
-        return @ptrCast(try ev.allocator().alignedAlloc(u8, .of(Fiber), allocation_size));
+        // burrow: raw, so safe builds don't fill the block (its stack all
+        // but a few KiB) with 0xAA: that touches every page, and a fiber
+        // then costs its whole stack in memory, not what it uses.
+        const bytes = ev.allocator().rawAlloc(allocation_size, .of(Fiber), @returnAddress()) orelse
+            return error.OutOfMemory;
+        return @ptrCast(@alignCast(bytes));
+    }
+
+    /// burrow: the block `create` made, given back raw, as it was taken.
+    fn free(f: *Fiber, gpa: Allocator) void {
+        gpa.rawFree(f.allocatedSlice(), .of(Fiber), @returnAddress());
     }
 
     fn destroy(fiber: *Fiber) void {
