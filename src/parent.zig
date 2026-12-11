@@ -32,18 +32,12 @@ pub const Response = struct {
 
 /// A response body still on the parent connection. Lives at a fixed
 /// address (its reader points into it), in storage the caller gives
-/// `open`. Reading may be bounded by a deadline on the parent socket
-/// (`watch`); closing returns the connection to the pool only if the body
-/// was read to its end.
+/// `open`. Reading may be bounded by a deadline (`watch`); closing gives
+/// the connection back only if the body was read to its end. What the
+/// protocol keeps is in `via`; the rest is any body's.
 pub const Body = struct {
-    pool: *Pool,
-    link: Link,
-    reader: std.http.Reader,
-    transfer_buf: [64 * 1024]u8,
-    in: *Io.Reader,
     /// The Content-Length, when the parent gave one.
     content_length: ?u64,
-    keep_alive: bool,
     open: bool = false,
     /// Read to its end (by its framing, RFC 9112 §8).
     complete: bool = false,
@@ -55,12 +49,68 @@ pub const Body = struct {
     /// If set, no read goes past this (awake clock, ms): a body read whole
     /// is bounded in all, as a request read whole is.
     read_until_ms: ?i64 = null,
+    via: Via,
+
+    pub const Via = union(enum) {
+        h1: H1,
+    };
+
+    /// An HTTP/1.1 body: read through the connection's reader, framed by
+    /// its Content-Length or chunked coding, or by the close.
+    pub const H1 = struct {
+        pool: *Pool,
+        link: Link,
+        reader: std.http.Reader,
+        transfer_buf: [64 * 1024]u8,
+        in: *Io.Reader,
+        keep_alive: bool,
+
+        fn read(h: *H1, b: *Body, dest: []u8) Error!usize {
+            var w: Io.Writer = .fixed(dest);
+            while (true) {
+                const n = h.in.stream(&w, .limited(dest.len)) catch |err| switch (err) {
+                    error.EndOfStream => {
+                        // A passed deadline shuts the socket down, which
+                        // reads as the end of the stream.
+                        if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
+                        // §8: complete by its framing, or, without any, by
+                        // the close.
+                        if (h.reader.state == .ready or h.reader.state == .body_none) {
+                            b.complete = true;
+                            return 0;
+                        }
+                        return error.ParentFailed;
+                    },
+                    error.ReadFailed => return h.readFailure(b),
+                    error.WriteFailed => unreachable,
+                };
+                if (n == 0) continue;
+                b.received += n;
+                if (h.reader.state == .ready) b.complete = true;
+                return n;
+            }
+        }
+
+        fn readFailure(h: *H1, b: *Body) Error {
+            if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
+            return switch (failure(h.link, error.ParentFailed)) {
+                error.Canceled => error.Canceled,
+                else => error.ParentFailed,
+            };
+        }
+
+        fn release(h: *H1, b: *const Body, fired: bool) void {
+            h.pool.releaseLink(h.link, b.complete and !fired and h.keep_alive and h.reader.state == .ready);
+        }
+    };
 
     /// Bounds each read: a read that makes no progress for `ms` fails with
     /// `error.Timeout` (the watchdog shuts the socket down).
     pub fn watch(b: *Body, wd: *watchdog.Watchdog, ms: u32) void {
         if (b.wd != null) return;
-        b.deadline = .init(wd.io, b.link.stream());
+        b.deadline = switch (b.via) {
+            .h1 => |*h| .init(wd.io, h.link.stream()),
+        };
         b.wd = wd;
         b.read_timeout_ms = ms;
         wd.register(&b.deadline.?);
@@ -77,36 +127,8 @@ pub const Body = struct {
             if (at) |t| d.armAt(.parent, t) else d.disarm();
         }
         defer if (b.deadline) |*d| d.disarm();
-        var w: Io.Writer = .fixed(dest);
-        while (true) {
-            const n = b.in.stream(&w, .limited(dest.len)) catch |err| switch (err) {
-                error.EndOfStream => {
-                    // A passed deadline shuts the socket down, which reads
-                    // as the end of the stream.
-                    if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
-                    // §8: complete by its framing, or, without any, by the
-                    // close.
-                    if (b.reader.state == .ready or b.reader.state == .body_none) {
-                        b.complete = true;
-                        return 0;
-                    }
-                    return error.ParentFailed;
-                },
-                error.ReadFailed => return b.readFailure(),
-                error.WriteFailed => unreachable,
-            };
-            if (n == 0) continue;
-            b.received += n;
-            if (b.reader.state == .ready) b.complete = true;
-            return n;
-        }
-    }
-
-    fn readFailure(b: *Body) Error {
-        if (b.deadline) |*d| if (d.fired() == .parent) return error.Timeout;
-        return switch (failure(b.link, error.ParentFailed)) {
-            error.Canceled => error.Canceled,
-            else => error.ParentFailed,
+        return switch (b.via) {
+            .h1 => |*h| h.read(b, dest),
         };
     }
 
@@ -130,8 +152,6 @@ pub const Body = struct {
         }
     }
 
-    /// Releases the connection: back to the pool if the body was read to
-    /// its end and the parent keeps it alive, else closed.
     /// A body to give `open`, from the pool's allocator: it can outlive
     /// the request that opened it. Free it with `destroy`.
     pub fn create(pool: *Pool) error{OutOfMemory}!*Body {
@@ -148,6 +168,8 @@ pub const Body = struct {
         pool.gpa.destroy(b);
     }
 
+    /// Releases the connection: back to the pool if the body was read to
+    /// its end and the parent keeps it alive, else closed.
     pub fn close(b: *Body) void {
         if (!b.open) return;
         b.open = false;
@@ -155,7 +177,9 @@ pub const Body = struct {
         // socket that has moved on.
         if (b.wd) |wd| wd.unregister(&b.deadline.?);
         const fired = if (b.deadline) |*d| d.fired() != null else false;
-        b.pool.releaseLink(b.link, b.complete and !fired and b.keep_alive and b.reader.state == .ready);
+        switch (b.via) {
+            .h1 => |*h| h.release(b, fired),
+        }
     }
 };
 
@@ -765,14 +789,22 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
 
     // The response head. 1xx responses before the final one are skipped.
     // The reader lives in `out`: an open body reads through it.
-    out.reader = .{
-        .in = conn.reader(),
-        .interface = undefined,
-        .state = .ready,
-        .max_head_len = opts.max_head,
-        .side = .response,
-    };
-    const reader = &out.reader;
+    out.via = .{ .h1 = .{
+        .pool = pool,
+        .link = conn,
+        .reader = .{
+            .in = conn.reader(),
+            .interface = undefined,
+            .state = .ready,
+            .max_head_len = opts.max_head,
+            .side = .response,
+        },
+        .transfer_buf = undefined,
+        .in = undefined,
+        .keep_alive = false,
+    } };
+    const h1 = &out.via.h1;
+    const reader = &h1.reader;
     var head: Head = undefined;
     var first = true;
     while (true) {
@@ -795,19 +827,17 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
         reusable = head.keep_alive;
         return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses };
     }
-    // Every field set, the rest to their defaults; the reader (which
-    // holds the head's state) carried over.
-    const head_reader = out.reader;
-    out.* = .{
-        .pool = pool,
-        .link = conn,
-        .reader = head_reader,
-        .transfer_buf = undefined,
-        .in = undefined,
-        .content_length = head.content_length,
-        .keep_alive = head.keep_alive,
-    };
-    out.in = reader.bodyReader(&out.transfer_buf, head.transfer_encoding, head.content_length);
+    // Every field set, the rest to their defaults (a retry may reuse
+    // `out`); the reader, which holds the head's state, stays where it is.
+    out.content_length = head.content_length;
+    out.complete = false;
+    out.received = 0;
+    out.deadline = null;
+    out.wd = null;
+    out.read_timeout_ms = 0;
+    out.read_until_ms = null;
+    h1.keep_alive = head.keep_alive;
+    h1.in = reader.bodyReader(&h1.transfer_buf, head.transfer_encoding, head.content_length);
     if (head.content_length == 0) out.complete = true;
     out.open = true;
     handed = true;
