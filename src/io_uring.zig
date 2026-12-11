@@ -508,6 +508,11 @@ const CancelRegion = struct {
             status.awaiting,
         )) {
             @branchHint(.unlikely);
+            // burrow: asked to cancel before the wait, so there is none,
+            // and the fiber awaits nothing. std left `awaiting` set: a
+            // group the fiber then awaited or canceled (a cleanup, after
+            // the error.Canceled) failed `registerAwaiter`'s assertion.
+            _ = cancel_region.fiber.cancel_status.changeAwaiting(status.awaiting, .nothing);
             cancel_region.fiber.cancel_protection.acknowledge();
             cancel_region.status = .unrequested;
             return error.Canceled;
@@ -6910,6 +6915,29 @@ fn testPlaced(ev: *Evented) [4]usize {
     var child = ev.io().concurrent(testSleepOn, .{ev}) catch return .{ first, after_sleep, 99, 99 };
     const child_on = child.await(ev.io());
     return .{ first, after_sleep, child_on, testThreadIndex(ev) };
+}
+
+fn testSleepLong(t_io: Io) void {
+    t_io.sleep(.fromSeconds(5), .awake) catch {};
+}
+
+/// Canceled before its first wait (it has not run yet), then cancels a
+/// group of its own as it ends.
+fn testCanceledThenGroup(t_io: Io) void {
+    t_io.sleep(.fromSeconds(5), .awake) catch {};
+    var inner: Io.Group = .init;
+    inner.concurrent(t_io, testSleepLong, .{t_io}) catch {};
+    inner.cancel(t_io);
+}
+
+test "io_uring: a fiber canceled before a wait can then cancel a group" {
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 1 });
+    defer ev.deinit();
+    const t_io = ev.io();
+    var g: Io.Group = .init;
+    try g.concurrent(t_io, testCanceledThenGroup, .{t_io});
+    g.cancel(t_io);
 }
 
 test "io_uring: fibers go to the threads in turn when asked, and stay there" {
