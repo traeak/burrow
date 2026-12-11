@@ -1594,10 +1594,13 @@ fn concurrent(
     context_alignment: Alignment,
     start: *const fn (context: *const anyopaque, result: *anyopaque) void,
 ) Io.ConcurrentError!*std.Io.AnyFuture {
-    assert(result_alignment.compare(.lte, Fiber.max_result_align)); // TODO
-    assert(context_alignment.compare(.lte, Fiber.max_context_align)); // TODO
-    assert(result_len <= Fiber.max_result_size); // TODO
-    assert(context.len <= Fiber.max_context_size); // TODO
+    // burrow: checked in every build, not asserted (an assert is gone in
+    // ReleaseFast, and an oversized closure would overrun the fiber's
+    // slot). `async` runs such a call inline instead.
+    if (result_alignment.compare(.gt, Fiber.max_result_align) or
+        context_alignment.compare(.gt, Fiber.max_context_align) or
+        result_len > Fiber.max_result_size or
+        context.len > Fiber.max_context_size) return error.ConcurrencyUnavailable;
 
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     const fiber = Fiber.create(ev) catch |err| switch (err) {
@@ -1966,8 +1969,9 @@ fn groupConcurrent(
     context_alignment: Alignment,
     start: *const fn (context: *const anyopaque) void,
 ) Io.ConcurrentError!void {
-    assert(context_alignment.compare(.lte, Fiber.max_context_align)); // TODO
-    assert(context.len <= Fiber.max_context_size); // TODO
+    // burrow: checked in every build (see `concurrent`).
+    if (context_alignment.compare(.gt, Fiber.max_context_align) or
+        context.len > Fiber.max_context_size) return error.ConcurrencyUnavailable;
 
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     const group: Group = .{ .ptr = type_erased };
@@ -2566,22 +2570,22 @@ fn batchDrainSubmitted(
                 return error.ConcurrencyUnavailable
             else
                 .{ .device_io_control = try ev.deviceIoControl(try maybe_sync.enterSync(ev), o) },
-            .net_receive => |o| {
-                _ = o;
-                @panic("TODO implement batchDrainSubmitted for net_receive");
-            },
-            .net_send => |o| {
-                _ = o;
-                @panic("TODO implement batchDrainSubmitted for net_send");
-            },
-            .net_read => |o| {
-                _ = o;
-                @panic("TODO implement batchDrainSubmitted for net_read");
-            },
-            .net_write => |o| {
-                _ = o;
-                @panic("TODO implement batchDrainSubmitted for net_write");
-            },
+            // burrow: socket operations in a batch are not implemented (only
+            // `operateTimeout` with a timeout makes one; burrow uses
+            // none). With a timeout it is an error, not a crash.
+            .net_receive => if (concurrency) return error.ConcurrencyUnavailable else @panic("Io.Batch: net_receive is not implemented"),
+            // burrow: socket operations in a batch are not implemented (only
+            // `operateTimeout` with a timeout makes one; burrow uses
+            // none). With a timeout it is an error, not a crash.
+            .net_send => if (concurrency) return error.ConcurrencyUnavailable else @panic("Io.Batch: net_send is not implemented"),
+            // burrow: socket operations in a batch are not implemented (only
+            // `operateTimeout` with a timeout makes one; burrow uses
+            // none). With a timeout it is an error, not a crash.
+            .net_read => if (concurrency) return error.ConcurrencyUnavailable else @panic("Io.Batch: net_read is not implemented"),
+            // burrow: socket operations in a batch are not implemented (only
+            // `operateTimeout` with a timeout makes one; burrow uses
+            // none). With a timeout it is an error, not a crash.
+            .net_write => if (concurrency) return error.ConcurrencyUnavailable else @panic("Io.Batch: net_write is not implemented"),
         })) |result| {
             switch (batch.completed.tail) {
                 .none => batch.completed.head = index,
@@ -2685,10 +2689,8 @@ fn batchDrainReady(batch: *Io.Batch) Io.Timeout.Error!void {
                     },
                 },
                 .device_io_control => unreachable,
-                .net_receive => @panic("TODO"),
-                .net_send => @panic("TODO"),
-                .net_read => @panic("TODO"),
-                .net_write => @panic("TODO"),
+                // Never pending: `batchDrainSubmitted` does not submit them.
+                .net_receive, .net_send, .net_read, .net_write => unreachable,
             })) |result| {
                 switch (batch.completed.tail) {
                     .none => batch.completed.head = index,
@@ -5390,7 +5392,9 @@ fn netConnectIp(
     options: net.IpAddress.ConnectOptions,
 ) net.IpAddress.ConnectError!net.Socket {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    if (options.timeout != .none) @panic("TODO implement netConnectIp with timeout");
+    // burrow: parent connect timeouts are the watchdog's (parent.zig), so
+    // none is passed here; one is refused as the interface allows.
+    if (options.timeout != .none) return error.OptionUnsupported;
     const family = posixAddressFamily(address);
     var maybe_sync: CancelRegion.Sync.Maybe = .{ .cancel_region = .init() };
     defer maybe_sync.deinit(ev);
