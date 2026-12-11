@@ -364,4 +364,3 @@ fn reload(ctl: *burrow.control.Control) void {
     for (o.restart_required) |name| std.debug.print("burrow: reload: '{s}' changed; restart to apply it\n", .{name});
     std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{o.rules});
 }
-

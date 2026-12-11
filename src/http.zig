@@ -216,10 +216,10 @@ test "the three HTTP-date forms (RFC 9110 §5.6.7)" {
     try std.testing.expect(parseDate("Tue, 29 Feb 2000 00:00:00 GMT") != null);
     try std.testing.expectEqual(@as(?i64, null), parseDate("Thu, 29 Feb 1900 00:00:00 GMT"));
     for ([_][]const u8{
-        "",                               "Sun, 06 Nov 1994 08:49:37 UTC",  "sun, 06 Nov 1994 08:49:37 GMT",
-        "Sun, 06 nov 1994 08:49:37 GMT",  "Sun, 31 Nov 1994 08:49:37 GMT",  "Sun, 06 Nov 1994 24:00:00 GMT",
-        "Sun, 06 Nov 1994 08:60:00 GMT",  "Sun, 6 Nov 1994 08:49:37 GMT",   "Sun, 06 Nov 94 08:49:37 GMT",
-        "Sun, 06-Nov-94 08:49:37 GMT",    "Sunday, 06 Nov 1994 08:49:37 GMT", "Sun Nov 6 08:49:37 1994",
-        "Sun, 0x Nov 1994 08:49:37 GMT",  "Sun, 06 Nov 1994 08:49:3x GMT",
+        "",                              "Sun, 06 Nov 1994 08:49:37 UTC",    "sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 nov 1994 08:49:37 GMT", "Sun, 31 Nov 1994 08:49:37 GMT",    "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:60:00 GMT", "Sun, 6 Nov 1994 08:49:37 GMT",     "Sun, 06 Nov 94 08:49:37 GMT",
+        "Sun, 06-Nov-94 08:49:37 GMT",   "Sunday, 06 Nov 1994 08:49:37 GMT", "Sun Nov 6 08:49:37 1994",
+        "Sun, 0x Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:3x GMT",
     }) |bad| try std.testing.expectEqual(@as(?i64, null), parseDate(bad));
 }

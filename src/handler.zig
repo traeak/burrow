@@ -5,6 +5,9 @@
 const std = @import("std");
 const Io = std.Io;
 const http = @import("http.zig");
+const exchange = @import("exchange.zig");
+const Exchange = exchange.Exchange;
+const Body = exchange.Body;
 const Field = http.Field;
 const rfc = @import("rfc.zig");
 const remap = @import("remap.zig");
@@ -190,9 +193,9 @@ pub const Handler = struct {
         return null;
     }
 
-    /// Serves `request`, read from a client at `client_ip` over `scheme`
-    /// ("http" or "https"). Returns whether the connection may be reused.
-    pub fn serve(h: *Handler, arena: std.mem.Allocator, request: *std.http.Server.Request, client: *const Client, body_buffer: []u8, deadline: *Deadline) !bool {
+    /// Serves the request `ex` carries, from `client`, and answers it
+    /// through `ex`. Returns whether the connection may be reused.
+    pub fn serve(h: *Handler, arena: std.mem.Allocator, ex: *Exchange, client: *const Client, deadline: *Deadline) !bool {
         const start = Io.Clock.awake.now(h.io);
         const arrived_ms = Io.Clock.real.now(h.io).toMilliseconds();
         const sent_before = client.counted.count();
@@ -206,15 +209,14 @@ pub const Handler = struct {
             .h = h,
             .g = g,
             .arena = arena,
-            .request = request,
-            .method = @tagName(request.head.method),
+            .ex = ex,
+            .method = ex.method(),
             .now = Io.Clock.real.now(h.io).toSeconds(),
-            .body_buffer = body_buffer,
             .deadline = deadline,
             .mark = mark,
             .session_word = client.session_word,
             .request_id = "",
-            .keep_alive = request.head.keep_alive and !g.connection_close and !h.isDraining(),
+            .keep_alive = ex.clientKeepAlive() and !g.connection_close and !h.isDraining(),
             .txn_id = h.next_txn_id.fetchAdd(1, .monotonic),
             .session_id = client.session_id,
             .txn_count = client.requests,
@@ -236,7 +238,7 @@ pub const Handler = struct {
                 .header_keys = if (g.access_log) |*s| s.header_keys else &.{},
             }, client, arrived_ms, start, bytes, failure);
         }
-        return serveRest(&ctx, h, g, arena, request, scheme, client_ip, mark, body_buffer, deadline, &failure) catch |err| {
+        return serveRest(&ctx, h, g, arena, ex, scheme, client_ip, mark, deadline, &failure) catch |err| {
             failure = err;
             return err;
         };
@@ -244,12 +246,12 @@ pub const Handler = struct {
 
     /// The rest of `serve`, with the request made: its result is what
     /// the access log records as the failure, if any.
-    fn serveRest(r: *Request, h: *Handler, g: *Live, arena: std.mem.Allocator, request: *std.http.Server.Request, scheme: []const u8, client_ip: remap.Ip, mark: *dscp.Mark, body_buffer: []u8, deadline: *Deadline, failure: *?anyerror) !bool {
+    fn serveRest(r: *Request, h: *Handler, g: *Live, arena: std.mem.Allocator, ex: *Exchange, scheme: []const u8, client_ip: remap.Ip, mark: *dscp.Mark, deadline: *Deadline, failure: *?anyerror) !bool {
         // Copy the request fields: the head's bytes are invalidated once a
         // response starts.
         var fields: std.ArrayList(Field) = .empty;
         var host: []const u8 = "";
-        var it = request.iterateHeaders();
+        var it = ex.fields();
         while (it.next()) |f| {
             const copy: Field = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
             if (std.ascii.eqlIgnoreCase(f.name, "Host") and host.len == 0) host = copy.value;
@@ -266,7 +268,7 @@ pub const Handler = struct {
         if (r.request_id.len == 0) r.request_id = h.ids.take(try arena.create([access_log.Ids.len]u8));
         try fields.append(arena, .{ .name = "X-Request-Id", .value = r.request_id });
         r.fields = fields.items;
-        const target = try arena.dupe(u8, request.head.target);
+        const target = try arena.dupe(u8, ex.target());
         r.target = target;
         r.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
         // The connection keeps its marks between requests: each response
@@ -280,9 +282,9 @@ pub const Handler = struct {
 
         // The request body, forwarded to the parent: read in chunks, each
         // within the body timeout.
-        if (request.head.content_length != null or request.head.transfer_encoding != .none) {
+        if (ex.hasBody()) {
             deadline.arm(.write, g.client_timeouts.write_ms); // a 100-continue
-            const reader = request.readerExpectContinue(body_buffer) catch {
+            const reader = ex.bodyReader() catch {
                 r.keep_alive = false;
                 return false;
             };
@@ -310,7 +312,7 @@ pub const Handler = struct {
             // never forwarded as if complete.
             // With a Content-Length, the length decides: a body that is all
             // there is complete, even if its deadline passed as it landed.
-            const incomplete = if (request.head.content_length) |n|
+            const incomplete = if (ex.bodyLength()) |n|
                 body.written().len != n
             else
                 deadline.fired() == .body;
@@ -344,7 +346,8 @@ const Request = struct {
     /// The rules and settings this request uses throughout.
     g: *Live,
     arena: std.mem.Allocator,
-    request: *std.http.Server.Request,
+    /// The request and how it is answered on the wire.
+    ex: *Exchange,
     method: []const u8,
     /// The rule matched, once it is.
     rule: ?*const remap.Rule = null,
@@ -378,7 +381,6 @@ const Request = struct {
     /// Null when request directives are not honoured.
     req_cc: ?rfc.CacheControl = null,
     now: i64,
-    body_buffer: []u8,
     deadline: *Deadline,
     /// The client connection's DSCP mark.
     mark: *dscp.Mark,
@@ -904,7 +906,7 @@ const Request = struct {
         /// The body so far, while it is within `cap`.
         out: std.ArrayList(u8) = .empty,
         /// Past `cap`: the client's response, being sent.
-        bw: ?std.http.BodyWriter = null,
+        bw: ?Body = null,
         /// The client had its answer without the body (a 304 to its
         /// conditional, a rules failure, ...).
         answered: bool = false,
@@ -974,7 +976,7 @@ const Request = struct {
         fn send(x: *Transforming, bytes: []const u8) !void {
             x.r.armWrite();
             defer x.r.deadline.disarm();
-            x.bw.?.writer.writeAll(bytes) catch |err| {
+            x.bw.?.writer().writeAll(bytes) catch |err| {
                 x.failure = err;
                 return err;
             };
@@ -1182,7 +1184,7 @@ const Request = struct {
         if (bw.isEliding()) {
             // HEAD: the fields only (the writer still counts the length).
             // The parent connection is dropped.
-            if (length) |n| try bw.writer.splatByteAll(0, @intCast(n));
+            if (length) |n| try bw.writer().splatByteAll(0, @intCast(n));
             r.armWrite();
             return bw.end();
         }
@@ -1190,12 +1192,12 @@ const Request = struct {
         while (rest.len > 0) {
             const n = @min(rest.len, 64 * 1024);
             r.armWrite();
-            try bw.writer.writeAll(rest[0..n]);
+            try bw.writer().writeAll(rest[0..n]);
             rest = rest[n..];
         }
         while (true) {
             r.armWrite();
-            const dest = try bw.writer.writableSliceGreedy(1);
+            const dest = try bw.writer().writableSliceGreedy(1);
             // Waiting on the parent (its own deadline), not the client.
             r.deadline.disarm();
             const n = stream.read(dest) catch |err| {
@@ -1205,7 +1207,7 @@ const Request = struct {
                 return error.ParentBodyFailed;
             };
             if (n == 0) break;
-            bw.writer.advance(n);
+            bw.writer().advance(n);
         }
         r.armWrite();
         try bw.end();
@@ -1215,7 +1217,7 @@ const Request = struct {
     /// client's own conditionals (unless `as_sent`), or the response, as
     /// `send_response` leaves it. The body writer for a body still to come
     /// (of `length`, if known); null when the answer is whole.
-    fn relayHead(r: *Request, got: *const Got, as_sent: bool, length: ?u64) !?std.http.BodyWriter {
+    fn relayHead(r: *Request, got: *const Got, as_sent: bool, length: ?u64) !?Body {
         // The client's own conditionals were not sent: burrow answers them
         // (RFC 9111 §4.3.2), as for a stored response.
         if (!as_sent) {
@@ -1241,7 +1243,7 @@ const Request = struct {
         r.status_sent = head.status;
         const st = head.status;
         if (st == 304 or st == 204 or (st >= 100 and st < 200)) {
-            try respondWithoutBody(r.request, st, head.reason, head.headers, r.keepAlive());
+            try r.ex.respondNoBody(st, head.reason, head.headers, r.keepAlive());
             return null;
         }
         if (got.stream == null) {
@@ -1250,10 +1252,7 @@ const Request = struct {
                 return null;
             }
             // Read whole already (a bodiless or failed answer).
-            var bw = try r.request.respondStreaming(r.body_buffer, .{
-                .content_length = got.body.len,
-                .respond_options = .{ .status = @fromBackingInt(@intCast(st)), .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, head.headers) },
-            });
+            var bw = try r.ex.respondStreaming(st, head.reason, head.headers, got.body.len, r.keepAlive());
             try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
             r.armWrite();
             try bw.end();
@@ -1261,18 +1260,8 @@ const Request = struct {
         }
         // Without a length, an HTTP/1.0 client knows the end by the close
         // (it has no chunked coding).
-        const http10 = r.request.head.version == .@"HTTP/1.0";
-        if (length == null and http10) r.keep_alive = false;
-        return try r.request.respondStreaming(r.body_buffer, .{
-            .content_length = length,
-            .respond_options = .{
-                .status = @fromBackingInt(@intCast(st)),
-                .reason = head.reason,
-                .keep_alive = r.keepAlive(),
-                .extra_headers = try joinHeaders(r.arena, head.headers),
-                .transfer_encoding = if (length == null and http10) .none else null,
-            },
-        });
+        if (length == null and r.ex.endsByClose()) r.keep_alive = false;
+        return try r.ex.respondStreaming(st, head.reason, head.headers, length, r.keepAlive());
     }
 
     /// How `fetchFromParents` sends the request.
@@ -1777,15 +1766,7 @@ const Request = struct {
     fn respondWhole(r: *Request, head: Head, body: []const u8) !void {
         r.responded = true;
         r.status_sent = head.status;
-        const st: std.http.Status = @fromBackingInt(@intCast(head.status));
-        try r.request.respond(body, .{
-            .status = st,
-            .reason = head.reason,
-            .keep_alive = r.keepAlive(),
-            // std's `respond` checks each header for CRLF where safety
-            // checks are on, which a joined one has.
-            .extra_headers = if (std.debug.runtime_safety) head.headers else try joinHeaders(r.arena, head.headers),
-        });
+        try r.ex.respond(head.status, head.reason, head.headers, body, r.keepAlive());
     }
 
     // Responding.
@@ -1846,7 +1827,7 @@ const Request = struct {
         }
         r.responded = true;
         r.status_sent = 304;
-        try respondWithoutBody(r.request, 304, head.reason, head.headers, r.keepAlive());
+        try r.ex.respondNoBody(304, head.reason, head.headers, r.keepAlive());
         return true;
     }
 
@@ -1883,7 +1864,7 @@ const Request = struct {
             if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
             r.responded = true;
             r.status_sent = s.code;
-            return respondWithoutBody(r.request, s.code, head.reason, head.headers, r.keepAlive());
+            return r.ex.respondNoBody(s.code, head.reason, head.headers, r.keepAlive());
         }
         const size = content.size();
         const plan = try rfc.rangePlan(r.arena, r.method, r.fields, s, size);
@@ -1897,15 +1878,7 @@ const Request = struct {
                 if (head.body) |b| return r.respondWhole(head, b);
                 r.responded = true;
                 r.status_sent = head.status;
-                var bw = try r.request.respondStreaming(r.body_buffer, .{
-                    .content_length = size,
-                    .respond_options = .{
-                        .status = @fromBackingInt(@intCast(head.status)),
-                        .reason = head.reason,
-                        .keep_alive = r.keepAlive(),
-                        .extra_headers = try joinHeaders(r.arena, head.headers),
-                    },
-                });
+                var bw = try r.ex.respondStreaming(head.status, head.reason, head.headers, size, r.keepAlive());
                 try r.writeContent(&bw, content, .{ .start = 0, .end = size });
                 r.armWrite();
                 try bw.end();
@@ -1932,10 +1905,7 @@ const Request = struct {
                     r.noteRange(.single);
                     r.responded = true;
                     r.status_sent = 206;
-                    var bw = try r.request.respondStreaming(r.body_buffer, .{
-                        .content_length = ranges[0].len(),
-                        .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, head.headers) },
-                    });
+                    var bw = try r.ex.respondStreaming(206, head.reason, head.headers, ranges[0].len(), r.keepAlive());
                     try r.writeContent(&bw, content, ranges[0]);
                     r.armWrite();
                     return bw.end();
@@ -1971,17 +1941,14 @@ const Request = struct {
                 var out: std.ArrayList(std.http.Header) = .empty;
                 for (head.headers) |hd| if (!std.ascii.eqlIgnoreCase(hd.name, "Content-Type")) try out.append(r.arena, hd);
                 try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
-                var bw = try r.request.respondStreaming(r.body_buffer, .{
-                    .content_length = total,
-                    .respond_options = .{ .status = .partial_content, .reason = head.reason, .keep_alive = r.keepAlive(), .extra_headers = try joinHeaders(r.arena, out.items) },
-                });
+                var bw = try r.ex.respondStreaming(206, head.reason, out.items, total, r.keepAlive());
                 for (ranges, part_heads) |range, ph| {
                     r.armWrite();
-                    try bw.writer.writeAll(ph);
+                    try bw.writer().writeAll(ph);
                     try r.writeContent(&bw, content, range);
                 }
                 r.armWrite();
-                try bw.writer.writeAll(tail);
+                try bw.writer().writeAll(tail);
                 try bw.end();
             },
         }
@@ -2001,12 +1968,12 @@ const Request = struct {
     /// the client acknowledges data), so a slow client that keeps reading
     /// is not cut off, and the kernel gets the whole body at once (eight
     /// 128 KiB writes of a 1 MiB body cost a third more kernel time).
-    fn writeContent(r: *Request, bw: *std.http.BodyWriter, content: Content, range: rfc.ByteRange) !void {
-        if (bw.isEliding()) return bw.writer.splatByteAll(0, @intCast(range.len()));
+    fn writeContent(r: *Request, bw: *Body, content: Content, range: rfc.ByteRange) !void {
+        if (bw.isEliding()) return bw.writer().splatByteAll(0, @intCast(range.len()));
         switch (content) {
             .memory => |body| {
                 r.armWrite();
-                try passOn(&bw.writer, body[@intCast(range.start)..@intCast(range.end)]);
+                try passOn(bw.writer(), body[@intCast(range.start)..@intCast(range.end)]);
             },
             .filling => |obj| {
                 // Each part as it arrives: waiting on the parent, not the
@@ -2024,11 +1991,11 @@ const Request = struct {
                     };
                     const upto = @min(there, end);
                     r.armWrite();
-                    try passOn(&bw.writer, f.buf[pos..upto]);
+                    try passOn(bw.writer(), f.buf[pos..upto]);
                     pos = upto;
                     // What is written is sent before waiting again.
                     r.armWrite();
-                    try bw.writer.flush();
+                    try bw.writer().flush();
                 }
             },
         }
@@ -2037,7 +2004,7 @@ const Request = struct {
     /// Bytes `range` of a shared body (`CacheObj.Fill.windowed`): from
     /// the window while this client keeps up with it, and the rest from
     /// the parent (`catchUp`).
-    fn writeShared(r: *Request, bw: *std.http.BodyWriter, obj: *CacheObj, range: rfc.ByteRange) !void {
+    fn writeShared(r: *Request, bw: *Body, obj: *CacheObj, range: rfc.ByteRange) !void {
         const f = obj.fill.?;
         const end: usize = @intCast(range.end);
         var pos: usize = @intCast(range.start);
@@ -2060,18 +2027,18 @@ const Request = struct {
     /// Copies what there is for `reader` (up to `max` bytes) into the
     /// client's buffer; if nothing yet, sends what is buffered and waits
     /// for it.
-    fn copyShared(r: *Request, bw: *std.http.BodyWriter, f: *CacheObj.Fill, reader: *CacheObj.Fill.Reader, max: usize) !usize {
+    fn copyShared(r: *Request, bw: *Body, f: *CacheObj.Fill, reader: *CacheObj.Fill.Reader, max: usize) !usize {
         r.armWrite();
-        var dest = try bw.writer.writableSliceGreedy(1);
+        var dest = try bw.writer().writableSliceGreedy(1);
         var n = try f.copy(reader, dest[0..@min(dest.len, max)], false);
         if (n == null) {
-            try bw.writer.flush();
-            dest = try bw.writer.writableSliceGreedy(1);
+            try bw.writer().flush();
+            dest = try bw.writer().writableSliceGreedy(1);
             // Waiting on the parent, not the client.
             r.deadline.disarm();
             n = try f.copy(reader, dest[0..@min(dest.len, max)], true);
         }
-        bw.writer.advance(n.?);
+        bw.writer().advance(n.?);
         return n.?;
     }
 
@@ -2082,7 +2049,7 @@ const Request = struct {
     /// An answer whose content cannot be combined with what was sent
     /// (§15.3.7.3) cuts the response short; a 200 to the same
     /// representation (a parent that ignores Range) is read from `pos`.
-    fn catchUp(r: *Request, bw: *std.http.BodyWriter, obj: *CacheObj, pos: usize, end: usize) !void {
+    fn catchUp(r: *Request, bw: *Body, obj: *CacheObj, pos: usize, end: usize) !void {
         const io = r.h.io;
         const rule = r.rule orelse return r.cutShort();
         const s = obj.stored();
@@ -2094,7 +2061,7 @@ const Request = struct {
         };
         // What was written goes before waiting on the parent.
         r.armWrite();
-        try bw.writer.flush();
+        try bw.writer().flush();
         var got = r.fetchFromParents(rule, &vals, .{ .catch_up = true });
         defer got.finish(io);
         const body = got.stream orelse return r.cutShort();
@@ -2125,11 +2092,11 @@ const Request = struct {
         var left = end - pos;
         while (left > 0) {
             r.armWrite();
-            const dest = try bw.writer.writableSliceGreedy(1);
+            const dest = try bw.writer().writableSliceGreedy(1);
             r.deadline.disarm();
             const n = body.read(dest[0..@min(dest.len, left)]) catch |err| return r.catchUpFailed(&got, err);
             if (n == 0) return r.catchUpFailed(&got, error.ParentFailed);
-            bw.writer.advance(n);
+            bw.writer().advance(n);
             left -= n;
         }
         r.armWrite();
@@ -2159,14 +2126,10 @@ const Request = struct {
             r.responded = true;
             r.status_sent = 405;
             r.result = .error_response;
-            return r.request.respond("Method Not Allowed", .{
-                .status = .method_not_allowed,
-                .keep_alive = r.keepAlive(),
-                .extra_headers = &.{
-                    .{ .name = "Allow", .value = "GET, HEAD" },
-                    .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
-                },
-            });
+            return r.ex.respond(405, null, &.{
+                .{ .name = "Allow", .value = "GET, HEAD" },
+                .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+            }, "Method Not Allowed", r.keepAlive());
         }
         var out: std.Io.Writer.Allocating = .init(r.arena);
         try std.json.Stringify.value(try Stats.of(h, r.g, r.arena), .{ .whitespace = .indent_2 }, &out.writer);
@@ -2174,13 +2137,10 @@ const Request = struct {
         r.result = .stats;
         r.responded = true;
         r.status_sent = 200;
-        try r.request.respond(out.written(), .{
-            .keep_alive = r.keepAlive(),
-            .extra_headers = &.{
-                .{ .name = "Content-Type", .value = "application/json" },
-                .{ .name = "Cache-Control", .value = "no-store" },
-            },
-        });
+        try r.ex.respond(200, null, &.{
+            .{ .name = "Content-Type", .value = "application/json" },
+            .{ .name = "Cache-Control", .value = "no-store" },
+        }, out.written(), r.keepAlive());
     }
 
     fn sendError(r: *Request, code: u16) !void {
@@ -2345,67 +2305,6 @@ fn storedFields(arena: std.mem.Allocator, fields: []const Field) ![]const Field 
 
 /// Request fields only the client's own request may carry to a parent.
 const client_only_fields = [_][]const u8{ "If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since", "If-Range", "Range" };
-
-/// A 304, 204 or 1xx: no Content-Length at all (`respond` would send
-/// `content-length: 0`, which for a 304 claims an empty representation).
-fn respondWithoutBody(request: *std.http.Server.Request, status: u16, reason: ?[]const u8, headers: []const std.http.Header, keep_alive: bool) !void {
-    // Any request body has been read in full by now (`Handler.serve`).
-    const ka = keep_alive and request.head.keep_alive;
-    if (ka) request.server.reader.state = .ready;
-    const out = request.server.out;
-    const st: std.http.Status = @fromBackingInt(@intCast(status));
-    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason orelse st.phrase() orelse "" });
-    switch (request.head.version) {
-        .@"HTTP/1.0" => if (ka) try out.writeAll("connection: keep-alive\r\n"),
-        .@"HTTP/1.1" => if (!ka) try out.writeAll("connection: close\r\n"),
-    }
-    for (headers) |hd| {
-        var vecs: [4][]const u8 = .{ hd.name, ": ", hd.value, "\r\n" };
-        try out.writeVecAll(&vecs);
-    }
-    try out.writeAll("\r\n");
-    try out.flush();
-}
-
-/// `headers` as the one header std's server writes the same bytes for:
-/// the first's name, and a value that runs on through the others
-/// ("v1\r\nName2: v2..."). std writes each header with `writeVecAll` of
-/// four pieces, a third of a small hit's CPU; one header is one call.
-/// Only for writing: rules and checks see `headers` as they are.
-fn joinHeaders(arena: std.mem.Allocator, headers: []const std.http.Header) ![]const std.http.Header {
-    if (headers.len < 2) return headers;
-    var len: usize = headers[0].value.len;
-    for (headers[1..]) |hd| len += 2 + hd.name.len + 2 + hd.value.len;
-    const v = try arena.alloc(u8, len);
-    var at: usize = 0;
-    for (headers, 0..) |hd, i| {
-        if (i > 0) {
-            for ([_][]const u8{ "\r\n", hd.name, ": " }) |part| {
-                @memcpy(v[at..][0..part.len], part);
-                at += part.len;
-            }
-        }
-        @memcpy(v[at..][0..hd.value.len], hd.value);
-        at += hd.value.len;
-    }
-    std.debug.assert(at == len);
-    const one = try arena.alloc(std.http.Header, 1);
-    one[0] = .{ .name = headers[0].name, .value = v };
-    return one;
-}
-
-test joinHeaders {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const hs: []const std.http.Header = &.{ .{ .name = "A", .value = "1" }, .{ .name = "Bee", .value = "" }, .{ .name = "C", .value = "x y" } };
-    const one = try joinHeaders(a, hs);
-    try std.testing.expectEqual(1, one.len);
-    var w: std.Io.Writer.Allocating = .init(a);
-    for (one) |hd| try w.writer.print("{s}: {s}\r\n", .{ hd.name, hd.value });
-    try std.testing.expectEqualStrings("A: 1\r\nBee: \r\nC: x y\r\n", w.written());
-    try std.testing.expectEqual(hs.ptr, (try joinHeaders(a, hs[0..1])).ptr);
-}
 
 test pathOf {
     try std.testing.expectEqualStrings("/_stats", pathOf("/_stats"));

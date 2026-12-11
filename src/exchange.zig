@@ -1,0 +1,223 @@
+//! One request and its response as the handler sees them, whatever
+//! protocol carries them: the request's method, target, fields and body,
+//! and the ways to answer it (whole, without a body, or streamed). The
+//! handler decides what to send; an `Exchange` decides how it goes on
+//! the wire. Only HTTP/1.1 (and 1.0) so far (`H1`).
+//!
+//! Keep-alive is still the handler's to decide, passed to each response:
+//! for HTTP/1.1 it is the `Connection` field and whether the connection
+//! is reused.
+
+const std = @import("std");
+const Io = std.Io;
+const Header = std.http.Header;
+
+pub const Exchange = union(enum) {
+    h1: H1,
+
+    /// The request method, as sent.
+    pub fn method(x: *const Exchange) []const u8 {
+        return switch (x.*) {
+            .h1 => |*e| @tagName(e.request.head.method),
+        };
+    }
+
+    /// The request target, as sent (origin form, or absolute).
+    pub fn target(x: *const Exchange) []const u8 {
+        return switch (x.*) {
+            .h1 => |*e| e.request.head.target,
+        };
+    }
+
+    /// The request's fields, in order. Their bytes last until a response
+    /// starts.
+    pub fn fields(x: *Exchange) FieldIterator {
+        return switch (x.*) {
+            .h1 => |*e| .{ .h1 = e.request.iterateHeaders() },
+        };
+    }
+
+    /// Whether the client asked to keep the connection after this.
+    pub fn clientKeepAlive(x: *const Exchange) bool {
+        return switch (x.*) {
+            .h1 => |*e| e.request.head.keep_alive,
+        };
+    }
+
+    /// Whether the request has a body.
+    pub fn hasBody(x: *const Exchange) bool {
+        return switch (x.*) {
+            .h1 => |*e| e.request.head.content_length != null or e.request.head.transfer_encoding != .none,
+        };
+    }
+
+    /// The length the request said its body has, if it said.
+    pub fn bodyLength(x: *const Exchange) ?u64 {
+        return switch (x.*) {
+            .h1 => |*e| e.request.head.content_length,
+        };
+    }
+
+    /// The request body, read as it arrives (a `100 Continue` first, if
+    /// the client waits for one).
+    pub fn bodyReader(x: *Exchange) !*Io.Reader {
+        return switch (x.*) {
+            .h1 => |*e| e.request.readerExpectContinue(e.buffer),
+        };
+    }
+
+    /// Whether a response body of unknown length can only be ended by
+    /// closing the connection (an HTTP/1.0 client has no chunked coding).
+    pub fn endsByClose(x: *const Exchange) bool {
+        return switch (x.*) {
+            .h1 => |*e| e.request.head.version == .@"HTTP/1.0",
+        };
+    }
+
+    /// Sends a response with all of its body (none for HEAD).
+    pub fn respond(x: *Exchange, status: u16, reason: ?[]const u8, headers: []const Header, body: []const u8, keep_alive: bool) !void {
+        return switch (x.*) {
+            .h1 => |*e| e.request.respond(body, .{
+                .status = @fromBackingInt(@intCast(status)),
+                .reason = reason,
+                .keep_alive = keep_alive,
+                // std's `respond` checks each header for CRLF where safety
+                // checks are on, which a joined one has.
+                .extra_headers = if (std.debug.runtime_safety) headers else try joinHeaders(e.arena, headers),
+            }),
+        };
+    }
+
+    /// Sends a 304, 204 or 1xx: no body, and no length either.
+    pub fn respondNoBody(x: *Exchange, status: u16, reason: ?[]const u8, headers: []const Header, keep_alive: bool) !void {
+        return switch (x.*) {
+            .h1 => |*e| respondWithoutBody(e.request, status, reason, headers, keep_alive),
+        };
+    }
+
+    /// Sends the response head, for a body written after through the
+    /// returned `Body`: of `length` bytes, or of unknown length (chunked;
+    /// ended by closing, without keep-alive, where `endsByClose`).
+    pub fn respondStreaming(x: *Exchange, status: u16, reason: ?[]const u8, headers: []const Header, length: ?u64, keep_alive: bool) !Body {
+        return switch (x.*) {
+            .h1 => |*e| .{ .h1 = try e.request.respondStreaming(e.buffer, .{
+                .content_length = length,
+                .respond_options = .{
+                    .status = @fromBackingInt(@intCast(status)),
+                    .reason = reason,
+                    .keep_alive = keep_alive,
+                    .extra_headers = try joinHeaders(e.arena, headers),
+                    .transfer_encoding = if (length == null and e.request.head.version == .@"HTTP/1.0") .none else null,
+                },
+            }) },
+        };
+    }
+};
+
+/// An HTTP/1.1 (or 1.0) request, read by `std.http.Server`.
+pub const H1 = struct {
+    request: *std.http.Server.Request,
+    /// For the request body as it is read, then the response body as it
+    /// is written.
+    buffer: []u8,
+    /// The request's: joined headers live here.
+    arena: std.mem.Allocator,
+};
+
+pub const FieldIterator = union(enum) {
+    h1: std.http.HeaderIterator,
+
+    pub fn next(it: *FieldIterator) ?Header {
+        return switch (it.*) {
+            .h1 => |*i| i.next(),
+        };
+    }
+};
+
+/// A response body being written. Stays where it is while written: its
+/// writer is part of it.
+pub const Body = union(enum) {
+    h1: std.http.BodyWriter,
+
+    pub fn writer(b: *Body) *Io.Writer {
+        return switch (b.*) {
+            .h1 => |*w| &w.writer,
+        };
+    }
+
+    /// Whether the body is not sent at all (HEAD): what is written is
+    /// counted and dropped.
+    pub fn isEliding(b: *const Body) bool {
+        return switch (b.*) {
+            .h1 => |*w| w.isEliding(),
+        };
+    }
+
+    /// Ends the body, and sends what is buffered.
+    pub fn end(b: *Body) !void {
+        return switch (b.*) {
+            .h1 => |*w| w.end(),
+        };
+    }
+};
+
+/// A 304, 204 or 1xx: no Content-Length at all (`respond` would send
+/// `content-length: 0`, which for a 304 claims an empty representation).
+fn respondWithoutBody(request: *std.http.Server.Request, status: u16, reason: ?[]const u8, headers: []const Header, keep_alive: bool) !void {
+    // Any request body has been read in full by now (`Handler.serve`).
+    const ka = keep_alive and request.head.keep_alive;
+    if (ka) request.server.reader.state = .ready;
+    const out = request.server.out;
+    const st: std.http.Status = @fromBackingInt(@intCast(status));
+    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason orelse st.phrase() orelse "" });
+    switch (request.head.version) {
+        .@"HTTP/1.0" => if (ka) try out.writeAll("connection: keep-alive\r\n"),
+        .@"HTTP/1.1" => if (!ka) try out.writeAll("connection: close\r\n"),
+    }
+    for (headers) |hd| {
+        var vecs: [4][]const u8 = .{ hd.name, ": ", hd.value, "\r\n" };
+        try out.writeVecAll(&vecs);
+    }
+    try out.writeAll("\r\n");
+    try out.flush();
+}
+
+/// `headers` as the one header std's server writes the same bytes for:
+/// the first's name, and a value that runs on through the others
+/// ("v1\r\nName2: v2..."). std writes each header with `writeVecAll` of
+/// four pieces, a third of a small hit's CPU; one header is one call.
+/// Only for writing: rules and checks see `headers` as they are.
+fn joinHeaders(arena: std.mem.Allocator, headers: []const Header) ![]const Header {
+    if (headers.len < 2) return headers;
+    var len: usize = headers[0].value.len;
+    for (headers[1..]) |hd| len += 2 + hd.name.len + 2 + hd.value.len;
+    const v = try arena.alloc(u8, len);
+    var at: usize = 0;
+    for (headers, 0..) |hd, i| {
+        if (i > 0) {
+            for ([_][]const u8{ "\r\n", hd.name, ": " }) |part| {
+                @memcpy(v[at..][0..part.len], part);
+                at += part.len;
+            }
+        }
+        @memcpy(v[at..][0..hd.value.len], hd.value);
+        at += hd.value.len;
+    }
+    std.debug.assert(at == len);
+    const one = try arena.alloc(Header, 1);
+    one[0] = .{ .name = headers[0].name, .value = v };
+    return one;
+}
+
+test joinHeaders {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hs: []const Header = &.{ .{ .name = "A", .value = "1" }, .{ .name = "Bee", .value = "" }, .{ .name = "C", .value = "x y" } };
+    const one = try joinHeaders(a, hs);
+    try std.testing.expectEqual(1, one.len);
+    var w: std.Io.Writer.Allocating = .init(a);
+    for (one) |hd| try w.writer.print("{s}: {s}\r\n", .{ hd.name, hd.value });
+    try std.testing.expectEqualStrings("A: 1\r\nBee: \r\nC: x y\r\n", w.written());
+    try std.testing.expectEqual(hs.ptr, (try joinHeaders(a, hs[0..1])).ptr);
+}

@@ -11,6 +11,7 @@ pub const memcache = @import("memcache.zig");
 pub const thread = @import("thread.zig");
 pub const parent = @import("parent.zig");
 pub const handler = @import("handler.zig");
+pub const exchange = @import("exchange.zig");
 pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const udi = @import("udi.zig");

@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const Handler = @import("handler.zig").Handler;
+const Exchange = @import("exchange.zig").Exchange;
 const Counted = @import("counted.zig").Counted;
 const dscp = @import("dscp.zig");
 const remap = @import("remap.zig");
@@ -320,7 +321,8 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             return;
         };
         client.requests += 1;
-        const keep_alive = h.serve(arena_state.allocator(), &request, &client, body_buffer, deadline) catch {
+        var ex: Exchange = .{ .h1 = .{ .request = &request, .buffer = body_buffer, .arena = arena_state.allocator() } };
+        const keep_alive = h.serve(arena_state.allocator(), &ex, &client, deadline) catch {
             clean = false;
             return;
         };
