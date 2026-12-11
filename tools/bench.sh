@@ -20,7 +20,9 @@
 # requests, its RSS, and how many requests reached the origin while
 # measuring (0 for a hit scenario, or it isn't measuring hits).
 # other-cpu is how many CPUs other programs used during the scenario,
-# anywhere on the machine (not kernel threads). Only root can keep them
+# anywhere on the machine: all CPUs' busy time less the proxy's, the
+# origin's, h2load's and the helpers', and kernel threads'. Short-lived
+# processes, as a test suite runs, count too. Only root can keep them
 # off the benchmark's CPUs, and where they land there, the proxy's or
 # h2load's threads wait a time slice for them: p99 and req/s get worse,
 # CPU per request does not. A run where a round's other-cpu reaches 0.5
@@ -237,20 +239,22 @@ stop_proxy() {
 }
 
 cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$proxy_pid/stat"; }
-# "now TICKS", the time since boot, then "PID TICKS STARTED" for every
-# process but kernel threads and the benchmark's
-# own (this shell and its children, h2load and the helpers; the proxy;
-# the origin): its CPU so far. Not its reaped children's: a parent
-# reaping a child gains all of that child's CPU at once.
-others_ticks() {
-  awk -v skip=" $$ $proxy_pid $origin_pid " -v hz="$ticks_per_s" 'BEGIN {
-    getline up < "/proc/uptime"; split(up, u, " "); print "now", int(u[1] * hz)
-  }
-  FNR == 1 {
-    pid = FILENAME; gsub(/[^0-9]/, "", pid); line = $0; sub(/^.*\) /, "", line); split(line, a, " ")
-    if (a[2] != 2 && pid != 2 && !index(skip, " " pid " ") && !index(skip, " " a[2] " ")) print pid, a[12] + a[13], a[20]
-  }' /proc/[0-9]*/stat 2>/dev/null || true
+# Ticks: what all CPUs spent running anything (user, nice, system), and
+# what kernel threads spent, part of which is the benchmark's network.
+busy_ticks() { awk '$1 == "cpu" { print $2 + $3 + $4; exit }' /proc/stat; }
+# A process can end while awk reads it, which as an input file stops
+# awk; getline only fails that read.
+kthread_ticks() {
+  awk 'BEGIN {
+    for (i = 1; i < ARGC; i++) {
+      if ((getline line < ARGV[i]) <= 0) continue
+      close(ARGV[i]); pid = ARGV[i]; gsub(/[^0-9]/, "", pid); sub(/^.*\) /, "", line); split(line, a, " ")
+      if (a[2] == 2 || pid == 2) t += a[12] + a[13]
+    }
+    print t + 0
+  }' /proc/[0-9]*/stat
 }
+origin_ticks() { awk '{ print $14 + $15 }' "/proc/$origin_pid/stat"; }
 rss_mb() { awk '/^VmRSS/ { printf "%d", $2 / 1024 }' "/proc/$proxy_pid/status"; }
 
 # --- scenarios: NAME RAM URLS_FILE CONNECTIONS REQUESTS ---
@@ -301,8 +305,11 @@ printf 'round\tscenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\t
 run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   local round=$1; shift
   local proxy=$1 name=$2 file=$work/$3 c=$4 n=$5 warm=$6 out before after o0 o1
-  local others0 t0=$EPOCHREALTIME
-  others0=$(others_ticks)
+  local t0=$EPOCHREALTIME b0 k0 p0 g0
+  b0=$(busy_ticks) k0=$(kthread_ticks) p0=$(cpu_ticks) g0=$(origin_ticks)
+  # times, run here and not in a subshell, gives this shell's CPU and its
+  # reaped children's: h2load and the helpers.
+  times > "$work/times0"
   local client_cpus=$client_cpus t=$cores
   [ "$7" = w ] && { client_cpus=$wide_cpus; t=$wide_n; }
   # heavy-1k's host picks the rule with the rules; its headers are what
@@ -333,11 +340,14 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$n" "${hdrs[@]}" -i "$file" 2>&1) || true
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   after=$(cpu_ticks)
+  times > "$work/times1"
+  local b1 k1 p1 g1 t1=$EPOCHREALTIME
+  b1=$(busy_ticks) k1=$(kthread_ticks) p1=$(cpu_ticks) g1=$(origin_ticks)
   o1=$(origin_count)
   python3 -I - "$out" "$proxy" "$name" "$before" "$after" "$ticks_per_s" "$(rss_mb)" "$((o1 - o0))" "$round" \
-    "$others0" "$(others_ticks)" "$t0" "$EPOCHREALTIME" >> "$raw" <<'PY'
+    "$((b1 - b0 - (k1 - k0) - (p1 - p0) - (g1 - g0)))" "$(cat "$work/times0")" "$(cat "$work/times1")" "$t0" "$t1" >> "$raw" <<'PY'
 import re, sys
-out, proxy, name, before, after, hz, rss, origin, rnd, others0, others1, t0, t1 = sys.argv[1:]
+out, proxy, name, before, after, hz, rss, origin, rnd, busy, times0, times1, t0, t1 = sys.argv[1:]
 def grab(pat, default="-"):
     m = re.search(pat, out)
     return m.groups() if m else None
@@ -357,18 +367,10 @@ if not fin or not rq:
 scale = {"B": 1e-6, "KB": 1e-3, "MB": 1, "GB": 1e3}[fin[2]]
 done = int(rq[1]) or 1
 cpu = (int(after) - int(before)) / int(hz)
-# A process that started during the scenario counts in full; one that
-# ended during it does not count, nor one the first look missed.
-start = {f[0]: f[1:] for f in (l.split() for l in others0.splitlines())}
-ticks = 0
-for pid, t, *began in (l.split() for l in others1.splitlines()):
-    if pid == "now":
-        continue
-    if pid in start:
-        ticks += int(t) - int(start[pid][0])
-    elif began and int(began[0]) >= int(start["now"][0]):
-        ticks += int(t)
-other = max(ticks, 0) / int(hz) / (float(t1) - float(t0))
+# times: this shell's user and system CPU, then its reaped children's.
+def ours(t):
+    return sum(int(m) * 60 + float(x) for m, x in re.findall(r"(\d+)m([\d.]+)s", t))
+other = max(int(busy) / int(hz) - (ours(times1) - ours(times0)), 0) / (float(t1) - float(t0))
 print("\t".join([rnd, name, proxy, f"{float(fin[0]):.0f}", f"{float(fin[1]) * scale:.1f}",
                  ms(tm[2]) if tm else "-", ms(tm[4]) if tm else "-", ms(tm[1]) if tm else "-",
                  f"{cpu * 10000 / done:.3f}", rss, origin, rq[3], f"{other:.2f}"]))
