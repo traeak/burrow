@@ -67,6 +67,30 @@ pub fn isHopByHop(name: []const u8) bool {
     return false;
 }
 
+/// Whether a `Connection` field in `fields` names `name`: the sender's
+/// connection options, which a proxy removes with `Connection` before it
+/// forwards a message (RFC 9110 §7.6.1).
+pub fn listedInConnection(fields: []const Field, name: []const u8) bool {
+    for (fields) |f| {
+        if (!std.ascii.eqlIgnoreCase(f.name, "Connection")) continue;
+        var it = std.mem.tokenizeAny(u8, f.value, ", \t");
+        while (it.next()) |t| if (std.ascii.eqlIgnoreCase(t, name)) return true;
+    }
+    return false;
+}
+
+test listedInConnection {
+    const fields = [_]Field{
+        .{ .name = "connection", .value = "keep-alive, X-Opt" },
+        .{ .name = "Connection", .value = "\tother" },
+        .{ .name = "X-Opt", .value = "1" },
+    };
+    try std.testing.expect(listedInConnection(&fields, "x-opt"));
+    try std.testing.expect(listedInConnection(&fields, "Other"));
+    try std.testing.expect(!listedInConnection(&fields, "X-Op"));
+    try std.testing.expect(!listedInConnection(fields[2..], "X-Opt"));
+}
+
 /// A field burrow keeps with a response whose body a plugin changed: the
 /// parent's strong ETag, which the stored (weak) one was made from, so a
 /// 304 to it still freshens the stored response. burrow's own: never sent

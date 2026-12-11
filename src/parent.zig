@@ -1009,6 +1009,8 @@ fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: 
     if (proxy) |p| if (p.authorization) |a| try w.print("Proxy-Authorization: {s}\r\n", .{a});
     for (fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
+        // The client's connection options (RFC 9110 §7.6.1).
+        if (http.listedInConnection(fields, f.name)) continue;
         if (std.mem.indexOfAny(u8, f.name, "\r\n:") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
         try w.print("{s}: {s}\r\n", .{ f.name, f.value });
     }
@@ -1076,7 +1078,13 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
         h.content_length = null;
         h.keep_alive = false;
     }
-    h.fields = fields.items;
+    // The parent's connection options go no further than burrow: not to
+    // clients, not into the cache (RFC 9110 §7.6.1).
+    var kept: std.ArrayList(Field) = try .initCapacity(arena, fields.items.len);
+    for (fields.items) |f| {
+        if (!http.listedInConnection(fields.items, f.name)) kept.appendAssumeCapacity(f);
+    }
+    h.fields = kept.items;
     return h;
 }
 
@@ -1088,6 +1096,29 @@ test "split uri" {
     const u = splitUri("http://example.com").?;
     try std.testing.expectEqualStrings("/", u.path);
     try std.testing.expectEqual(@as(?u16, null), u.port);
+}
+
+test "parse head drops the fields Connection names (RFC 9110 §7.6.1)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const h = try parseHead(a.allocator(), "HTTP/1.1 200 OK\r\nA: 1\r\nConnection: a, Keep-Alive\r\nKeep-Alive: timeout=5\r\nB: 2\r\nconnection: b\r\nC: 3\r\nContent-Length: 0\r\n\r\n");
+    try std.testing.expect(!http.has(h.fields, "A") and !http.has(h.fields, "B"));
+    try std.testing.expect(http.has(h.fields, "C"));
+    try std.testing.expect(h.keep_alive);
+}
+
+test "a request's connection options are not sent on" {
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const t = splitUri("http://p.example/x").?;
+    try writeHead(&w, "GET", t, 80, .plain, null, &.{
+        .{ .name = "Connection", .value = "X-Hop" },
+        .{ .name = "X-Hop", .value = "1" },
+        .{ .name = "X-Kept", .value = "2" },
+    }, null, null);
+    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "X-Hop") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "X-Kept: 2\r\n") != null);
 }
 
 test "parse head keeps any content-encoding" {
