@@ -4,7 +4,9 @@
 //!
 //! Regenerate `testdata/go_golden.tsv` from a trafficcontrol checkout with
 //! the generator in `testdata/go_golden_gen.go.txt`, added to the module
-//! by an overlay rather than written into it:
+//! by an overlay rather than written into it (its imports name the module
+//! github.com/apache/trafficcontrol/v8: change them to match the checkout's
+//! go.mod if that differs):
 //!
 //!   D=$TC/grove/zzgolden
 //!   printf '{"Replace":{"%s/main.go":"%s"}}' $D $PWD/src/testdata/go_golden_gen.go.txt > /tmp/overlay.json
