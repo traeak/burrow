@@ -1492,6 +1492,11 @@ const Lowerer = struct {
             try self.expectArgs(method_token, args, 1);
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .cidr, .value = try self.lowerCidrList(args[0]) } } };
         }
+        // isSet() reads a state as a flag; it is set to anything at all.
+        if (accessor == .state and std.mem.eql(u8, method, "isSet")) {
+            try self.expectArgs(method_token, args, 0);
+            return .{ .cond = .{ .subject = subject, .match = .{ .kind = .exists } } };
+        }
         if (std.mem.eql(u8, method, "exists")) {
             if (accessor != .header and accessor != .cookie and accessor != .query_param and accessor != .state) {
                 return self.fail(method_token, "exists() applies to header(...), cookie(...), queryParam(...) and states", .{});
@@ -1625,6 +1630,11 @@ const Lowerer = struct {
             return self.failNode(node, "this session field holds a number, 0-{d}; only a flag is true or false", .{field.max()})
         else
             return self.lowerValue(node);
+        return self.literalValue(text, node);
+    }
+
+    /// A value of one literal part, text, written at node.
+    fn literalValue(self: *Lowerer, text: []const u8, node: Node.Index) Error!plan.Value {
         const start = std.math.cast(u16, self.parts.items.len) orelse return self.failNode(node, "too many value parts", .{});
         try self.parts.append(self.a, .{ .literal = try self.internText(text, node) });
         if (std.math.maxInt(u16) < self.parts.items.len) {
@@ -2025,7 +2035,13 @@ const Lowerer = struct {
             if (self.stateIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
                 if (std.mem.eql(u8, method, "set")) {
                     try self.expectArgs(method_token, args, 1);
-                    _ = try self.emit(.{ .set_state = .{ .index = @intCast(i), .value = try self.lowerValue(args[0]) } }, token);
+                    // As a flag, as header_rewrite's set-state-flag: true
+                    // sets "1", false clears.
+                    const value: ?plan.Value = if (self.isBoolLiteral(args[0]))
+                        (if (try self.boolLiteral(args[0], "a state's set")) try self.literalValue("1", args[0]) else null)
+                    else
+                        try self.lowerValue(args[0]);
+                    _ = try self.emit(.{ .set_state = .{ .index = @intCast(i), .value = value } }, token);
                     return;
                 }
                 if (std.mem.eql(u8, method, "clear")) {
@@ -2033,7 +2049,7 @@ const Lowerer = struct {
                     _ = try self.emit(.{ .set_state = .{ .index = @intCast(i), .value = null } }, token);
                     return;
                 }
-                return self.fail(method_token, "a state has set(value) and clear(), and is tested and used in values as it is: if (tier.eql(\"gold\")), setHeader(\"X\", tier)", .{});
+                return self.fail(method_token, "a state has set(value), set(true), set(false) and clear(), and is tested and used in values as it is: if (tier.eql(\"gold\")), if (paid.isSet()), setHeader(\"X\", tier)", .{});
             }
             if (self.sessionRef(recv)) |field| {
                 if (!std.mem.eql(u8, method, "set")) {

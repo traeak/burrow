@@ -907,6 +907,7 @@ pub fn send_response(resp: burrow.ClientResponse) void {
 | --- | --- |
 | `tier.set(value)` | Sets the state to a value, built as a header's is. |
 | `tier.clear()` | Unsets it. |
+| `paid.set(true)`, `paid.set(false)`, `paid.isSet()` | The state as a flag, as Traffic Server's header_rewrite `STATE-FLAG`: `set(true)` sets it to `1`, `set(false)` unsets it as `clear()` does, and `isSet()` tests that it is set to anything, as `exists()` does. |
 | `tier.exists()`, `tier.eql("gold")`, `tier.matches(...)`, ... | Tests it, as a header's value; one not set doesn't exist and matches nothing. |
 | `level.eql(2)`, `level.lt(n)`, `level.gt(n)`, `level.in(lo, hi)` | Tests it as a number, as Traffic Server's header_rewrite `STATE-INT8` and `STATE-INT16`: one not set is 0, so `level.lt(1)` holds, and one that isn't plain decimal digits, such as `"-1"` or `"2a"`, is no number and passes none of them. `eql` with a number compares numbers, so `"02"` is 2; with a string, as `eql("2")`, it compares text. |
 | `tier` in a value, as in `setHeader("X-Tier", tier)` | Its value, or nothing when it isn't set. |

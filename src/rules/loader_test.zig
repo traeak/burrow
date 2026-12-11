@@ -2210,7 +2210,7 @@ test "states are checked when the rules load" {
         .{ head ++ "const s = burrow.state(\"a\", \"b\");\n" ++ remap, 2, "burrow.state takes the state's name" },
         .{ head ++ "const s = burrow.state(\"a\");\nconst t = burrow.state(\"a\");\n" ++ remap, 3, "state \"a\" is already declared, as s" },
         .{ head ++ "const s = burrow.state(\"a\");\nconst s = burrow.counter(\"b\");\n" ++ remap, 3, "'s' is already declared" },
-        .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.append(\"x\");\n}", 4, "a state has set(value) and clear()" },
+        .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.append(\"x\");\n}", 4, "a state has set(value), set(true), set(false) and clear()" },
         .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.set();\n}", 4, "takes 1 argument(s), not 0" },
         .{ head ++ "const s = burrow.state(\"a\");\npub fn remap() void {\n    s.clear(\"x\");\n}", 4, "takes 0 argument(s), not 1" },
         .{ head ++ "pub fn remap() void {\n    t.set(\"a\");\n}", 3, "" },
@@ -2830,6 +2830,48 @@ test "lt and gt test a number against one end, as header_rewrite's < and >" {
     }
 }
 
+test "a state is a flag with set(true), set(false) and isSet(), as header_rewrite's STATE-FLAG" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const paid = burrow.state("paid");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-Paid").exists()) {
+        \\        paid.set(true);
+        \\    }
+        \\    if (req.header("X-Refund").exists()) {
+        \\        paid.set(false);
+        \\    }
+        \\    if (paid.isSet()) {
+        \\        req.setHeader("X-Set", paid);
+        \\    }
+        \\    if (!paid.isSet()) {
+        \\        req.setHeader("X-Unset", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    const Case = struct { headers: []const []const u8, set: []const []const u8, unset: []const []const u8 };
+    const cases = [_]Case{
+        .{ .headers = &.{}, .set = &.{}, .unset = &.{"1"} },
+        .{ .headers = &.{"X-Paid"}, .set = &.{"1"}, .unset = &.{} },
+        .{ .headers = &.{ "X-Paid", "X-Refund" }, .set = &.{}, .unset = &.{"1"} },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("headers {any}\n", .{c.headers});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        for (c.headers) |name| {
+            try host.addField(.client_request, name, "1");
+        }
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try expectHeader(&host, .client_request, "X-Set", c.set);
+        try expectHeader(&host, .client_request, "X-Unset", c.unset);
+    }
+}
+
 test "a state tested against a number reads its text as one, 0 while unset" {
     const source =
         \\const burrow = @import("burrow");
@@ -2903,6 +2945,7 @@ test "lt and gt are checked when the rules load" {
         .{ "level.lt(0)", "no number is less than 0" },
         .{ "level.in(5, 2)", "range 5-2 is empty" },
         .{ "level.gt(\"2\")", "a number takes a plain decimal number" },
+        .{ "level.isSet(1)", "takes 0 argument(s), not 1" },
     };
     inline for (cases) |c| {
         try expectRejected(head ++ c[0] ++ tail, 6, c[1]);
