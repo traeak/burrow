@@ -43,6 +43,9 @@ pub const CacheObj = struct {
     /// Bytes counted against the cache: the body and the response fields.
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
+    /// A background validation of it is under way (RFC 5861 §3): one at
+    /// a time, however many requests are served it stale meanwhile.
+    revalidating: std.atomic.Value(bool) = .init(false),
     /// Set while the body is still arriving (`createFilling`): only its
     /// first `Fill.wait` bytes are there yet. A windowed fill (one too
     /// large to keep) never has its whole body here at all.

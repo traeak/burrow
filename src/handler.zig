@@ -536,7 +536,18 @@ const Request = struct {
         if (try cache.lookup(key, &from_disk)) |obj| mem: {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
-            const reuse = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
+            const reuse = switch (rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic)) {
+                // RFC 5861 §3: served stale, while a task of its own
+                // validates it; or, where that cannot be done, validated
+                // first, as any stale response.
+                .stale_while_revalidate => if (r.mayRevalidateLater()) {
+                    r.cache_status = "hit-stale";
+                    r.result = if (from_disk) .disk_stale else .mem_stale;
+                    r.revalidateLater(rule, cache, key, obj);
+                    return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
+                } else .must_revalidate_can_stale,
+                else => |v| v,
+            };
             r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
             if (reuse == .can) {
                 r.result = if (from_disk) .disk_hit else .mem_hit;
@@ -645,6 +656,125 @@ const Request = struct {
         if (f.sent) |failure| return .{ .sent = failure };
         return .{ .obj = f.failure() };
     }
+
+    /// Whether this request can be repeated on a task of its own, with
+    /// no client (`Revalidation`): only where no rules or plugin act on
+    /// the parent's request or response, which may answer the client.
+    fn mayRevalidateLater(r: *const Request) bool {
+        return !r.rule_set.has(.send_request) and !r.rule_set.has(.read_response);
+    }
+
+    /// Validates `obj` with the parent on a task of its own, once this
+    /// request has been served it stale (RFC 5861 §3): what the parent
+    /// answers replaces it as a validation in the foreground would. One
+    /// at a time per object; where none can start, the next request
+    /// tries again.
+    fn revalidateLater(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, obj: *CacheObj) void {
+        if (obj.revalidating.swap(true, .acq_rel)) return;
+        const h = r.h;
+        const job = Revalidation.create(r, rule, cache, key, obj) catch {
+            obj.revalidating.store(false, .release);
+            return;
+        };
+        h.fills.concurrent(h.io, Revalidation.run, .{job}) catch job.destroy();
+    }
+
+    /// A stale response's validation in the background, for a request
+    /// that may no longer have a client: a copy of it, in an arena of its
+    /// own, holding its rules' version and the object.
+    const Revalidation = struct {
+        arena: std.heap.ArenaAllocator,
+        req: Request,
+        rule: *const remap.Rule,
+        cache: *const NamedCache,
+        key: []const u8,
+        obj: *CacheObj,
+        /// Never watched: nothing here waits on a client.
+        deadline: Deadline,
+        mark: dscp.Mark = .{ .handle = null },
+        session_word: u64 = 0,
+
+        fn create(r: *const Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, obj: *CacheObj) !*Revalidation {
+            const h = r.h;
+            const j = try h.gpa.create(Revalidation);
+            errdefer h.gpa.destroy(j);
+            j.* = .{
+                .arena = .init(h.gpa),
+                .req = undefined,
+                .rule = rule,
+                .cache = cache,
+                .key = "",
+                .obj = obj,
+                .deadline = .initWake(h.io, .{ .context = j, .call = ignoreDeadline }),
+            };
+            errdefer j.arena.deinit();
+            const a = j.arena.allocator();
+            j.key = try a.dupe(u8, key);
+            const fields = try a.alloc(Field, r.fields.len);
+            for (fields, r.fields) |*to, f| to.* = .{ .name = try a.dupe(u8, f.name), .value = try a.dupe(u8, f.value) };
+            j.req = .{
+                .h = h,
+                .g = r.g,
+                .arena = a,
+                // Never used: with no rules on the parent's request or
+                // response, fetching writes nothing to a client.
+                .ex = undefined,
+                .method = try a.dupe(u8, r.method),
+                .rule = rule,
+                .rule_set = r.rule_set,
+                .mapped = switch (r.mapped) {
+                    .suffix => |v| .{ .suffix = try a.dupe(u8, v) },
+                    .path => |v| .{ .path = try a.dupe(u8, v) },
+                },
+                .changed_target = if (r.changed_target) |t| try a.dupe(u8, t) else null,
+                .cache_url = try a.dupe(u8, r.cache_url),
+                .target = try a.dupe(u8, r.target),
+                .from_uri = try a.dupe(u8, r.from_uri),
+                .fields = fields,
+                .now = r.now,
+                .deadline = &j.deadline,
+                .mark = &j.mark,
+                .session_word = &j.session_word,
+                .txn_id = r.txn_id,
+                .session_id = r.session_id,
+                .txn_count = r.txn_count,
+                .request_id = try a.dupe(u8, r.request_id),
+                .keep_alive = false,
+                .logging = false,
+                .no_store = r.no_store,
+                .origin_timeouts = r.origin_timeouts,
+            };
+            // Held last: nothing above can fail after.
+            _ = r.g.retain();
+            _ = obj.retain();
+            return j;
+        }
+
+        fn ignoreDeadline(_: *anyopaque, _: watchdog.Phase) void {}
+
+        fn run(j: *Revalidation) void {
+            defer j.destroy();
+            const r = &j.req;
+            r.now = Io.Clock.real.now(r.h.io).toSeconds();
+            switch (r.fetch(j.rule, j.cache, j.key, j.obj)) {
+                .obj => |o| o.release(),
+                .relay => |rl| {
+                    var got = rl.got;
+                    got.finish(r.h.io);
+                },
+                .sent => {},
+            }
+        }
+
+        fn destroy(j: *Revalidation) void {
+            const gpa = j.req.h.gpa;
+            j.obj.revalidating.store(false, .release);
+            j.obj.release();
+            j.req.g.release();
+            j.arena.deinit();
+            gpa.destroy(j);
+        }
+    };
 
     const Fetched = union(enum) {
         obj: *CacheObj,

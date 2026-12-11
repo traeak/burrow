@@ -38,6 +38,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -cfg conf/burrow.zon
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
+tools/check-cache.sh               # stale-while-revalidate, end to end
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
@@ -441,10 +442,18 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   fetches the full response. `no-cache` responses are stored and validated
   on every use. Client `If-None-Match` and `If-Modified-Since` are
   answered by burrow with a 304 when the response satisfies them.
-- **Stale (§4.2.4):** served only when the parent cannot be reached or
+- **Stale (§4.2.4):** served when the parent cannot be reached or
   answers 5xx while validating, and never with `no-cache`,
   `must-revalidate`, `proxy-revalidate` or `s-maxage` (the 5xx is passed on
   instead). A client's `max-stale` is honoured.
+- **stale-while-revalidate (RFC 5861 §3):** within its window, a stale
+  response is served at once while a task of its own validates it with
+  the parent; one validation at a time per response, however many
+  clients are served it meanwhile. Not where serving stale is forbidden
+  (above, `s-maxage` included), nor to a client that asked for a fresher
+  response, or for `no-store`. Where a rules file or plugin acts on the
+  parent's request or response (`send_request`, `read_response`), the
+  stale response is validated first instead, as any other.
 - **CDN-Cache-Control (RFC 9213):** when a response has a valid, non-empty
   `CDN-Cache-Control` (a Structured Fields Dictionary), burrow follows its
   directives in place of `Cache-Control`'s, and ignores `Expires`: say,
@@ -761,7 +770,7 @@ requests are not counted.
 - **`requests`**: every request that got a response, by how it was
   answered (the access log's `result`): from memory or the disk tier,
   fresh (`*_hit`), after a 304 (`*_revalidated`), stale because the
-  parents failed (`*_stale`); `miss` when a parent was asked with
+  parents failed or under `stale-while-revalidate` (`*_stale`); `miss` when a parent was asked with
   nothing usable stored (its failures included); `write_through` for
   unsafe methods, `not_cached` for methods never cached (OPTIONS,
   TRACE), `error_response` for burrow's own errors (no rule, refused,

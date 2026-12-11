@@ -25,6 +25,10 @@ pub const Reuse = enum {
     /// or answers 5xx, the stored response may be served stale (§4.2.4,
     /// §4.3.3).
     must_revalidate_can_stale,
+    /// Serve it stale now, and validate it with the parent in the
+    /// background (RFC 5861 §3: `stale-while-revalidate`, within its
+    /// window).
+    stale_while_revalidate,
 };
 
 /// Status codes defined as heuristically cacheable (RFC 9110 §15.1).
@@ -566,6 +570,14 @@ pub fn reuse(req_cc: ?CacheControl, s: Stored, now: i64, h: Heuristic) Reuse {
         // §5.2.1.1: "Unless the max-stale request directive is also
         // present, the client does not wish to receive a stale response."
         if (rc.has("max-age")) return .must_revalidate;
+    }
+    // RFC 5861 §3: stale for at most the window, while it is validated
+    // in the background; but not for a client that asked that no
+    // response to it be stored (§5.2.1.5), which that validation would.
+    switch (s.cc.delta("stale-while-revalidate")) {
+        .value => |w| if (age - lifetime <= w and !(if (req_cc) |rc| rc.has("no-store") else false))
+            return .stale_while_revalidate,
+        .invalid, .absent => {},
     }
     return .must_revalidate_can_stale;
 }
@@ -1211,6 +1223,22 @@ test "§4, §4.2.4, §5.2: reuse" {
     try testing.expectEqual(Reuse.can, try r(ar, "max-stale=10", "max-age=60", 70));
     try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "max-stale=10", "max-age=60", 71));
     try testing.expectEqual(Reuse.must_revalidate, try r(ar, "max-stale", "max-age=60, must-revalidate", 1000));
+    // RFC 5861 §3: stale-while-revalidate, within its window only, and
+    // only where serving stale is allowed at all.
+    try testing.expectEqual(Reuse.can, try r(ar, "", "max-age=60, stale-while-revalidate=30", 59));
+    try testing.expectEqual(Reuse.stale_while_revalidate, try r(ar, "", "max-age=60, stale-while-revalidate=30", 60));
+    try testing.expectEqual(Reuse.stale_while_revalidate, try r(ar, "", "max-age=60, stale-while-revalidate=30", 90));
+    try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "", "max-age=60, stale-while-revalidate=30", 91));
+    try testing.expectEqual(Reuse.stale_while_revalidate, try r(ar, "", "max-age=1, stale-while-revalidate=99999999999", 1_000_000));
+    try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "", "max-age=60, stale-while-revalidate", 61));
+    try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "", "max-age=60, stale-while-revalidate=x", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "max-age=60, must-revalidate, stale-while-revalidate=30", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "s-maxage=60, stale-while-revalidate=30", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "", "max-age=60, no-cache, stale-while-revalidate=30", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "max-age=10", "max-age=60, stale-while-revalidate=30", 61));
+    try testing.expectEqual(Reuse.must_revalidate, try r(ar, "no-cache", "max-age=60, stale-while-revalidate=30", 61));
+    try testing.expectEqual(Reuse.must_revalidate_can_stale, try r(ar, "no-store", "max-age=60, stale-while-revalidate=30", 61));
+    try testing.expectEqual(Reuse.can, try r(ar, "max-stale=5", "max-age=60, stale-while-revalidate=30", 61));
     // max-age without max-stale: no stale response.
     try testing.expectEqual(Reuse.must_revalidate, try r(ar, "max-age=1000", "max-age=60", 70));
     // Pragma is deprecated (§5.4) and has no effect.
