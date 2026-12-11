@@ -4,12 +4,15 @@
 #
 #   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
 #                  [--work DIR] [--quick] [--rev REV | --burrow BIN]
-#                  [--proxies ats,burrow]
+#                  [--proxies ats,burrow] [--rounds N]
 #
 # --rev builds that commit of burrow (default HEAD); --burrow BIN uses a
 # binary already built instead (say, of uncommitted work: build it
 # ReleaseFast). --proxies burrow (or ats) runs only that one.
 # --quick sends a tenth of the requests, to check the setup.
+# --rounds N runs the whole sweep N times (default 1), the proxies in
+# turn first, and reports each figure's median: anything else on the
+# machine then shows in one round, not in every result.
 #
 # Each scenario warms the cache, and the proxy at the measured connection
 # count, then measures: requests per second,
@@ -39,6 +42,7 @@ div=1
 build_rev=HEAD
 burrow_bin=""
 proxies="ats burrow"
+rounds=1
 while [ $# -gt 0 ]; do
   case $1 in
     --ats) ats=$2; shift 2 ;;
@@ -49,10 +53,12 @@ while [ $# -gt 0 ]; do
     --rev) build_rev=$2; shift 2 ;;
     --burrow) burrow_bin=$2; shift 2 ;;
     --proxies) proxies=${2//,/ }; shift 2 ;;
-    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --rounds) rounds=$2; shift 2 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+[[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "--rounds takes a count of 1 or more, not $rounds" >&2; exit 2; }
 [ -n "$ats" ] || { echo "usage: $0 --ats ATS_PREFIX [--cores N] [--only NAME,...] [--work DIR]" >&2; exit 2; }
 [ -x "$ats/bin/traffic_server" ] || { echo "no $ats/bin/traffic_server" >&2; exit 2; }
 command -v h2load >/dev/null || { echo "h2load is needed (nghttp2)" >&2; exit 2; }
@@ -257,10 +263,13 @@ scenarios=(
 # are memory hits depends on timing, and varies run to run.
 
 ticks_per_s=$(getconf CLK_TCK)
+# Each round's rows; results.tsv is made from them once every round ran.
+raw=$work/rounds.tsv
 results=$work/results.tsv
-printf 'scenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\n' > "$results"
+printf 'round\tscenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\n' > "$raw"
 
-run_one() { # PROXY NAME URLS C N WARM CLIENT
+run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
+  local round=$1; shift
   local proxy=$1 name=$2 file=$work/$3 c=$4 n=$5 warm=$6 out before after o0 o1
   local client_cpus=$client_cpus t=$cores
   [ "$7" = w ] && { client_cpus=$wide_cpus; t=$wide_n; }
@@ -293,9 +302,9 @@ run_one() { # PROXY NAME URLS C N WARM CLIENT
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   after=$(cpu_ticks)
   o1=$(origin_count)
-  python3 -I - "$out" "$proxy" "$name" "$before" "$after" "$ticks_per_s" "$(rss_mb)" "$((o1 - o0))" >> "$results" <<'PY'
+  python3 -I - "$out" "$proxy" "$name" "$before" "$after" "$ticks_per_s" "$(rss_mb)" "$((o1 - o0))" "$round" >> "$raw" <<'PY'
 import re, sys
-out, proxy, name, before, after, hz, rss, origin = sys.argv[1:]
+out, proxy, name, before, after, hz, rss, origin, rnd = sys.argv[1:]
 def grab(pat, default="-"):
     m = re.search(pat, out)
     return m.groups() if m else None
@@ -310,12 +319,12 @@ def ms(t):
             return f"{v:.2f}" if v < 100 else f"{v:.0f}"
     return t
 if not fin or not rq:
-    print(f"{name}\t{proxy}\tFAILED: {out.strip().splitlines()[-1] if out.strip() else 'no output'}")
+    print(f"{rnd}\t{name}\t{proxy}\tFAILED: {out.strip().splitlines()[-1] if out.strip() else 'no output'}")
     sys.exit()
 scale = {"B": 1e-6, "KB": 1e-3, "MB": 1, "GB": 1e3}[fin[2]]
 done = int(rq[1]) or 1
 cpu = (int(after) - int(before)) / int(hz)
-print("\t".join([name, proxy, f"{float(fin[0]):.0f}", f"{float(fin[1]) * scale:.1f}",
+print("\t".join([rnd, name, proxy, f"{float(fin[0]):.0f}", f"{float(fin[1]) * scale:.1f}",
                  ms(tm[2]) if tm else "-", ms(tm[4]) if tm else "-", ms(tm[1]) if tm else "-",
                  f"{cpu * 10000 / done:.3f}", rss, origin, rq[3]]))
 PY
@@ -323,23 +332,65 @@ PY
 
 selected() { [ -z "$only" ] || [[ ",$only," == *",$1,"* ]]; }
 
-for proxy in $proxies; do
-  ram=""
-  for s in "${scenarios[@]}"; do
-    read -r name sram file c n warm client <<< "$s"
-    n=$((n / div))
-    selected "$name" || continue
-    if [ "$sram" != "$ram" ]; then
-      stop_proxy
-      say "starting $proxy (memory cache $((sram / 1048576)) MiB, $cores cores)"
-      "start_$proxy" "$sram"
-      ram=$sram
-    fi
-    say "$proxy: $name"
-    run_one "$proxy" "$name" "$file" "$c" "$n" "$warm" "$client"
+read -r -a order_fwd <<< "$proxies"
+order_rev=()
+for ((i = ${#order_fwd[@]} - 1; i >= 0; i--)); do order_rev+=("${order_fwd[i]}"); done
+for round in $(seq "$rounds"); do
+  # Every other round the other proxy goes first, so drift over a run
+  # favours neither.
+  if [ $((round % 2)) = 1 ]; then order=("${order_fwd[@]}"); else order=("${order_rev[@]}"); fi
+  for proxy in "${order[@]}"; do
+    ram=""
+    for s in "${scenarios[@]}"; do
+      read -r name sram file c n warm client <<< "$s"
+      n=$((n / div))
+      selected "$name" || continue
+      if [ "$sram" != "$ram" ]; then
+        stop_proxy
+        say "round $round/$rounds: starting $proxy (memory cache $((sram / 1048576)) MiB, $cores cores)"
+        "start_$proxy" "$sram"
+        ram=$sram
+      fi
+      say "round $round/$rounds: $proxy: $name"
+      run_one "$round" "$proxy" "$name" "$file" "$c" "$n" "$warm" "$client"
+    done
+    stop_proxy
   done
-  stop_proxy
 done
+
+# One row per scenario and proxy: each figure's median over the rounds,
+# failed requests summed, and with more than one round the range of
+# cpu-s/10k, the figure to compare the proxies by.
+python3 -I - "$raw" "$rounds" "$proxies" > "$results" <<'PY'
+import statistics, sys
+raw, rounds, proxies = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
+rows = {}
+for line in open(raw).read().splitlines()[1:]:
+    f = line.split("\t")
+    rows.setdefault((f[1], f[2]), []).append(f[3:])
+def ms(v):
+    return f"{v:.2f}" if v < 100 else f"{v:.0f}"
+fmt = [lambda v: f"{v:.0f}", lambda v: f"{v:.1f}", ms, ms, ms, lambda v: f"{v:.3f}", lambda v: f"{v:.0f}", lambda v: f"{v:.0f}"]
+head = ["scenario", "proxy", "req/s", "MB/s", "p50-ms", "p99-ms", "max-ms", "cpu-s/10k", "rss-MB", "origin", "failed"]
+print("\t".join(head + (["cpu-range"] if rounds > 1 else [])))
+for proxy in proxies:
+    for (name, p), runs in rows.items():
+        if p != proxy:
+            continue
+        ok = [r for r in runs if not r[0].startswith("FAILED")]
+        if not ok:
+            print(f"{name}\t{proxy}\t{runs[-1][0]}")
+            continue
+        cols = [fmt[i](statistics.median(float(r[i]) for r in ok)) if all(r[i] != "-" for r in ok) else "-" for i in range(8)]
+        failed = sum(int(r[8]) for r in ok)
+        line = [name, proxy] + cols + [str(failed)]
+        if rounds > 1:
+            cpu = [float(r[5]) for r in ok]
+            line.append(f"{min(cpu):.3f}-{max(cpu):.3f}")
+        if len(ok) < len(runs):
+            line.append(f"FAILED in {len(runs) - len(ok)} of {len(runs)} rounds")
+        print("\t".join(line))
+PY
 
 echo
 column -t -s $'\t' "$results"
@@ -348,4 +399,5 @@ echo "burrow $rev; ATS $("$ats/bin/traffic_server" -V 2>&1 | head -1)"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
 echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."
+[ "$rounds" = 1 ] || echo " Medians of $rounds rounds; each round's rows are in $raw."
 echo " Work directory: $work)"
