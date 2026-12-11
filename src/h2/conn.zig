@@ -1172,7 +1172,8 @@ const TestClient = struct {
     out: Io.net.Stream.Writer,
     rbuf: [32 * 1024]u8 = undefined,
     wbuf: [32 * 1024]u8 = undefined,
-    payload: [frame.max_max_frame_size]u8 = undefined,
+    // Frames are at most the default size: the client never raises it.
+    payload: [frame.min_max_frame_size]u8 = undefined,
     encoder: hpack.Encoder = .{},
     decoder: hpack.Decoder,
     block: std.ArrayList(u8) = .empty,
@@ -1265,8 +1266,8 @@ test "streams are served at once, bodies read and written, fields as HTTP/1.1 pa
     try testing.expectEqualStrings("200", answers[0].status);
     try testing.expectEqualStrings("waited", answers[0].body.items);
     try testing.expectEqualStrings("went", answers[1].body.items);
-    // Stream 3 ended first: stream 1 waited on it.
-    try testing.expect(std.mem.indexOfScalar(u31, &order, 3).? < std.mem.indexOfScalar(u31, &order, 1).?);
+    // Stream 1 ended at all: it waited on stream 3, so both ran at once.
+    // (Either may end first: stream 3 wakes it before answering.)
     // Host from :authority, cookies joined (§8.2.3).
     try testing.expectEqualStrings("201", answers[2].status);
     try testing.expectEqualStrings("POST /echo [test.example] [a=1; b=2] abcdef", answers[2].body.items);
