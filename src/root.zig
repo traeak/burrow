@@ -30,6 +30,7 @@ pub const doc = @import("doc.zig");
 pub const control = @import("control.zig");
 pub const management = @import("management.zig");
 pub const listen = @import("listen.zig");
+pub const io_uring = @import("io_uring.zig");
 
 test {
     _ = @import("golden_test.zig");

@@ -4,8 +4,9 @@
 //! A copy of std/Io/Uring.zig from Zig 0.17.1, which stubs TCP, with
 //! burrow's additions marked "burrow": listen, accept, connect, reading and
 //! writing a stream, host name lookups (getaddrinfo on a thread of their
-//! own), fibers' stacks ending unwinding, new and ready fibers spread over
-//! idle threads, and the clock read through libc. Zig's standard library is MIT licensed, Copyright (c) Zig
+//! own), fibers' stacks ending unwinding, fibers kept on their thread and
+//! connections placed on the threads in turn, and the clock read through
+//! libc. Zig's standard library is MIT licensed, Copyright (c) Zig
 //! contributors; see NOTICE.
 
 const addressFromPosix = Io.Threaded.addressFromPosix;
@@ -66,8 +67,6 @@ const tracy = if (@hasDecl(@import("root"), "tracy")) @import("root").tracy else
 /// Empirically saw glibc complain about 256KB.
 const idle_stack_size = 512 * 1024;
 
-const max_idle_search = 1;
-const max_steal_ready_search = 2;
 const max_steal_free_search = 4;
 
 backing_allocator_needs_mutex: bool,
@@ -79,6 +78,11 @@ main_fiber_buffer: [
 ]u8 align(@max(@alignOf(Fiber), @alignOf(Completion))),
 log2_ring_entries: u4,
 threads: Thread.List,
+/// burrow: the thread the next new fiber is placed on, modulo the active
+/// threads (`place`).
+place_next: u32 = 0,
+/// burrow: set by the first `place`, which starts every thread.
+threads_started: bool = false,
 sync_limit: ?Io.Semaphore,
 
 stderr_writer_initialized: bool = false,
@@ -107,10 +111,11 @@ const Thread = struct {
     idle_context: Io.fiber.Context,
     current_context: *Io.fiber.Context,
     ready_queue: ?*Fiber,
+    /// burrow: fibers other threads placed here (`place`), newest first,
+    /// moved to `ready_queue` by this thread.
+    inbox: ?*Fiber,
     free_queue: ?*Fiber,
     io_uring: IoUring,
-    idle_search_index: u32,
-    steal_ready_search_index: u32,
     steal_free_search_index: u32,
     name_arena: if (tracy.enable) std.heap.ArenaAllocator.State else struct {},
     csprng: Csprng,
@@ -128,6 +133,34 @@ const Thread = struct {
             gpa.free(free_fiber.allocatedSlice());
         }
         thread.io_uring.deinit();
+    }
+
+    /// Puts `queue` at the front of this thread's ready queue.
+    fn pushReady(thread: *Thread, queue: Fiber.Queue) void {
+        while (true) queue.tail.status.queue_next = @cmpxchgWeak(
+            ?*Fiber,
+            &thread.ready_queue,
+            queue.tail.status.queue_next,
+            queue.head,
+            .acq_rel,
+            .acquire,
+        ) orelse break;
+    }
+
+    /// burrow: moves the fibers placed here to the ready queue, oldest
+    /// first.
+    fn takeInbox(thread: *Thread) void {
+        if (@atomicLoad(?*Fiber, &thread.inbox, .monotonic) == null) return;
+        var newest = @atomicRmw(?*Fiber, &thread.inbox, .Xchg, null, .acquire) orelse return;
+        const tail = newest;
+        var head: ?*Fiber = null;
+        while (true) {
+            const next = newest.status.queue_next;
+            newest.status.queue_next = head;
+            head = newest;
+            newest = next orelse break;
+        }
+        thread.pushReady(.{ .head = head.?, .tail = tail });
     }
 
     fn currentFiber(thread: *Thread) *Fiber {
@@ -170,6 +203,9 @@ const Fiber = struct {
     },
     cancel_status: CancelStatus,
     cancel_protection: CancelProtection,
+    /// burrow: whether this fiber's children go to the threads in turn
+    /// (`placeChildrenInTurn`), or stay on the thread that started them.
+    place_children: bool,
     name: if (tracy.enable) [*:0]const u8 else void,
 
     var next_name: u64 = 0;
@@ -380,7 +416,7 @@ const Fiber = struct {
                 // so propagate the cancelation to the group.
                 if (fiber.status.awaiting_group.cancel(ev, null)) {
                     fiber.status = .{ .queue_next = null };
-                    _ = ev.schedule(.current(), .{ .head = fiber, .tail = fiber });
+                    Thread.current().pushReady(.{ .head = fiber, .tail = fiber });
                 }
             },
             _ => |awaiting| {
@@ -868,10 +904,12 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
         .status = .{ .queue_next = null },
         .cancel_status = .unrequested,
         .cancel_protection = .unblocked,
+        .place_children = false,
         .name = if (tracy.enable) "main task",
     };
     const main_thread = &ev.threads.allocated[0];
     Thread.self = main_thread;
+    errdefer Thread.self = null; // burrow: for `placeChildrenInTurn`
     main_thread.* = .{
         .required_align = {},
         .thread = undefined,
@@ -895,13 +933,12 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
         },
         .current_context = &main_fiber.context,
         .ready_queue = null,
+        .inbox = null,
         .free_queue = null,
         .io_uring = try .init(
             @as(u16, 1) << ev.log2_ring_entries,
             linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER,
         ),
-        .idle_search_index = 1,
-        .steal_ready_search_index = 1,
         .steal_free_search_index = 1,
         .name_arena = .{},
         .csprng = .uninitialized,
@@ -917,6 +954,7 @@ pub fn deinit(ev: *Evented) void {
     for (ev.threads.allocated[0..active_threads]) |*thread| {
         const ready_fiber = @atomicLoad(?*Fiber, &thread.ready_queue, .monotonic);
         assert(ready_fiber == null or ready_fiber == Fiber.finished); // pending async
+        assert(@atomicLoad(?*Fiber, &thread.inbox, .monotonic) == null); // pending async
     }
     ev.yield(null, .exit);
     ev.null_fd.close();
@@ -932,33 +970,15 @@ pub fn deinit(ev: *Evented) void {
     assert(active_threads == ev.threads.active); // spawned threads while there was no pending async?
     ev.backing_allocator.free(allocated_ptr[0..idle_stack_end_offset]);
     ev.* = undefined;
+    Thread.self = null; // burrow: for `placeChildrenInTurn` on another Io
 }
 
+// burrow: no stealing from other threads' ready queues (`startFiber`).
 fn findReadyFiber(ev: *Evented, thread: *Thread) ?*Fiber {
+    _ = ev;
+    thread.takeInbox();
     if (@atomicRmw(?*Fiber, &thread.ready_queue, .Xchg, Fiber.finished, .acquire)) |ready_fiber| {
         assert(ready_fiber != Fiber.finished);
-        @atomicStore(?*Fiber, &thread.ready_queue, ready_fiber.status.queue_next, .release);
-        ready_fiber.status.queue_next = null;
-        return ready_fiber;
-    }
-    const active_threads = @atomicLoad(u32, &ev.threads.active, .acquire);
-    for (0..@min(max_steal_ready_search, active_threads)) |_| {
-        defer thread.steal_ready_search_index += 1;
-        if (thread.steal_ready_search_index == active_threads) thread.steal_ready_search_index = 0;
-        const steal_ready_search_thread =
-            &ev.threads.allocated[0..active_threads][thread.steal_ready_search_index];
-        if (steal_ready_search_thread == thread) continue;
-        const ready_fiber =
-            @atomicLoad(?*Fiber, &steal_ready_search_thread.ready_queue, .monotonic) orelse continue;
-        if (ready_fiber == Fiber.finished) continue;
-        if (@cmpxchgWeak(
-            ?*Fiber,
-            &steal_ready_search_thread.ready_queue,
-            ready_fiber,
-            null,
-            .acquire,
-            .monotonic,
-        )) |_| continue;
         @atomicStore(?*Fiber, &thread.ready_queue, ready_fiber.status.queue_next, .release);
         ready_fiber.status.queue_next = null;
         return ready_fiber;
@@ -984,104 +1004,64 @@ fn yield(ev: *Evented, maybe_ready_fiber: ?*Fiber, pending_task: SwitchMessage.P
     contextSwitch(&message).handle(ev);
 }
 
-fn schedule(ev: *Evented, thread: *Thread, ready_queue: Fiber.Queue) bool {
+const SpawnResult = enum { spawned, raced, failed };
+
+/// Starts the next thread.
+fn spawnThread(ev: *Evented) SpawnResult {
     // shared fields of previous `Thread` must be initialized before later ones are marked as active
     const new_thread_index = @atomicLoad(u32, &ev.threads.active, .acquire);
-    for (0..@min(max_idle_search, new_thread_index)) |_| {
-        defer thread.idle_search_index += 1;
-        if (thread.idle_search_index == new_thread_index) thread.idle_search_index = 0;
-        const idle_search_thread = &ev.threads.allocated[0..new_thread_index][thread.idle_search_index];
-        if (idle_search_thread == thread) continue;
-        if (@cmpxchgWeak(
-            ?*Fiber,
-            &idle_search_thread.ready_queue,
-            null,
-            ready_queue.head,
-            .release,
-            .monotonic,
-        )) |_| continue;
-        thread.enqueue().* = .{
-            .opcode = .MSG_RING,
-            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-            .ioprio = 0,
-            .fd = idle_search_thread.io_uring.fd,
-            .off = @backingInt(Completion.Userdata.wakeup),
-            .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
-            .len = 0,
-            .rw_flags = 0,
-            .user_data = @backingInt(Completion.Userdata.wakeup),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = 0,
-            .resv = 0,
-        };
-        return true;
-    }
-    spawn_thread: {
-        // previous failed reservations must have completed before retrying
-        if (new_thread_index == ev.threads.allocated.len or @cmpxchgWeak(
-            u32,
-            &ev.threads.reserved,
-            new_thread_index,
-            new_thread_index + 1,
-            .acquire,
-            .monotonic,
-        ) != null) break :spawn_thread;
-        const new_thread = &ev.threads.allocated[new_thread_index];
-        const next_thread_index = new_thread_index + 1;
-        var params = std.mem.zeroInit(linux.io_uring_params, .{
-            .flags = linux.IORING_SETUP_ATTACH_WQ |
-                linux.IORING_SETUP_R_DISABLED |
-                linux.IORING_SETUP_COOP_TASKRUN |
-                linux.IORING_SETUP_SINGLE_ISSUER,
-            .wq_fd = @as(u32, @intCast(ev.threads.allocated[0].io_uring.fd)),
-        });
-        new_thread.* = .{
-            .required_align = {},
-            .thread = undefined,
-            .idle_context = undefined,
-            .current_context = &new_thread.idle_context,
-            .ready_queue = ready_queue.head,
-            .free_queue = null,
-            .io_uring = IoUring.init_params(@as(u16, 1) << ev.log2_ring_entries, &params) catch |err| {
-                @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
-                // no more access to `thread` after giving up reservation
-                log.warn("unable to create worker thread due to io_uring init failure: {s}", .{
-                    @errorName(err),
-                });
-                break :spawn_thread;
-            },
-            .idle_search_index = 0,
-            .steal_ready_search_index = 0,
-            .steal_free_search_index = 0,
-            .name_arena = .{},
-            .csprng = .uninitialized,
-        };
-        new_thread.thread = std.Thread.spawn(.{
-            .stack_size = idle_stack_size,
-            .allocator = ev.allocator(),
-        }, threadEntry, .{ ev, new_thread_index }) catch |err| {
-            new_thread.io_uring.deinit();
+    if (new_thread_index == ev.threads.allocated.len) return .failed;
+    // previous failed reservations must have completed before retrying
+    if (@cmpxchgWeak(
+        u32,
+        &ev.threads.reserved,
+        new_thread_index,
+        new_thread_index + 1,
+        .acquire,
+        .monotonic,
+    ) != null) return .raced;
+    const new_thread = &ev.threads.allocated[new_thread_index];
+    const next_thread_index = new_thread_index + 1;
+    var params = std.mem.zeroInit(linux.io_uring_params, .{
+        .flags = linux.IORING_SETUP_ATTACH_WQ |
+            linux.IORING_SETUP_R_DISABLED |
+            linux.IORING_SETUP_COOP_TASKRUN |
+            linux.IORING_SETUP_SINGLE_ISSUER,
+        .wq_fd = @as(u32, @intCast(ev.threads.allocated[0].io_uring.fd)),
+    });
+    new_thread.* = .{
+        .required_align = {},
+        .thread = undefined,
+        .idle_context = undefined,
+        .current_context = &new_thread.idle_context,
+        .ready_queue = null,
+        .inbox = null,
+        .free_queue = null,
+        .io_uring = IoUring.init_params(@as(u16, 1) << ev.log2_ring_entries, &params) catch |err| {
             @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
             // no more access to `thread` after giving up reservation
-            log.warn("unable to create worker thread due spawn failure: {s}", .{@errorName(err)});
-            break :spawn_thread;
-        };
-        // shared fields of `Thread` must be initialized before being marked active
-        @atomicStore(u32, &ev.threads.active, next_thread_index, .release);
-        return false;
-    }
-    // nobody wanted it, so just queue it on ourselves
-    while (true) ready_queue.tail.status.queue_next = @cmpxchgWeak(
-        ?*Fiber,
-        &thread.ready_queue,
-        ready_queue.tail.status.queue_next,
-        ready_queue.head,
-        .acq_rel,
-        .acquire,
-    ) orelse break;
-    return false;
+            log.warn("unable to create worker thread due to io_uring init failure: {s}", .{
+                @errorName(err),
+            });
+            return .failed;
+        },
+        .steal_free_search_index = 0,
+        .name_arena = .{},
+        .csprng = .uninitialized,
+    };
+    new_thread.thread = std.Thread.spawn(.{
+        .stack_size = idle_stack_size,
+        .allocator = ev.allocator(),
+    }, threadEntry, .{ ev, new_thread_index }) catch |err| {
+        new_thread.io_uring.deinit();
+        @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
+        // no more access to `thread` after giving up reservation
+        log.warn("unable to create worker thread due spawn failure: {s}", .{@errorName(err)});
+        return .failed;
+    };
+    // shared fields of `Thread` must be initialized before being marked active
+    @atomicStore(u32, &ev.threads.active, next_thread_index, .release);
+    return .spawned;
 }
 
 fn threadEntry(ev: *Evented, index: u32) void {
@@ -1270,62 +1250,80 @@ fn idle(ev: *Evented, thread: *Thread) void {
                 },
             };
         }
-        // Submit the wakeups now: left for the next submit_and_wait, this
-        // thread, emptying its queue first, steals the fibers back.
-        if (maybe_ready_queue) |ready_queue| if (ev.spread(thread, ready_queue)) thread.submit();
+        // burrow: kept on this thread, where their I/O completed (`startFiber`).
+        if (maybe_ready_queue) |ready_queue| thread.pushReady(ready_queue);
     }
 }
 
-// burrow: a batch of fibers made ready by one thread's completions is
-// spread over idle threads, one fiber each, the rest kept here; std's
-// `schedule` hands the whole batch to one thread. Batches moving whole
-// kept every connection together, on one thread or two of four: serving
-// 1 MiB hits, half the throughput in about half the runs.
-fn spread(ev: *Evented, thread: *Thread, queue: Fiber.Queue) bool {
-    var woke = false;
-    var head: *Fiber = queue.head;
-    while (head.status.queue_next) |next| {
-        head.status.queue_next = null;
-        if (!ev.handOff(thread, head)) {
-            head.status.queue_next = next;
-            break;
-        }
-        woke = true;
-        head = next;
-    } else return ev.schedule(thread, .{ .head = head, .tail = head }) or woke;
-    // No thread idle: the rest as std does (a new thread, or this one).
-    return ev.schedule(thread, .{ .head = head, .tail = queue.tail }) or woke;
+// burrow: a fiber stays on the thread it started on. Its I/O completes on
+// that thread's ring, a fiber it wakes or starts is queued there, and no
+// thread takes another's ready fibers; only the children of a fiber that
+// asked (`placeChildrenInTurn`: burrow's accept loops) go to the threads in
+// turn. std puts new and woken fibers on an idle thread and lets idle
+// threads steal; serving 1 MiB hits that took the waiting connections out
+// of turn (p99 2.8-4.7 ms, the server's own p99 1.5 ms). Placed in turn,
+// the four threads did equal work, p99 1.5-1.7 ms, at the same
+// throughput. Placing every new fiber in turn instead left the threads
+// uneven on misses: a miss starts two, so connections fell on every other
+// thread. Work left uneven by uneven connections stays uneven.
+
+/// burrow: the fibers the calling fiber starts from now on go to the
+/// threads in turn, all of them started for the first. Nothing on another
+/// Io (no burrow io_uring thread calling).
+pub fn placeChildrenInTurn() void {
+    const thread = Thread.self orelse return;
+    thread.currentFiber().place_children = true;
 }
 
-// burrow: gives `fiber` to another thread whose ready queue is empty,
-// looking at every thread (std's `schedule` looks at one), and wakes it.
-fn handOff(ev: *Evented, thread: *Thread, fiber: *Fiber) bool {
+fn startFiber(ev: *Evented, thread: *Thread, fiber: *Fiber) void {
+    if (thread.currentFiber().place_children)
+        ev.place(thread, fiber)
+    else
+        thread.pushReady(.{ .head = fiber, .tail = fiber });
+}
+
+fn place(ev: *Evented, thread: *Thread, fiber: *Fiber) void {
+    if (!@atomicLoad(bool, &ev.threads_started, .acquire) and
+        !@atomicRmw(bool, &ev.threads_started, .Xchg, true, .acq_rel)) ev.startThreads();
     const active = @atomicLoad(u32, &ev.threads.active, .acquire);
-    for (0..active) |_| {
-        defer thread.idle_search_index += 1;
-        if (thread.idle_search_index >= active) thread.idle_search_index = 0;
-        const other = &ev.threads.allocated[0..active][thread.idle_search_index];
-        if (other == thread) continue;
-        if (@cmpxchgStrong(?*Fiber, &other.ready_queue, null, fiber, .release, .monotonic) != null) continue;
-        thread.enqueue().* = .{
-            .opcode = .MSG_RING,
-            .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
-            .ioprio = 0,
-            .fd = other.io_uring.fd,
-            .off = @backingInt(Completion.Userdata.wakeup),
-            .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
-            .len = 0,
-            .rw_flags = 0,
-            .user_data = @backingInt(Completion.Userdata.wakeup),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = 0,
-            .resv = 0,
-        };
-        return true;
+    const target = &ev.threads.allocated[@atomicRmw(u32, &ev.place_next, .Add, 1, .monotonic) % active];
+    var head = @atomicLoad(?*Fiber, &target.inbox, .monotonic);
+    while (true) {
+        fiber.status.queue_next = head;
+        head = @cmpxchgWeak(?*Fiber, &target.inbox, head, fiber, .release, .monotonic) orelse break;
     }
-    return false;
+    // A thread finds its inbox before it waits for completions; one that
+    // was not empty had its thread woken by whoever filled it. (`head`, not
+    // the fiber: the target may have run it already.)
+    if (target == thread or head != null) return;
+    thread.enqueue().* = .{
+        .opcode = .MSG_RING,
+        .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
+        .ioprio = 0,
+        .fd = target.io_uring.fd,
+        .off = @backingInt(Completion.Userdata.wakeup),
+        .addr = @backingInt(linux.IORING_MSG_RING_COMMAND.DATA),
+        .len = 0,
+        .rw_flags = 0,
+        .user_data = @backingInt(Completion.Userdata.wakeup),
+        .buf_index = 0,
+        .personality = 0,
+        .splice_fd_in = 0,
+        .addr3 = 0,
+        .resv = 0,
+    };
+    // At once: left for this thread's next wait, the fiber waits too.
+    thread.submit();
+}
+
+fn startThreads(ev: *Evented) void {
+    while (@atomicLoad(u32, &ev.threads.active, .acquire) < ev.threads.allocated.len) {
+        switch (ev.spawnThread()) {
+            .spawned => {},
+            .raced => std.atomic.spinLoopHint(),
+            .failed => return,
+        }
+    }
 }
 
 const SwitchMessage = struct {
@@ -1357,23 +1355,23 @@ const SwitchMessage = struct {
             .reschedule => if (message.contexts.old != &thread.idle_context) {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 assert(fiber.status.queue_next == null);
-                _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                thread.pushReady(.{ .head = fiber, .tail = fiber });
             },
             .await => |awaiting| {
                 const awaiter: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 assert(awaiter.status.queue_next == null);
                 if (@atomicRmw(?*Fiber, &awaiting.link.awaiter, .Xchg, awaiter, .acq_rel) ==
-                    Fiber.finished) _ = ev.schedule(thread, .{ .head = awaiter, .tail = awaiter });
+                    Fiber.finished) thread.pushReady(.{ .head = awaiter, .tail = awaiter });
             },
             .group_await => |group| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 if (group.await(ev, fiber))
-                    _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                    thread.pushReady(.{ .head = fiber, .tail = fiber });
             },
             .group_cancel => |group| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
                 if (group.cancel(ev, fiber))
-                    _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                    thread.pushReady(.{ .head = fiber, .tail = fiber });
             },
             .batch_await => |batch| {
                 const fiber: *Fiber = @alignCast(@fieldParentPtr("context", message.contexts.old));
@@ -1386,7 +1384,7 @@ const SwitchMessage = struct {
                     .monotonic,
                 )) |head| {
                     assert(@as(u2, @truncate(@intFromPtr(head))) != 0b00);
-                    _ = ev.schedule(thread, .{ .head = fiber, .tail = fiber });
+                    thread.pushReady(.{ .head = fiber, .tail = fiber });
                 }
             },
             .destroy => {
@@ -1637,6 +1635,7 @@ fn concurrent(
         .status = .{ .queue_next = null },
         .cancel_status = .unrequested,
         .cancel_protection = .unblocked,
+        .place_children = false,
         .name = if (tracy.enable) name: {
             const thread: *Thread = .current();
             var name_arena = thread.name_arena.promote(std.heap.page_allocator);
@@ -1658,8 +1657,7 @@ fn concurrent(
     @memcpy(closure.contextPointer(), context);
 
     const thread: *Thread = .current();
-    // burrow: to an idle thread if there is one (`handOff`).
-    if (ev.handOff(thread, fiber) or ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+    ev.startFiber(thread, fiber); // burrow
     return @ptrCast(fiber);
 }
 
@@ -2008,6 +2006,7 @@ fn groupConcurrent(
         .status = .{ .queue_next = null },
         .cancel_status = .unrequested,
         .cancel_protection = .unblocked,
+        .place_children = false,
         .name = if (tracy.enable) name: {
             const thread: *Thread = .current();
             var name_arena = thread.name_arena.promote(std.heap.page_allocator);
@@ -2029,8 +2028,7 @@ fn groupConcurrent(
     @memcpy(closure.contextPointer(), context);
     group.addFiber(ev, fiber);
     const thread: *Thread = .current();
-    // burrow: to an idle thread if there is one (`handOff`).
-    if (ev.handOff(thread, fiber) or ev.schedule(thread, .{ .head = fiber, .tail = fiber })) thread.submit();
+    ev.startFiber(thread, fiber); // burrow
 }
 
 fn groupAwait(
@@ -6823,6 +6821,7 @@ test "io_uring TCP: connect, accept, a write larger than the socket buffer, shut
     var ev: Evented = undefined;
     try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 2 });
     defer ev.deinit();
+    placeChildrenInTurn();
     const t_io = ev.io();
 
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -6877,4 +6876,45 @@ test "io_uring TCP: connect, accept, a write larger than the socket buffer, shut
     // Connecting to a closed port is refused.
     const closed: net.IpAddress = .{ .ip4 = .loopback(1) };
     try std.testing.expectError(error.ConnectionRefused, closed.connect(t_io, .{ .mode = .stream }));
+}
+
+fn testThreadIndex(ev: *Evented) usize {
+    return (@intFromPtr(Thread.current()) - @intFromPtr(ev.threads.allocated.ptr)) / @sizeOf(Thread);
+}
+
+fn testSleepOn(ev: *Evented) usize {
+    ev.io().sleep(.fromMilliseconds(2), .awake) catch {};
+    return testThreadIndex(ev);
+}
+
+/// Where a placed fiber starts, where it is after a sleep, where its own
+/// child ran and where it is after awaiting that child.
+fn testPlaced(ev: *Evented) [4]usize {
+    const first = testThreadIndex(ev);
+    ev.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    const after_sleep = testThreadIndex(ev);
+    var child = ev.io().concurrent(testSleepOn, .{ev}) catch return .{ first, after_sleep, 99, 99 };
+    const child_on = child.await(ev.io());
+    return .{ first, after_sleep, child_on, testThreadIndex(ev) };
+}
+
+test "io_uring: fibers go to the threads in turn when asked, and stay there" {
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 3 });
+    defer ev.deinit();
+    const t_io = ev.io();
+
+    // Not asked: on this thread, the only one.
+    var local = try t_io.concurrent(testSleepOn, .{&ev});
+    try std.testing.expectEqual(@as(usize, 0), local.await(t_io));
+    try std.testing.expectEqual(@as(u32, 1), ev.threads.active);
+
+    placeChildrenInTurn();
+    var futures: [8]Io.Future([4]usize) = undefined;
+    for (&futures) |*f| f.* = try t_io.concurrent(testPlaced, .{&ev});
+    try std.testing.expectEqual(@as(u32, 4), ev.threads.active);
+    for (&futures, 0..) |*f, i| {
+        const on = f.await(t_io);
+        try std.testing.expectEqual([4]usize{ i % 4, i % 4, i % 4, i % 4 }, on);
+    }
 }

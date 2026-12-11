@@ -286,7 +286,10 @@ where both serve.
 
 burrow serves connections on io_uring fibers (src/io_uring.zig): one
 worker thread per CPU it may run on, each with its own ring, switching
-between connections as their I/O completes. Host names (parents,
+between connections as their I/O completes. New connections go to the
+threads in turn and each stays on its thread, the origin fetches it
+makes too; nothing moves a connection later, so a few heavy ones on one
+thread leave it busier than the rest. Host names (parents,
 proxies) are looked up with the system's resolver on a thread of their
 own, so a slow lookup holds up no other connection. A disk store on
 tmpfs is slower this way, since io_uring passes buffered reads of tmpfs

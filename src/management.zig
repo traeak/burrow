@@ -34,6 +34,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const control = @import("control.zig");
+const io_uring = @import("io_uring.zig");
 const Control = control.Control;
 const doc = @import("doc.zig");
 const live = @import("live.zig");
@@ -81,6 +82,7 @@ pub const Management = struct {
     }
 
     fn acceptLoop(m: *Management, io: Io) void {
+        io_uring.placeChildrenInTurn(); // on io_uring, connections in turn
         while (true) {
             const stream = m.listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return,

@@ -26,7 +26,7 @@ const usage =
     \\
 ;
 
-const IoUring = @import("io_uring.zig");
+const IoUring = burrow.io_uring;
 
 /// Connections the kernel queues for accept on the HTTP and HTTPS ports
 /// (capped by net.core.somaxconn). std's default, 128, overflows when a
@@ -85,6 +85,9 @@ pub fn main(init: std.process.Init) !void {
         },
     };
     defer if (use_uring) uring.deinit();
+    // Fibers started from here (the accept loops, the watchdog, the disk
+    // tier's) go to the threads in turn, as connections do.
+    if (use_uring) IoUring.placeChildrenInTurn();
     const io = if (use_uring) uring.io() else init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -382,6 +385,3 @@ fn reload(ctl: *burrow.control.Control) void {
     std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{o.rules});
 }
 
-test {
-    _ = IoUring;
-}

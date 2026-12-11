@@ -12,6 +12,7 @@ const remap = @import("remap.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
 const tls = @import("tls.zig");
+const io_uring = @import("io_uring.zig");
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
@@ -156,6 +157,8 @@ pub const Server = struct {
     /// Accepts until the listener is shut down (or fails for good).
     fn acceptLoop(s: *Server, io: Io, secure: bool) void {
         const listener = if (secure) &s.tls_listener.? else &s.listener;
+        // On io_uring, connections go to the threads in turn.
+        io_uring.placeChildrenInTurn();
         while (true) {
             // Beyond the limit, accepting waits.
             while (s.active.load(.acquire) >= s.max_connections) {
