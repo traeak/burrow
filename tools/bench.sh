@@ -19,6 +19,12 @@
 # MB/s, median, p99 and max request time, the proxy's CPU seconds per 10k
 # requests, its RSS, and how many requests reached the origin while
 # measuring (0 for a hit scenario, or it isn't measuring hits).
+# other-cpu is how many CPUs other programs used during the scenario,
+# anywhere on the machine (not kernel threads). Only root can keep them
+# off the benchmark's CPUs, and where they land there, the proxy's or
+# h2load's threads wait a time slice for them: p99 and req/s get worse,
+# CPU per request does not. A run where a round's other-cpu reaches 0.5
+# says so at the end.
 #
 # CPUs: the proxy gets N, the origin the next two, h2load the N after
 # those, taken a physical core at a time (hyperthread siblings together).
@@ -116,6 +122,7 @@ for port in $origin_port $proxy_port; do
 done
 taskset -c "$origin_cpus" python3 -I "$here/bench-origin.py" "$origin_port" &
 pids+=($!)
+origin_pid=$!
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$origin_port/count" && break; sleep 0.1; done
 origin_count() { curl -s "http://127.0.0.1:$origin_port/count"; }
 
@@ -230,6 +237,20 @@ stop_proxy() {
 }
 
 cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$proxy_pid/stat"; }
+# "now TICKS", the time since boot, then "PID TICKS STARTED" for every
+# process but kernel threads and the benchmark's
+# own (this shell and its children, h2load and the helpers; the proxy;
+# the origin): its CPU so far. Not its reaped children's: a parent
+# reaping a child gains all of that child's CPU at once.
+others_ticks() {
+  awk -v skip=" $$ $proxy_pid $origin_pid " -v hz="$ticks_per_s" 'BEGIN {
+    getline up < "/proc/uptime"; split(up, u, " "); print "now", int(u[1] * hz)
+  }
+  FNR == 1 {
+    pid = FILENAME; gsub(/[^0-9]/, "", pid); line = $0; sub(/^.*\) /, "", line); split(line, a, " ")
+    if (a[2] != 2 && pid != 2 && !index(skip, " " pid " ") && !index(skip, " " a[2] " ")) print pid, a[12] + a[13], a[20]
+  }' /proc/[0-9]*/stat 2>/dev/null || true
+}
 rss_mb() { awk '/^VmRSS/ { printf "%d", $2 / 1024 }' "/proc/$proxy_pid/status"; }
 
 # --- scenarios: NAME RAM URLS_FILE CONNECTIONS REQUESTS ---
@@ -275,11 +296,13 @@ ticks_per_s=$(getconf CLK_TCK)
 # Each round's rows; results.tsv is made from them once every round ran.
 raw=$work/rounds.tsv
 results=$work/results.tsv
-printf 'round\tscenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\n' > "$raw"
+printf 'round\tscenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\tother-cpu\n' > "$raw"
 
 run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   local round=$1; shift
   local proxy=$1 name=$2 file=$work/$3 c=$4 n=$5 warm=$6 out before after o0 o1
+  local others0 t0=$EPOCHREALTIME
+  others0=$(others_ticks)
   local client_cpus=$client_cpus t=$cores
   [ "$7" = w ] && { client_cpus=$wide_cpus; t=$wide_n; }
   # heavy-1k's host picks the rule with the rules; its headers are what
@@ -311,9 +334,10 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   after=$(cpu_ticks)
   o1=$(origin_count)
-  python3 -I - "$out" "$proxy" "$name" "$before" "$after" "$ticks_per_s" "$(rss_mb)" "$((o1 - o0))" "$round" >> "$raw" <<'PY'
+  python3 -I - "$out" "$proxy" "$name" "$before" "$after" "$ticks_per_s" "$(rss_mb)" "$((o1 - o0))" "$round" \
+    "$others0" "$(others_ticks)" "$t0" "$EPOCHREALTIME" >> "$raw" <<'PY'
 import re, sys
-out, proxy, name, before, after, hz, rss, origin, rnd = sys.argv[1:]
+out, proxy, name, before, after, hz, rss, origin, rnd, others0, others1, t0, t1 = sys.argv[1:]
 def grab(pat, default="-"):
     m = re.search(pat, out)
     return m.groups() if m else None
@@ -333,9 +357,21 @@ if not fin or not rq:
 scale = {"B": 1e-6, "KB": 1e-3, "MB": 1, "GB": 1e3}[fin[2]]
 done = int(rq[1]) or 1
 cpu = (int(after) - int(before)) / int(hz)
+# A process that started during the scenario counts in full; one that
+# ended during it does not count, nor one the first look missed.
+start = {f[0]: f[1:] for f in (l.split() for l in others0.splitlines())}
+ticks = 0
+for pid, t, *began in (l.split() for l in others1.splitlines()):
+    if pid == "now":
+        continue
+    if pid in start:
+        ticks += int(t) - int(start[pid][0])
+    elif began and int(began[0]) >= int(start["now"][0]):
+        ticks += int(t)
+other = max(ticks, 0) / int(hz) / (float(t1) - float(t0))
 print("\t".join([rnd, name, proxy, f"{float(fin[0]):.0f}", f"{float(fin[1]) * scale:.1f}",
                  ms(tm[2]) if tm else "-", ms(tm[4]) if tm else "-", ms(tm[1]) if tm else "-",
-                 f"{cpu * 10000 / done:.3f}", rss, origin, rq[3]]))
+                 f"{cpu * 10000 / done:.3f}", rss, origin, rq[3], f"{other:.2f}"]))
 PY
 }
 
@@ -368,8 +404,8 @@ for round in $(seq "$rounds"); do
 done
 
 # One row per scenario and proxy: each figure's median over the rounds,
-# failed requests summed, and with more than one round the range of
-# cpu-s/10k, the figure to compare the proxies by.
+# failed requests summed, other-cpu's highest, and with more than one
+# round the range of cpu-s/10k, the figure to compare the proxies by.
 python3 -I - "$raw" "$rounds" "$proxies" > "$results" <<'PY'
 import statistics, sys
 raw, rounds, proxies = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
@@ -380,7 +416,7 @@ for line in open(raw).read().splitlines()[1:]:
 def ms(v):
     return f"{v:.2f}" if v < 100 else f"{v:.0f}"
 fmt = [lambda v: f"{v:.0f}", lambda v: f"{v:.1f}", ms, ms, ms, lambda v: f"{v:.3f}", lambda v: f"{v:.0f}", lambda v: f"{v:.0f}"]
-head = ["scenario", "proxy", "req/s", "MB/s", "p50-ms", "p99-ms", "max-ms", "cpu-s/10k", "rss-MB", "origin", "failed"]
+head = ["scenario", "proxy", "req/s", "MB/s", "p50-ms", "p99-ms", "max-ms", "cpu-s/10k", "rss-MB", "origin", "failed", "other-cpu"]
 print("\t".join(head + (["cpu-range"] if rounds > 1 else [])))
 for proxy in proxies:
     for (name, p), runs in rows.items():
@@ -392,7 +428,7 @@ for proxy in proxies:
             continue
         cols = [fmt[i](statistics.median(float(r[i]) for r in ok)) if all(r[i] != "-" for r in ok) else "-" for i in range(8)]
         failed = sum(int(r[8]) for r in ok)
-        line = [name, proxy] + cols + [str(failed)]
+        line = [name, proxy] + cols + [str(failed), f"{max(float(r[9]) for r in ok):.2f}"]
         if rounds > 1:
             cpu = [float(r[5]) for r in ok]
             line.append(f"{min(cpu):.3f}-{max(cpu):.3f}")
@@ -426,3 +462,13 @@ echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."
 [ "$rounds" = 1 ] || echo " Medians of $rounds rounds; each round's rows are in $raw."
 [ -z "$chart" ] || echo " Chart of CPU per request, burrow's against ATS's: $chart."
 echo " Work directory: $work)"
+python3 -I - "$raw" <<'PY'
+import sys
+rows = [l.split("\t") for l in open(sys.argv[1]).read().splitlines()[1:]]
+busy = [f for f in rows if len(f) > 12 and float(f[12]) >= 0.5]
+if busy:
+    print("\nOther programs used CPU during these rounds; their p99 and req/s")
+    print("may be worse for it, their CPU per request is not:")
+    for f in busy:
+        print(f"  round {f[0]} {f[1]} {f[2]}: other-cpu {f[12]}")
+PY
