@@ -261,6 +261,11 @@ scenarios=(
 # stores none larger than its memory cache) but only a few, so nearly
 # every request of the 2000 reads from disk. With a larger one, how many
 # are memory hits depends on timing, and varies run to run.
+# It is bound by memory bandwidth, not CPU: most of its CPU is the kernel
+# copying bodies out of the store and into sockets. Any other program
+# copying memory slows it, on whatever cores (they share the L3 cache and
+# memory), so its figures move by 20% or more between runs on a busy
+# machine. Use --rounds and look at cpu-range; hit-1m is the same, less so.
 
 ticks_per_s=$(getconf CLK_TCK)
 # Each round's rows; results.tsv is made from them once every round ran.
