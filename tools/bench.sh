@@ -27,6 +27,8 @@
 # ATS must be a release build (an -O0 one makes the comparison
 # meaningless). Both get a disk cache: ATS a span file, burrow a store.
 #
+# Results, and why some scenarios vary, are in docs/benchmarks.md.
+#
 # The numbers compare the two on this machine; everything shares one
 # box, so they are not capacities. Disk-hit scenarios read through the
 # page cache unless it is dropped (needs root; not done here).
