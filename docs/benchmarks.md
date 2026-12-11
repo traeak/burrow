@@ -19,6 +19,8 @@ everything shares one box, so they are not capacities.
 
 ## Results
 
+![burrow's CPU per request as a share of ATS's, by scenario: 0.35× for hit-1k, 0.51× hit-64k, 0.81× hit-1m, 0.39× hit-many-16k, 0.70× miss-1k, 1.11× disk-256k, 0.38× heavy-1k](benchmarks-cpu.svg)
+
 CPU is the proxy's user and system time per request; p99 is h2load's
 request time.
 

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 368" width="560" height="368" font-family="system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">burrow's CPU per request, as a share of ATS's</title>
+<desc id="d">hit-1k: 0.35 times (5.3 against 15.2 µs); hit-64k: 0.51 times (12.4 against 24.4 µs); hit-1m: 0.81 times (116 against 144 µs); hit-many-16k: 0.39 times (7.6 against 19.3 µs); miss-1k: 0.70 times (28 against 40 µs); disk-256k: 1.11 times (86.5 against 78 µs); heavy-1k: 0.38 times (13.2 against 34.8 µs)</desc>
+<style>
+.bg{fill:#ffffff}.t1{fill:#191919}.t2{fill:#666666}.bar{fill:#257de0}.grid{stroke:#e6e6e6}.ref{stroke:#191919}
+@media (prefers-color-scheme: dark){.bg{fill:#191919}.t1{fill:#efefef}.t2{fill:#9c9c9c}.bar{fill:#338ced}.grid{stroke:#383838}.ref{stroke:#efefef}}
+</style>
+<rect class="bg" width="560" height="368"/>
+<text class="t1" x="16" y="28" font-size="17" font-weight="600">burrow's CPU per request, as a share of ATS's</text>
+<text class="t2" x="16" y="48" font-size="12.5">Medians of 5 rounds of tools/bench.sh, burrow 1b3fd24 against ATS 11</text>
+<line class="grid" x1="118.0" y1="78" x2="118.0" y2="316" stroke-width="1"/>
+<text class="t2" x="118.0" y="332" font-size="11.5" text-anchor="middle">0×</text>
+<line class="grid" x1="193.6" y1="78" x2="193.6" y2="316" stroke-width="1"/>
+<text class="t2" x="193.6" y="332" font-size="11.5" text-anchor="middle">0.25×</text>
+<line class="grid" x1="269.2" y1="78" x2="269.2" y2="316" stroke-width="1"/>
+<text class="t2" x="269.2" y="332" font-size="11.5" text-anchor="middle">0.5×</text>
+<line class="grid" x1="344.8" y1="78" x2="344.8" y2="316" stroke-width="1"/>
+<text class="t2" x="344.8" y="332" font-size="11.5" text-anchor="middle">0.75×</text>
+<text class="t2" x="420.4" y="332" font-size="11.5" text-anchor="middle">1×</text>
+<line class="grid" x1="496.0" y1="78" x2="496.0" y2="316" stroke-width="1"/>
+<text class="t2" x="496.0" y="332" font-size="11.5" text-anchor="middle">1.25×</text>
+<path class="bar" d="M118.0,84 H219.4 Q223.4,84 223.4,88 V102 Q223.4,106 219.4,106 H118.0 Z"/>
+<text class="t1" x="108" y="99.5" font-size="13" text-anchor="end">hit-1k</text>
+<text class="t1" x="229.4" y="99.5" font-size="12.5">0.35×</text>
+<path class="bar" d="M118.0,116 H267.7 Q271.7,116 271.7,120 V134 Q271.7,138 267.7,138 H118.0 Z"/>
+<text class="t1" x="108" y="131.5" font-size="13" text-anchor="end">hit-64k</text>
+<text class="t1" x="277.7" y="131.5" font-size="12.5">0.51×</text>
+<path class="bar" d="M118.0,148 H357.6 Q361.6,148 361.6,152 V166 Q361.6,170 357.6,170 H118.0 Z"/>
+<text class="t1" x="108" y="163.5" font-size="13" text-anchor="end">hit-1m</text>
+<text class="t1" x="367.6" y="163.5" font-size="12.5">0.81×</text>
+<path class="bar" d="M118.0,180 H233.1 Q237.1,180 237.1,184 V198 Q237.1,202 233.1,202 H118.0 Z"/>
+<text class="t1" x="108" y="195.5" font-size="13" text-anchor="end">hit-many-16k</text>
+<text class="t1" x="243.1" y="195.5" font-size="12.5">0.39×</text>
+<path class="bar" d="M118.0,212 H325.7 Q329.7,212 329.7,216 V230 Q329.7,234 325.7,234 H118.0 Z"/>
+<text class="t1" x="108" y="227.5" font-size="13" text-anchor="end">miss-1k</text>
+<text class="t1" x="335.7" y="227.5" font-size="12.5">0.70×</text>
+<path class="bar" d="M118.0,244 H449.4 Q453.4,244 453.4,248 V262 Q453.4,266 449.4,266 H118.0 Z"/>
+<text class="t1" x="108" y="259.5" font-size="13" text-anchor="end">disk-256k</text>
+<text class="t1" x="459.4" y="259.5" font-size="12.5">1.11×</text>
+<path class="bar" d="M118.0,276 H228.7 Q232.7,276 232.7,280 V294 Q232.7,298 228.7,298 H118.0 Z"/>
+<text class="t1" x="108" y="291.5" font-size="13" text-anchor="end">heavy-1k</text>
+<text class="t1" x="238.7" y="291.5" font-size="12.5">0.38×</text>
+<line class="ref" x1="420.4" y1="76" x2="420.4" y2="316" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text class="t2" x="424.4" y="74" font-size="11.5">same CPU as ATS</text>
+<text class="t2" x="16" y="358" font-size="11.5">disk-256k is bound by memory bandwidth and moves 20% or more between runs.</text>
+</svg>
