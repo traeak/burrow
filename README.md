@@ -851,7 +851,8 @@ The response is `no-store`; other methods get 405.
 - **Go grove's cache inspector** (`http_cacheinspector`), a page listing
   what the cache holds.
 
-burrow has no plugins. What grove's do is built in:
+None of Go grove's plugins is a burrow [plugin](#plugins); what they do is
+built in:
 
 - `http_stats` and `record_stats`: the [stats endpoint](#stats), smaller
   than `/_astats`.
@@ -863,5 +864,7 @@ burrow has no plugins. What grove's do is built in:
 
 `http_memstats` and `http_callgc` are about Go's runtime, and
 `grovetccfg` (Go) does not apply to burrow. Go grove's `plugins` and
-`disable_http2` config keys are gone, so a config with them doesn't load.
+`disable_http2` keys (its main config) are not in burrow.zon, so a
+burrow.zon with them doesn't load; burrow's own plugins are listed in
+remap.zon.
 
