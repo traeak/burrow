@@ -27,7 +27,9 @@
 # ATS must be a release build (an -O0 one makes the comparison
 # meaningless). Both get a disk cache: ATS a span file, burrow a store.
 #
-# Results, and why some scenarios vary, are in docs/benchmarks.md.
+# Results, and why some scenarios vary, are in docs/benchmarks.md. With
+# both proxies, a run ends by charting burrow's CPU per request against
+# ATS's (tools/bench-chart.py) in the work directory's benchmarks-cpu.svg.
 #
 # The numbers compare the two on this machine; everything shares one
 # box, so they are not capacities. Disk-hit scenarios read through the
@@ -399,12 +401,28 @@ for proxy in proxies:
         print("\t".join(line))
 PY
 
+ats_version=$("$ats/bin/traffic_server" -V 2>&1 | head -1)
+chart=""
+if [[ " $proxies " == *" ats "* && " $proxies " == *" burrow "* ]]; then
+  if [ "$rounds" = 1 ]; then runs="One round"; else runs="Medians of $rounds rounds"; fi
+  # A binary given with --burrow has no revision to name.
+  if [ -n "$burrow_bin" ]; then which_burrow="burrow (a given binary)"; else which_burrow="burrow $rev"; fi
+  read -r _ _ ats_release _ <<< "$ats_version"
+  # The chart is a by-product: a run whose results it cannot draw still
+  # reports them.
+  if python3 -I "$here/bench-chart.py" "$results" "$work/benchmarks-cpu.svg" \
+    --subtitle "$runs of tools/bench.sh, $which_burrow against ATS ${ats_release%-*}"; then
+    chart=$work/benchmarks-cpu.svg
+  fi
+fi
+
 echo
 column -t -s $'\t' "$results"
 echo
-echo "burrow $rev; ATS $("$ats/bin/traffic_server" -V 2>&1 | head -1)"
+echo "burrow $rev; ATS $ats_version"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
 echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."
 [ "$rounds" = 1 ] || echo " Medians of $rounds rounds; each round's rows are in $raw."
+[ -z "$chart" ] || echo " Chart of CPU per request, burrow's against ATS's: $chart."
 echo " Work directory: $work)"

@@ -59,9 +59,10 @@ def svg(rows, subtitle):
         f'<title id="t">{esc(title)}</title>',
         '<desc id="d">' + esc("; ".join(f"{n}: {b / a:.2f} times ({b:g} against {a:g} µs)" for n, a, b in rows)) + "</desc>",
         "<style>",
-        ".bg{fill:#ffffff}.t1{fill:#191919}.t2{fill:#666666}.bar{fill:#257de0}.grid{stroke:#e6e6e6}.ref{stroke:#191919}",
+        ".bg{fill:#ffffff}.t1{fill:#191919}.t2{fill:#666666}.bar{fill:#257de0}.grid{stroke:#e6e6e6}.ref{stroke:#191919}"
+        ".halo{stroke:#ffffff;stroke-width:4px;paint-order:stroke;stroke-linejoin:round}",
         "@media (prefers-color-scheme: dark){.bg{fill:#191919}.t1{fill:#efefef}.t2{fill:#9c9c9c}"
-        ".bar{fill:#338ced}.grid{stroke:#383838}.ref{stroke:#efefef}}",
+        ".bar{fill:#338ced}.grid{stroke:#383838}.ref{stroke:#efefef}.halo{stroke:#191919}}",
         "</style>",
         f'<rect class="bg" width="{W}" height="{H}"/>',
         f'<text class="t1" x="16" y="28" font-size="17" font-weight="600">{esc(title)}</text>',
@@ -72,6 +73,14 @@ def svg(rows, subtitle):
         if v != 1.0:
             o.append(f'<line class="grid" x1="{xx:.1f}" y1="{top - 6}" x2="{xx:.1f}" y2="{axis_y - 2}" stroke-width="1"/>')
         o.append(f'<text class="t2" x="{xx:.1f}" y="{axis_y + 14}" font-size="11.5" text-anchor="middle">{v:g}×</text>')
+    # The 1x line goes under the bars, and the value labels wear a halo of
+    # the background, so a ratio just under 1 stays readable across it.
+    xr = x(1.0)
+    o.append(
+        f'<line class="ref" x1="{xr:.1f}" y1="{top - 8}" x2="{xr:.1f}" y2="{axis_y - 2}" '
+        'stroke-width="1.5" stroke-dasharray="4 3"/>'
+    )
+    o.append(f'<text class="t2" x="{xr + 4:.1f}" y="{top - 10}" font-size="11.5">same CPU as ATS</text>')
     for i, (n, a, b) in enumerate(rows):
         r = b / a
         y = top + i * (bar_h + gap)
@@ -82,13 +91,7 @@ def svg(rows, subtitle):
             f'V{y + bar_h - 4} Q{x1:.1f},{y + bar_h} {x1 - 4:.1f},{y + bar_h} H{x0:.1f} Z"/>'
         )
         o.append(f'<text class="t1" x="{left - 10}" y="{y + bar_h / 2 + 4.5}" font-size="13" text-anchor="end">{esc(n)}</text>')
-        o.append(f'<text class="t1" x="{x1 + 6:.1f}" y="{y + bar_h / 2 + 4.5}" font-size="12.5">{r:.2f}×</text>')
-    xr = x(1.0)
-    o.append(
-        f'<line class="ref" x1="{xr:.1f}" y1="{top - 8}" x2="{xr:.1f}" y2="{axis_y - 2}" '
-        'stroke-width="1.5" stroke-dasharray="4 3"/>'
-    )
-    o.append(f'<text class="t2" x="{xr + 4:.1f}" y="{top - 10}" font-size="11.5">same CPU as ATS</text>')
+        o.append(f'<text class="t1 halo" x="{x1 + 6:.1f}" y="{y + bar_h / 2 + 4.5}" font-size="12.5">{r:.2f}×</text>')
     for i, note in enumerate(notes):
         o.append(f'<text class="t2" x="16" y="{axis_y + 42 + 18 * i}" font-size="11.5">{esc(note)}</text>')
     o.append("</svg>")
