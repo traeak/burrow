@@ -130,10 +130,11 @@ pub const Config = struct {
 };
 
 pub const Disk = struct {
-    /// The cache name remap rules use for this tier (`cache_name`). The
-    /// default, "", puts it behind the default memory cache. It must be
-    /// the store's label (`-format-disk -cache NAME`).
-    name: []const u8 = "",
+    /// The cache name remap rules use for this tier (`cache_name`): ""
+    /// puts it behind the default memory cache. Not given, it is the
+    /// store's label (`-format-disk -cache NAME`); given, the label must
+    /// be it.
+    name: ?[]const u8 = null,
     /// The store: a file made by `burrow -format-disk PATH SIZE`.
     path: []const u8,
     /// Objects waiting to be written, in bytes; past it, a new object is
@@ -290,6 +291,8 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(@as(u64, 50000), cfg.cache_size_bytes);
     try std.testing.expectEqual(@as(u32, 30000), cfg.parent_request_timeout_ms);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
+    // No name: the store's label gives it.
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
     try std.testing.expectEqual(@as(u64, 1048576), cfg.disk.?.queue_bytes);
     try std.testing.expectEqual(@as(u32, 60), cfg.disk.?.checkpoint_interval_s);
 }

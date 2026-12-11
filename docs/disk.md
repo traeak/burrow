@@ -95,9 +95,9 @@ pad      to 4 KiB
 ```
 
 The label says which cache the store is for (`-format-disk -cache NAME`;
-none, the default cache): burrow refuses to start on a store whose label
-is not the config's `.disk.name`, so a disk moved or renamed can't serve
-the wrong cache. The set id is random at format, or another store's
+none, the default cache). The config's `.disk.name` may leave it to the
+label; if it names a cache, burrow refuses to start on a store labelled
+for another, so a disk moved or renamed can't serve the wrong cache. The set id is random at format, or another store's
 (`-set`): stores serving one cache from several disks share it. Nothing
 reads it yet; one store serves one cache. Records carry the store id,
 not the label or the set id, so either could be rewritten without the

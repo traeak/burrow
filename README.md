@@ -80,7 +80,7 @@ several disks later ([docs/disk.md](docs/disk.md#on-disk)):
 | Key | Description |
 | --- | --- |
 | `path` | The store. |
-| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`). It must be the store's label (`-format-disk -cache`): burrow refuses to start otherwise. |
+| `name` | The `cache_name` remap rules use for this tier: `""` puts it behind the default memory cache; another name gets a memory cache of its own (`file_mem_bytes`). Not given, it is the store's label (`-format-disk -cache`); given, burrow refuses to start on a store labelled otherwise. |
 | `queue_bytes` | Objects waiting to be written (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |

@@ -20,9 +20,10 @@ const usage =
     \\first MiB, or a store, unless -force; and anything but a regular file.
     \\-avg-object sizes the index (default 64K): the store holds at most
     \\SIZE / BYTES objects. -cache labels the store for the cache it serves
-    \\(remap's cache_name; the default cache if not given): the config's
-    \\.disk.name must be it. -set joins a set of stores (32 hex digits, as
-    \\a format of the set printed); without it the store starts a new set.
+    \\(remap's cache_name; the default cache if not given), the one burrow
+    \\puts it behind unless the config's .disk.name says otherwise (then it
+    \\refuses to start). -set joins a set of stores (32 hex digits, as a
+    \\format of the set printed); without it the store starts a new set.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -135,17 +136,22 @@ pub fn main(init: std.process.Init) !void {
     var disk_mem: ?*burrow.memcache.MemCache = null;
     defer if (disk_mem) |m| m.deinit();
     if (cfg.disk) |dc| {
+        // The cache it serves: the config's, or else the store's label.
+        const name = dc.name orelse label: {
+            const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), dc.path) catch |err| fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) });
+            break :label try arena.dupe(u8, sb.label());
+        };
         const t = burrow.disk_tier.DiskTier.open(gpa, io, dc.path, .{
             .queue_bytes = dc.queue_bytes,
             .checkpoint_interval_s = dc.checkpoint_interval_s,
             .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
             .verify_bodies = dc.verify_bodies,
             .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
-            .cache_name = dc.name,
+            .cache_name = name,
         }) catch |err| switch (err) {
             error.WrongCache => {
                 const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), dc.path) catch |e| fatal("disk '{s}': {s}", .{ dc.path, @errorName(e) });
-                fatal("disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ dc.path, sb.label(), dc.name });
+                fatal("disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ dc.path, sb.label(), name });
             },
             else => fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) }),
         };
@@ -153,7 +159,7 @@ pub fn main(init: std.process.Init) !void {
         const rec = t.store.recovery;
         std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}\n", .{ dc.path, t.store.sb.label(), &t.store.sb.set_id, t.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
         for (caches.items) |*c| {
-            if (std.mem.eql(u8, c.name, dc.name)) {
+            if (std.mem.eql(u8, c.name, name)) {
                 c.disk = t;
                 break;
             }
@@ -161,7 +167,7 @@ pub fn main(init: std.process.Init) !void {
             const m = try arena.create(burrow.memcache.MemCache);
             m.* = .init(gpa, io, cfg.file_mem_bytes);
             disk_mem = m;
-            try caches.append(arena, .{ .name = dc.name, .mem = m, .disk = t });
+            try caches.append(arena, .{ .name = name, .mem = m, .disk = t });
         }
     }
     // Stopped after the handler's fills (which keep objects) are done:

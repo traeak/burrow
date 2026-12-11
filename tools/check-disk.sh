@@ -47,7 +47,9 @@ cat > "$T/remap.zon" <<ZON
     },
 }
 ZON
-write_config() { # store [checkpoint interval]
+write_config() { # store [checkpoint interval] [disk name]
+    name_field=
+    if [ $# -ge 3 ]; then name_field=", .name = \"$3\""; fi
     cat > "$T/burrow.zon" <<ZON
 .{
     .port = $bport,
@@ -57,7 +59,7 @@ write_config() { # store [checkpoint interval]
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",
     .remap_rules_file = "$T/remap.zon",
-    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1} },
+    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field },
 }
 ZON
 }
@@ -129,12 +131,19 @@ set_id=$(sed -n "s/.*cache 'media', set \([0-9a-f]*\).*/\1/p" "$T/fmt.out")
 [ ${#set_id} -eq 32 ] || { echo "FAIL: no set id printed: $(cat "$T/fmt.out")" >&2; exit 1; }
 "$burrow" -format-disk "$T/media2" 64M -avg-object 16K -cache media -set "$set_id" > "$T/fmt2.out" 2>&1
 grep -q "set $set_id" "$T/fmt2.out" || { echo "FAIL: -set not kept: $(cat "$T/fmt2.out")" >&2; exit 1; }
-write_config "$T/media"
+write_config "$T/media" 1 ""
 if "$burrow" -cfg "$T/burrow.zon" > "$T/err" 2>&1; then
     echo "FAIL: a store labelled for another cache was opened" >&2; exit 1
 fi
 grep -q "the store is for cache 'media', the config's .disk.name is ''" "$T/err" || { cat "$T/err" >&2; echo "FAIL: wrong refusal" >&2; exit 1; }
 echo "ok: a store labelled for another cache is refused"
+# Without .disk.name, the label picks the cache.
+write_config "$T/media"
+start
+grep -q "disk '$T/media' (cache 'media', set $set_id)" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: the label did not pick the cache" >&2; exit 1; }
+curl -s "http://127.0.0.1:$bport/_stats" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert [c for c in s["caches"] if c["name"] == "media"][0]["disk"] is not None' || { echo "FAIL: no disk behind cache media" >&2; exit 1; }
+stop
+echo "ok: without .disk.name, the store's label picks the cache"
 
 write_config "$T/store"
 start
