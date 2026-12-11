@@ -64,20 +64,26 @@ pub const NamedCache = struct {
     }
 
     fn keepAs(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
+        var tombstone: u64 = 0;
         if (c.disk) |d| {
             if (!obj.storable or !obj.complete() or obj.size > c.mem.max_bytes) {
                 // Not written: what the disk has for the key is out of date.
-                d.drop(key);
+                tombstone = d.drop(key);
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
         }
+        defer if (c.disk) |d| d.awaitTombstone(tombstone);
         try c.mem.add(key, obj);
     }
 
     /// `key` is no longer cached, on disk or in memory (in that order, as
-    /// `keep`).
+    /// `keep`). Returns once the disk's tombstone for it is written, so
+    /// the request that dropped it is answered only when a crash can no
+    /// longer bring it back.
     fn drop(c: *const NamedCache, key: []const u8) void {
-        if (c.disk) |d| d.drop(key);
+        const d = c.disk orelse return c.mem.remove(key);
+        const tombstone = d.drop(key);
         c.mem.remove(key);
+        d.awaitTombstone(tombstone);
     }
 
     /// `key`'s object from memory, or else from the disk tier (and then

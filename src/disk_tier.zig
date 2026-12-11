@@ -11,7 +11,10 @@
 //!
 //! What changes the store only in memory (a drop, or a store dropped for a
 //! full queue) is made to last by a tombstone, queued whatever the queue
-//! holds: replay applies it after a crash. A freshened object (`freshen`,
+//! holds, ahead of every object (`tombs`): replay applies it after a
+//! crash. A drop's caller waits for its tombstone to be written
+//! (`awaitTombstone`) before it answers, so a client never sees an
+//! invalidation done that a crash could undo. A freshened object (`freshen`,
 //! a 304's new fields) is written as an update: new metadata referring to
 //! the body already in the store.
 //!
@@ -60,6 +63,12 @@ pub const Options = struct {
     update_over_canceled: bool = false,
     /// A negative control: `drop` queues no tombstone.
     no_tombstones: bool = false,
+    /// A negative control: tombstones wait behind the objects queued
+    /// before them, and `awaitTombstone` does not wait.
+    tombstones_last: bool = false,
+    /// Tests: `stop` abandons whatever is still queued, as a process that
+    /// dies does (else the writer finishes the queue first).
+    abandon_on_stop: bool = false,
     /// A negative control: an update refers to the stored body whatever
     /// body the freshened object has.
     skip_body_check: bool = false,
@@ -105,6 +114,8 @@ pub const Job = struct {
     /// Set by a newer store of the key, or a drop: not filed.
     cancel: std.atomic.Value(bool) = .init(false),
     bytes: u64,
+    /// A tombstone's number, in the order queued (`awaitTombstone`).
+    ticket: u64 = 0,
 
     pub const Kind = enum { object, update, tombstone };
 };
@@ -128,7 +139,14 @@ pub const DiskTier = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     queue: std.DoublyLinkedList = .{},
+    /// Tombstones, written before anything in `queue`.
+    tombs: std.DoublyLinkedList = .{},
     queued_bytes: u64 = 0,
+    /// Tombstones queued, and the newest of them written (or failed).
+    tombs_queued: u64 = 0,
+    tombs_done: u64 = 0,
+    /// Signaled as tombstones are written.
+    tombs_cond: Io.Condition = .init,
     /// Each key's newest job, queued or being written.
     pending: std.AutoHashMapUnmanaged(KeyHash, *Job) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -196,7 +214,7 @@ pub const DiskTier = struct {
         const was: Canceled = if (!(full and t.opts.keep_old_on_full)) t.cancelLocked(hash, key) else .{};
         if (full) {
             _ = t.counters.dropped.fetchAdd(1, .monotonic);
-            if (was.any()) t.queueTombstone(hash, key);
+            if (was.any()) _ = t.queueTombstone(hash, key);
             return;
         }
         // An update needs the body in the store: the entry just taken. Not
@@ -230,45 +248,61 @@ pub const DiskTier = struct {
 
     fn dropOnOom(t: *DiskTier, hash: KeyHash, key: []const u8, was: Canceled) void {
         _ = t.counters.dropped.fetchAdd(1, .monotonic);
-        if (was.any()) t.queueTombstone(hash, key);
+        if (was.any()) _ = t.queueTombstone(hash, key);
     }
 
     /// `key` is no longer cached: dropped from the store, any write of it
     /// still pending canceled, and a tombstone queued if the store may
-    /// hold a record of it.
-    pub fn drop(t: *DiskTier, key: []const u8) void {
+    /// hold a record of it. Returns the tombstone's ticket (0: none) for
+    /// `awaitTombstone`; the drop takes effect at once either way.
+    pub fn drop(t: *DiskTier, key: []const u8) u64 {
         const hash = disk.store.keyHash(key);
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         const was = t.cancelLocked(hash, key);
-        if (was.any() and !t.opts.no_tombstones) t.queueTombstone(hash, key);
         _ = t.counters.removed.fetchAdd(1, .monotonic);
+        if (was.any() and !t.opts.no_tombstones) return t.queueTombstone(hash, key);
+        return 0;
+    }
+
+    /// Waits until the tombstone `ticket` (from `drop`) is written, or its
+    /// write failed: from then, a crash does not bring the key back. Not
+    /// from the writer (as a store hook), which would wait for itself.
+    pub fn awaitTombstone(t: *DiskTier, ticket: u64) void {
+        if (ticket == 0 or t.opts.tombstones_last) return;
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        while (t.tombs_done < ticket) t.tombs_cond.waitUncancelable(t.io, &t.mutex);
     }
 
     /// Queues a tombstone for `key`, which the store no longer serves but
     /// replay could bring back: its entry (in the last checkpoint, or
     /// written since), or a canceled write that may be on disk. Queued
-    /// whatever the queue holds (it is a block); not after `stop`, whose
-    /// checkpoint records the key gone.
-    fn queueTombstone(t: *DiskTier, hash: KeyHash, key: []const u8) void {
-        if (t.stopping.load(.acquire)) return;
+    /// whatever the queue holds (it is a block), ahead of the objects;
+    /// not after `stop`, whose checkpoint records the key gone. Returns
+    /// its ticket, or 0 if none was queued.
+    fn queueTombstone(t: *DiskTier, hash: KeyHash, key: []const u8) u64 {
+        if (t.stopping.load(.acquire)) return 0;
         const job = t.gpa.create(Job) catch {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-            return;
+            return 0;
         };
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
                 t.gpa.destroy(job);
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                return;
+                return 0;
             },
             .hash = hash,
             .kind = .tombstone,
             .obj = null,
             .bytes = 0,
+            .ticket = t.tombs_queued + 1,
         };
-        t.queue.append(&job.node);
+        t.tombs_queued += 1;
+        if (t.opts.tombstones_last) t.queue.append(&job.node) else t.tombs.append(&job.node);
         t.cond.signal(t.io);
+        return job.ticket;
     }
 
     /// Cancels the key's pending job, then drops its entry: in that order,
@@ -502,8 +536,9 @@ pub const DiskTier = struct {
             const job = blk: {
                 t.mutex.lockUncancelable(t.io);
                 defer t.mutex.unlock(t.io);
-                while (t.queue.first == null and !t.stopping.load(.acquire)) t.cond.waitUncancelable(t.io, &t.mutex);
-                const node = t.queue.popFirst() orelse return;
+                while (t.tombs.first == null and t.queue.first == null and !t.stopping.load(.acquire)) t.cond.waitUncancelable(t.io, &t.mutex);
+                if (t.stopping.load(.acquire) and t.opts.abandon_on_stop) return t.abandonLocked();
+                const node = t.tombs.popFirst() orelse t.queue.popFirst() orelse return;
                 const job: *Job = @alignCast(@fieldParentPtr("node", node));
                 t.queued_bytes -= job.bytes;
                 break :blk job;
@@ -513,11 +548,32 @@ pub const DiskTier = struct {
                 t.mutex.lockUncancelable(t.io);
                 defer t.mutex.unlock(t.io);
                 if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+                if (job.kind == .tombstone) {
+                    t.tombs_done = @max(t.tombs_done, job.ticket);
+                    t.tombs_cond.broadcast(t.io);
+                }
             }
-            if (job.obj) |o| o.release();
-            t.gpa.free(job.key);
-            t.gpa.destroy(job);
+            t.freeJob(job);
         }
+    }
+
+    fn freeJob(t: *DiskTier, job: *Job) void {
+        if (job.obj) |o| o.release();
+        t.gpa.free(job.key);
+        t.gpa.destroy(job);
+    }
+
+    /// For `abandon_on_stop`: frees what is queued unwritten, and releases
+    /// anyone waiting on a tombstone.
+    fn abandonLocked(t: *DiskTier) void {
+        for ([_]*std.DoublyLinkedList{ &t.tombs, &t.queue }) |list| while (list.popFirst()) |node| {
+            const job: *Job = @alignCast(@fieldParentPtr("node", node));
+            t.queued_bytes -= job.bytes;
+            if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+            t.freeJob(job);
+        };
+        t.tombs_done = t.tombs_queued;
+        t.tombs_cond.broadcast(t.io);
     }
 
     fn write(t: *DiskTier, job: *Job) void {
@@ -760,7 +816,7 @@ test "a newer store and a drop take the older one out at once" {
         try testing.expectEqualStrings("two", got.body);
     }
     try waitWritten(t, 2);
-    t.drop("GET:http://n");
+    t.awaitTombstone(t.drop("GET:http://n"));
     try testing.expectEqual(null, try t.lookup("GET:http://n"));
 }
 
@@ -779,7 +835,7 @@ const Arrives = struct {
             a.t.keep("GET:http://p", o);
             a.mem.add("GET:http://p", o) catch unreachable;
         } else {
-            a.t.drop("GET:http://p");
+            a.t.awaitTombstone(a.t.drop("GET:http://p"));
             a.mem.remove("GET:http://p");
         }
     }
@@ -834,9 +890,9 @@ test "a drop lasts through a crash: its tombstone is replayed" {
             try waitWritten(t, 2);
             // In the checkpoint, so replay alone does not bring it back.
             try t.store.checkpoint();
-            t.drop("GET:http://d");
+            t.awaitTombstone(t.drop("GET:http://d"));
             // A drop of a key the store never had writes nothing.
-            t.drop("GET:http://never");
+            try testing.expectEqual(0, t.drop("GET:http://never"));
         }
         const t = try tt.open(.{ .checkpoint_interval_s = 0 });
         defer t.stop();
@@ -848,6 +904,84 @@ test "a drop lasts through a crash: its tombstone is replayed" {
         const kept = (try t.lookup("GET:http://k")).?;
         kept.release();
         if (!control) try testing.expectEqual(1, t.store.recovery.replayed);
+    }
+}
+
+/// Holds the writer after its next record is written, until opened.
+const Gate = struct {
+    held: std.atomic.Value(bool) = .init(false),
+    open: std.atomic.Value(bool) = .init(false),
+
+    fn hook(ctx: *anyopaque) void {
+        const g: *Gate = @ptrCast(@alignCast(ctx));
+        g.held.store(true, .release);
+        while (!g.open.load(.acquire)) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+};
+
+fn dropAndWait(t: *DiskTier, key: []const u8, done: *std.atomic.Value(bool)) void {
+    t.awaitTombstone(t.drop(key));
+    done.store(true, .release);
+}
+
+test "a drop, once answered, outlasts a crash that loses the queue" {
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        {
+            const t = try tt.open(.{
+                .checkpoint_interval_s = 0,
+                .no_stop_checkpoint = true,
+                .abandon_on_stop = true,
+                .tombstones_last = control,
+            });
+            defer t.stop();
+            const d = try testObj("invalidated", 200);
+            defer d.release();
+            t.keep("GET:http://d", d);
+            try waitWritten(t, 1);
+            // In the checkpoint, so replay alone does not bring it back.
+            try t.store.checkpoint();
+            // The writer is held after writing x0, with x1 and x2 queued.
+            var gate: Gate = .{};
+            t.store.hooks.after_write = .{ .ctx = &gate, .f = Gate.hook };
+            // A failed check lets the writer go, or `stop` waits for it.
+            errdefer gate.open.store(true, .release);
+            const body: [1000]u8 = @splat('x');
+            const x = try testObj(&body, 200);
+            defer x.release();
+            t.keep("GET:http://x0", x);
+            for (0..400) |_| {
+                if (gate.held.load(.acquire)) break;
+                try testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            try testing.expect(gate.held.load(.acquire));
+            t.keep("GET:http://x1", x);
+            t.keep("GET:http://x2", x);
+            var done: std.atomic.Value(bool) = .init(false);
+            var f = try testing.io.concurrent(dropAndWait, .{ t, "GET:http://d", &done });
+            errdefer {
+                gate.open.store(true, .release);
+                f.await(testing.io);
+            }
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            if (done.load(.acquire)) {
+                // Answered with its tombstone unwritten (only the control
+                // is): the process dies here.
+                try testing.expect(control);
+                t.stopping.store(true, .release);
+            }
+            gate.open.store(true, .release);
+            f.await(testing.io);
+            // stop abandons the queue: a crash.
+        }
+        const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+        defer t.stop();
+        const got = try t.lookup("GET:http://d");
+        defer if (got) |o| o.release();
+        // Negative control: the tombstone queued behind x1 and x2, and the
+        // drop answered before it was written: the object comes back.
+        try testing.expectEqual(control, got != null);
     }
 }
 
@@ -999,7 +1133,7 @@ const DuringRewrite = struct {
         const d: *DuringRewrite = @ptrCast(@alignCast(ctx));
         if (d.fired) return;
         d.fired = true;
-        if (d.obj) |o| d.t.freshen("GET:http://hot", o) else d.t.drop("GET:http://hot");
+        if (d.obj) |o| d.t.freshen("GET:http://hot", o) else _ = d.t.drop("GET:http://hot"); // the writer: no waiting
     }
 };
 

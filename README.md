@@ -87,8 +87,10 @@ Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if
 admission allows. `-avg-object` (default 64K) sizes the
 index: a store holds at most SIZE / BYTES objects, oldest written going
-first. An invalidation does not yet survive a crash (it does a clean
-stop); see [docs/disk.md](docs/disk.md).
+first. A request that invalidates a key (a POST, say) is answered once
+the store's record of that is written, so a crash does not undo it; a
+power cut can, until the next checkpoint. See
+[docs/disk.md](docs/disk.md).
 
 The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query_string.cache` is set), as ATS keys

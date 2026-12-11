@@ -15,9 +15,11 @@ Decided 2026-12-09:
   (not ATS's phases, serials and recovery walk), and contiguous bodies (not
   ~1 MB fragments chained by key).
 
-- Tombstones are queued like stores (never dropped): a crash can lose the
-  last few, and those objects come back after a restart, still subject to
-  freshness and revalidation.
+- Tombstones are queued ahead of stores (never dropped), and the request
+  that invalidated a key is answered only once its tombstone is written:
+  a process crash does not bring back an invalidation a client saw done.
+  A power cut can, until the next checkpoint's sync (as it loses any
+  record written since).
 - Eviction is oldest written first (a ring); a disk hit about to be
   overwritten is written again (`rewrite_window_pct`, step 5).
 
@@ -158,10 +160,18 @@ checks, including the power-cut case below.
   index entry at once and queues a `tombstone` record when the store
   could bring the key back: it had an entry, or a write of the key was
   canceled (which may already be on disk). Tombstones are queued
-  whatever the queue holds (a block each) and not after shutdown began,
-  whose checkpoint records the key gone. Replay applies them. One lost
-  in a crash (queued, not yet written) brings the object back after a
-  restart, subject to freshness and revalidation.
+  whatever the queue holds (a block each), in a queue of their own the
+  writer empties first, and not after shutdown began, whose checkpoint
+  records the key gone. Replay applies them. `NamedCache.drop` takes the
+  key out of memory, then waits for its tombstone to be written
+  (`awaitTombstone`), so the response to the request that dropped it (a
+  POST's, say) goes out only after: behind at most the one write in
+  progress. Only a store dropped for a full queue does not wait: its
+  tombstone keeps the key's older object from coming back, which, should
+  it be lost, is served subject to freshness and revalidation like any
+  stored response. Written is not synced: records are synced at each
+  checkpoint (`checkpoint_interval_s`), so a power cut before it can
+  lose a tombstone, as it can any record.
 
 ## Checkpoints and recovery
 
@@ -383,7 +393,11 @@ derivation, directory layout and the port of ATS's recovery.
      an object's record is refused.
    - in `disk_tier.zig`: a drop lasts through a crash (no checkpoint
      after it), and a drop of a key never stored writes nothing (control:
-     no tombstone, the object is served again); a freshened object is
+     no tombstone, the object is served again); a drop is not answered
+     until its tombstone is written, even with the writer held mid-write
+     and objects queued, so a crash that loses the queue keeps it
+     (control: tombstones queued last and not waited for, the drop is
+     answered and the object comes back); a freshened object is
      written as an update of one block and read back after a crash, and
      one whose body is not the stored one is written whole (control:
      without the body check, the old body is served under the new
