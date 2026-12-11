@@ -2,6 +2,7 @@
 
 GET /obj/SIZE/N      SIZE bytes, cacheable for an hour, with a strong ETag
 GET /nostore/SIZE/N  SIZE bytes, Cache-Control: no-store
+GET /rN/NAME.ts      1 KiB, as /obj/1024/: the path heavy-1k's rules match
 GET /count           how many object requests it has answered (text)
 
 Bodies are made once per size and reused. HTTP/1.1, kept alive.
@@ -41,6 +42,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b)
             return
+        # heavy.zig and heavy.conf test the path, so heavy-1k asks for one
+        # they match rather than an /obj/ path.
+        if len(parts) == 2 and parts[0][:1] == "r" and parts[0][1:].isdigit() and parts[1].endswith(".ts"):
+            parts = ["obj", "1024", "/".join(parts)]
         if len(parts) != 3 or parts[0] not in ("obj", "nostore") or not parts[1].isdigit():
             self.send_error(404)
             return

@@ -135,6 +135,7 @@ EOF
     .retry_codes = .{},
     .rules = .{
         .{ .name = "bench", .from = "http://127.0.0.1:$proxy_port", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
+        .{ .name = "heavy", .from = "http://heavy.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
     },
 }
 EOF
@@ -156,7 +157,10 @@ start_ats() { # RAM_BYTES
   etc=$(sed -n 's/^sysconfdir: *//p' "$rr/runroot.yaml")
   # A soft copy links to the install's files: replace, don't edit.
   rm -f "$etc/remap.config" "$etc/storage.yaml" "$etc/plugin.config"
-  echo "map http://127.0.0.1:$proxy_port/ http://127.0.0.1:$origin_port/" > "$etc/remap.config"
+  {
+    echo "map http://127.0.0.1:$proxy_port/ http://127.0.0.1:$origin_port/"
+    echo "map http://heavy.bench/ http://127.0.0.1:$origin_port/ @plugin=header_rewrite.so @pparam=$here/bench-rules/heavy.conf"
+  } > "$etc/remap.config"
   : > "$etc/plugin.config"
   truncate -s "$disk_size" "$d/span.db"
   cat > "$etc/storage.yaml" <<EOF
@@ -230,6 +234,7 @@ urls "$work/u-1m" obj 1048576 1
 urls "$work/u-many-16k" obj 16384 2000
 urls "$work/u-miss-1k" nostore 1024 1
 urls "$work/u-disk-256k" obj 262144 2000
+echo "http://127.0.0.1:$proxy_port/r3/clip.ts" > "$work/u-heavy"
 
 # name ram urls connections requests warm(0/1) client(n: N CPUs, w: 2N)
 scenarios=(
@@ -239,7 +244,13 @@ scenarios=(
   "hit-many-16k 268435456 u-many-16k 64 100000 1 n"
   "miss-1k 268435456 u-miss-1k 16 5000 0 n"
   "disk-256k 1048576 u-disk-256k 32 20000 1 n"
+  "heavy-1k 268435456 u-heavy 64 200000 1 n"
 )
+# heavy-1k: hit-1k with rules, heavy.rw4u's 46 (tools/bench-rules), as
+# burrow rules and as ATS's header_rewrite, on a host of its own. The
+# request matches 8 equalities, 8 sets and one pattern, as zig_dsl's
+# benchmark of it does. On a hit, send_request's 4 don't run in either.
+# Its cpu-s/10k less hit-1k's is what the rules cost each proxy.
 # disk-256k: a memory cache of 1 MiB holds a 256 KiB object (burrow
 # stores none larger than its memory cache) but only a few, so nearly
 # every request of the 2000 reads from disk. With a larger one, how many
@@ -253,12 +264,19 @@ run_one() { # PROXY NAME URLS C N WARM CLIENT
   local proxy=$1 name=$2 file=$work/$3 c=$4 n=$5 warm=$6 out before after o0 o1
   local client_cpus=$client_cpus t=$cores
   [ "$7" = w ] && { client_cpus=$wide_cpus; t=$wide_n; }
+  # heavy-1k's host picks the rule with the rules; its headers are what
+  # they test.
+  local -a hdrs=()
+  if [ "$name" = heavy-1k ]; then
+    hdrs=(-H ":authority: heavy.bench")
+    for i in 0 1 2 3 4 5 6 7; do hdrs+=(-H "X-H$i: v$i"); done
+  fi
   if [ "$warm" = 1 ]; then
     # One connection through the whole list: h2load starts every
     # connection at the top of it, so more would warm only the first
     # part. Twice, so a store still being written on the first pass is
     # there.
-    for _ in 1 2; do taskset -c "$client_cpus" h2load --h1 -c 1 -t 1 -n "$(wc -l < "$file")" -i "$file" >/dev/null 2>&1 || true; done
+    for _ in 1 2; do taskset -c "$client_cpus" h2load --h1 -c 1 -t 1 -n "$(wc -l < "$file")" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true; done
     sleep 1
   fi
   # Then the measured connection count, briefly, so what is measured is
@@ -268,10 +286,10 @@ run_one() { # PROXY NAME URLS C N WARM CLIENT
   local lines warm_n
   lines=$(wc -l < "$file")
   warm_n=$(( lines > c * 16 ? lines : c * 16 ))
-  taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$warm_n" -i "$file" >/dev/null 2>&1 || true
+  taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$warm_n" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true
   o0=$(origin_count)
   before=$(cpu_ticks)
-  out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$n" -i "$file" 2>&1) || true
+  out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$n" "${hdrs[@]}" -i "$file" 2>&1) || true
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   after=$(cpu_ticks)
   o1=$(origin_count)
