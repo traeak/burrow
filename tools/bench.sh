@@ -93,7 +93,8 @@ else
   say "building burrow $rev (ReleaseFast) into $work/burrow"
   rm -rf "$work/src" && mkdir -p "$work/src"
   git -C "$repo" archive "$rev" | tar -x -C "$work/src"
-  ln -sfn "$(cd "$repo/../cyclone" && pwd)" "$work/cyclone" # build.zig.zon's ../cyclone
+  # Revisions from before the ATS tier went build against ../cyclone.
+  if [ -d "$repo/../cyclone" ]; then ln -sfn "$(cd "$repo/../cyclone" && pwd)" "$work/cyclone"; fi
   (cd "$work/src" && zig build -Doptimize=ReleaseFast -p "$work/burrow") >&2
   burrow=$work/burrow/bin/burrow
 fi

@@ -182,7 +182,6 @@ record most often rewritten.
 - Objects within `max_object_bytes`: whole records, as now (placed over
   the stores).
 - The memory cache: it never holds blocks.
-- The cyclone (ATS) tier: read-only, as now.
 - Responses that can't get blocks: streamed and not stored, or
   `range_miss`, as now.
 

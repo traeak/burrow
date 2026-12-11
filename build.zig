@@ -4,9 +4,6 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // cyclone reads the ATS disk cache; burrow uses it as a read-only tier.
-    const cyclone = b.dependency("cyclone", .{ .target = target, .optimize = optimize }).module("cyclone");
-
     // burrow rules: the engine keeps its safety checks in every build, so
     // a bug in it is a clean abort rather than memory corruption.
     const rules = b.createModule(.{
@@ -34,7 +31,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "cyclone", .module = cyclone },
             .{ .name = "rules", .module = rules },
             .{ .name = "burrow_plugin", .module = plugin_sdk },
         },
@@ -52,7 +48,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "burrow", .module = mod },
-                .{ .name = "cyclone", .module = cyclone },
             },
         }),
     });

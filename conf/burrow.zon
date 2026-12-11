@@ -57,15 +57,4 @@
     //     .path = "/var/log/burrow/access.log", // or "stdout"; "" for none
     //     .headers = .{ "User-Agent", "Referer" },
     // },
-
-    // The ATS disk cache, read-only, behind the memory cache. ATS must not be
-    // running on these spans.
-    // .cyclone = .{
-    //     .avg_obj_size = 8000,
-    //     .volumes = .{1},
-    //     .spans = .{
-    //         .{ .path = "/dev/sdb" },
-    //         .{ .path = "/dev/sdc", .seed = "/dev/disk/by-id/ata-EXAMPLE" },
-    //     },
-    // },
 }

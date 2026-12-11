@@ -1,5 +1,5 @@
 //! The burrow config file, plus a `disk` section for burrow's own disk
-//! tier and a `cyclone` section for the ATS disk cache tier.
+//! tier.
 //!
 //! The file is ZON (Zig Object Notation): one struct literal whose fields
 //! are `Config`'s. A key it doesn't know, or a value of the wrong type, is
@@ -108,9 +108,6 @@ pub const Config = struct {
     /// burrow's own disk cache, written through from memory (docs/disk.md).
     disk: ?Disk = null,
 
-    /// The ATS cache to serve from, read-only.
-    cyclone: ?Cyclone = null,
-
     /// Connections served at once; beyond that, accepting waits.
     max_connections: u32 = 1024,
 
@@ -150,41 +147,6 @@ pub const Disk = struct {
     /// bodies), but a body damaged on disk, or overwritten by a write torn
     /// in a power cut, is served as it reads.
     verify_bodies: bool = true,
-};
-
-pub const Cyclone = struct {
-    /// The cache name remap rules use for this tier (`cache_name`). The
-    /// default, "", makes it the tier behind the default memory cache.
-    name: []const u8 = "",
-    /// Every span, in ATS storage.yaml order.
-    spans: []const Span = &.{},
-    /// proxy.config.cache.min_average_object_size.
-    avg_obj_size: u32 = 8000,
-    /// The host record's volumes, in order; all of them if absent.
-    volumes: ?[]const i32 = null,
-    /// "md5", or "sha256" for a FIPS build of ATS.
-    hash: []const u8 = "md5",
-    /// Keep stripe directories in memory (10 bytes per entry) rather than
-    /// reading the spans for every lookup.
-    load_directories: bool = true,
-    /// records.yaml settings alternate selection follows, as
-    /// `cyclone-d --record NAME=VALUE`.
-    records: []const []const u8 = &.{},
-    /// records.yaml `proxy.config.cache.shm.name_prefix`: burrow warns at
-    /// start when ATS's shared-memory directories (/dev/shm/PREFIX-*) exist.
-    shm_prefix: []const u8 = "ats",
-    /// Bodies up to this size are copied into the memory cache on a hit;
-    /// larger ones are always streamed from disk.
-    promote_max_bytes: u64 = mib,
-
-    pub const Span = struct {
-        path: []const u8,
-        /// storage.yaml `hash_seed`, or the path exactly as ATS was
-        /// configured with it, if `path` differs.
-        seed: ?[]const u8 = null,
-        /// The span header's offset, when it is not found by probing.
-        skip: ?u64 = null,
-    };
 };
 
 /// Loads the config file `path`, ZON or JSON by its name (`formatOf`).
@@ -316,14 +278,6 @@ test "a ZON config loads, with defaults" {
         \\    .remap_rules_file = "./remap.zon",
         \\    .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 },
         \\    // A comment.
-        \\    .cyclone = .{
-        \\        .volumes = .{1},
-        \\        .records = .{"proxy.config.http.normalize_ae=2"},
-        \\        .spans = .{
-        \\            .{ .path = "/dev/sdb" },
-        \\            .{ .path = "/x", .seed = "/dev/sdc", .skip = 8192 },
-        \\        },
-        \\    },
         \\}
     , &diag);
     try std.testing.expect(!cfg.request_cache_control);
@@ -333,14 +287,6 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     try std.testing.expectEqual(@as(u64, 1048576), cfg.disk.?.queue_bytes);
     try std.testing.expectEqual(@as(u32, 60), cfg.disk.?.checkpoint_interval_s);
-    const cy = cfg.cyclone.?;
-    try std.testing.expectEqual(@as(usize, 2), cy.spans.len);
-    try std.testing.expectEqualStrings("/dev/sdc", cy.spans[1].seed.?);
-    try std.testing.expectEqual(@as(?u64, 8192), cy.spans[1].skip);
-    try std.testing.expectEqual(@as(?[]const u8, null), cy.spans[0].seed);
-    try std.testing.expectEqual(@as(i32, 1), cy.volumes.?[0]);
-    try std.testing.expectEqual(@as(u32, 8000), cy.avg_obj_size);
-    try std.testing.expect(cy.load_directories);
 }
 
 test "a JSON config loads, with defaults, as ZON does" {
@@ -350,18 +296,15 @@ test "a JSON config loads, with defaults, as ZON does" {
     const zon = try parse(Config, a.allocator(),
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
         \\   .remap_rules_file = "./remap.json",
-        \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 },
-        \\   .cyclone = .{ .volumes = .{1}, .spans = .{ .{ .path = "/dev/sdb" }, .{ .path = "/x", .seed = "/dev/sdc", .skip = 8192 } } } }
+        \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
     , &diag);
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
         \\  "remap_rules_file": "./remap.json",
-        \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 },
-        \\  "cyclone": { "volumes": [1], "spans": [ { "path": "/dev/sdb" }, { "path": "/x", "seed": "/dev/sdc", "skip": 8192 } ] } }
+        \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
     , &diag);
     try std.testing.expectEqualDeep(zon, json);
     try std.testing.expectEqual(@as(u32, 30000), json.parent_request_timeout_ms);
-    try std.testing.expectEqual(@as(?[]const u8, null), json.cyclone.?.spans[0].seed);
 }
 
 test "a JSON error says where, and names the key" {

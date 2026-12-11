@@ -40,14 +40,7 @@ pub const CacheObj = struct {
     /// Whether the response may be stored (RFC 9111 §3), so shared with
     /// other requests: concurrent ones collapsed onto its fetch included.
     storable: bool,
-    /// The body is not held here but in the cyclone tier (an ATS object
-    /// too large to promote, kept here only with its freshened fields).
-    tier_body: bool,
-    /// For `tier_body`: the tier object's response time, to know it is
-    /// still the same object.
-    tier_stamp: i64,
-    /// Bytes counted against the cache: the body and the response fields
-    /// (all there is of a `tier_body` object).
+    /// Bytes counted against the cache: the body and the response fields.
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
     /// Set while the body is still arriving (`createFilling`): only its
@@ -355,8 +348,6 @@ pub const CacheObj = struct {
         request_time: i64,
         response_time: i64,
         storable: bool = false,
-        tier_body: bool = false,
-        tier_stamp: i64 = 0,
     };
 
     /// Copies `in` into a new object with one reference.
@@ -381,8 +372,6 @@ pub const CacheObj = struct {
             .request_time = in.request_time,
             .response_time = in.response_time,
             .storable = in.storable,
-            .tier_body = in.tier_body,
-            .tier_stamp = in.tier_stamp,
             .size = in.body.len + fieldBytes(resp),
         };
         return obj;

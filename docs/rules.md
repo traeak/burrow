@@ -354,7 +354,7 @@ and in values:
 | Value | Meaning |
 |----|----|
 | `miss` | Nothing stored would do; the request goes to the parent. |
-| `hit-fresh` | Served from the memory cache or the ATS tier without asking the parent. |
+| `hit-fresh` | Served from the memory cache or the disk tier without asking the parent. |
 | `hit-stale` | Stored, but it must be validated with the parent first (or is served stale when the parent fails). |
 | `skipped` | The cache was not used: a method other than GET or HEAD. |
 | `none` | No lookup ran, as when `remap` answered with `respond` or a redirect. |
@@ -608,7 +608,7 @@ before any rules run, so it always sees the connection's address.
 
 burrow stores a response under its key: the method and the URL at the
 first parent (or the changed URL above), without the query unless
-`.query_string = .{ .cache = true }`. The ATS tier is read with the same URL.
+`.query_string = .{ .cache = true }`.
 In `remap`, `req.setCacheKey(value)` gives a request another key, so that
 requests whose URLs differ in ways the parent ignores share one stored
 response:
@@ -634,8 +634,6 @@ empty.
 - **The key is only a key.** It doesn't change what the parent is asked
   for; use the path and query setters for that. It must be one line with
   no spaces, and is checked as a value is.
-- **The ATS tier** is read with the key as its URL, so a key for objects
-  ATS stored must be the URL ATS stored them under.
 - **Changing keys** points requests at new objects; the ones stored under
   the old keys stay until they expire or are evicted.
 - `HEAD` shares `GET`'s key, as without rules.

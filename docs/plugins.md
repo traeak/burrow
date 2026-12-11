@@ -259,9 +259,6 @@ as examples/plugins/stamp.zig does for `X-Transform`. A stored body keeps
 the change it was stored with: after a plugin or its config changes,
 stored bodies are as before until they are fetched again.
 
-Bodies from Traffic Server's cache (cyclone), served as stored or after
-a parent's 304, are as Traffic Server stored them: no plugin sees them.
-
 A request's own `Cache-Control: no-transform` (RFC 9111 §5.2.1.6, which
 asks rather than requires) is not honoured: every client gets the one
 stored body. A response's is.

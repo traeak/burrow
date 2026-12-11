@@ -1,5 +1,5 @@
 //! Serving one request: remap, cache lookup (memory, then burrow's disk
-//! tier, then the cyclone tier), reuse or revalidation as RFC 9111 allows, and fetching from the
+//! tier), reuse or revalidation as RFC 9111 allows, and fetching from the
 //! parents with retries.
 
 const std = @import("std");
@@ -11,7 +11,6 @@ const remap = @import("remap.zig");
 const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
-const Tier = @import("cyclone_tier.zig").Tier;
 const DiskTier = @import("disk_tier.zig").DiskTier;
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
@@ -35,56 +34,13 @@ fn noParent(code: u16) bool {
     return code == code_connect_failure or code == code_gateway_timeout;
 }
 
-/// URLs a non-error response to an unsafe request invalidated (RFC 9111
-/// §4.4), with when. The cyclone tier is read-only, so its copies of them
-/// are validated before use instead of removed. Held in memory, so lost on
-/// restart; past `max_entries`, an arbitrary entry is dropped.
-pub const Invalidations = struct {
-    mutex: Io.Mutex = .init,
-    map: std.StringHashMapUnmanaged(i64) = .empty,
-
-    pub const max_entries = 64 * 1024;
-
-    pub fn deinit(inv: *Invalidations, gpa: std.mem.Allocator) void {
-        var it = inv.map.keyIterator();
-        while (it.next()) |k| gpa.free(k.*);
-        inv.map.deinit(gpa);
-    }
-
-    pub fn mark(inv: *Invalidations, gpa: std.mem.Allocator, io: Io, url: []const u8, at: i64) void {
-        inv.mutex.lockUncancelable(io);
-        defer inv.mutex.unlock(io);
-        if (inv.map.getPtr(url)) |t| {
-            t.* = at;
-            return;
-        }
-        if (inv.map.count() >= max_entries) {
-            var it = inv.map.keyIterator();
-            const k = it.next().?.*;
-            _ = inv.map.remove(k);
-            gpa.free(k);
-        }
-        const k = gpa.dupe(u8, url) catch return;
-        inv.map.put(gpa, k, at) catch gpa.free(k);
-    }
-
-    pub fn since(inv: *Invalidations, io: Io, url: []const u8) ?i64 {
-        inv.mutex.lockUncancelable(io);
-        defer inv.mutex.unlock(io);
-        return inv.map.get(url);
-    }
-};
-
 /// A cache a remap rule can name: memory, with burrow's own disk tier
-/// and a cyclone tier behind it, either optional.
+/// behind it if configured.
 pub const NamedCache = struct {
     name: []const u8,
     mem: *MemCache,
     /// Written through: every whole object memory keeps (`keep`).
     disk: ?*DiskTier = null,
-    tier: ?*Tier = null,
-    /// Bodies up to this size are copied from the tier into memory.
-    promote_max: u64 = 0,
     /// Which new objects the memory cache takes; null: all.
     admission: ?*udi.Table = null,
 
@@ -109,7 +65,7 @@ pub const NamedCache = struct {
 
     fn keepAs(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
         if (c.disk) |d| {
-            if (!obj.storable or obj.tier_body or !obj.complete() or obj.size > c.mem.max_bytes) {
+            if (!obj.storable or !obj.complete() or obj.size > c.mem.max_bytes) {
                 // Not written: what the disk has for the key is out of date.
                 d.drop(key);
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
@@ -156,8 +112,6 @@ pub const Handler = struct {
     /// Bodies being read into memory on their own (`Request.FillJob`):
     /// canceled at shutdown.
     fills: Io.Group = .init,
-    /// URLs invalidated by unsafe requests, for the read-only tier.
-    invalidated: Invalidations = .{},
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
     counters: *stats.Counters,
@@ -578,9 +532,7 @@ const Request = struct {
             r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
             if (reuse == .can) {
                 r.result = if (from_disk) .disk_hit else .mem_hit;
-                if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
-                cache.drop(key);
-                break :mem;
+                return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
             }
             if (only_if_cached) return r.sendError(504);
             const fresh = switch (r.fetch(rule, cache, key, obj)) {
@@ -597,8 +549,7 @@ const Request = struct {
                     if (reuse == .must_revalidate_can_stale and rl.got.status >= 500) {
                         rl.got.finish(h.io);
                         r.result = if (from_disk) .disk_stale else .mem_stale;
-                        if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
-                        return r.sendError(rl.got.status);
+                        return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
                     }
                     r.result = .miss;
                     return r.sendRelay(rule, rl, false);
@@ -610,24 +561,14 @@ const Request = struct {
             // fails, unless that is forbidden.
             if (reuse == .must_revalidate_can_stale and (serverFailed(fresh.origin_code) or fill_failed != null)) {
                 r.result = if (from_disk) .disk_stale else .mem_stale;
-                if (try r.sendStored(rule, cache, obj, rfc.currentAge(obj.stored(), r.now))) return;
+                return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
             }
             if (fill_failed) |code| {
                 r.result = .miss;
                 return r.sendError(code);
             }
             r.result = if (fresh.origin_code != 304) .miss else if (from_disk) .disk_revalidated else .mem_revalidated;
-            if (try r.sendStored(rule, cache, fresh, null)) return;
-            cache.drop(key);
-        }
-
-        // The cyclone tier.
-        if (cache.tier) |tier| {
-            const url = r.cache_url;
-            switch (try tier.lookup(r.arena, url, r.fields, r.now)) {
-                .hit => |hit| return r.serveTierHit(rule, cache, key, url, hit, only_if_cached),
-                .miss, .unusable => {},
-            }
+            return r.sendObj(fresh, null);
         }
 
         if (only_if_cached) return r.sendError(504);
@@ -645,7 +586,7 @@ const Request = struct {
         };
         defer obj.release();
         if (r.fillFailure(obj)) |code| return r.sendError(code);
-        _ = try r.sendStored(rule, cache, obj, null);
+        try r.sendObj(obj, null);
     }
 
     /// Whether the client asked for ranges of a GET (RFC 9110 §14.2).
@@ -664,154 +605,19 @@ const Request = struct {
     /// Sends an unsafe request to the parent, and invalidates the target
     /// URI after a non-error response (§4.4).
     fn writeThrough(r: *Request, rule: *const remap.Rule, cache: *const NamedCache) !void {
-        const h = r.h;
         r.cache_status = "skipped";
         const got = r.fetchFromParents(rule, null, .{});
-        if (!got.failed and got.status >= 200 and got.status < 400) {
-            cache.drop(try r.cacheKey("GET"));
-            if (cache.tier != null) h.invalidated.mark(h.gpa, h.io, r.cache_url, r.now);
-        }
+        if (!got.failed and got.status >= 200 and got.status < 400) cache.drop(try r.cacheKey("GET"));
         r.result = .write_through;
         return r.sendGot(got, null);
     }
 
-    /// A stored ATS response: reuse it, or validate it with the parent.
-    fn serveTierHit(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, url: []const u8, hit: Tier.Hit, only_if_cached: bool) !void {
-        const h = r.h;
-        const stored: rfc.Stored = .{
-            .code = hit.status,
-            .fields = hit.resp_fields,
-            .cc = try rfc.parseCacheControl(r.arena, hit.resp_fields),
-            .request_time = hit.req_time,
-            .response_time = hit.resp_time,
-        };
-        // What ATS stored under other rules (for an authenticated request,
-        // or private) is not served: treated as a miss.
-        if (!rfc.canStore("GET", hit.req_fields, null, hit.status, hit.resp_fields, stored.cc)) {
-            if (only_if_cached) return r.sendError(504);
-            r.result = .miss;
-            const obj = switch (r.fetch(rule, cache, key, null)) {
-                .obj => |o| o,
-                .sent => |failure| if (failure) |err| return err else return,
-                .relay => |rl| return r.sendRelay(rule, rl, false),
-            };
-            defer obj.release();
-            _ = try r.sendStored(rule, cache, obj, null);
-            return;
-        }
-        var reuse = rfc.reuse(r.req_cc, stored, r.now, r.g.heuristic);
-        // Invalidated since ATS stored it: validate first (§4.4).
-        if (h.invalidated.since(h.io, url)) |t| if (t >= hit.resp_time) {
-            reuse = .must_revalidate;
-        };
-        r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
-        if (reuse == .can) {
-            r.result = .tier_hit;
-            const obj = try r.keepTier(cache, key, hit, stored, hit.resp_fields, hit.req_time, hit.resp_time, false);
-            defer obj.release();
-            return r.sendKept(cache.tier.?, hit, obj, rfc.currentAge(obj.stored(), r.now));
-        }
-        if (only_if_cached) return r.sendError(504);
-
-        var got = r.fetchFromParents(rule, try rfc.validators(r.arena, stored), .{});
-        if (got.status == 304) {
-            got.finish(h.io);
-            if (try rfc.freshen(r.arena, hit.resp_fields, got.fields, got.resp_time)) |fields| {
-                r.result = .tier_revalidated;
-                const obj = try r.keepTier(cache, key, hit, stored, fields, got.req_time, got.resp_time, true);
-                defer obj.release();
-                r.dropSuperseded(rule, cache, key, obj);
-                return r.sendKept(cache.tier.?, hit, obj, null);
-            }
-            // §4.3.4: a 304 for another representation updates nothing.
-            got = r.fetchFromParents(rule, null, .{});
-        }
-        if (reuse == .must_revalidate_can_stale and (got.failed or got.status >= 500)) {
-            got.finish(h.io);
-            r.result = .tier_stale;
-            return r.sendTier(cache.tier.?, hit, stored, rfc.currentAge(stored, r.now));
-        }
-        const obj = switch (try r.settle(cache, key, &got, true, .{ .tier = rule }, null)) {
-            .obj => |o| o,
-            .sent => |failure| {
-                r.dropStored(rule, cache, key);
-                r.result = .tier_refreshed;
-                if (failure) |err| return err;
-                return;
-            },
-            .relay => |rl| {
-                r.dropStored(rule, cache, key);
-                r.result = .tier_refreshed;
-                return r.sendRelay(rule, rl, false);
-            },
-        };
-        defer obj.release();
-        if (r.fillFailure(obj)) |code| {
-            if (reuse == .must_revalidate_can_stale) {
-                r.result = .tier_stale;
-                return r.sendTier(cache.tier.?, hit, stored, rfc.currentAge(stored, r.now));
-            }
-            return r.sendError(code);
-        }
-        r.dropSuperseded(rule, cache, key, obj);
-        r.result = .tier_refreshed;
-        _ = try r.sendStored(rule, cache, obj, null);
-    }
-
-    /// Keeps a tier response in memory with `fields` and the times it was
-    /// last validated: with its body when that is small enough, else as
-    /// fields alone (`tier_body`), so it is not validated again on every
-    /// request. The body reader is left unread. `validated`: `fields` are
-    /// from a parent's 304, which `no_store` keeps out as it would its 200.
-    fn keepTier(r: *Request, cache: *const NamedCache, key: []const u8, hit: Tier.Hit, stored: rfc.Stored, fields: []const Field, request_time: i64, response_time: i64, validated: bool) !*CacheObj {
-        const cc = try rfc.parseCacheControl(r.arena, fields);
-        const storable = !(validated and r.no_store) and rfc.canStore("GET", hit.req_fields, null, stored.code, fields, cc);
-        const small = hit.size <= cache.promote_max;
-        var body: []u8 = &.{};
-        if (small) {
-            body = try r.arena.alloc(u8, hit.size);
-            var n: usize = 0;
-            while (n < body.len) {
-                const got = try hit.body.read(body[n..]);
-                if (got == 0) return error.Truncated;
-                n += got;
-            }
-        }
-        const obj = try CacheObj.create(r.h.gpa, .{
-            .body = body,
-            .req_fields = hit.req_fields,
-            .resp_fields = fields,
-            .code = hit.status,
-            .origin_code = hit.status,
-            .request_time = request_time,
-            .response_time = response_time,
-            .storable = storable,
-            .tier_body = !small,
-            .tier_stamp = hit.resp_time,
-        });
-        errdefer obj.release();
-        // A tier hit served as it is need not be kept without its body:
-        // the tier has it all already.
-        if (storable and (small or response_time != hit.resp_time) and cache.admit(key)) try cache.keep(key, obj);
-        return obj;
-    }
-
     /// After a validation, a response that may not be stored supersedes
-    /// the stored one, which must not be served again, stale or not: the
-    /// memory copy goes, and the tier copy is marked for validation.
-    fn dropSuperseded(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, obj: *CacheObj) void {
+    /// the stored one, which must not be served again, stale or not.
+    fn dropSuperseded(cache: *const NamedCache, key: []const u8, obj: *CacheObj) void {
         // A shared response too large to keep is not stored either.
         if ((obj.storable and !obj.windowed()) or serverFailed(obj.origin_code)) return;
-        _ = rule;
         cache.drop(key);
-        if (cache.tier != null) r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
-    }
-
-    /// Sends what `keepTier` made: from memory when it read the body,
-    /// else streamed from the tier.
-    fn sendKept(r: *Request, tier: *Tier, hit: Tier.Hit, obj: *CacheObj, age: ?i64) !void {
-        if (obj.tier_body) return r.sendTier(tier, hit, obj.stored(), age);
-        return r.sendObj(obj, age);
     }
 
     /// Fetches through the coalescer: concurrent misses for one key make
@@ -865,7 +671,7 @@ const Request = struct {
                 got.finish(r.h.io);
                 if (freshenStored(r.arena, old.resp_fields, got.fields, got.resp_time) catch return null) |fields| {
                     const obj = r.storeFreshened(f.cache, f.key, old, got, fields) catch return null;
-                    r.dropSuperseded(f.rule, f.cache, f.key, obj);
+                    dropSuperseded(f.cache, f.key, obj);
                     return obj;
                 }
                 // §4.3.4: a 304 for another representation updates nothing.
@@ -874,16 +680,16 @@ const Request = struct {
             const settled = r.settle(f.cache, f.key, &got, f.reval != null, if (f.reval != null) .memory else .none, lease) catch return null;
             switch (settled) {
                 .obj => |obj| {
-                    if (f.reval != null) r.dropSuperseded(f.rule, f.cache, f.key, obj);
+                    if (f.reval != null) dropSuperseded(f.cache, f.key, obj);
                     return obj;
                 },
                 .relay => |rl| {
-                    if (f.reval != null) r.dropStored(f.rule, f.cache, f.key);
+                    if (f.reval != null) f.cache.drop(f.key); // superseded by a response not stored
                     f.relay = rl;
                     return null;
                 },
                 .sent => |cut| {
-                    if (f.reval != null) r.dropStored(f.rule, f.cache, f.key);
+                    if (f.reval != null) f.cache.drop(f.key); // superseded by a response not stored
                     f.sent = cut;
                     return null;
                 },
@@ -1225,7 +1031,6 @@ const Request = struct {
         // As `store` decides, at the head. A windowed object is never
         // stored: what it supersedes is dropped (`dropSuperseded`).
         const add = !obj.windowed() and (replaces == .memory or cache.admit(key));
-        if (!add and !obj.windowed() and replaces == .tier) r.h.invalidated.mark(h.gpa, h.io, r.cache_url, r.now);
 
         const job = try h.gpa.create(FillJob);
         errdefer h.gpa.destroy(job);
@@ -1464,14 +1269,6 @@ const Request = struct {
         });
     }
 
-    /// The stored response for `key` was superseded by one that is not
-    /// stored (passed on as it arrived): it must not be served again.
-    fn dropStored(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8) void {
-        _ = rule;
-        cache.drop(key);
-        if (cache.tier != null) r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
-    }
-
     /// How `fetchFromParents` sends the request.
     const FetchOptions = struct {
         /// As the client sent it: its Range and conditionals go too.
@@ -1621,10 +1418,7 @@ const Request = struct {
     /// Makes the object for a parent response, and stores it in memory if
     /// RFC 9111 §3 allows and the cache admits it. While revalidating, a
     /// 5xx does not replace the stored response (§4.3.3). A response that
-    /// replaces an object in memory needs no admission; one replacing a
-    /// tier object does, and if refused, the tier copy (now superseded,
-    /// though kept nowhere) is marked so it is validated before any reuse
-    /// and never served stale.
+    /// replaces an object in memory needs no admission.
     fn store(r: *Request, cache: *const NamedCache, key: []const u8, got: Got, revalidating: bool, replaces: Replaces) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
@@ -1643,22 +1437,13 @@ const Request = struct {
         });
         errdefer obj.release();
         if (storable and !(revalidating and got.status >= 500)) {
-            if (replaces == .memory or cache.admit(key)) {
-                try cache.keep(key, obj);
-            } else if (replaces == .tier) {
-                r.h.invalidated.mark(r.h.gpa, r.h.io, r.cache_url, r.now);
-            }
+            if (replaces == .memory or cache.admit(key)) try cache.keep(key, obj);
         }
         return obj;
     }
 
     /// What a response given to `store` replaces.
-    const Replaces = union(enum) {
-        none,
-        memory,
-        /// A tier object, for the rule's cache URL.
-        tier: *const remap.Rule,
-    };
+    const Replaces = enum { none, memory };
 
     /// A stored response freshened by a 304 (RFC 9111 §4.3.4), now as old
     /// as that 304.
@@ -1675,8 +1460,6 @@ const Request = struct {
             .request_time = got.req_time,
             .response_time = got.resp_time,
             .storable = storable,
-            .tier_body = old.tier_body,
-            .tier_stamp = old.tier_stamp,
         });
         errdefer obj.release();
         if (storable) try cache.freshen(key, obj);
@@ -2032,26 +1815,6 @@ const Request = struct {
         return out.items;
     }
 
-    /// Sends `obj`; with `age` when served from storage without
-    /// validation. Returns false if its body was in the tier and is gone,
-    /// with nothing sent.
-    fn sendStored(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, obj: *CacheObj, age: ?i64) !bool {
-        if (!obj.tier_body) {
-            try r.sendObj(obj, age);
-            return true;
-        }
-        _ = rule;
-        const tier = cache.tier orelse return false;
-        const hit = switch (try tier.lookup(r.arena, r.cache_url, r.fields, r.now)) {
-            .hit => |hit| hit,
-            .miss, .unusable => return false,
-        };
-        // The same ATS object the fields were kept for.
-        if (hit.resp_time != obj.tier_stamp) return false;
-        try r.sendTier(tier, hit, obj.stored(), age);
-        return true;
-    }
-
     fn sendGot(r: *Request, got: Got, age: ?i64) !void {
         const obj = try CacheObj.create(r.h.gpa, .{
             .body = got.body,
@@ -2082,13 +1845,8 @@ const Request = struct {
     }
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
-        if (obj.fill != null and !obj.complete()) return r.sendContent(obj.stored(), "", .{ .filling = obj }, age);
-        return r.sendContent(obj.stored(), "", .{ .memory = obj.body }, age);
-    }
-
-    /// Streams a tier hit's body from the spans, with the fields of `s`.
-    fn sendTier(r: *Request, tier: *Tier, hit: Tier.Hit, s: rfc.Stored, age: ?i64) !void {
-        return r.sendContent(s, hit.reason, .{ .tier = .{ .tier = tier, .hit = hit } }, age);
+        if (obj.fill != null and !obj.complete()) return r.sendContent(obj.stored(), .{ .filling = obj }, age);
+        return r.sendContent(obj.stored(), .{ .memory = obj.body }, age);
     }
 
     /// Where a response's content comes from.
@@ -2096,22 +1854,19 @@ const Request = struct {
         memory: []const u8,
         /// A body still arriving (`CacheObj.Fill`).
         filling: *CacheObj,
-        tier: struct { tier: *Tier, hit: Tier.Hit },
 
         fn size(c: Content) u64 {
             return switch (c) {
                 .memory => |b| b.len,
                 .filling => |o| o.fill.?.total,
-                .tier => |t| t.hit.size,
             };
         }
     };
 
     /// Sends the response `s` with `content`: a 304 if the client's
     /// conditionals allow, else the whole of it, or the ranges the client
-    /// asked for (RFC 9110 §14), or a 416. `reason` is the stored reason
-    /// phrase, if any.
-    fn sendContent(r: *Request, s: rfc.Stored, reason: []const u8, content: Content, age: ?i64) !void {
+    /// asked for (RFC 9110 §14), or a 416.
+    fn sendContent(r: *Request, s: rfc.Stored, content: Content, age: ?i64) !void {
         if (try r.sendNotModified(s, age)) return;
         var headers: std.ArrayList(std.http.Header) = .fromOwnedSlice(if (s.send_fields) |sf|
             try r.responseHeadersFiltered(sf, true, age, false)
@@ -2140,7 +1895,7 @@ const Request = struct {
                     .content_length = size,
                     .respond_options = .{
                         .status = @fromBackingInt(@intCast(head.status)),
-                        .reason = head.reason orelse if (reason.len != 0 and head.status == s.code) reason else null,
+                        .reason = head.reason,
                         .keep_alive = r.keepAlive(),
                         .extra_headers = try joinHeaders(r.arena, head.headers),
                     },
@@ -2239,8 +1994,7 @@ const Request = struct {
     /// write: its deadline is for progress (the watchdog extends it while
     /// the client acknowledges data), so a slow client that keeps reading
     /// is not cut off, and the kernel gets the whole body at once (eight
-    /// 128 KiB writes of a 1 MiB body cost a third more kernel time). Tier
-    /// content is read from the fragment that holds the range's start.
+    /// 128 KiB writes of a 1 MiB body cost a third more kernel time).
     fn writeContent(r: *Request, bw: *std.http.BodyWriter, content: Content, range: rfc.ByteRange) !void {
         if (bw.isEliding()) return bw.writer.splatByteAll(0, @intCast(range.len()));
         switch (content) {
@@ -2270,20 +2024,6 @@ const Request = struct {
                     r.armWrite();
                     try bw.writer.flush();
                 }
-            },
-            .tier => |t| {
-                const whole = range.start == 0 and range.end == t.hit.size;
-                const reader = if (whole) t.hit.body else try t.tier.rangeReader(r.arena, t.hit, range.start, range.end);
-                var sent: u64 = 0;
-                while (true) {
-                    r.armWrite();
-                    const dest = try bw.writer.writableSliceGreedy(1);
-                    const n = try reader.read(dest);
-                    if (n == 0) break;
-                    bw.writer.advance(n);
-                    sent += n;
-                }
-                if (sent != range.len()) return error.Truncated;
             },
         }
     }

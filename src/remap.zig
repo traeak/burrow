@@ -83,9 +83,8 @@ pub const Rule = struct {
     }
 
     /// The URL the cache is keyed on: the first parent's URL with the path
-    /// after `from`, without the query unless `query_string.cache`. This is
-    /// the URL ATS keys on, after its own remap, so it is also the cyclone
-    /// cache-key URL.
+    /// after `from`, without the query unless `query_string.cache` (as ATS
+    /// keys on the URL after its own remap).
     pub fn cacheUrl(r: *const Rule, arena: std.mem.Allocator, from_uri: []const u8) ![]const u8 {
         var uri = try std.mem.concat(arena, u8, &.{ r.to[0].url, from_uri[r.from.len..] });
         if (!r.query_string.cache) {

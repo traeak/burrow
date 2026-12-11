@@ -1,5 +1,5 @@
-//! burrow: an HTTP caching proxy (RFC 9111), ported from Go, with an ATS
-//! disk cache, read through cyclone, as a tier behind the memory cache.
+//! burrow: an HTTP caching proxy (RFC 9111), ported from Go, with a disk
+//! tier of its own behind the memory cache.
 
 pub const http = @import("http.zig");
 pub const rfc = @import("rfc.zig");
@@ -10,7 +10,6 @@ pub const cacheobj = @import("cacheobj.zig");
 pub const memcache = @import("memcache.zig");
 pub const thread = @import("thread.zig");
 pub const parent = @import("parent.zig");
-pub const cyclone_tier = @import("cyclone_tier.zig");
 pub const handler = @import("handler.zig");
 pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");

@@ -1,5 +1,5 @@
-//! burrow: an HTTP caching proxy, with a disk tier of its own and an ATS
-//! disk cache read through cyclone as tiers behind memory.
+//! burrow: an HTTP caching proxy, with a disk tier of its own behind
+//! memory.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,8 +12,7 @@ const usage =
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
-    \\made with -format-disk; its .cyclone field serves objects from an ATS
-    \\disk cache, read-only. ATS must not be running on those spans.
+    \\made with -format-disk.
     \\
     \\-format-disk makes a store of SIZE bytes (K, M, G or T suffixes) in the
     \\file PATH, created if missing. It refuses a file with anything in its
@@ -118,34 +117,16 @@ pub fn main(init: std.process.Init) !void {
         else => fatal("config '{s}': {s}", .{ cfg_path.?, @errorName(err) }),
     };
 
-    // The default memory cache, and the cyclone tier behind the cache it
-    // names. These are set up once: changing them takes a restart.
+    // The default memory cache. The caches are set up once: changing them
+    // takes a restart.
     var caches: std.ArrayList(burrow.handler.NamedCache) = .empty;
     const default_mem = try arena.create(burrow.memcache.MemCache);
     default_mem.* = .init(gpa, io, cfg.cache_size_bytes);
     defer default_mem.deinit();
     try caches.append(arena, .{ .name = "", .mem = default_mem });
 
-    var tier: burrow.cyclone_tier.Tier = undefined;
-    var have_tier = false;
-    defer if (have_tier) tier.deinit();
-    var tier_mem: ?*burrow.memcache.MemCache = null;
-    defer if (tier_mem) |m| m.deinit();
-    if (cfg.cyclone) |cy| {
-        tier.init(gpa, io, cy) catch |err| fatal("cyclone: {s}", .{@errorName(err)});
-        have_tier = true;
-        if (cy.name.len == 0) {
-            caches.items[0].tier = &tier;
-            caches.items[0].promote_max = cy.promote_max_bytes;
-        } else {
-            const m = try arena.create(burrow.memcache.MemCache);
-            m.* = .init(gpa, io, cfg.file_mem_bytes);
-            tier_mem = m;
-            try caches.append(arena, .{ .name = cy.name, .mem = m, .tier = &tier, .promote_max = cy.promote_max_bytes });
-        }
-    }
     // burrow's own disk tier, behind the memory cache of its name (made
-    // here if no other tier made it).
+    // here if it is not the default).
     var disk_tier: ?*burrow.disk_tier.DiskTier = null;
     var disk_mem: ?*burrow.memcache.MemCache = null;
     defer if (disk_mem) |m| m.deinit();
@@ -231,7 +212,6 @@ pub fn main(init: std.process.Init) !void {
     };
     defer handler.live.release();
     defer handler.getter.deinit();
-    defer handler.invalidated.deinit(gpa);
 
     burrow.signals.install();
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
@@ -243,9 +223,9 @@ pub fn main(init: std.process.Init) !void {
         tls_listener = burrow.listen.exclusive(tls_addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
     }
     if (tls_listener != null) {
-        std.debug.print("burrow: listening on port {d} and {d} (HTTPS), {d} remap rule(s){s}\n", .{ cfg.port, cfg.https_port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+        std.debug.print("burrow: listening on port {d} and {d} (HTTPS), {d} remap rule(s)\n", .{ cfg.port, cfg.https_port, live.rules.rules.len });
     } else {
-        std.debug.print("burrow: listening on port {d}, {d} remap rule(s){s}\n", .{ cfg.port, live.rules.rules.len, if (have_tier) ", cyclone tier on" else "" });
+        std.debug.print("burrow: listening on port {d}, {d} remap rule(s)\n", .{ cfg.port, live.rules.rules.len });
     }
 
     var server: burrow.server.Server = .{

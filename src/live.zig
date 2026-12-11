@@ -414,14 +414,14 @@ test "restart-only changes are named; reloadable ones are not" {
         \\.{
         \\    .port = 8080,
         \\    .client_idle_timeout_ms = 1000,
-        \\    .cyclone = .{ .records = .{"a=1"}, .spans = .{.{ .path = "/dev/sdb" }} },
+        \\    .disk = .{ .path = "/var/cache/a" },
         \\}
     , &d);
     const new = try config.parse(config.Config, a.allocator(),
         \\.{
         \\    .port = 8081,
         \\    .client_idle_timeout_ms = 2000,
-        \\    .cyclone = .{ .records = .{"a=1"}, .spans = .{.{ .path = "/dev/sdc" }} },
+        \\    .disk = .{ .path = "/var/cache/b" },
         \\}
     , &d);
     var names: std.ArrayList([]const u8) = .empty;
@@ -435,7 +435,7 @@ test "restart-only changes are named; reloadable ones are not" {
     restartOnlyChanges(&old, &new, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
     try std.testing.expectEqual(@as(usize, 2), names.items.len);
     try std.testing.expectEqualStrings("port", names.items[0]);
-    try std.testing.expectEqualStrings("cyclone", names.items[1]);
+    try std.testing.expectEqualStrings("disk", names.items[1]);
     // Every reloadable key is a config key.
     inline for (reloadable) |n| try std.testing.expect(@hasField(config.Config, n));
 }

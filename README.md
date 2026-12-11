@@ -22,15 +22,10 @@
 burrow is an HTTP caching proxy (RFC 9111): Apache Traffic Control's grove
 rewritten in Zig (0.17.1), in progress. It is not compatible with Go grove,
 whose source (`~/master/grove`, branch `zig-port` for this history) is the
-reference for the port. burrow reads an Apache
-Traffic Server disk cache in-process through cyclone (a sibling checkout,
-`../cyclone`), as a read-only tier behind the memory cache: an object ATS
-stored is served from the spans, chosen among its alternates as ATS would,
-and revalidated with the parent when stale. ATS must not be running on
-those spans. Nothing is written to them. burrow also has a disk tier of
-its own ([docs/disk.md](docs/disk.md)): every object the memory cache
-keeps is written through to a store burrow formats, and read back from it
-after memory lets it go or burrow restarts.
+reference for the port. burrow has a disk tier of its own
+([docs/disk.md](docs/disk.md)): every object the memory cache keeps is
+written through to a store burrow formats, and read back from it after
+memory lets it go or burrow restarts.
 
 burrow links the system OpenSSL 3 (libssl and libcrypto) for HTTPS, and
 the system PCRE2 (libpcre2-8, with JIT) for the patterns in
@@ -82,55 +77,22 @@ has open:
 | Key | Description |
 | --- | --- |
 | `path` | The store. |
-| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`), or shares one with a cyclone tier of the same name. |
+| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. Another name gets a memory cache of its own (`file_mem_bytes`). |
 | `queue_bytes` | Objects waiting to be written (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
 | `verify_bodies` | Check every body read from the store against its CRC before sending it (default true). Off, a disk hit costs less CPU (256 KiB disk hits went from about 35k to 43k requests/s), but a body damaged on disk, or overwritten by a write torn in a power cut, is served as it reads. Record headers, keys and metadata are checked either way. |
 
-Lookups go to memory, then this tier, then the cyclone tier, then the
-parents; a hit here is read whole and checked before it is sent, and kept
-in memory if admission allows. `-avg-object` (default 64K) sizes the
+Lookups go to memory, then this tier, then the parents; a hit here is
+read whole and checked before it is sent, and kept in memory if
+admission allows. `-avg-object` (default 64K) sizes the
 index: a store holds at most SIZE / BYTES objects, oldest written going
 first. An invalidation does not yet survive a crash (it does a clean
 stop); see [docs/disk.md](docs/disk.md).
 
-The ATS tier is the `cyclone` field:
-
-```zig
-.cyclone = .{
-    .avg_obj_size = 8000,
-    .volumes = .{1},
-    .records = .{"proxy.config.http.cache.ignore_accept_encoding_mismatch=2"},
-    .promote_max_bytes = 1048576,
-    .spans = .{
-        .{ .path = "/dev/sdb" },
-        .{ .path = "/dev/sdc", .seed = "/dev/disk/by-id/ata-EXAMPLE" },
-    },
-},
-```
-
-| Key | Description |
-| --- | --- |
-| `spans` | Every span, in ATS storage.yaml order. `seed` is storage.yaml `hash_seed`, or the path exactly as ATS was configured with it, if `path` differs: it decides which stripe each key lives in. `skip` is the span header offset, if probing does not find it. |
-| `avg_obj_size` | records.yaml `min_average_object_size`, which sized the directories. |
-| `volumes` | The volumes the host record uses; all of them if absent. |
-| `hash` | `md5`, the only layout cyclone reads (it refuses the FIPS Doc layout). |
-| `records` | records.yaml settings alternate selection follows: the `ignore_accept_*_mismatch` settings, `normalize_ae`, `global_user_agent_header`. |
-| `shm_prefix` | records.yaml `proxy.config.cache.shm.name_prefix` (default `ats`), for the check below. |
-| `name` | The `cache_name` remap rules use for this tier; the default, `""`, puts it behind the default memory cache. |
-| `promote_max_bytes` | Bodies up to this size are copied into memory on a hit; larger ones are streamed from disk each time. |
-| `load_directories` | Keep stripe directories in memory (default true). |
-
-ATS must be stopped while burrow reads its spans. At start burrow refuses
-a span another process has open, naming the process; it sees only the
-processes of its own user, or all of them as root. When it cannot see
-the open files of a running `traffic_server`, or ATS's shared-memory
-directories (`/dev/shm/<shm_prefix>-*`) exist, it warns and starts.
-
 The cache key is the remapped URL (the first parent's URL plus the request
-path, with the query string if `query_string.cache` is set), which is what
-ATS keys on after its own remap.
+path, with the query string if `query_string.cache` is set), as ATS keys
+on the URL after its own remap.
 
 ## Rules
 
@@ -262,7 +224,7 @@ again), `request_cache_control`,
 `key_file` (with the certificates themselves). The management port's
 `POST /reload` does the same. Any other key that
 changed (the port, cache sizes,
-admission, `cyclone`, `max_connections`, the parent connection pool) is
+admission, `disk`, `max_connections`, the parent connection pool) is
 named in the log as needing a restart, and keeps its running value. The
 caches are kept across a reload, and so are the stats: a parent's counts
 carry over while a rule of the same name still has it (the stats list
@@ -462,9 +424,7 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   `private` or authenticated response is never handed to another client).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
   straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
-  answer removes the URL from memory; ATS tier copies of it, which burrow
-  cannot delete, are validated before their next use. That list is kept in
-  memory (lost on restart, at most 65536 URLs).
+  answer removes the URL from memory and the disk tier.
 - **Memory accounting** counts response fields as well as bodies.
 - **Retries (RFC 9110 §9.2.2):** each retry goes to the next *distinct*
   parent on the ring. POST, PATCH and unknown methods are tried again
@@ -473,21 +433,14 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 - **Date (RFC 9110 §6.6.1):** a response without one gets the time it was
   received, before it is stored or forwarded.
 - **Superseded responses:** when validation gets a response that may not
-  be stored (now `private`, say), the stored copy is dropped (and a tier
-  copy marked), so it is never served stale later.
-- **Tier objects** stored by ATS that these rules would not store (for an
-  authenticated request, or `private`) are treated as misses.
-- **Tier objects** freshened by a 304 are kept in memory with their new
-  fields (the body too, up to `promote_max_bytes`), so they are not
-  validated again on every request.
+  be stored (now `private`, say), the stored copy is dropped, so it is
+  never served stale later.
 
 ### Range requests
 
 burrow answers Range requests (RFC 9110 §14) from the whole
-representation it has: from memory, from the cyclone tier, or from a
-parent's response it fetched whole. A tier object is read from the
-fragment holding the range's first byte, so a range near the end of a
-large object does not read what comes before it.
+representation it has: from memory, from the disk tier, or from a
+parent's response it fetched whole.
 
 What a Range request does on a miss is the rule's `range_miss`
 (remap.zon, at the top level or in a rule):
@@ -601,11 +554,8 @@ With `ram_admission_slots` set, a memory cache keeps a new response only
 once its key has missed `ram_admission_threshold` times (default 2), so a
 burst of one-off requests (a crawler, a scan) does not push popular
 objects out. This applies to responses fetched from a parent and to
-objects promoted from the cyclone tier (revalidated ones included). A
-response that revalidates an object already in memory replaces it
-without being counted. A tier object superseded by a response that is not
-admitted is marked, like an invalidated one, so it is validated before
-any reuse and never served stale.
+objects read back from the disk tier. A response that revalidates an
+object already in memory replaces it without being counted.
 
 "Misses before kept" is a minimum: while the table is full, a key that
 loses its contest is not counted, so it may take more misses (and
@@ -732,7 +682,6 @@ one:
   "requests": {
     "mem_hit": 2, "mem_revalidated": 0, "mem_stale": 0,
     "disk_hit": 0, "disk_revalidated": 0, "disk_stale": 0,
-    "tier_hit": 0, "tier_revalidated": 0, "tier_refreshed": 0, "tier_stale": 0,
     "miss": 6, "write_through": 1, "not_cached": 1, "error_response": 1,
     "answered": 0
   },
@@ -770,18 +719,16 @@ differences by the difference in `uptime_s`. The stats endpoint's own
 requests are not counted.
 
 - **`requests`**: every request that got a response, by how it was
-  answered (the access log's `result`): from memory, the disk tier
-  or the cyclone tier,
+  answered (the access log's `result`): from memory or the disk tier,
   fresh (`*_hit`), after a 304 (`*_revalidated`), stale because the
-  parents failed (`*_stale`); `tier_refreshed` when validating a tier
-  object brought a new response; `miss` when a parent was asked with
+  parents failed (`*_stale`); `miss` when a parent was asked with
   nothing usable stored (its failures included); `write_through` for
   unsafe methods, `not_cached` for methods never cached (OPTIONS,
   TRACE), `error_response` for burrow's own errors (no rule, refused,
   bad request), `answered` for a rules file's own answer (a redirect or
   `respond`).
 - **`hit_ratio`**: of the requests a cache lookup answered (hits,
-  revalidations, stale, `tier_refreshed` and misses), the share answered
+  revalidations, stale and misses), the share answered
   from a stored response; null before any.
 - **`status`**: responses sent to clients, by status class.
 - **`ranges`**: 206 responses with one part or `multipart/byteranges`,
@@ -796,7 +743,7 @@ requests are not counted.
 - **`counters`**: the counters rules files declare, by name
   ([docs/rules.md](docs/rules.md#counters)).
 - **`caches`**: per memory cache (`name` is `""` for the default one,
-  else the disk or cyclone tier's name); `admission` is null without an
+  else the disk tier's name); `admission` is null without an
   admission table, `disk` without a disk tier: `hits` and `misses` are
   lookups that reached the store (`queued_hits` were answered from the
   queue), `read_failures` records that failed a check or were

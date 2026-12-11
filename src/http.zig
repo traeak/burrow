@@ -1,11 +1,12 @@
 //! Header fields as burrow handles them: a list of name/value pairs, in
-//! order, with duplicates kept. The type is cyclone's, so stored alternates
-//! and client requests can be passed between the two without copying.
+//! order, with duplicates kept.
 
 const std = @import("std");
-const cyclone = @import("cyclone");
 
-pub const Field = cyclone.format.http.Field;
+pub const Field = struct {
+    name: []const u8,
+    value: []const u8,
+};
 
 /// The first value of `name` (case-insensitive), as Go's `Header.Get`.
 pub fn get(fields: []const Field, name: []const u8) ?[]const u8 {
@@ -88,11 +89,77 @@ pub fn sendableFields(a: std.mem.Allocator, fields: []const Field) ![]const Fiel
     return out.items;
 }
 
-/// An HTTP-date (RFC 1123, RFC 850 or asctime) in seconds since the epoch;
-/// null if it does not parse.
+const day_names = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+const long_day_names = [_][]const u8{ "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
+const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+/// An HTTP-date in seconds since the epoch (RFC 9110 §5.6.7): an
+/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), or one of the obsolete
+/// forms recipients must also accept, RFC 850 (`Sunday, 06-Nov-94
+/// 08:49:37 GMT`) and asctime (`Sun Nov  6 08:49:37 1994`). Null if it is
+/// none of them, or names no real time. The day name is not checked
+/// against the date. A two-digit year is 19xx from 70, else 20xx.
 pub fn parseDate(text: []const u8) ?i64 {
-    const t = cyclone.select.parseDate(text);
-    return if (t == 0) null else t;
+    const t = std.mem.trim(u8, text, " \t");
+    // IMF-fixdate: fixed positions.
+    if (t.len == 29 and t[3] == ',' and t[4] == ' ' and t[7] == ' ' and t[11] == ' ' and t[16] == ' ' and std.mem.eql(u8, t[25..], " GMT")) {
+        if (nameIndex(&day_names, t[0..3]) == null) return null;
+        return civil(num(t[12..16]) orelse return null, nameIndex(&month_names, t[8..11]) orelse return null, num(t[5..7]) orelse return null, t[17..25]);
+    }
+    // asctime: `Sun Nov  6 08:49:37 1994`, the day of the month padded with
+    // a space.
+    if (t.len == 24 and t[3] == ' ' and t[7] == ' ' and t[10] == ' ' and t[19] == ' ') {
+        if (nameIndex(&day_names, t[0..3]) == null) return null;
+        const mday = if (t[8] == ' ') num(t[9..10]) else num(t[8..10]);
+        return civil(num(t[20..24]) orelse return null, nameIndex(&month_names, t[4..7]) orelse return null, mday orelse return null, t[11..19]);
+    }
+    // RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`.
+    const comma = std.mem.indexOfScalar(u8, t, ',') orelse return null;
+    if (nameIndex(&long_day_names, t[0..comma]) == null) return null;
+    const r = t[comma..];
+    if (r.len != 24 or r[1] != ' ' or r[4] != '-' or r[8] != '-' or r[11] != ' ' or !std.mem.eql(u8, r[20..], " GMT")) return null;
+    const yy = num(r[9..11]) orelse return null;
+    return civil(if (yy >= 70) 1900 + yy else 2000 + yy, nameIndex(&month_names, r[5..8]) orelse return null, num(r[2..4]) orelse return null, r[12..20]);
+}
+
+/// The index of `s` in `names`, compared exactly (dates are
+/// case-sensitive, RFC 9110 §5.6.7).
+fn nameIndex(names: []const []const u8, s: []const u8) ?u32 {
+    for (names, 0..) |n, i| if (std.mem.eql(u8, n, s)) return @intCast(i);
+    return null;
+}
+
+/// Decimal digits only.
+fn num(s: []const u8) ?u32 {
+    if (s.len == 0) return null;
+    var n: u32 = 0;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        n = n * 10 + (c - '0');
+    }
+    return n;
+}
+
+/// Seconds since the epoch for a date and `hh:mm:ss` (a leap second, 60,
+/// counts as the next second), or null if out of range.
+fn civil(year: u32, month0: u32, mday: u32, hms: []const u8) ?i64 {
+    if (hms.len != 8 or hms[2] != ':' or hms[5] != ':') return null;
+    const hh = num(hms[0..2]) orelse return null;
+    const mm = num(hms[3..5]) orelse return null;
+    const ss = num(hms[6..8]) orelse return null;
+    if (hh > 23 or mm > 59 or ss > 60) return null;
+    const leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
+    const month_days = [12]u32{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (mday == 0 or mday > month_days[month0]) return null;
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    const y: i64 = @as(i64, year) - @intFromBool(month0 < 2);
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400;
+    const mp: i64 = (month0 + 10) % 12;
+    const doy = @divFloor(153 * mp + 2, 5) + mday - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days = era * 146097 + doe - 719468;
+    return days * 86400 + @as(i64, hh) * 3600 + @as(i64, mm) * 60 + ss;
 }
 
 /// The HTTP-date in field `name`, if present and valid.
@@ -100,9 +167,19 @@ pub fn getDate(fields: []const Field, name: []const u8) ?i64 {
     return parseDate(get(fields, name) orelse return null);
 }
 
-/// Formats `secs` as an IMF-fixdate into `buf`.
+/// Formats `secs` (from 0) as an IMF-fixdate into `buf`.
 pub fn formatDate(buf: *[29]u8, secs: i64) []const u8 {
-    return cyclone.conditional.formatDate(buf, secs);
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(std.math.clamp(secs, 0, 253402300799)) };
+    const day = es.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    // 1970-01-01 was a Thursday.
+    return std.fmt.bufPrint(buf, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+        day_names[@intCast((day.day + 3) % 7)], @as(u32, md.day_index) + 1, month_names[md.month.numeric() - 1],
+        yd.year,                                ds.getHoursIntoDay(),       ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch unreachable;
 }
 
 test "dupe" {
@@ -120,4 +197,29 @@ test "dates round trip" {
     try std.testing.expectEqualStrings("Sun, 06 Nov 1994 08:49:37 GMT", s);
     try std.testing.expectEqual(@as(?i64, 784111777), parseDate(s));
     try std.testing.expectEqual(@as(?i64, null), parseDate("garbage"));
+    try std.testing.expectEqualStrings("Thu, 01 Jan 1970 00:00:00 GMT", formatDate(&buf, 0));
+    try std.testing.expectEqual(@as(?i64, 0), parseDate("Thu, 01 Jan 1970 00:00:00 GMT"));
+}
+
+test "the three HTTP-date forms (RFC 9110 §5.6.7)" {
+    const t: ?i64 = 784111777;
+    try std.testing.expectEqual(t, parseDate("Sun, 06 Nov 1994 08:49:37 GMT"));
+    try std.testing.expectEqual(t, parseDate("Sunday, 06-Nov-94 08:49:37 GMT"));
+    try std.testing.expectEqual(t, parseDate("Sun Nov  6 08:49:37 1994"));
+    try std.testing.expectEqual(t, parseDate("  Sun, 06 Nov 1994 08:49:37 GMT "));
+    // Two-digit years: 70 to 99 are 19xx, the rest 20xx.
+    try std.testing.expectEqual(parseDate("Sat, 01 Jan 2000 00:00:00 GMT"), parseDate("Saturday, 01-Jan-00 00:00:00 GMT"));
+    // Past 2037 and before 1970.
+    try std.testing.expectEqual(@as(?i64, 4102444800), parseDate("Fri, 01 Jan 2100 00:00:00 GMT"));
+    try std.testing.expectEqual(@as(?i64, -86400), parseDate("Wed, 31 Dec 1969 00:00:00 GMT"));
+    // Leap days.
+    try std.testing.expect(parseDate("Tue, 29 Feb 2000 00:00:00 GMT") != null);
+    try std.testing.expectEqual(@as(?i64, null), parseDate("Thu, 29 Feb 1900 00:00:00 GMT"));
+    for ([_][]const u8{
+        "",                               "Sun, 06 Nov 1994 08:49:37 UTC",  "sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 nov 1994 08:49:37 GMT",  "Sun, 31 Nov 1994 08:49:37 GMT",  "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:60:00 GMT",  "Sun, 6 Nov 1994 08:49:37 GMT",   "Sun, 06 Nov 94 08:49:37 GMT",
+        "Sun, 06-Nov-94 08:49:37 GMT",    "Sunday, 06 Nov 1994 08:49:37 GMT", "Sun Nov 6 08:49:37 1994",
+        "Sun, 0x Nov 1994 08:49:37 GMT",  "Sun, 06 Nov 1994 08:49:3x GMT",
+    }) |bad| try std.testing.expectEqual(@as(?i64, null), parseDate(bad));
 }

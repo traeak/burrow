@@ -2,8 +2,8 @@
 
 A disk cache of burrow's own, written and read in-process. It is a fork of
 cyclone's ideas, not of ATS's format: nothing here is meant to be read by
-ATS, and burrow's ATS tier (`cyclone_tier.zig`, read-only, through
-`../cyclone`) stays as it is.
+ATS. (burrow's read-only ATS tier, through `../cyclone`, was removed on
+2026-12-10.)
 
 Decided 2026-12-09:
 
@@ -29,9 +29,8 @@ Decided 2026-12-09:
 
 Exactly what the memory cache stores: an object passed to `MemCache.add`
 (through `NamedCache.keep`), with its whole body in memory (at most
-`max_object_bytes`). An object memory keeps without a body (a cyclone
-tier object too large to promote), or does not keep, is not written, and
-the key's older copy here is dropped. A response too
+`max_object_bytes`). An object memory does not keep whole is not
+written, and the key's older copy here is dropped. A response too
 large to keep (`windowed`) is never stored, here as in memory. So a
 record's length is known before its first byte is written, and one writer
 writes one record at a time.
@@ -50,9 +49,8 @@ The request fields written with an object are only those its Vary names
 was sent (its presence decides whether the response may be stored, RFC
 9111 §3.5). Cookies and credentials stay off disk unless Vary names them.
 
-Lookup order: memory, then this tier, then the ATS tier if one is
-configured, then the parents. A hit here is promoted to memory under the
-memory cache's admission rules, as ATS tier hits are now, and only if the
+Lookup order: memory, then this tier, then the parents. A hit here is
+promoted to memory under the memory cache's admission rules, and only if the
 key has not changed since it was read (`DiskTier.promote`, checked under
 the tier's lock, which `keep` and `drop` take before they change memory).
 With an admission table, an object memory refuses is not written here
@@ -332,7 +330,7 @@ derivation, directory layout and the port of ATS's recovery.
 3. ~~burrow integration~~ done: the `disk` field in burrow.zon,
    `burrow -format-disk`, `src/disk_tier.zig` (the queue, the writer and
    checkpoint tasks, lookups read whole), `NamedCache.keep`, `drop` and
-   `lookup` in the handler (memory, then disk, then the cyclone tier; a
+   `lookup` in the handler (memory, then disk; a
    disk hit is promoted to memory if admitted), the `disk_*` results and
    each cache's `disk` stats. The store is locked against a second
    process, refuses anything but a regular file (a device's size is not

@@ -85,7 +85,7 @@ too. For each:
 Comments in a ZON file are lost when the port rewrites it (step 4 aside).
 
 Keys a reload can't change (the ports, cache sizes, the disk store,
-`cyclone`, `management_port`, ...) are written to the file but take
+`management_port`, ...) are written to the file but take
 effect at the next restart; the answer lists them in
 `restart_required`, and `GET /config/effective` goes on showing the
 values in use.
