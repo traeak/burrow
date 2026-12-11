@@ -213,6 +213,9 @@ fn Context(comptime Host: type) type {
         op_index: usize = 0,
         flag: bool = false,
         hdrs: [target_count]?Host.Hdr = @splat(null),
+        /// The client request's URL, fetched on first use like hdrs. A
+        /// called plugin may replace the URL object, so a call drops it.
+        url: ?Host.Url = null,
         did_remap: bool = false,
         plugins_stopped: bool = false,
         /// port() formatted in decimal; valid until the next port() read.
@@ -323,8 +326,7 @@ fn Context(comptime Host: type) type {
                     .set_body_from => |b| try self.setBodyFrom(b.url, b.content_type),
                     .set_port => |port| {
                         const hd = try self.hdr(.client_request);
-                        const url = try self.host.urlGet(hd);
-                        defer self.host.urlRelease(hd, url);
+                        const url = try self.clientUrl();
                         try self.host.urlSetPort(hd, url, port);
                         self.did_remap = true;
                     },
@@ -332,6 +334,7 @@ fn Context(comptime Host: type) type {
                         if (self.plugins_stopped) {
                             continue;
                         }
+                        self.dropUrl();
                         const result = try self.host.callPlugin(n);
                         switch (try remapStatusFrom(result.status)) {
                             .did_remap => self.did_remap = true,
@@ -365,8 +368,7 @@ fn Context(comptime Host: type) type {
                 return error.InvalidUrlValue;
             }
             const hd = try self.hdr(.client_request);
-            const url = try self.host.urlGet(hd);
-            defer self.host.urlRelease(hd, url);
+            const url = try self.clientUrl();
             try self.host.urlSet(hd, url, part, bytes);
             // Core reports a changed URL as a remap, as header_rewrite does.
             self.did_remap = true;
@@ -416,8 +418,7 @@ fn Context(comptime Host: type) type {
         noinline fn replaceUrl(self: *Self, value: Value) Error!void {
             const parts = plan_mod.splitUrl(try self.buildValue(value)) orelse return error.InvalidUrlValue;
             const hd = try self.hdr(.client_request);
-            const url = try self.host.urlGet(hd);
-            defer self.host.urlRelease(hd, url);
+            const url = try self.clientUrl();
             // Before the sets: one failing partway leaves the URL partly
             // changed, which core must still be told about.
             self.did_remap = true;
@@ -479,7 +480,27 @@ fn Context(comptime Host: type) type {
             return h;
         }
 
+        /// The client request's URL handle, kept until the run ends or a
+        /// plugin is called.
+        fn clientUrl(self: *Self) Error!Host.Url {
+            if (self.url) |u| {
+                return u;
+            }
+            const u = try self.host.urlGet(try self.hdr(.client_request));
+            self.url = u;
+            return u;
+        }
+
+        fn dropUrl(self: *Self) void {
+            if (self.url) |u| {
+                // The URL's parent is the request, fetched before the URL.
+                self.host.urlRelease(self.hdrs[@backingInt(Target.client_request)].?, u);
+                self.url = null;
+            }
+        }
+
         fn releaseAll(self: *Self) void {
+            self.dropUrl();
             for (&self.hdrs) |*slot| {
                 if (slot.*) |h| {
                     self.host.hdrRelease(h);
@@ -643,8 +664,7 @@ fn Context(comptime Host: type) type {
         /// client request, so callers compare or copy it immediately.
         fn urlPart(self: *Self, part: plan_mod.UrlPart) Error![]const u8 {
             const hd = try self.hdr(.client_request);
-            const url = try self.host.urlGet(hd);
-            defer self.host.urlRelease(hd, url);
+            const url = try self.clientUrl();
             return switch (part) {
                 .host => try self.host.urlHost(hd, url),
                 .path => try self.host.urlPath(hd, url),
@@ -719,17 +739,7 @@ fn Context(comptime Host: type) type {
                         }
                     },
                     .cache_status => try self.append(&len, try self.host.cacheStatus()),
-                    .sorted_query => {
-                        const q = try self.urlPart(.query);
-                        if (std.mem.indexOfAny(u8, q, "\r\n\x00") != null) {
-                            return error.InvalidHeaderValue;
-                        }
-                        const out = query.sorted(self.scratch[len..], q) catch |err| return switch (err) {
-                            error.NoSpaceLeft => error.ScratchOverflow,
-                            error.TooManyParams => error.InvalidQueryValue,
-                        };
-                        len += out.len;
-                    },
+                    .sorted_query => try self.appendSortedQuery(&len),
                     .cache_key => if (try self.host.cacheKey(self.scratch[len..])) |n| {
                         if (std.mem.indexOfAny(u8, self.scratch[len..][0..n], "\r\n\x00") != null) {
                             return error.InvalidHeaderValue;
@@ -808,6 +818,21 @@ fn Context(comptime Host: type) type {
                 return error.ScratchOverflow;
             }
             len.* += plan_mod.percentDecode(self.scratch[len.*..], bytes).len;
+        }
+
+        /// Apart from buildValue: sorting keeps every parameter on the
+        /// stack, and inlined that frame would be probed on each value
+        /// built, which most never sort.
+        noinline fn appendSortedQuery(self: *Self, len: *usize) Error!void {
+            const q = try self.urlPart(.query);
+            if (std.mem.indexOfAny(u8, q, "\r\n\x00") != null) {
+                return error.InvalidHeaderValue;
+            }
+            const out = query.sorted(self.scratch[len.*..], q) catch |err| return switch (err) {
+                error.NoSpaceLeft => error.ScratchOverflow,
+                error.TooManyParams => error.InvalidQueryValue,
+            };
+            len.* += out.len;
         }
 
         fn append(self: *Self, len: *usize, bytes: []const u8) Error!void {
@@ -995,8 +1020,7 @@ fn Context(comptime Host: type) type {
             @setRuntimeSafety(false);
             var buf: [query_buf_len]u8 = undefined;
             const hd = try self.hdr(.client_request);
-            const url = try self.host.urlGet(hd);
-            defer self.host.urlRelease(hd, url);
+            const url = try self.clientUrl();
             const updated = (query.edit(&buf, try self.host.urlQuery(hd, url), change) catch return error.ScratchOverflow) orelse return;
             try self.host.urlSet(hd, url, .query, updated);
             self.did_remap = true;
