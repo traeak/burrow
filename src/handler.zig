@@ -66,7 +66,79 @@ pub const NamedCache = struct {
         return c.keepAs(key, obj, true);
     }
 
+    /// Kept under `key`, or, for a response with Vary, as one of the
+    /// URL's variants (`variantKey`).
     fn keepAs(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
+        var a: std.heap.ArenaAllocator = .init(c.mem.gpa);
+        defer a.deinit();
+        const at = try c.variantKey(a.allocator(), key, obj) orelse key;
+        return c.keepAt(at, obj, freshened);
+    }
+
+    // Variants (RFC 9111 §4.1). A URL whose responses vary keeps, under
+    // its own key, a record: the field names its Vary lists, and a random
+    // generation. Each response is kept under the key, the generation,
+    // and what its request had in those fields (`rfc.varyKey`), so one
+    // for each combination of them is kept at once. Dropping the URL's
+    // key drops the record, and with it every variant: none can be found
+    // again, since the next record has another generation; they are
+    // evicted in time, as anything no longer asked for is.
+
+    /// The field that holds a record's generation. A parent's response
+    /// is never taken for a record: its status is never 0, and it never
+    /// keeps the field (`storedFields`).
+    const variants_field = "Burrow-Variants";
+
+    fn isRecord(obj: *const CacheObj) bool {
+        return obj.code == 0 and http.get(obj.resp_fields, variants_field) != null;
+    }
+
+    /// Where `obj` is kept, if its response has Vary: as a variant of
+    /// `key`'s record, made here if `key` has none for the same field
+    /// names (replacing whatever `key` had, and so every variant of
+    /// other names).
+    fn variantKey(c: *const NamedCache, arena: std.mem.Allocator, key: []const u8, obj: *const CacheObj) !?[]const u8 {
+        const names = try rfc.varyNames(arena, obj.resp_fields) orelse return null;
+        const gen: []const u8 = gen: {
+            if (try c.peekAt(key)) |cur| {
+                defer cur.release();
+                if (isRecord(cur) and std.mem.eql(u8, http.get(cur.resp_fields, "Vary") orelse "", names))
+                    break :gen try arena.dupe(u8, http.get(cur.resp_fields, variants_field).?);
+            }
+            var id: [8]u8 = undefined;
+            c.mem.io.random(&id);
+            const hex = try std.fmt.allocPrint(arena, "{x}", .{&id});
+            const rec = try CacheObj.create(c.mem.gpa, .{
+                .body = "",
+                .req_fields = &.{},
+                .resp_fields = &.{ .{ .name = "Vary", .value = names }, .{ .name = variants_field, .value = hex } },
+                .code = 0,
+                .origin_code = 0,
+                .request_time = obj.request_time,
+                .response_time = obj.response_time,
+                .storable = true,
+            });
+            defer rec.release();
+            try c.keepAt(key, rec, false);
+            break :gen hex;
+        };
+        return try variantAt(arena, key, gen, names, obj.req_fields);
+    }
+
+    fn variantAt(arena: std.mem.Allocator, key: []const u8, gen: []const u8, names: []const u8, req: []const Field) ![]const u8 {
+        return std.mem.concat(arena, u8, &.{ key, "\x00", gen, try rfc.varyKey(arena, names, req) });
+    }
+
+    /// `key`'s object, from memory or the disk tier, as it is: not
+    /// counted as a hit, nor brought into memory.
+    fn peekAt(c: *const NamedCache, key: []const u8) !?*CacheObj {
+        if (c.mem.peek(key)) |obj| return obj;
+        const d = c.disk orelse return null;
+        const hit = try d.find(key) orelse return null;
+        return hit.obj;
+    }
+
+    fn keepAt(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
         var tombstone: u64 = 0;
         if (c.disk) |d| {
             if (!obj.storable or !obj.complete() or obj.size > c.mem.max_bytes) {
@@ -89,9 +161,21 @@ pub const NamedCache = struct {
         d.awaitTombstone(tombstone);
     }
 
+    /// The object stored for a request for `key` with fields `req`: the
+    /// key's own, or the variant its record has for `req` (which may
+    /// still not match it: `rfc.varyMatches` decides). With a reference
+    /// the caller releases.
+    fn lookup(c: *const NamedCache, arena: std.mem.Allocator, key: []const u8, req: []const Field, from_disk: *bool) !?*CacheObj {
+        const obj = try c.lookupAt(key, from_disk) orelse return null;
+        if (!isRecord(obj)) return obj;
+        defer obj.release();
+        const at = try variantAt(arena, key, http.get(obj.resp_fields, variants_field).?, http.get(obj.resp_fields, "Vary") orelse "", req);
+        return c.lookupAt(at, from_disk);
+    }
+
     /// `key`'s object from memory, or else from the disk tier (and then
     /// kept in memory if admitted). With a reference the caller releases.
-    fn lookup(c: *const NamedCache, key: []const u8, from_disk: *bool) !?*CacheObj {
+    fn lookupAt(c: *const NamedCache, key: []const u8, from_disk: *bool) !?*CacheObj {
         from_disk.* = false;
         if (c.mem.get(key)) |obj| return obj;
         const d = c.disk orelse return null;
@@ -529,11 +613,11 @@ const Request = struct {
         r.lookup_key = r.cache_url;
         r.cache_status = "miss";
 
-        // Memory, then the disk tier. An object stored for a request with
-        // other Vary field values is passed over (and replaced by the next
-        // fetch).
+        // Memory, then the disk tier: for a URL whose responses vary, the
+        // variant stored for this request's values of the fields Vary
+        // names, if there is one.
         var from_disk = false;
-        if (try cache.lookup(key, &from_disk)) |obj| mem: {
+        if (try cache.lookup(r.arena, key, r.fields, &from_disk)) |obj| mem: {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
             const reuse = switch (rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic)) {
@@ -2432,12 +2516,29 @@ fn freshenStored(arena: std.mem.Allocator, stored: []const Field, not_modified: 
 
 fn storedFields(arena: std.mem.Allocator, fields: []const Field) ![]const Field {
     var out: std.ArrayList(Field) = try .initCapacity(arena, fields.len);
-    for (fields) |f| if (rfc.storedField(f.name)) out.appendAssumeCapacity(f);
+    for (fields) |f| {
+        // Only burrow's own records of variants have it (rules could give
+        // a response the status they have).
+        if (std.ascii.eqlIgnoreCase(f.name, NamedCache.variants_field)) continue;
+        if (rfc.storedField(f.name)) out.appendAssumeCapacity(f);
+    }
     return out.items;
 }
 
 /// Request fields only the client's own request may carry to a parent.
 const client_only_fields = [_][]const u8{ "If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since", "If-Range", "Range" };
+
+test "a parent's response never keeps the field of a record of variants" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const got = try storedFields(a.allocator(), &.{
+        .{ .name = "Vary", .value = "Foo" },
+        .{ .name = "burrow-variants", .value = "0707070707070707" },
+        .{ .name = "Connection", .value = "close" },
+    });
+    try std.testing.expectEqual(1, got.len);
+    try std.testing.expectEqualStrings("Vary", got[0].name);
+}
 
 test pathOf {
     try std.testing.expectEqualStrings("/_stats", pathOf("/_stats"));

@@ -600,6 +600,41 @@ pub fn varyMatches(req: []const Field, stored_req: []const Field, stored_resp: [
     return true;
 }
 
+/// The field names a response's Vary lists, in lower case, joined by
+/// commas: what tells its variants apart (`varyKey`). Null for none, and
+/// for `Vary: *`, which no request matches.
+pub fn varyNames(arena: std.mem.Allocator, resp: []const Field) !?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var vary = http.values(resp, "Vary");
+    while (vary.next()) |v| {
+        var names = std.mem.tokenizeAny(u8, v, ", \t");
+        while (names.next()) |name| {
+            if (std.mem.eql(u8, name, "*")) return null;
+            if (out.items.len != 0) try out.append(arena, ',');
+            for (name) |c| try out.append(arena, std.ascii.toLower(c));
+        }
+    }
+    return if (out.items.len == 0) null else out.items;
+}
+
+/// What a request has in the fields `names` (`varyNames`) lists, as
+/// `varyMatches` compares them: two requests have the same key when a
+/// response stored for one matches the other (and, but for values with
+/// control bytes in them, only then).
+pub fn varyKey(arena: std.mem.Allocator, names: []const u8, req: []const Field) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, names, ',');
+    while (it.next()) |name| {
+        try out.append(arena, 0x01);
+        var m: Members = .{ .lines = http.values(req, name) };
+        while (m.next()) |member| {
+            try out.append(arena, 0x02);
+            try out.appendSlice(arena, member);
+        }
+    }
+    return out.items;
+}
+
 /// The members of every `name` line in `a` and `b`, compared in order.
 fn sameMembers(a: []const Field, b: []const Field, name: []const u8) bool {
     var ia: Members = .{ .lines = http.values(a, name) };
@@ -1261,6 +1296,38 @@ test "§4.1: vary" {
     try testing.expect(!varyMatches(&.{}, gz, resp));
     try testing.expect(varyMatches(&.{}, &.{}, resp));
     try testing.expect(!varyMatches(gz, gz, &.{.{ .name = "Vary", .value = "*" }}));
+}
+
+test "§4.1: a request's vary key, the same exactly when varyMatches" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    try testing.expectEqualStrings("accept-encoding,x-foo", (try varyNames(ar, &.{
+        .{ .name = "Vary", .value = "Accept-Encoding" },
+        .{ .name = "vary", .value = " X-Foo ," },
+    })).?);
+    try testing.expectEqual(null, try varyNames(ar, &.{}));
+    try testing.expectEqual(null, try varyNames(ar, &.{.{ .name = "Vary", .value = " , " }}));
+    try testing.expectEqual(null, try varyNames(ar, &.{.{ .name = "Vary", .value = "X-Foo, *" }}));
+
+    const resp: []const Field = &.{.{ .name = "Vary", .value = "Accept-Encoding, X-Foo" }};
+    const names = (try varyNames(ar, resp)).?;
+    const reqs = [_][]const Field{
+        &.{},
+        &.{.{ .name = "Accept-Encoding", .value = "gzip, br" }},
+        &.{ .{ .name = "accept-encoding", .value = "gzip" }, .{ .name = "Accept-Encoding", .value = " br" } },
+        &.{.{ .name = "Accept-Encoding", .value = "gzip,br" }},
+        &.{.{ .name = "Accept-Encoding", .value = "br, gzip" }},
+        &.{.{ .name = "Accept-Encoding", .value = "" }},
+        &.{.{ .name = "X-Foo", .value = "gzip, br" }},
+        &.{ .{ .name = "X-Foo", .value = "1" }, .{ .name = "Accept-Encoding", .value = "gzip, br" } },
+        &.{ .{ .name = "X-Foo", .value = "1" }, .{ .name = "Other", .value = "2" }, .{ .name = "Accept-Encoding", .value = "gzip, br" } },
+        &.{.{ .name = "Accept-Encoding", .value = "gzip, br, x" }},
+    };
+    for (reqs) |x| for (reqs) |y| {
+        const same = std.mem.eql(u8, try varyKey(ar, names, x), try varyKey(ar, names, y));
+        try testing.expectEqual(varyMatches(x, y, resp), same);
+    };
 }
 
 test "§4.3.1: validators" {

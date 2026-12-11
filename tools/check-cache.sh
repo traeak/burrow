@@ -6,6 +6,10 @@
 #    background, however many stale hits come meanwhile; the next request
 #    gets what it fetched. Where rules act on the parent's request, the
 #    stale response is validated first, as any other.
+#  - Vary (RFC 9111 §4.1): a response for each combination of the values
+#    of the fields Vary names is kept at once, in memory and on disk; an
+#    unsafe request's invalidation (§4.4) drops all of them, and so does a
+#    response varying on other fields.
 #
 # usage: tools/check-cache.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -38,8 +42,10 @@ expect() { # NAME GOT WANT
 
 cd "$tmp"
 # GET /swr/NAME: a new body each fetch ("NAME:N", N counting NAME's
-# fetches), after `delay` seconds. GET /count/NAME: how many fetches of
-# NAME there were.
+# fetches), after `delay` seconds. GET /vary/NAME: at once,
+# "NAME:VALUE:N", with `Vary: FIELD`, FIELD the request's X-By or else
+# Foo, and VALUE the request's FIELD. POST /vary/NAME: a 200, not stored. GET /count/NAME:
+# how many fetches of NAME there were.
 cat > origin.py <<'PY'
 import http.server, sys, threading, time, urllib.parse
 counts = {}
@@ -59,8 +65,15 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out([("Cache-Control", "no-store")], str(n).encode())
         with lock:
             n = counts[p[1]] = counts.get(p[1], 0) + 1
+        if p[0] == "vary":
+            by = self.headers.get("X-By", "Foo")
+            v = self.headers.get(by, "-")
+            return self.out([("Cache-Control", "max-age=3600"), ("Vary", by)], b"%s:%s:%d" % (p[1].encode(), v.encode(), n))
         time.sleep(delay)
         self.out([("Cache-Control", "max-age=4, stale-while-revalidate=60")], b"%s:%d" % (p[1].encode(), n))
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.out([("Cache-Control", "no-store")], b"posted")
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
@@ -93,13 +106,16 @@ cat > remap.zon <<ZON
     },
 }
 ZON
-config() { # burrow.zon
+config() { # [DISK-STORE]: burrow.zon, with that disk tier
+  disk=
+  if [ $# -ge 1 ]; then disk=".disk = .{ .path = \"$1\", .checkpoint_interval_s = 1 },"; fi
   cat > burrow.zon <<ZON
 .{
     .port = $port,
     .https_port = 0,
     .management_port = 0,
     .remap_rules_file = "remap.zon",
+    $disk
 }
 ZON
 }
@@ -112,6 +128,9 @@ start() {
   done
   problem "burrow did not start"; cat burrow.log; exit 1
 }
+stop() { # a clean stop: the disk tier writes what it has queued
+  kill "$bpid" 2>/dev/null; wait "$bpid" 2>/dev/null || true; bpid=
+}
 
 get() { # HOST PATH: "BODY SECONDS"
   curl -s -m 10 -H "Host: $1" -w ' %{time_total}' "http://127.0.0.1:$port$2"
@@ -120,6 +139,10 @@ fast() { # "BODY SECONDS": the body, and whether it came in under half a second
   echo "$1" | awk '{ print $1, ($2 < 0.5 ? "fast" : "slow") }'
 }
 count() { curl -s "http://127.0.0.1:$oport/count/$1"; }
+foo() { # NAME FOO-VALUE [VARY-FIELD]: the body for that request
+  curl -s -m 10 -H "Host: c.test" -H "Foo: $2" -H "X-By: ${3:-Foo}" "http://127.0.0.1:$port/vary/$1"
+}
+post() { curl -s -m 10 -H "Host: c.test" -d x "http://127.0.0.1:$port/vary/$1"; }
 
 config
 start
@@ -166,6 +189,44 @@ else ok "swr, then a shutdown: burrow ended ($((i * 100)) ms)"; fi
 wait "$bpid" 2>/dev/null || true
 bpid=
 start
+
+# --- Vary ---
+
+vary_checks() { # NAME WHERE
+  n=$1
+  expect "vary$2: a miss" "$(foo $n 1)" "$n:1:1"
+  expect "vary$2: another variant, a miss" "$(foo $n 2)" "$n:2:2"
+  expect "vary$2: the first variant, kept" "$(foo $n 1)" "$n:1:1"
+  expect "vary$2: the second, kept too" "$(foo $n 2)" "$n:2:2"
+  expect "vary$2: the same value, with an empty line" \
+    "$(curl -s -H 'Host: c.test' -H 'Foo: 1' -H 'Foo;' "http://127.0.0.1:$port/vary/$n")" "$n:1:1"
+  expect "vary$2: no Foo is a variant of its own" "$(curl -s -H 'Host: c.test' "http://127.0.0.1:$port/vary/$n")" "$n:-:3"
+  expect "vary$2: three fetches" "$(count $n)" 3
+}
+vary_checks va ""
+expect "vary: a POST to the URL" "$(post va)" "posted"
+expect "vary: invalidates the first variant" "$(foo va 1)" "va:1:4"
+expect "vary: and the second" "$(foo va 2)" "va:2:5"
+expect "vary: which are kept again" "$(foo va 1)$(foo va 2)" "va:1:4va:2:5"
+expect "vary: a response varying on another field" "$(foo va 3 Bar)" "va:-:6"
+expect "vary: replaces the variants on Foo" "$(foo va 1)$(foo va 2)" "va:-:6va:-:6"
+expect "vary: six fetches" "$(count va)" 6
+
+stop
+"$burrow" -format-disk "$tmp/store" 64M -avg-object 16K > /dev/null 2>&1
+config "$tmp/store"
+start
+vary_checks vd ", on disk"
+stop
+start
+expect "vary, after a restart: the first variant, from disk" "$(foo vd 1)" "vd:1:1"
+expect "vary, after a restart: the second" "$(foo vd 2)" "vd:2:2"
+expect "vary, after a restart: no fetch" "$(count vd)" 3
+expect "vary, after a restart: a POST" "$(post vd)" "posted"
+stop
+start
+expect "vary, after another restart: invalidated, the first" "$(foo vd 1)" "vd:1:4"
+expect "vary, after another restart: and the second" "$(foo vd 2)" "vd:2:5"
 
 if grep -E 'panic|reached unreachable|Segmentation' burrow.log; then problem "burrow's log has a crash"; fi
 if [ $problems -ne 0 ]; then echo "$problems problem(s)"; exit 1; fi

@@ -1048,7 +1048,11 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
     const status_line = lines.next() orelse return error.BadResponse;
     if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.")) return error.BadResponse;
     const http10 = status_line[7] == '0';
+    // RFC 9112 §4: three digits; RFC 9110 §15: 100 to 599, any other
+    // invalid.
+    for (status_line[9..12]) |c| if (!std.ascii.isDigit(c)) return error.BadResponse;
     const status = std.fmt.parseInt(u16, status_line[9..12], 10) catch return error.BadResponse;
+    if (status < 100 or status > 599) return error.BadResponse;
 
     var fields: std.ArrayList(Field) = .empty;
     var h: Head = .{ .status = status, .fields = &.{}, .keep_alive = !http10, .transfer_encoding = .none, .content_length = null };
@@ -1119,6 +1123,19 @@ test "a request's connection options are not sent on" {
     const out = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, "X-Hop") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "X-Kept: 2\r\n") != null);
+}
+
+test "parse head takes a status of three digits, 100 to 599 (RFC 9112 §4, RFC 9110 §15)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    for ([_][]const u8{ "100", "200", "599" }) |code| {
+        const h = try parseHead(a.allocator(), try std.mem.concat(a.allocator(), u8, &.{ "HTTP/1.1 ", code, " X\r\nContent-Length: 0\r\n\r\n" }));
+        try std.testing.expectEqual(try std.fmt.parseInt(u16, code, 10), h.status);
+    }
+    for ([_][]const u8{ "000", "099", "600", "999", "+99", "2 0", "20x" }) |code| {
+        const bytes = try std.mem.concat(a.allocator(), u8, &.{ "HTTP/1.1 ", code, " X\r\nContent-Length: 0\r\n\r\n" });
+        try std.testing.expectError(error.BadResponse, parseHead(a.allocator(), bytes));
+    }
 }
 
 test "parse head keeps any content-encoding" {

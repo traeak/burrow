@@ -38,7 +38,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -cfg conf/burrow.zon
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
-tools/check-cache.sh               # stale-while-revalidate, end to end
+tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
@@ -467,13 +467,20 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   will do), unless `request_cache_control = false`. `Pragma` is deprecated
   (§5.4) and ignored.
 - **Vary (§4.1):** field values compare with whitespace and line splits
-  normalised; `Vary: *` never matches.
+  normalised; `Vary: *` never matches. A response is kept for each
+  combination of values of the fields Vary names, so `Foo: 1` and `Foo: 2`
+  are both served from the cache. The URL's own key holds a record of
+  those field names and a random generation, and each variant is stored
+  under the URL's key, that generation and its values: invalidating the
+  URL (an unsafe method, a superseded response) drops the record and so
+  every variant, and a response varying on other fields replaces them.
 - **Collapsed requests (§4):** concurrent misses for a URL make one parent
   request, but its response is shared only if it may be stored (so a
   `private` or authenticated response is never handed to another client).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
   straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
-  answer removes the URL from memory and the disk tier.
+  answer removes the URL, every variant of it, from memory and the disk
+  tier.
 - **Memory accounting** counts response fields as well as bodies.
 - **Retries (RFC 9110 §9.2.2):** each retry goes to the next *distinct*
   parent on the ring. POST, PATCH and unknown methods are tried again
