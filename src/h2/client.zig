@@ -173,6 +173,15 @@ pub const Conn = struct {
     /// are dropped (§5.1, §6.4), not taken as errors.
     reset_ids: [32]u31 = @splat(0),
     reset_next: usize = 0,
+    /// When the last stream closed (awake ms), or the connection started.
+    idle_since_ms: i64 = 0,
+    /// A PING of ours not yet acknowledged: its data, and when it went.
+    ping_out: ?struct { data: [8]u8, at_ms: i64 } = null,
+    pings_sent: u64 = 0,
+
+    /// When a frame last came (awake ms): the parent is alive. Atomic: the
+    /// reader sets it with no lock.
+    last_frame_ms: std.atomic.Value(i64) = .init(0),
 
     /// `payload` is at least `frame.min_max_frame_size` bytes.
     pub fn init(c: *Conn, gpa: std.mem.Allocator, io: Io, in: *Io.Reader, out: *Io.Writer, payload: []u8, options: Options) !void {
@@ -217,7 +226,67 @@ pub const Conn = struct {
         c.out.flush() catch return c.failOut();
         c.mutex.lockUncancelable(c.io);
         c.recv_window = c.options.connection_window;
+        c.idle_since_ms = watchdog.nowMs(c.io);
+        c.last_frame_ms.store(c.idle_since_ms, .monotonic);
         c.mutex.unlock(c.io);
+    }
+
+    /// What `keep` and the pool go by.
+    pub const Health = struct {
+        closed: bool,
+        /// Usable for new streams (`usable`).
+        usable: bool,
+        active: u32,
+        idle_since_ms: i64,
+        last_frame_ms: i64,
+        /// When our unacknowledged PING went, if one is out.
+        ping_since_ms: ?i64,
+    };
+
+    pub fn health(c: *Conn) Health {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return .{
+            .closed = c.closed,
+            .usable = c.usableLocked(),
+            .active = c.active,
+            .idle_since_ms = c.idle_since_ms,
+            .last_frame_ms = c.last_frame_ms.load(.monotonic),
+            .ping_since_ms = if (c.ping_out) |p| p.at_ms else null,
+        };
+    }
+
+    /// Closes the connection to new streams (GOAWAY, NO_ERROR) if none
+    /// has been open for `idle_ms`, deciding and closing at once, so a
+    /// request racing it is refused (unprocessed: it may go again) rather
+    /// than sent; whether it did. The caller may then end the connection.
+    pub fn goAwayIfIdle(c: *Conn, idle_ms: u32) bool {
+        {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            if (c.active != 0 or !c.usableLocked()) return false;
+            if (watchdog.nowMs(c.io) - c.idle_since_ms <= idle_ms) return false;
+            c.goaway_sent = true;
+            c.cond.broadcast(c.io);
+        }
+        c.writeFrame(frame.writeGoAway, .{ 0, .no_error, "" }) catch {};
+        return true;
+    }
+
+    /// Sends a PING (§6.7) unless one is out: its ACK, or any frame,
+    /// shows the parent is there.
+    pub fn ping(c: *Conn) error{Closed}!void {
+        c.mutex.lockUncancelable(c.io);
+        if (c.ping_out != null) {
+            c.mutex.unlock(c.io);
+            return;
+        }
+        c.pings_sent += 1;
+        var payload: [8]u8 = undefined;
+        std.mem.writeInt(u64, &payload, c.pings_sent, .big);
+        c.ping_out = .{ .data = payload, .at_ms = watchdog.nowMs(c.io) };
+        c.mutex.unlock(c.io);
+        try c.writeFrame(frame.writePing, .{ payload, false });
     }
 
     /// Reads the parent's frames until the connection ends (the parent
@@ -280,6 +349,7 @@ pub const Conn = struct {
         var first = true;
         while (true) {
             const h: frame.Header = .parse(try c.in.takeArray(frame.header_len));
+            c.last_frame_ms.store(watchdog.nowMs(c.io), .monotonic);
             // §3.4: the server's preface is a SETTINGS frame. Anything
             // else (an HTTP/1.1 status line, read as a frame header) is
             // not HTTP/2.
@@ -337,7 +407,15 @@ pub const Conn = struct {
                 try c.applySettings(s);
                 try c.writeFrame(frame.writeSettingsAck, .{});
             },
-            .ping => |p| if (!p.ack) try c.writeFrame(frame.writePing, .{ p.data, true }),
+            .ping => |p| if (!p.ack) {
+                try c.writeFrame(frame.writePing, .{ p.data, true });
+            } else {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                if (c.ping_out) |out| if (std.mem.eql(u8, &out.data, &p.data)) {
+                    c.ping_out = null;
+                };
+            },
             .goaway => |g| {
                 c.mutex.lockUncancelable(c.io);
                 defer c.mutex.unlock(c.io);
@@ -597,10 +675,22 @@ pub const Conn = struct {
 
     // Requests.
 
-    /// Opens a stream for `req`: HEADERS, then its body. Waits for a free
-    /// stream while the parent's limit is reached. The stream is the
+    /// Opens a stream for `req`: `reserve`, then `send`. The stream is the
     /// caller's to `close`.
     pub fn request(c: *Conn, req: Request, limits: Limits) Error!*Stream {
+        const s = try c.reserve(std.mem.eql(u8, req.method, "HEAD"), limits);
+        s.send(req) catch |err| {
+            s.close();
+            return err;
+        };
+        return s;
+    }
+
+    /// Waits for a free stream (the parent's SETTINGS_MAX_CONCURRENT_STREAMS)
+    /// and takes it, for one request (`Stream.send`); `head_request` for
+    /// HEAD, whose response has no body. The stream is the caller's to
+    /// `close`.
+    pub fn reserve(c: *Conn, head_request: bool, limits: Limits) Error!*Stream {
         const s = try c.gpa.create(Stream);
         s.* = .{
             .conn = c,
@@ -608,18 +698,11 @@ pub const Conn = struct {
             .arena_state = .init(c.gpa),
             .deadline = .initWake(c.io, .{ .context = s, .call = Stream.wake }),
             .watchdog = limits.watchdog,
-            .head_request = std.mem.eql(u8, req.method, "HEAD"),
+            .head_request = head_request,
             .recv_window = c.options.stream_window,
         };
         if (limits.until_ms) |at| s.deadline.armAt(.parent, at);
         if (limits.watchdog) |w| w.register(&s.deadline);
-        // The fields, before any lock.
-        const list = requestFields(s.arena_state.allocator(), req) catch {
-            s.destroy();
-            return error.OutOfMemory;
-        };
-
-        // A free stream: reserved, then numbered as the HEADERS go out.
         // Not destroyed under `mutex`: that takes the watchdog's lock,
         // whose holder may be waking a stream (taking `mutex`).
         const free: Error!void = free: {
@@ -632,49 +715,10 @@ pub const Conn = struct {
                 c.cond.wait(c.io, &c.mutex) catch break :free error.Canceled;
             }
             c.active += 1;
+            s.reserved = true;
         };
         free catch |err| {
             s.destroy();
-            return err;
-        };
-
-        const end = if (req.body) |b| b.len == 0 else true;
-        const sent: Error!void = sent: {
-            const protect = c.lockWriter();
-            defer c.unlockWriter(protect);
-            c.mutex.lockUncancelable(c.io);
-            if (!c.usableLocked()) {
-                c.active -= 1;
-                c.cond.broadcast(c.io);
-                c.mutex.unlock(c.io);
-                s.destroy();
-                return error.Refused;
-            }
-            s.id = @intCast(c.next_id);
-            c.next_id += 2;
-            c.opened += 1;
-            s.send_window = c.peer.initial_window_size;
-            s.local_ended = end;
-            c.streams.put(c.gpa, s.id, s) catch {
-                c.active -= 1;
-                c.mutex.unlock(c.io);
-                s.destroy();
-                return error.OutOfMemory;
-            };
-            const max = c.peer.max_frame_size;
-            c.mutex.unlock(c.io);
-            c.block.clearRetainingCapacity();
-            c.encoder.encode(&c.block, c.gpa, list) catch break :sent error.OutOfMemory;
-            // Not all of it may have gone: the connection is no use.
-            frame.writeHeaders(c.out, s.id, c.block.items, end, max) catch break :sent c.failOut();
-            c.out.flush() catch break :sent c.failOut();
-        };
-        sent catch |err| {
-            s.close();
-            return err;
-        };
-        if (!end) s.sendData(req.body.?, true) catch |err| {
-            s.close();
             return err;
         };
         return s;
@@ -790,6 +834,8 @@ pub const Stream = struct {
     /// Another deadline waits end at (`watchWith`).
     outer: ?*const Deadline = null,
     head_request: bool,
+    /// Counts toward the connection's open streams (`Conn.reserve`).
+    reserved: bool = false,
 
     // Under the connection's `mutex`.
     status: u16 = 0,
@@ -934,6 +980,45 @@ pub const Stream = struct {
         return n;
     }
 
+    /// Sends the request on a reserved stream (`Conn.reserve`): HEADERS,
+    /// numbered as they go, then the body as the windows allow. On
+    /// failure the stream is still the caller's to close.
+    pub fn send(s: *Stream, req: Request) Error!void {
+        const c = s.conn;
+        std.debug.assert(s.reserved and s.id == 0);
+        const list = try requestFields(s.arena_state.allocator(), req);
+        const end = if (req.body) |b| b.len == 0 else true;
+        {
+            const protect = c.lockWriter();
+            defer c.unlockWriter(protect);
+            // Before the stream has a number: one that fails here was
+            // never opened (no dynamic table, so the order is free).
+            c.block.clearRetainingCapacity();
+            c.encoder.encode(&c.block, c.gpa, list) catch return error.OutOfMemory;
+            c.mutex.lockUncancelable(c.io);
+            if (!c.usableLocked()) {
+                c.mutex.unlock(c.io);
+                return error.Refused;
+            }
+            c.streams.ensureUnusedCapacity(c.gpa, 1) catch {
+                c.mutex.unlock(c.io);
+                return error.OutOfMemory;
+            };
+            s.id = @intCast(c.next_id);
+            c.next_id += 2;
+            c.opened += 1;
+            s.send_window = c.peer.initial_window_size;
+            s.local_ended = end;
+            c.streams.putAssumeCapacity(s.id, s);
+            const max = c.peer.max_frame_size;
+            c.mutex.unlock(c.io);
+            // Not all of it may have gone: the connection is no use.
+            frame.writeHeaders(c.out, s.id, c.block.items, end, max) catch return c.failOut();
+            c.out.flush() catch return c.failOut();
+        }
+        if (!end) try s.sendData(req.body.?, true);
+    }
+
     /// Whether the whole body has been read.
     pub fn complete(s: *Stream) bool {
         const c = s.conn;
@@ -953,7 +1038,10 @@ pub const Stream = struct {
         if (s.id != 0) {
             c.noteReset(s.id);
             _ = c.streams.remove(s.id);
+        }
+        if (s.reserved) {
             c.active -= 1;
+            if (c.active == 0) c.idle_since_ms = watchdog.nowMs(c.io);
         }
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
@@ -1871,4 +1959,30 @@ test "a request canceled while its body is blocked on the socket leaves the conn
     try testing.expectEqual(200, (try s.head()).status);
     tc.stream.shutdown(io, .both) catch {};
     try server.await(io);
+}
+
+test "idle close decides with the streams: one reserved keeps the connection; after, requests are refused" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: TestOrigin = .{ .io = io };
+    var task = try io.concurrent(TestOrigin.run, .{ &origin, &listener });
+    defer _ = task.cancel(io) catch {};
+    var tc: TestConn = .{ .io = io };
+    try tc.open(listener.socket.address, .{});
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    try io.sleep(.fromMilliseconds(30), .awake);
+    // Reserved, not yet sent: in use.
+    const s = try tc.conn.reserve(false, tc.limits(10_000));
+    try testing.expect(!tc.conn.goAwayIfIdle(10));
+    try s.send(.{ .method = "GET", .scheme = "http", .authority = "o.test", .path = "/len/5" });
+    try testing.expectEqual(200, (try s.head()).status);
+    s.close();
+    try testing.expect(!tc.conn.goAwayIfIdle(10_000));
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try testing.expect(tc.conn.goAwayIfIdle(10));
+    try testing.expect(!tc.conn.usable());
+    try testing.expectError(error.Refused, tc.req("GET", "/len/5", null));
 }

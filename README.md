@@ -257,12 +257,24 @@ Each `to` in remap.zon says how its parent is asked, with `protocol`:
 | `.http2` | ALPN offers `h2` alone | HTTP/2 by prior knowledge (RFC 9113 §3.3) |
 | `.http1` | HTTP/1.1, no ALPN | HTTP/1.1 |
 
-Over HTTP/2, all requests to a parent share one connection, each on a
-stream of its own: the first request to need it makes it, and the others
-wait for it (within their connect timeout). A connection the parent
-ends, or sends GOAWAY on, is replaced at the next request; its streams
-in progress finish. A parent that chose HTTP/1.1 under `.auto` is asked
-over HTTP/1.1 for the next 5 minutes without waiting, then asked again.
+Over HTTP/2, each io_uring thread has a connection of its own to each
+parent, which carries that thread's requests to it, each on a stream of
+its own (with `BURROW_IO=threaded`, there are as many connections as
+cores, at most 64, taken in turn). The first request to need one makes
+it, and the thread's others wait for it; past the parent's
+`SETTINGS_MAX_CONCURRENT_STREAMS`, requests wait for a stream to end. Both
+waits count against the connect timeout; no extra connection is made. A
+parent that chose HTTP/1.1 under `.auto` is asked over HTTP/1.1 for the
+next 5 minutes without waiting, then asked again.
+
+A connection is closed (GOAWAY first) once no stream has been open on it
+for `parent_request_idle_connection_timeout_ms`; once the parent sent
+GOAWAY and its last stream ended (the next request makes a new one); or
+once the parent has been silent for 10 s and then leaves a PING
+unanswered for 5 s (its streams fail, and are retried as their method
+allows). Idle connections are pinged too, every 10 s until they close. A shutdown sends GOAWAY on each. A reload changes nothing here:
+a rule's new `protocol` applies to its next requests, and connections to
+parents no longer named close when idle.
 
 - **A parent that doesn't speak HTTP/2** under `.http2` (ALPN chose
   nothing, or refused `h2` alone; or its answer to the preface wasn't

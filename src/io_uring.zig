@@ -924,6 +924,8 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
     };
     const main_thread = &ev.threads.allocated[0];
     Thread.self = main_thread;
+    thread_index = 0;
+    errdefer thread_index = null;
     errdefer Thread.self = null; // burrow: for `placeChildrenInTurn`
     main_thread.* = .{
         .required_align = {},
@@ -986,6 +988,7 @@ pub fn deinit(ev: *Evented) void {
     ev.backing_allocator.free(allocated_ptr[0..idle_stack_end_offset]);
     ev.* = undefined;
     Thread.self = null; // burrow: for `placeChildrenInTurn` on another Io
+    thread_index = null;
 }
 
 // burrow: no stealing from other threads' ready queues (`startFiber`).
@@ -1082,6 +1085,7 @@ fn spawnThread(ev: *Evented) SpawnResult {
 fn threadEntry(ev: *Evented, index: u32) void {
     const thread: *Thread = &ev.threads.allocated[index];
     Thread.self = thread;
+    thread_index = index;
     switch (linux.errno(linux.io_uring_register(thread.io_uring.fd, .REGISTER_ENABLE_RINGS, null, 0))) {
         .SUCCESS => ev.idle(thread),
         else => |err| @panic(@tagName(err)),
@@ -1288,6 +1292,22 @@ fn idle(ev: *Evented, thread: *Thread) void {
 pub fn placeChildrenInTurn() void {
     const thread = Thread.self orelse return;
     thread.currentFiber().place_children = true;
+}
+
+/// burrow: the calling thread's index among the io_uring threads (0 is
+/// the one that called `init`); null on any other thread. A fiber stays
+/// on the thread it started on, and so do the fibers it starts (unless
+/// `placeChildrenInTurn`).
+pub noinline fn threadIndex() ?u32 {
+    return thread_index;
+}
+
+threadlocal var thread_index: ?u32 = null;
+
+/// burrow: how many io_uring threads there may be (they start as needed),
+/// the one that called `init` included.
+pub fn threadCount(ev: *const Evented) u32 {
+    return @intCast(ev.threads.allocated.len);
 }
 
 fn startFiber(ev: *Evented, thread: *Thread, fiber: *Fiber) void {
@@ -1740,9 +1760,16 @@ const Group = struct {
         return @ptrCast(&group.ptr.state);
     }
 
+    /// burrow: spins, never waits. Its holders hold it for a few pointer
+    /// updates and never suspend, but it is taken where nothing may wait:
+    /// in `SwitchMessage.handle` (`group_await`, `group_cancel`), on the
+    /// scheduler's context. A futex wait there, when a fiber on another
+    /// thread held the lock (a group member finishing), reached
+    /// `unreachable` in `futexWaitUncancelable` (std 0.17.1 does the same).
     fn lock(group: Group, ev: *Evented) void {
+        _ = ev;
         const mutex = group.mutexPtr();
-        {
+        while (true) {
             const old_state = @atomicRmw(
                 Mutex,
                 mutex,
@@ -1754,24 +1781,7 @@ const Group = struct {
                 @branchHint(.likely);
                 return;
             }
-            if (old_state.contended) {
-                futexWaitUncancelable(ev, @ptrCast(mutex), @bitCast(old_state));
-            }
-        }
-        while (true) {
-            var old_state = @atomicRmw(
-                Mutex,
-                mutex,
-                .Or,
-                .{ .locked = true, .contended = true, .shared2 = 0 },
-                .acquire,
-            );
-            if (!old_state.locked) {
-                @branchHint(.likely);
-                return;
-            }
-            old_state.contended = true;
-            futexWaitUncancelable(ev, @ptrCast(mutex), @bitCast(old_state));
+            while (@atomicLoad(Mutex, mutex, .monotonic).locked) std.atomic.spinLoopHint();
         }
     }
 
@@ -6959,4 +6969,66 @@ test "io_uring: fibers go to the threads in turn when asked, and stay there" {
         const on = f.await(t_io);
         try std.testing.expectEqual([4]usize{ i % 4, i % 4, i % 4, i % 4 }, on);
     }
+}
+
+const AffinityProbe = struct {
+    io: Io,
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    woken: bool = false,
+    ok: std.atomic.Value(u32) = .init(0),
+    threads: [64]std.atomic.Value(bool) = @splat(.init(false)),
+
+    fn child(p: *AffinityProbe, want: u32) void {
+        if (threadIndex() == want) _ = p.ok.fetchAdd(1, .monotonic);
+    }
+
+    /// On its thread: a child it starts runs there too; woken by a fiber
+    /// on another thread, it is still there; so after awaiting a future.
+    fn waiter(p: *AffinityProbe) void {
+        const me = threadIndex().?;
+        p.threads[me].store(true, .monotonic);
+        var g: Io.Group = .init;
+        g.concurrent(p.io, child, .{ p, me }) catch return;
+        g.await(p.io) catch return;
+        p.mutex.lockUncancelable(p.io);
+        while (!p.woken) p.cond.waitUncancelable(p.io, &p.mutex);
+        p.mutex.unlock(p.io);
+        if (threadIndex() == me) _ = p.ok.fetchAdd(1, .monotonic);
+        var f = p.io.concurrent(sleepALittle, .{p.io}) catch return;
+        f.await(p.io);
+        if (threadIndex() == me) _ = p.ok.fetchAdd(1, .monotonic);
+    }
+
+    fn sleepALittle(io_: Io) void {
+        io_.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    fn waker(p: *AffinityProbe) void {
+        p.io.sleep(.fromMilliseconds(50), .awake) catch {};
+        p.mutex.lockUncancelable(p.io);
+        p.woken = true;
+        p.cond.broadcast(p.io);
+        p.mutex.unlock(p.io);
+    }
+};
+
+test "io_uring: a fiber stays on its thread when woken from another, and its children start there" {
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 3 });
+    defer ev.deinit();
+    const t_io = ev.io();
+    try std.testing.expectEqual(4, ev.threadCount());
+    try std.testing.expectEqual(0, threadIndex().?);
+    var p: AffinityProbe = .{ .io = t_io };
+    placeChildrenInTurn();
+    var g: Io.Group = .init;
+    for (0..8) |_| try g.concurrent(t_io, AffinityProbe.waiter, .{&p});
+    try g.concurrent(t_io, AffinityProbe.waker, .{&p});
+    try g.await(t_io);
+    // 8 waiters, each checked thrice.
+    try std.testing.expectEqual(24, p.ok.load(.monotonic));
+    var used: u32 = 0;
+    for (&p.threads) |*t| used += @intFromBool(t.load(.monotonic));
+    try std.testing.expect(used >= 2);
 }

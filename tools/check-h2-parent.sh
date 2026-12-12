@@ -2,9 +2,11 @@
 # End-to-end check of HTTP/2 to parents (src/parent.zig, src/h2/client.zig):
 # a burrow asks another burrow over HTTPS, where ALPN chooses h2 under
 # `.protocol = .auto` and `.http2`, and over plain HTTP by prior knowledge
-# under `.http2`; requests at once share one connection, past the parent's
-# stream limit too; a cached response is revalidated over it (304);
-# `.http1` keeps HTTP/1.1. With HTTP/2 off at the parent, `.auto` gets
+# under `.http2`; requests at once share a connection per thread of the
+# child (at most), past the parent's stream limit too; a cached response
+# is revalidated over it (304); `.http1` keeps HTTP/1.1; idle connections
+# close; a parent's restart (GOAWAY) is ridden out; the child exits at once
+# with connections open. With HTTP/2 off at the parent, `.auto` gets
 # HTTP/1.1, `.http2` fails as a protocol mismatch (both ways: ALPN refused,
 # and an HTTP/1.1 answer to the preface), and a POST goes on to the next
 # parent.
@@ -101,7 +103,7 @@ cat > cremap.zon <<EOF
 EOF
 cat > child.zon <<EOF
 .{ .port = $cport, .management_port = 0, .remap_rules_file = "cremap.zon", .parent_ca_file = "cert.pem",
-   .stats_path = "/_stats" }
+   .stats_path = "/_stats", .parent_request_idle_connection_timeout_ms = 2000 }
 EOF
 
 up() { # PORT
@@ -137,18 +139,29 @@ burst() { # HOST N: N GETs at once; the statuses, counted
   sort codes | uniq -c | awk '{print $2 "x" $1}' | tr '\n' ' ' | sed 's/ $//'
 }
 conns() { ss -tnH state established "( dport = :$1 )" | wc -l; }
+# HTTP/2: at most a connection per thread of the child's (a thread for
+# each core, at most 64), however many requests at once; HTTP/1.1 needs
+# one per request in progress.
+threads=$(nproc); [ "$threads" -gt 64 ] && threads=64
+h2conns() { # NAME PORT
+  n=$(conns "$2")
+  # More than one where there is more than one thread: the threads' own.
+  least=1; [ "$threads" -gt 1 ] && least=2
+  if [ "$n" -ge "$least" ] && [ "$n" -le "$threads" ]; then ok "$1 ($n, threads $threads)"; else problem "$1: $n connections, threads $threads"; fi
+}
 stat() { # JSON-PATH (python): from the child's stats
   curl -s -H 'Host: a.test' "http://127.0.0.1:$cport/_stats" | python3 -I -c "import json,sys; s=json.load(sys.stdin); print($1)"
 }
 
 # --- HTTP/2 on at the parent (5 streams at once at most) ---
 
-expect "auto over https: 30 at once" "$(burst a.test 30)" "200x30"
-expect "auto over https: one connection (ALPN chose h2)" "$(conns $psport)" "1"
-expect "http2 over https: 30 at once" "$(burst h.test 30)" "200x30"
-expect "http2 over https: still one connection" "$(conns $psport)" "1"
-expect "http2 over http (prior knowledge): 30 at once" "$(burst p.test 30)" "200x30"
-expect "http2 over http: one connection" "$(conns $pport)" "1"
+burst_n=$((threads * 3))
+expect "auto over https: $burst_n at once" "$(burst a.test $burst_n)" "200x$burst_n"
+h2conns "auto over https: a connection per thread at most (ALPN chose h2)" $psport
+expect "http2 over https: $burst_n at once" "$(burst h.test $burst_n)" "200x$burst_n"
+h2conns "http2 over https: still" $psport
+expect "http2 over http (prior knowledge): $burst_n at once" "$(burst p.test $burst_n)" "200x$burst_n"
+h2conns "http2 over http: a connection per thread at most" $pport
 get() { curl -s --max-time 5 -H "Host: $1" "http://127.0.0.1:$cport$2"; }
 expect "a cacheable response over h2" "$(get h.test /cached)" "cached body"
 expect "then a hit" "$(get h.test /cached)" "cached body"
@@ -156,9 +169,22 @@ sleep 1.5
 expect "then revalidated (304 over h2)" "$(get h.test /cached)" "cached body"
 expect "counted as revalidated" "$(stat 's["requests"]["mem_revalidated"]')" "1"
 expect "a POST over h2" "$(curl -s --max-time 5 -H 'Host: p.test' --data-binary posted http://127.0.0.1:$cport/post)" "got posted"
-expect "http1 over https: 30 at once" "$(burst one.test 30)" "200x30"
+
+# --- idle HTTP/2 connections close; a parent's restart is ridden out ---
+
+sleep 3.5
+expect "idle: every connection to the parent closed" "$(( $(conns $psport) + $(conns $pport) ))" "0"
+expect "then new ones" "$(burst h.test 5)" "200x5"
+pstop
+pstart
+expect "the parent restarted (GOAWAY): http2 over https" "$(burst h.test 5)" "200x5"
+expect "the parent restarted: http2 over http" "$(burst p.test 5)" "200x5"
+
+# HTTP/1.1 (after the idle check: its idle connections close only as the
+# pool is next used).
+expect "http1 over https: $burst_n at once" "$(burst one.test $burst_n)" "200x$burst_n"
 n=$(conns $psport)
-if [ "$n" -gt 2 ]; then ok "http1 over https: connections of their own ($n)"; else problem "http1 over https: $n connections"; fi
+if [ "$n" -gt "$threads" ]; then ok "http1 over https: connections of their own ($n)"; else problem "http1 over https: $n connections"; fi
 
 # --- the next parent after a mismatch: the first `to` is HTTP/1.1 only ---
 
@@ -184,6 +210,15 @@ expect "off: http2 over http is a mismatch (an HTTP/1.1 answer)" "$(burst p.test
 expect "off: both counted" "$(stat 's["parent_errors"]["protocol_mismatch"]')" "$((before + 2))"
 grep -q "no application protocol in common" child.log && ok "stderr says ALPN found nothing" || problem "no ALPN message in the log"
 grep -q "does not speak HTTP/2" child.log && ok "stderr says the parent does not speak HTTP/2" || problem "no prior-knowledge message in the log"
+
+# --- the child exits at once with HTTP/2 connections open ---
+
+burst h.test 3 > /dev/null
+burst p.test 3 > /dev/null
+start_ms=$(date +%s%3N)
+kill "$cpid"; wait "$cpid" 2>/dev/null; cpid=
+took=$(( $(date +%s%3N) - start_ms ))
+if [ "$took" -lt 3000 ]; then ok "the child exited in $took ms"; else problem "the child took $took ms to exit"; fi
 
 if [ $problems -ne 0 ]; then
   echo "--- child.log"; tail -20 child.log

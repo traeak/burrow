@@ -256,6 +256,9 @@ pub fn main(init: std.process.Init) !void {
     handler.watchdog = &server.watchdog;
     // HTTP/2 connections to parents: writes bounded by it.
     pool.watchdog = &server.watchdog;
+    // A shard of HTTP/2 parent connections for each io_uring thread; on
+    // std's threads, as many, taken in turn.
+    pool.h2_shard_count = burrow.parent.Pool.h2Shards(if (use_uring) uring.threadCount() else std.Thread.getCpuCount() catch 1);
     if (!use_uring) burrow.server.Server.startThreads(io, gpa, @min(cfg.start_threads, cfg.max_connections));
     server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
 
