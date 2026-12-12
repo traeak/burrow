@@ -127,30 +127,30 @@ revision, ReleaseFast, io_uring; `--rounds 3`, medians.
 
 | scenario | variant | req/s | p50 ms | p99 ms | child cpu-s/10k | parent cpu-s/10k | conns |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 1k, 64 at once | h1 | 260203 | 0.23 | 0.41 | 0.129 | 0.033 | 100 |
-|  | h2 | 205146 | 0.24 | 0.50 | 0.146 | 0.049 | 4 |
-|  | h1s | 231420 | 0.26 | 0.45 | 0.149 | 0.050 | 64 |
-|  | h2s | 190042 | 0.27 | 0.56 | 0.162 | 0.059 | 4 |
-| 1m, 64 at once | h1 | 6930 | 8.78 | 17.16 | 5.117 | 1.817 | 63 |
-|  | h2 | 5620 | 8.46 | 48.51 | 4.833 | 3.367 | 4 |
-|  | h1s | 5283 | 11.74 | 14.64 | 6.783 | 3.400 | 64 |
-|  | h2s | 4794 | 7.78 | 58.79 | 6.867 | 4.300 | 4 |
-| 1k, 1000 at once | h1 | 89600 | 9.04 | 38.71 | 0.344 | 0.061 | 662 |
-|  | h2 | 129532 | 6.98 | 14.35 | 0.253 | 0.075 | 4 |
-|  | h1s | 33333 | 20.00 | 119.57 | 1.028 | 1.007 | 797 |
-|  | h2s | 120959 | 6.28 | 45.64 | 0.280 | 0.071 | 4 |
+| 1k, 64 at once | h1 | 254938 | 0.23 | 0.44 | 0.133 | 0.033 | 100 |
+|  | h2 | 236739 | 0.26 | 0.49 | 0.148 | 0.047 | 4 |
+|  | h1s | 226998 | 0.26 | 0.45 | 0.150 | 0.049 | 64 |
+|  | h2s | 213121 | 0.28 | 0.54 | 0.165 | 0.060 | 4 |
+| 1m, 64 at once | h1 | 7122 | 8.51 | 16.73 | 4.967 | 1.800 | 64 |
+|  | h2 | 6319 | 9.71 | 13.81 | 5.533 | 2.417 | 4 |
+|  | h1s | 5334 | 11.85 | 13.94 | 6.850 | 3.383 | 64 |
+|  | h2s | 4733 | 13.18 | 18.78 | 7.583 | 4.200 | 4 |
+| 1k, 1000 at once | h1 | 92932 | 8.92 | 36.81 | 0.340 | 0.059 | 640 |
+|  | h2 | 127927 | 7.39 | 13.55 | 0.247 | 0.076 | 4 |
+|  | h1s | 34757 | 21.10 | 100.82 | 1.008 | 0.975 | 728 |
+|  | h2s | 127638 | 7.05 | 15.45 | 0.269 | 0.077 | 4 |
 
 HTTP/2 holds one connection per child thread (4) however many requests
 are in progress, where HTTP/1.1 needs one each. With 1000 at once that
-wins: HTTP/2 answers 1.45 times as many requests in the clear, with a
-p99 of 14 ms against 39, and 3.6 times as many over TLS, where HTTP/1.1
-keeps making TLS connections (its parent spends 14 times the CPU). With
-64 at once HTTP/1.1 is still about 25% faster, at a little less CPU.
-1 MiB bodies cost the child about the same either way; over HTTP/2 the
-parent spends more, and the p99 is worse, likely because each body goes
-as DATA frames of 16 KiB at most (burrow asks for no larger), each
-taken on its own by the one reader of a connection all the streams
-share.
+wins: HTTP/2 answers 1.4 times as many requests in the clear, with a p99
+of 14 ms against 37, and 3.7 times as many over TLS (p99 15 ms against
+101), where HTTP/1.1 keeps making TLS connections (its parent spends 13
+times the CPU). With 64 at once HTTP/1.1 is still about 7% faster, at a
+little less CPU. With 1 MiB bodies HTTP/2 answers about 11% fewer
+requests, the child spending about 11% more CPU and the parent more
+than for HTTP/1.1; its p99 is about HTTP/1.1's (14 ms against 17 in the
+clear, 19 against 14 over TLS). The machine has no kTLS (the tls module
+is not loaded), so OpenSSL encrypts every TLS record here.
 
 What brought HTTP/2 there, `h2` on this machine, the builds taking turns
 in each of 3 rounds (a run apart from the table above), medians:
@@ -183,3 +183,32 @@ given for them.
   is waiting for it, whose frames then go in the same write. The last to
   leave flushes. Requests that come together go to the parent together,
   and the parent reads them together.
+
+What took away the 1 MiB tail: the build before against the one with
+both changes below, run one after the other (all scenarios, `--rounds
+3`, medians):
+
+| | 1m h2: req/s, p99 ms, child, parent cpu-s/10k | 1m h2s: req/s, p99 ms, child, parent | 1k, 64 at once: h2, h2s req/s | 1k, 1000 at once: h2s p99 ms |
+|---|---|---|---|---:|
+| before | 6559, 41.24, 4.900, 3.283 | 4563, 57.01, 7.000, 4.400 | 212555, 185531 | 47.77 |
+| TCP_NODELAY, the writer in turn | 6319, 13.81, 5.533, 2.417 | 4733, 18.78, 7.583, 4.200 | 236739, 213121 | 15.45 |
+
+- The child's connections to a parent set TCP_NODELAY (the parent's
+  accepted ones always had). Without it a small frame (a WINDOW_UPDATE,
+  a request's HEADERS) could wait for the ACK of an earlier one, which
+  the parent delays up to 40 ms: a connection's window update held that
+  long stalled every stream on it, and they ended together. In the clear,
+  1 MiB at 64 at once had 9 to 271 requests in 6000 over 25 ms (probe
+  runs of the build before); with it, none in three.
+- The parent's streams take turns at the connection's writer, a frame
+  each, in the order they asked. A mutex let the stream that had just
+  written take it straight back (likely because its waiters' wakes are
+  ring operations, seen no sooner than its own write's completion), so
+  each body went whole, 64 frames in a row, while the others waited. Asked directly with 16
+  streams on each of 4 connections, the parent's p99 over TLS was 194 to
+  427 ms (some streams waited over a second); now 15 ms, and in the
+  clear it answers twice as many (12490 req/s against 6028; one run
+  each). The child's CPU for 1 MiB rises (its reader wakes a different
+  stream for each frame, not one for 64). So does the p50: streams now
+  end together rather than one after another (1 MiB h2s 13.2 ms against
+  7.7; h2 9.7 against 8.6).

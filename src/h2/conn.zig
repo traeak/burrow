@@ -11,12 +11,16 @@
 //! - A stream's task calls the handler with an `Exchange` (`Stream`'s
 //!   methods), which reads the request body the reader gathered and writes
 //!   the response: HEADERS, then DATA as the windows allow.
-//! - Frames are written whole under `write_mutex`, each write flushed; a
-//!   field block's HEADERS and CONTINUATION go together (§4.3). Nothing
-//!   waits for a window holding it.
+//! - Frames are written whole by whoever holds the writer, each write
+//!   flushed; a field block's HEADERS and CONTINUATION go together
+//!   (§4.3). Nothing waits for a window holding it. The writer passes to
+//!   those waiting for it in the order they came, a frame at a time: a
+//!   stream with more to send waits behind the others, so the streams'
+//!   DATA interleave rather than one body going whole while the rest
+//!   wait (a mutex let the task that just let go take it straight back).
 //!
-//! Locks, in this order: `write_mutex`, then `mutex` (the state: streams,
-//! windows, settings; held for no I/O). The watchdog calls a stream's
+//! `mutex` guards the state (streams, windows, settings, who holds the
+//! writer and who waits for it) and is held for no I/O. The watchdog calls a stream's
 //! deadline's wake holding its own lock, and the wake takes `mutex`: so
 //! nothing calls the watchdog holding `mutex`.
 //!
@@ -87,9 +91,13 @@ pub const Conn = struct {
     /// Broadcast on any change a stream may wait for: data, a window, a
     /// reset, the connection's end, a stream's deadline.
     cond: Io.Condition = .init,
-    write_mutex: Io.Mutex = .init,
+    /// Under `mutex`: the writer is held, and who waits for it, oldest
+    /// first (`lockOutFor`).
+    write_held: bool = false,
+    write_queue: ?*WriteWaiter = null,
+    write_queue_tail: ?*WriteWaiter = null,
 
-    // The writer's (under `write_mutex`).
+    // The writer's (whoever holds it).
     encoder: hpack.Encoder = .{},
     block: std.ArrayList(u8) = .empty,
 
@@ -126,6 +134,13 @@ pub const Conn = struct {
     tasks: Io.Group = .init,
 
     const Rest = struct { phase: Phase, at: ?i64 };
+
+    /// A task waiting for the writer, on its stack.
+    const WriteWaiter = struct {
+        cond: Io.Condition = .init,
+        next: ?*WriteWaiter = null,
+        granted: bool = false,
+    };
 
     pub fn init(c: *Conn, gpa: std.mem.Allocator, io: Io, in: *Io.Reader, out: *Io.Writer, client: *const Client, deadline: *Deadline, wd: ?*watchdog.Watchdog, serve: Serve, draining: *const std.atomic.Value(bool), payload: []u8, options: Options) !void {
         std.debug.assert(payload.len >= frame.min_max_frame_size);
@@ -586,15 +601,20 @@ pub const Conn = struct {
     /// Takes the writer for a frame on `s` (if not null): not once it is
     /// reset, as no frame may follow a RST_STREAM (§5.1).
     fn lockOutFor(c: *Conn, s: ?*Stream) error{ Closed, StreamReset }!u24 {
-        c.write_mutex.lockUncancelable(c.io);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
+        if (c.write_held) {
+            var w: WriteWaiter = .{};
+            if (c.write_queue_tail) |t| t.next = &w else c.write_queue = &w;
+            c.write_queue_tail = &w;
+            while (!w.granted) w.cond.waitUncancelable(c.io, &c.mutex);
+        } else c.write_held = true;
         if (c.closed) {
-            c.write_mutex.unlock(c.io);
+            c.passWriter();
             return error.Closed;
         }
         if (s) |st| if (st.reset) {
-            c.write_mutex.unlock(c.io);
+            c.passWriter();
             return error.StreamReset;
         };
         c.writing = true;
@@ -606,8 +626,22 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         c.writing = false;
         c.applyRest();
+        c.passWriter();
         c.mutex.unlock(c.io);
-        c.write_mutex.unlock(c.io);
+    }
+
+    /// Gives the writer to the oldest waiting for it, if any. Under
+    /// `mutex`, holding the writer.
+    fn passWriter(c: *Conn) void {
+        std.debug.assert(c.write_held);
+        const w = c.write_queue orelse {
+            c.write_held = false;
+            return;
+        };
+        c.write_queue = w.next;
+        if (c.write_queue == null) c.write_queue_tail = null;
+        w.granted = true;
+        w.cond.signal(c.io);
     }
 
     /// A write failed: nothing more can be written. Under the writer.
@@ -1133,10 +1167,17 @@ test validField {
 
 const testing = std.testing;
 
+/// "/big"'s body: 64 DATA frames of the default largest size.
+const big_body_len = 64 * frame.min_max_frame_size;
+const big_streams = 4;
+
 const TestServer = struct {
     /// Set by "/go"; "/wait" waits for it, so the two answer in the
     /// order only concurrent streams allow.
     go: Io.Event = .unset,
+    /// "/big" answers once `big_streams` have asked for it, all at once.
+    big_arrived: std.atomic.Value(u32) = .init(0),
+    big_go: Io.Event = .unset,
 
     fn serve(context: *anyopaque, arena: std.mem.Allocator, ex: *Exchange, client: *const Client, deadline: *Deadline) anyerror!bool {
         _ = .{ client, deadline };
@@ -1149,6 +1190,12 @@ const TestServer = struct {
         } else if (std.mem.eql(u8, target, "/go")) {
             t.go.set(io);
             try ex.respond(200, null, &.{}, "went", true);
+        } else if (std.mem.eql(u8, target, "/big")) {
+            if (t.big_arrived.fetchAdd(1, .acq_rel) + 1 == big_streams) t.big_go.set(io);
+            try t.big_go.wait(io);
+            const body = try arena.alloc(u8, big_body_len);
+            @memset(body, 'b');
+            try ex.respond(200, null, &.{}, body, true);
         } else if (std.mem.eql(u8, target, "/echo")) {
             var body: Io.Writer.Allocating = .init(arena);
             const r = try ex.bodyReader();
@@ -1308,6 +1355,67 @@ test "streams are served at once, bodies read and written, fields as HTTP/1.1 pa
     // Connection is dropped (§8.2.2); names go lower case (§8.2.1).
     try testing.expectEqual(1, answers[2].fields.len);
     try testing.expectEqualStrings("x-test", answers[2].fields[0].name);
+    stream.close(io);
+    try task.await(io);
+}
+
+test "streams with bodies to send take turns at the writer" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server: TestServer = .{};
+    var task = try io.concurrent(TestServer.run, .{ &server, &listener });
+    defer _ = task.cancel(io) catch {};
+
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
+    defer cl.decoder.deinit();
+    defer cl.encoder.deinit(testing.allocator);
+    defer cl.block.deinit(testing.allocator);
+    cl.in = stream.reader(io, &cl.rbuf);
+    cl.out = stream.writer(io, &cl.wbuf);
+
+    // Windows that hold every body whole, and the bodies sent once all
+    // the streams have started: flow control and the tasks' start do not
+    // make the streams take turns, the writer does.
+    try cl.out.interface.writeAll(frame.preface);
+    try frame.writeSettings(&cl.out.interface, &.{.{ .id = .initial_window_size, .value = 1 << 24 }});
+    try frame.writeWindowUpdate(&cl.out.interface, 0, 1 << 30);
+    const n = big_streams;
+    for (0..n) |i| try cl.request(@intCast(1 + 2 * i), "GET", "/big", &.{}, true);
+
+    var got: [n]usize = @splat(0);
+    var started: usize = 0;
+    var ended: usize = 0;
+    var last: u31 = 0;
+    var run: usize = 0;
+    var longest: usize = 0;
+    while (ended < n) {
+        const h, const p = try cl.next();
+        const f = try frame.Frame.parse(h, p);
+        switch (f) {
+            .data => |d| {
+                const i = (h.stream - 1) / 2;
+                if (got[i] == 0) started += 1;
+                got[i] += d.data.len;
+                if (h.stream == last) run += 1 else run = 1;
+                last = h.stream;
+                // Once all have something to send, no stream holds the
+                // writer for long (a mutex gave one body whole).
+                if (started == n) longest = @max(longest, run);
+                if (h.flags & frame.flags.end_stream != 0) {
+                    // None ends before every one has started.
+                    try testing.expectEqual(n, started);
+                    ended += 1;
+                }
+            },
+            .rst_stream, .goaway => return error.TestUnexpectedReset,
+            else => {},
+        }
+    }
+    for (got) |g| try testing.expectEqual(big_body_len, g);
+    try testing.expect(longest <= 4);
     stream.close(io);
     try task.await(io);
 }

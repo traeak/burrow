@@ -384,6 +384,7 @@ pub const Pool = struct {
             stream.close(io);
             return error.OutOfMemory;
         };
+        noDelay(stream);
         t.* = .{ .stream = stream, .sock_reader = undefined, .sock_writer = undefined, .conn = undefined, .port = port };
         t.sock_reader = stream.reader(io, &t.sock_rbuf);
         t.sock_writer = stream.writer(io, &t.sock_wbuf);
@@ -508,6 +509,7 @@ pub const Pool = struct {
                         else => error.ConnectFailed,
                     };
                 };
+                noDelay(x.stream);
                 x.reader = x.stream.reader(io, &x.rbuf);
                 x.writer = x.stream.writer(io, &x.wbuf);
                 l.* = .{ .pool = p, .shard = sh, .slot = slot, .transport = .{ .plain = x }, .deadline = .init(io, x.stream) };
@@ -645,6 +647,14 @@ pub const Pool = struct {
         }
         t.stream.close(io);
         p.gpa.destroy(t);
+    }
+
+    /// Small frames (WINDOW_UPDATE, a request's HEADERS) go at once, not
+    /// held for an ACK the parent delays (Nagle's algorithm): a window
+    /// update held 40 ms stalls every stream of the connection.
+    fn noDelay(stream: Io.net.Stream) void {
+        const one: c_int = 1;
+        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
     }
 
     /// A pooled connection that is neither expired nor closed by the
