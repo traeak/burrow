@@ -46,6 +46,7 @@ pub const Live = struct {
     connection_close: bool,
     /// HTTP/2 served (`Config.http2`).
     http2: bool,
+    http2_max_concurrent_streams: u32,
     parent_options: parent.Options,
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
@@ -180,6 +181,7 @@ pub const Live = struct {
             },
             .connection_close = cfg.connection_close,
             .http2 = cfg.http2,
+            .http2_max_concurrent_streams = @max(1, cfg.http2_max_concurrent_streams),
             .parent_options = .{
                 .connect_timeout_ms = cfg.parent_request_timeout_ms,
                 .header_timeout_ms = cfg.parent_response_header_timeout_ms,
@@ -349,6 +351,7 @@ const reloadable = [_][]const u8{
     "ktls",
     "connection_close",
     "http2",
+    "http2_max_concurrent_streams",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",
     "client_idle_timeout_ms",

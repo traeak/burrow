@@ -1541,6 +1541,7 @@ const Request = struct {
             if (ot.inactive) |t| opts.header_timeout_ms = t;
             if (ot.connect) |t| opts.connect_timeout_ms = t;
             if (to.proxy) |*p| opts.proxy = p;
+            opts.protocol = to.protocol;
             // Each exchange's request, as the rules leave it: they run
             // once the connection is chosen, for `serverTxnCount()`.
             var send_ctx: SendRules = .{ .r = r, .uri = uri, .fields = fields };
@@ -1574,7 +1575,7 @@ const Request = struct {
                 }
                 // RFC 9110 §9.2.2: a non-idempotent request is sent again
                 // only if it was never sent.
-                const unsent = err == error.ConnectFailed or err == error.ConnectTimeout;
+                const unsent = err == error.ConnectFailed or err == error.ConnectTimeout or err == error.ProtocolMismatch or err == error.Unprocessed;
                 if (!idempotent and !unsent) break;
                 continue;
             };

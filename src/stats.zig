@@ -22,6 +22,10 @@ pub const ParentError = enum {
     timeout,
     body_too_long,
     bad_response,
+    /// A parent configured for HTTP/2 does not speak it (`protocol`).
+    protocol_mismatch,
+    /// The parent refused the request unprocessed, on every try (HTTP/2).
+    unprocessed,
     /// The connection failed after the request was sent, or anything else.
     failed,
 
@@ -33,6 +37,8 @@ pub const ParentError = enum {
             error.Timeout => .timeout,
             error.BodyTooLong => .body_too_long,
             error.BadResponse => .bad_response,
+            error.ProtocolMismatch => .protocol_mismatch,
+            error.Unprocessed => .unprocessed,
             else => .failed,
         };
     }
@@ -234,6 +240,8 @@ pub const ErrorCounts = struct {
     timeout: u64,
     body_too_long: u64,
     bad_response: u64,
+    protocol_mismatch: u64,
+    unprocessed: u64,
     failed: u64,
 };
 

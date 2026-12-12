@@ -254,6 +254,8 @@ pub fn main(init: std.process.Init) !void {
     };
     // Parent bodies passed on as they arrive are read under its deadlines.
     handler.watchdog = &server.watchdog;
+    // HTTP/2 connections to parents: writes bounded by it.
+    pool.watchdog = &server.watchdog;
     if (!use_uring) burrow.server.Server.startThreads(io, gpa, @min(cfg.start_threads, cfg.max_connections));
     server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
 

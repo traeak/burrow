@@ -63,6 +63,10 @@ pub const Config = struct {
     /// (ALPN), and over plain HTTP to clients that start with its
     /// preface (prior knowledge). Off, every connection is HTTP/1.1.
     http2: bool = false,
+    /// The most streams an HTTP/2 client may have open at once on one
+    /// connection (SETTINGS_MAX_CONCURRENT_STREAMS, RFC 9113 §6.5.2);
+    /// more are refused, for the client to send again. 0 is taken as 1.
+    http2_max_concurrent_streams: u32 = 100,
     /// PEM certificates of CAs that https parents' certificates may chain
     /// to, trusted as well as the system's.
     parent_ca_file: []const u8 = "",

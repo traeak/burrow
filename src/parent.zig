@@ -1,18 +1,38 @@
-//! Requests to parents (origins or mid-tier caches) over HTTP/1.1.
+//! Requests to parents (origins or mid-tier caches) over HTTP/1.1 or
+//! HTTP/2 (`Protocol`).
 //!
-//! Connections, TLS and the connection pool come from `std.http.Client`,
-//! but the exchange itself is done here: the std client refuses responses
+//! HTTP/1.1: connections and the connection pool come from
+//! `std.http.Client` (TLS is burrow's own), but the exchange itself is
+//! done here: the std client refuses responses
 //! whose Content-Encoding it cannot decode (br, for one), and a proxy must
 //! pass any encoding through untouched. `request` reads the body whole
 //! into memory; `open` returns at the response head, with the body left
 //! to read (`Body`).
+//!
+//! HTTP/2: one connection per parent (`H2Link`, src/h2/client.zig),
+//! shared by every request to it, each on a stream of its own; made by the
+//! first request that needs it, while the others wait for it.
 
 const std = @import("std");
 const Io = std.Io;
 const http = @import("http.zig");
 const watchdog = @import("watchdog.zig");
 const tls = @import("tls.zig");
+const h2 = @import("h2/client.zig");
+const frame = @import("h2/frame.zig");
 const Field = http.Field;
+
+/// HTTP/1.1 or HTTP/2 to a parent (a `to`'s `protocol`).
+pub const Protocol = enum {
+    /// https: ALPN offers HTTP/2 and HTTP/1.1, and the parent chooses
+    /// (RFC 7301); http: HTTP/1.1.
+    auto,
+    http1,
+    /// https: ALPN offers HTTP/2 alone; http: HTTP/2 by prior knowledge
+    /// (RFC 9113 §3.3). A parent that does not speak it fails the request
+    /// with `error.ProtocolMismatch`, before anything is sent.
+    http2,
+};
 
 pub const Response = struct {
     status: u16,
@@ -53,6 +73,33 @@ pub const Body = struct {
 
     pub const Via = union(enum) {
         h1: H1,
+        h2: H2,
+    };
+
+    /// An HTTP/2 body: a stream on a shared connection, framed by its
+    /// END_STREAM (and checked against its content-length).
+    pub const H2 = struct {
+        link: *H2Link,
+        stream: *h2.Stream,
+
+        fn read(h: *H2, b: *Body, dest: []u8) Error!usize {
+            const n = h.stream.read(dest) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout => error.Timeout,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.ParentFailed,
+            };
+            if (n == 0) b.complete = true;
+            b.received += n;
+            return n;
+        }
+
+        /// The stream ends (reset, if not read to its end); the
+        /// connection stays for the others.
+        fn release(h: *H2) void {
+            h.stream.close();
+            h.link.release();
+        }
     };
 
     /// An HTTP/1.1 body: read through the connection's reader, framed by
@@ -110,10 +157,16 @@ pub const Body = struct {
         if (b.wd != null) return;
         b.deadline = switch (b.via) {
             .h1 => |*h| .init(wd.io, h.link.stream()),
+            // Not the socket: the connection is the other streams' too.
+            .h2 => |*h| .initWake(wd.io, .{ .context = h.stream, .call = h2.Stream.wake }),
         };
         b.wd = wd;
         b.read_timeout_ms = ms;
         wd.register(&b.deadline.?);
+        switch (b.via) {
+            .h1 => {},
+            .h2 => |*h| h.stream.watchWith(&b.deadline.?),
+        }
     }
 
     /// Reads up to `dest.len` bytes; 0 at the end of the body. A body cut
@@ -129,6 +182,7 @@ pub const Body = struct {
         defer if (b.deadline) |*d| d.disarm();
         return switch (b.via) {
             .h1 => |*h| h.read(b, dest),
+            .h2 => |*h| h.read(b, dest),
         };
     }
 
@@ -179,6 +233,7 @@ pub const Body = struct {
         const fired = if (b.deadline) |*d| d.fired() != null else false;
         switch (b.via) {
             .h1 => |*h| h.release(b, fired),
+            .h2 => |*h| h.release(),
         }
     }
 };
@@ -206,6 +261,16 @@ pub const Pool = struct {
     /// `free_size` of them.
     tls_idle: std.DoublyLinkedList = .{},
     tls_idle_len: usize = 0,
+    /// HTTP/2: each parent's connection (or what is known of it), by
+    /// `h2Key`; under `mutex`. Never removed before `deinit`.
+    h2_slots: std.StringHashMapUnmanaged(*H2Slot) = .empty,
+    /// Broadcast when a connection being made is made, or not.
+    h2_cond: Io.Condition = .init,
+    /// The HTTP/2 connections' readers.
+    h2_tasks: Io.Group = .init,
+    h2_options: h2.Options = .{},
+    /// For the HTTP/2 connections' write deadlines; none without it.
+    watchdog: ?*watchdog.Watchdog = null,
 
     const Connection = std.http.Client.Connection;
     const Idle = struct { at_ms: i64, uses: u32 };
@@ -225,6 +290,29 @@ pub const Pool = struct {
     }
 
     pub fn deinit(p: *Pool) void {
+        const io = p.client.io;
+        // The HTTP/2 connections: their readers end, and with them the
+        // connections, once nothing else holds them.
+        {
+            p.mutex.lockUncancelable(io);
+            defer p.mutex.unlock(io);
+            var it = p.h2_slots.iterator();
+            while (it.next()) |e| {
+                const slot = e.value_ptr.*;
+                if (slot.conn) |l| {
+                    slot.conn = null;
+                    l.shutdown();
+                    l.release();
+                }
+            }
+        }
+        p.h2_tasks.cancel(io);
+        var it = p.h2_slots.iterator();
+        while (it.next()) |e| {
+            p.gpa.free(e.key_ptr.*);
+            p.gpa.destroy(e.value_ptr.*);
+        }
+        p.h2_slots.deinit(p.gpa);
         p.released.deinit(p.gpa);
         while (p.tls_idle.popFirst()) |node| p.destroyTls(@fieldParentPtr("node", node));
         p.tls_idle_len = 0;
@@ -242,13 +330,21 @@ pub const Pool = struct {
     /// proxy, a CONNECT tunnel first (RFC 9110 §9.3.6), then TLS with the
     /// parent.
     fn connectTls(p: *Pool, host: []const u8, port: u16, proxy: ?*const Proxy) Error!*TlsLink {
-        const io = p.client.io;
-        const client = p.tls_client orelse return error.UnsupportedUriScheme;
         const proxy_name = if (proxy) |x| x.name else "";
         while (p.takeIdleTls(proxy_name, host, port)) |t| {
             if (p.usableTls(t)) return t;
             p.destroyTls(t);
         }
+        return p.newTls(host, port, proxy, &.{});
+    }
+
+    /// A new TLS connection to `host:port`, through `proxy`'s tunnel if
+    /// any, ALPN offering `offer`. The parent refusing all of it is
+    /// `error.ProtocolMismatch`.
+    fn newTls(p: *Pool, host: []const u8, port: u16, proxy: ?*const Proxy, offer: []const tls.Protocol) Error!*TlsLink {
+        const io = p.client.io;
+        const client = p.tls_client orelse return error.UnsupportedUriScheme;
+        const proxy_name = if (proxy) |x| x.name else "";
         const hn = Io.net.HostName.init(if (proxy) |x| x.host else host) catch return error.BadUri;
         const stream = hn.connect(io, if (proxy) |x| x.port else port, .{ .mode = .stream }) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
@@ -268,18 +364,175 @@ pub const Pool = struct {
         t.proxy = t.key_buf[0..proxy_name.len];
         t.host = t.key_buf[proxy_name.len..][0..host.len];
         if (proxy) |x| try t.tunnel(x);
-        t.conn.initClient(client, host, &t.sock_reader.interface, &t.sock_writer.interface, &t.rbuf, &t.wbuf) catch |err| return switch (err) {
+        t.conn.initClient(client, host, offer, &t.sock_reader.interface, &t.sock_writer.interface, &t.rbuf, &t.wbuf) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidServerName => error.BadUri,
         };
         t.ready = true;
         var why: []const u8 = "";
-        t.conn.connect(&why) catch {
+        t.conn.connect(&why) catch |err| {
             if (t.canceled()) return error.Canceled;
             std.debug.print("burrow: TLS with parent {s}:{d}: {s}\n", .{ host, port, why });
-            return error.TlsFailed;
+            return switch (err) {
+                error.NoApplicationProtocol => error.ProtocolMismatch,
+                error.Handshake => error.TlsFailed,
+            };
         };
         return t;
+    }
+
+    /// The HTTP/2 connection for `host:port` (through `proxy`'s tunnel,
+    /// if any), held for the caller: the slot's, or one made now, while
+    /// other requests for it wait. Asked by ALPN (`.auto`), the parent may
+    /// choose HTTP/1.1 instead.
+    fn acquireH2(p: *Pool, protocol: std.http.Client.Protocol, host: []const u8, port: u16, proxy: ?*const Proxy, want: Protocol) Error!H2Choice {
+        const io = p.client.io;
+        const proxy_name = if (proxy) |x| x.name else "";
+        var key_buf: [600]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{s} {s} {d} {s}", .{ @tagName(protocol), host, port, proxy_name }) catch return error.BadUri;
+        var slot: *H2Slot = undefined;
+        {
+            p.mutex.lockUncancelable(io);
+            defer p.mutex.unlock(io);
+            const gop = try p.h2_slots.getOrPut(p.gpa, key);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = p.gpa.dupe(u8, key) catch |err| {
+                    p.h2_slots.removeByPtr(gop.key_ptr);
+                    return err;
+                };
+                gop.value_ptr.* = p.gpa.create(H2Slot) catch |err| {
+                    p.gpa.free(gop.key_ptr.*);
+                    p.h2_slots.removeByPtr(gop.key_ptr);
+                    return err;
+                };
+                gop.value_ptr.*.* = .{};
+            }
+            slot = gop.value_ptr.*;
+            while (true) {
+                if (slot.conn) |l| {
+                    if (l.conn.usable()) {
+                        l.retain();
+                        return .{ .h2 = l };
+                    }
+                    // Its open streams finish; no new ones.
+                    slot.conn = null;
+                    l.release();
+                }
+                if (want == .auto) if (slot.http1_until) |until| {
+                    // Still HTTP/1.1, or being asked again: no wait.
+                    if (nowMs(io) < until or slot.connecting) return .{ .h1 = null };
+                };
+                if (!slot.connecting) break;
+                p.h2_cond.wait(io, &p.mutex) catch return error.Canceled;
+            }
+            slot.connecting = true;
+        }
+        defer {
+            p.mutex.lockUncancelable(io);
+            slot.connecting = false;
+            p.h2_cond.broadcast(io);
+            p.mutex.unlock(io);
+        }
+
+        const l = try p.gpa.create(H2Link);
+        switch (protocol) {
+            .tls => {
+                const offer: []const tls.Protocol = if (want == .http2) &.{.h2} else &.{ .h2, .http1_1 };
+                const t = p.newTls(host, port, proxy, offer) catch |err| {
+                    p.gpa.destroy(l);
+                    return err;
+                };
+                if (t.conn.chosen() != .h2) {
+                    p.gpa.destroy(l);
+                    if (want == .http2) {
+                        std.debug.print("burrow: parent {s}:{d} does not offer HTTP/2 (ALPN)\n", .{ host, port });
+                        p.destroyTls(t);
+                        return error.ProtocolMismatch;
+                    }
+                    p.mutex.lockUncancelable(io);
+                    slot.http1_until = nowMs(io) + http1_memory_ms;
+                    p.mutex.unlock(io);
+                    return .{ .h1 = t };
+                }
+                // One task reads while others write.
+                t.conn.share(io);
+                l.* = .{ .pool = p, .transport = .{ .tls = t }, .deadline = .init(io, t.stream) };
+            },
+            .plain => {
+                const x = p.gpa.create(H2Link.Plain) catch |err| {
+                    p.gpa.destroy(l);
+                    return err;
+                };
+                const hn = Io.net.HostName.init(host) catch {
+                    p.gpa.destroy(x);
+                    p.gpa.destroy(l);
+                    return error.BadUri;
+                };
+                x.stream = hn.connect(io, port, .{ .mode = .stream }) catch |err| {
+                    p.gpa.destroy(x);
+                    p.gpa.destroy(l);
+                    return switch (err) {
+                        error.Canceled => error.Canceled,
+                        else => error.ConnectFailed,
+                    };
+                };
+                x.reader = x.stream.reader(io, &x.rbuf);
+                x.writer = x.stream.writer(io, &x.wbuf);
+                l.* = .{ .pool = p, .transport = .{ .plain = x }, .deadline = .init(io, x.stream) };
+            },
+        }
+        var options = p.h2_options;
+        if (p.watchdog) |wd| {
+            wd.register(&l.deadline);
+            options.write_deadline = &l.deadline;
+        }
+        const in, const out = switch (l.transport) {
+            .plain => |x| .{ &x.reader.interface, &x.writer.interface },
+            .tls => |t| .{ &t.conn.reader, &t.conn.writer },
+        };
+        l.conn.init(p.gpa, io, in, out, &l.payload, options) catch {
+            // Not yet a connection to free.
+            if (p.watchdog) |wd| wd.unregister(&l.deadline);
+            switch (l.transport) {
+                .plain => |x| {
+                    x.stream.close(io);
+                    p.gpa.destroy(x);
+                },
+                .tls => |t| p.destroyTls(t),
+            }
+            p.gpa.destroy(l);
+            return error.OutOfMemory;
+        };
+        // From here on, `release` frees it.
+        errdefer {
+            l.shutdown();
+            l.release();
+        }
+        l.conn.start() catch return error.ConnectFailed;
+        l.retain();
+        p.h2_tasks.concurrent(io, H2Link.readLoop, .{l}) catch {
+            l.release();
+            return error.ConnectFailed;
+        };
+        // Whether the parent speaks HTTP/2: before any request is sent on
+        // it, so a mismatch sends nothing.
+        l.conn.awaitSettings() catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Closed => {
+                if (l.conn.failure == .not_http2) {
+                    std.debug.print("burrow: parent {s}:{d} does not speak HTTP/2\n", .{ host, port });
+                    return error.ProtocolMismatch;
+                }
+                return error.ConnectFailed;
+            },
+        };
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        slot.http1_until = null;
+        // The slot takes the maker's reference; the caller gets its own.
+        slot.conn = l;
+        l.retain();
+        return .{ .h2 = l };
     }
 
     fn takeIdleTls(p: *Pool, proxy_name: []const u8, host: []const u8, port: u16) ?*TlsLink {
@@ -482,6 +735,7 @@ pub const Options = struct {
     /// can depend on that connection; it replaces the fields and
     /// `host_field`.
     before_send: ?*const BeforeSend = null,
+    protocol: Protocol = .auto,
 };
 
 /// A rules file's `send_request`, run on each exchange's request.
@@ -588,6 +842,13 @@ pub const Error = error{
     /// The TLS handshake with an https parent failed, as when its
     /// certificate isn't trusted or doesn't name it.
     TlsFailed,
+    /// The parent does not speak the protocol `protocol` asks for (or
+    /// ALPN found none in common): nothing was sent.
+    ProtocolMismatch,
+    /// The parent refused the request without processing it (HTTP/2's
+    /// REFUSED_STREAM, or a GOAWAY before it, RFC 9113 §8.7), again on
+    /// each try: it may go to another parent, whatever its method.
+    Unprocessed,
 } || std.mem.Allocator.Error;
 
 /// Sends `method uri` with `fields` (hop-by-hop fields and Host are
@@ -729,12 +990,22 @@ fn nowNs(io: Io) i64 {
 fn requestUntimed(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body) Error!Response {
     const idempotent = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
     var attempts: usize = if (idempotent) 3 else 1;
+    // Not processed: any method may go again (RFC 9113 §8.7).
+    var refusals: usize = 2;
     while (true) {
-        attempts -= 1;
         // A cancelation is delivered once: retrying after one would block
         // with nothing left to stop it.
         return exchange(pool, arena, method, uri, fields, body, opts, progress, mode, out) catch |err| switch (err) {
-            error.NoResponse => if (attempts > 0) continue else error.ParentFailed,
+            error.NoResponse => {
+                attempts -= 1;
+                if (attempts > 0) continue;
+                return error.ParentFailed;
+            },
+            error.Unprocessed => {
+                if (refusals == 0) return error.Unprocessed;
+                refusals -= 1;
+                continue;
+            },
             else => |e| e,
         };
     }
@@ -753,9 +1024,21 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     const proxy = opts.proxy;
 
     const req_time = now(io);
+    // HTTP/2 where asked for, or offered over TLS; an http parent's proxy
+    // carries HTTP/1.1 only (the rules refuse http2 there).
+    const try_h2 = switch (opts.protocol) {
+        .http1 => false,
+        .auto => protocol == .tls,
+        .http2 => protocol == .tls or proxy == null,
+    };
+    var fresh_tls: ?*TlsLink = null;
+    if (try_h2) switch (try pool.acquireH2(protocol, target.host, port, proxy, opts.protocol)) {
+        .h2 => |l| return exchangeH2(pool, l, arena, method, target, port, protocol, fields, req_body, opts, progress, mode, out, req_time),
+        .h1 => |t| fresh_tls = t,
+    };
     const conn: Link = switch (protocol) {
         // Through a proxy, inside a CONNECT tunnel.
-        .tls => .{ .tls = try pool.connectTls(target.host, port, proxy) },
+        .tls => .{ .tls = fresh_tls orelse try pool.connectTls(target.host, port, proxy) },
         .plain => plain: {
             const host = Io.net.HostName.init(if (proxy) |p| p.host else target.host) catch return error.BadUri;
             break :plain .{ .plain = pool.connect(host, if (proxy) |p| p.port else port, protocol) catch |err| return switch (err) {
@@ -841,8 +1124,18 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     if (head.content_length == 0) out.complete = true;
     out.open = true;
     handed = true;
+    return finish(arena, opts, mode, out, .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses });
+}
+
+/// A response with its body open in `out`: returned so (`.open`), or with
+/// the body read whole and closed (`.whole`).
+fn finish(arena: std.mem.Allocator, opts: Options, mode: Mode, out: *Body, resp: Response) Error!Response {
+    var r = resp;
     switch (mode) {
-        .open => return .{ .status = head.status, .fields = head.fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses, .stream = out },
+        .open => {
+            r.stream = out;
+            return r;
+        },
         .whole => {
             defer out.close();
             const got = out.readUpTo(arena, opts.max_body) catch |err| return switch (err) {
@@ -851,9 +1144,86 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
                 else => error.ParentFailed,
             };
             if (!got.full) return error.BodyTooLong;
-            return .{ .status = head.status, .fields = head.fields, .body = got.data, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses };
+            r.body = got.data;
+            return r;
         },
     }
+}
+
+/// The exchange on a stream of `l`, which the caller holds and this gives
+/// back (or hands to `out` with the body).
+fn exchangeH2(pool: *Pool, l: *H2Link, arena: std.mem.Allocator, method: []const u8, target: Target, port: u16, protocol: std.http.Client.Protocol, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body, req_time: i64) (Error || error{NoResponse})!Response {
+    const io = pool.client.io;
+    var held = true;
+    defer if (held) l.release();
+    const conn_uses = l.uses.fetchAdd(1, .monotonic);
+    if (progress) |p| p.setConnected(io);
+
+    var send_fields = fields;
+    var host_field = opts.host_field;
+    if (opts.before_send) |bs| {
+        const edited = try bs.edit(bs.ctx, conn_uses);
+        send_fields = edited.fields;
+        host_field = edited.host_field;
+    }
+    // As for HTTP/1.1: the fields of this connection only, and the
+    // framing, are not passed on; Host goes as :authority (RFC 9113
+    // §8.3.1).
+    var list: std.ArrayList(Field) = try .initCapacity(arena, send_fields.len);
+    for (send_fields) |f| {
+        if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
+        if (http.listedInConnection(send_fields, f.name)) continue;
+        if (f.name.len == 0 or std.mem.indexOfAny(u8, f.name, "\r\n: \t") != null or std.mem.indexOfAny(u8, f.value, "\r\n\x00") != null) continue;
+        list.appendAssumeCapacity(f);
+    }
+    const authority = host_field orelse authority: {
+        var aw: Io.Writer.Allocating = .init(arena);
+        writeAuthority(&aw.writer, target, port, protocol) catch return error.OutOfMemory;
+        break :authority aw.written();
+    };
+    const s = l.conn.request(.{
+        .method = method,
+        .scheme = if (protocol == .tls) "https" else "http",
+        .authority = authority,
+        .path = if (target.path[0] == '?') try std.mem.concat(arena, u8, &.{ "/", target.path }) else target.path,
+        .fields = list.items,
+        .body = req_body,
+    }, .{}) catch |err| return h2Failure(err);
+    var stream_held = true;
+    defer if (stream_held) s.close();
+    const head = s.head() catch |err| return h2Failure(err);
+    if (progress) |p| p.head.set(io);
+    const resp_time = now(io);
+    // The stream's arena goes with the stream.
+    const resp_fields = try http.dupe(arena, head.fields);
+
+    const bodiless = std.mem.eql(u8, method, "HEAD") or head.status == 204 or head.status == 304;
+    const resp: Response = .{ .status = head.status, .fields = resp_fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses };
+    if (bodiless) return resp;
+    var content_length: ?u64 = null;
+    if (http.get(resp_fields, "content-length")) |v| content_length = std.fmt.parseInt(u64, v, 10) catch null;
+    out.* = .{
+        .content_length = content_length,
+        .via = .{ .h2 = .{ .link = l, .stream = s } },
+        .open = true,
+    };
+    if (content_length == 0) out.complete = true;
+    held = false;
+    stream_held = false;
+    return finish(arena, opts, mode, out, resp);
+}
+
+/// A stream's failure, as the request's: whether it may go again.
+fn h2Failure(err: h2.Error) (Error || error{NoResponse}) {
+    return switch (err) {
+        error.Refused => error.Unprocessed,
+        // Before the head: as an HTTP/1.1 connection that closed.
+        error.Closed => error.NoResponse,
+        error.Malformed => error.BadResponse,
+        error.Reset, error.Timeout => error.ParentFailed,
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 /// `otherwise`, unless the connection failed because the task was
@@ -968,6 +1338,111 @@ const TlsLink = struct {
         if (status == 407) return error.ProxyAuthRequired;
         std.debug.print("burrow: proxy {s} refused CONNECT {s}:{d}: {d}\n", .{ proxy.name, t.host, t.port, status });
         return error.ConnectFailed;
+    }
+};
+
+/// What is known of a parent's HTTP/2 connection.
+const H2Slot = struct {
+    /// The connection requests share; the slot holds a reference.
+    conn: ?*H2Link = null,
+    /// A request is making one: the others wait for it.
+    connecting: bool = false,
+    /// Asked by ALPN (`.auto`), the parent chose HTTP/1.1, until then
+    /// (awake ms): `.auto` requests go HTTP/1.1 at once, without waiting;
+    /// after, the next asks again.
+    http1_until: ?i64 = null,
+};
+
+/// How long a parent that chose HTTP/1.1 over HTTP/2 is not asked again.
+const http1_memory_ms = 5 * 60 * 1000;
+
+/// What `acquireH2` found: an HTTP/2 connection, held for the caller; or
+/// HTTP/1.1 for this parent, on a new TLS connection the parent chose it
+/// on, or (null) on any.
+const H2Choice = union(enum) {
+    h2: *H2Link,
+    h1: ?*TlsLink,
+};
+
+/// An HTTP/2 connection to a parent, shared by its requests. Counted:
+/// whoever made it until the slot takes it, the slot, the reader task,
+/// and each request (then its body) hold a reference; the last frees it.
+const H2Link = struct {
+    pool: *Pool,
+    transport: Transport,
+    conn: h2.Conn = undefined,
+    /// The socket's, for writes (`h2.Options.write_deadline`); on the
+    /// pool's watchdog, if it has one.
+    deadline: watchdog.Deadline,
+    payload: [frame.min_max_frame_size]u8 = undefined,
+    refs: std.atomic.Value(u32) = .init(1),
+    /// Streams opened on it so far.
+    uses: std.atomic.Value(u32) = .init(0),
+
+    const Transport = union(enum) {
+        plain: *Plain,
+        tls: *TlsLink,
+    };
+
+    /// A plain socket and its buffers.
+    const Plain = struct {
+        stream: Io.net.Stream,
+        reader: Io.net.Stream.Reader,
+        writer: Io.net.Stream.Writer,
+        rbuf: [32 * 1024]u8,
+        wbuf: [32 * 1024]u8,
+    };
+
+    fn socket(l: *const H2Link) Io.net.Stream {
+        return switch (l.transport) {
+            .plain => |x| x.stream,
+            .tls => |t| t.stream,
+        };
+    }
+
+    fn retain(l: *H2Link) void {
+        _ = l.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(l: *H2Link) void {
+        if (l.refs.fetchSub(1, .acq_rel) != 1) return;
+        const p = l.pool;
+        const io = p.client.io;
+        if (p.watchdog) |wd| wd.unregister(&l.deadline);
+        l.conn.deinit();
+        switch (l.transport) {
+            .plain => |x| {
+                x.stream.close(io);
+                p.gpa.destroy(x);
+            },
+            .tls => |t| p.destroyTls(t),
+        }
+        p.gpa.destroy(l);
+    }
+
+    /// Ends the connection: its reader sees the end, and its streams.
+    fn shutdown(l: *H2Link) void {
+        l.socket().shutdown(l.pool.client.io, .both) catch {};
+    }
+
+    /// The reader's task: until the connection ends; then the slot lets
+    /// it go, if it still has it.
+    fn readLoop(l: *H2Link) void {
+        l.conn.run();
+        const p = l.pool;
+        const io = p.client.io;
+        var drop = false;
+        {
+            p.mutex.lockUncancelable(io);
+            defer p.mutex.unlock(io);
+            var it = p.h2_slots.valueIterator();
+            while (it.next()) |slot| if (slot.*.conn == l) {
+                slot.*.conn = null;
+                drop = true;
+            };
+        }
+        if (drop) l.release();
+        l.release();
     }
 };
 
@@ -1494,4 +1969,245 @@ test "an open body read up to a limit says whether there is more" {
     }
     try std.testing.expectEqualStrings("orld", rest[0..n]);
     try std.testing.expect(b.complete);
+}
+
+// HTTP/2 to parents, against burrow's own HTTP/2 server.
+
+const H2Origin = struct {
+    io: Io,
+    /// Connections accepted.
+    accepted: std.atomic.Value(u32) = .init(0),
+    stall: Io.Event = .unset,
+    tasks: Io.Group = .init,
+    /// The first connection refuses its streams (GOAWAY, then
+    /// REFUSED_STREAM: a server shutting down).
+    drain_first: bool = false,
+
+    fn serve(context: *anyopaque, arena: std.mem.Allocator, ex: *@import("exchange.zig").Exchange, client: *const @import("handler.zig").Handler.Client, deadline: *watchdog.Deadline) anyerror!bool {
+        _ = .{ client, deadline };
+        const o: *H2Origin = @ptrCast(@alignCast(context));
+        const target = ex.target();
+        if (std.mem.startsWith(u8, target, "/len/")) {
+            const n = try std.fmt.parseInt(usize, target[5..], 10);
+            const body = try arena.alloc(u8, n);
+            for (body, 0..) |*b, i| b.* = @truncate(i *% 7);
+            var auth: []const u8 = "";
+            var it = ex.fields();
+            while (it.next()) |f| if (std.mem.eql(u8, f.name, "host")) {
+                auth = f.value;
+            };
+            try ex.respond(200, null, &.{ .{ .name = "X-Authority", .value = auth }, .{ .name = "X-Method", .value = ex.method() } }, body, true);
+        } else if (std.mem.eql(u8, target, "/echo")) {
+            var body: Io.Writer.Allocating = .init(arena);
+            _ = try (try ex.bodyReader()).streamRemaining(&body.writer);
+            try ex.respond(201, null, &.{}, body.written(), true);
+        } else if (std.mem.eql(u8, target, "/never")) {
+            try o.stall.wait(o.io);
+            try ex.respond(200, null, &.{}, "late", true);
+        } else if (std.mem.eql(u8, target, "/stall")) {
+            var bw = try ex.respondStreaming(200, null, &.{}, 10, true);
+            try bw.writer().writeAll("abcde");
+            try bw.writer().flush();
+            try o.stall.wait(o.io);
+        } else try ex.respond(404, null, &.{}, "", true);
+        return true;
+    }
+
+    fn acceptLoop(o: *H2Origin, listener: *Io.net.Server) void {
+        defer o.tasks.cancel(o.io);
+        while (true) {
+            const stream = listener.accept(o.io) catch return;
+            const first = o.accepted.fetchAdd(1, .monotonic) == 0;
+            o.tasks.concurrent(o.io, connection, .{ o, stream, first and o.drain_first }) catch {
+                stream.close(o.io);
+                return;
+            };
+        }
+    }
+
+    fn connection(o: *H2Origin, stream: Io.net.Stream, refuse: bool) void {
+        const io = o.io;
+        defer stream.close(io);
+        var rbuf: [16 * 1024]u8 = undefined;
+        var wbuf: [16 * 1024]u8 = undefined;
+        var raw_in = stream.reader(io, &rbuf);
+        var raw_out = stream.writer(io, &wbuf);
+        var mark: @import("dscp.zig").Mark = .{ .handle = null };
+        var word: u64 = 0;
+        var counted: @import("counted.zig").Counted = .tally();
+        const client: @import("handler.zig").Handler.Client = .{
+            .address = stream.socket.address,
+            .ip = .fromAddress(stream.socket.address),
+            .secure = false,
+            .mark = &mark,
+            .session_word = &word,
+            .counted = &counted,
+        };
+        var deadline: watchdog.Deadline = .init(io, stream);
+        var draining: std.atomic.Value(bool) = .init(refuse);
+        var payload: [frame.min_max_frame_size]u8 = undefined;
+        var c: @import("h2/conn.zig").Conn = undefined;
+        c.init(std.testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = o, .call = serve }, &draining, &payload, .{}) catch return;
+        defer c.deinit();
+        c.run();
+    }
+};
+
+fn h2Fetch(pool: *Pool, uri: []const u8, n: usize) anyerror!void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const resp = try request(pool, arena.allocator(), "GET", uri, &.{.{ .name = "Connection", .value = "close" }}, null, .{ .protocol = .http2, .timeout_ms = 10_000 });
+    try std.testing.expectEqual(200, resp.status);
+    try std.testing.expectEqual(n, resp.body.len);
+    for (resp.body, 0..) |b, i| if (b != @as(u8, @truncate(i *% 7))) return error.TestUnexpectedByte;
+}
+
+test "http2 to an http parent: prior knowledge, one connection for requests at once, bodies and fields" {
+    try h2PriorKnowledge(std.testing.io);
+}
+
+test "http2 to an http parent, on io_uring" {
+    const Evented = @import("io_uring.zig");
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 8, .thread_limit = 4 });
+    defer ev.deinit();
+    Evented.placeChildrenInTurn();
+    try h2PriorKnowledge(ev.io());
+}
+
+fn h2PriorKnowledge(io: Io) !void {
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: H2Origin = .{ .io = io };
+    var server = try io.concurrent(H2Origin.acceptLoop, .{ &origin, &listener });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const port = listener.socket.address.getPort();
+
+    var futures: [20]Io.Future(anyerror!void) = undefined;
+    for (&futures, 0..) |*f, i| f.* = try io.concurrent(h2Fetch, .{ &pool, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/len/{d}", .{ port, i * 9001 }), i * 9001 });
+    for (&futures) |*f| try f.await(io);
+    try std.testing.expectEqual(1, origin.accepted.load(.monotonic));
+
+    // :authority from the URI, or Host as rules set it.
+    var resp = try request(&pool, a, "HEAD", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/len/3", .{port}), &.{}, null, .{ .protocol = .http2 });
+    try std.testing.expectEqual(200, resp.status);
+    try std.testing.expectEqual(0, resp.body.len);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port}), http.get(resp.fields, "x-authority").?);
+    try std.testing.expectEqualStrings("HEAD", http.get(resp.fields, "x-method").?);
+    resp = try request(&pool, a, "GET", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/len/3", .{port}), &.{}, null, .{ .protocol = .http2, .host_field = "o.example" });
+    try std.testing.expectEqualStrings("o.example", http.get(resp.fields, "x-authority").?);
+    try std.testing.expectEqual(1, resp.conn_uses -| 20);
+
+    // A request body.
+    resp = try request(&pool, a, "POST", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/echo", .{port}), &.{}, "posted body", .{ .protocol = .http2 });
+    try std.testing.expectEqual(201, resp.status);
+    try std.testing.expectEqualStrings("posted body", resp.body);
+    try std.testing.expectEqual(1, origin.accepted.load(.monotonic));
+}
+
+test "http2 to an http parent: an open body's reads end at its deadline; the connection goes on" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: H2Origin = .{ .io = io };
+    var server = try io.concurrent(H2Origin.acceptLoop, .{ &origin, &listener });
+    defer server.cancel(io);
+    var wd: watchdog.Watchdog = .{ .io = io, .tick_ms = 10 };
+    var wd_task = try io.concurrent(watchdog.Watchdog.run, .{&wd});
+    defer wd_task.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator, .watchdog = &wd };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const port = listener.socket.address.getPort();
+
+    const out = try Body.create(&pool);
+    defer out.destroy(&pool);
+    const resp = try open(&pool, a, "GET", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/stall", .{port}), &.{}, null, .{ .protocol = .http2 }, out);
+    try std.testing.expectEqual(200, resp.status);
+    try std.testing.expectEqual(10, out.content_length.?);
+    out.watch(&wd, 200);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(5, try out.read(&buf));
+    try std.testing.expectError(error.Timeout, out.read(&buf));
+    out.close();
+    origin.stall.set(io);
+    // The same connection.
+    try h2Fetch(&pool, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/len/100", .{port}), 100);
+    try std.testing.expectEqual(1, origin.accepted.load(.monotonic));
+}
+
+test "http2 to an http parent that speaks HTTP/1.1: a protocol mismatch, nothing sent" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server = try io.concurrent(replyOnce, .{ io, &listener, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    try std.testing.expectError(error.ProtocolMismatch, request(&pool, arena.allocator(), "POST", uri, &.{}, "x", .{ .protocol = .http2 }));
+}
+
+test "http2 to an http parent: a request past its header timeout ends its stream, not the connection" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: H2Origin = .{ .io = io };
+    var server = try io.concurrent(H2Origin.acceptLoop, .{ &origin, &listener });
+    defer server.cancel(io);
+    defer origin.stall.set(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const port = listener.socket.address.getPort();
+    try std.testing.expectError(error.HeaderTimeout, request(&pool, a, "GET", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/never", .{port}), &.{}, null, .{ .protocol = .http2, .header_timeout_ms = 200 }));
+    try std.testing.expectError(error.Timeout, request(&pool, a, "GET", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/never", .{port}), &.{}, null, .{ .protocol = .http2, .timeout_ms = 200 }));
+    try h2Fetch(&pool, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/len/10", .{port}), 10);
+    try std.testing.expectEqual(1, origin.accepted.load(.monotonic));
+}
+
+test "http2 to an http parent: a POST refused unprocessed goes again, on a new connection after GOAWAY" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: H2Origin = .{ .io = io, .drain_first = true };
+    var server = try io.concurrent(H2Origin.acceptLoop, .{ &origin, &listener });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator };
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const port = listener.socket.address.getPort();
+    const resp = try request(&pool, a, "POST", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/echo", .{port}), &.{}, "again", .{ .protocol = .http2 });
+    try std.testing.expectEqual(201, resp.status);
+    try std.testing.expectEqualStrings("again", resp.body);
+    try std.testing.expectEqual(2, origin.accepted.load(.monotonic));
 }

@@ -70,6 +70,11 @@ extern fn SSL_set_alpn_protos(ssl: *SSL, protos: [*]const u8, len: c_uint) c_int
 extern fn X509_check_host(x: *X509, chk: [*]const u8, chklen: usize, flags: c_uint, peername: ?*?[*:0]u8) c_int;
 extern fn ERR_clear_error() void;
 extern fn ERR_get_error() c_ulong;
+extern fn ERR_peek_error() c_ulong;
+/// The reason in an OpenSSL error code (`ERR_GET_REASON`) for a
+/// `no_application_protocol` alert received: SSL_AD_REASON_OFFSET (1000)
+/// plus the alert's number, 120.
+const SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL = 1120;
 extern fn ERR_error_string_n(e: c_ulong, buf: [*]u8, len: usize) void;
 extern fn BIO_get_new_index() c_int;
 extern fn BIO_meth_new(type: c_int, name: [*:0]const u8) ?*BIO_METHOD;
@@ -414,8 +419,9 @@ pub const Conn = struct {
 
     /// Starts the client side of a connection to `server`, a name or an
     /// IP address, which its certificate must cover; a name is also sent
-    /// as SNI (RFC 6066 §3).
-    pub fn initClient(c: *Conn, client: *const Client, server: []const u8, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{ OutOfMemory, InvalidServerName }!void {
+    /// as SNI (RFC 6066 §3). `offer` is what ALPN offers (RFC 7301), in
+    /// order of preference; empty for no ALPN.
+    pub fn initClient(c: *Conn, client: *const Client, server: []const u8, offer: []const Protocol, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{ OutOfMemory, InvalidServerName }!void {
         var buf: [256]u8 = undefined;
         if (server.len >= buf.len or std.mem.indexOfScalar(u8, server, 0) != null) return error.InvalidServerName;
         @memcpy(buf[0..server.len], server);
@@ -432,20 +438,49 @@ pub const Conn = struct {
             if (SSL_set1_host(c.ssl, name) != 1) return error.InvalidServerName;
             if (SSL_ctrl(c.ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, @constCast(name)) != 1) return error.InvalidServerName;
         }
+        if (offer.len > 0) {
+            // Each name after its length (§3.1).
+            var list: [32]u8 = undefined;
+            var n: usize = 0;
+            for (offer) |p| {
+                list[n] = @intCast(p.id().len);
+                @memcpy(list[n + 1 ..][0..p.id().len], p.id());
+                n += 1 + p.id().len;
+            }
+            // 0 on success, unlike most of OpenSSL.
+            if (SSL_set_alpn_protos(c.ssl, &list, @intCast(n)) != 0) return error.OutOfMemory;
+        }
         ERR_clear_error();
     }
 
     /// The client handshake. On failure, `why` says why when the
-    /// certificate was refused.
-    pub fn connect(c: *Conn, why: *[]const u8) error{Handshake}!void {
+    /// certificate was refused. `error.NoApplicationProtocol`: the server
+    /// refused every protocol ALPN offered (its `no_application_protocol`
+    /// alert, RFC 7301 §3.2).
+    pub fn connect(c: *Conn, why: *[]const u8) error{ Handshake, NoApplicationProtocol }!void {
         ERR_clear_error();
         if (SSL_connect(c.ssl) != 1) {
+            const reason = ERR_peek_error() & 0x7f_ffff;
             ERR_clear_error();
             c.failed = true;
+            if (reason == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL) {
+                why.* = "no application protocol in common";
+                return error.NoApplicationProtocol;
+            }
             const v = SSL_get_verify_result(c.ssl);
             why.* = if (v != 0) std.mem.span(X509_verify_cert_error_string(v)) else "handshake failed";
             return error.Handshake;
         }
+    }
+
+    /// What ALPN chose, client side: null when the server chose nothing
+    /// (it has no ALPN, or nothing was offered).
+    pub fn chosen(c: *const Conn) ?Protocol {
+        var data: ?[*]const u8 = null;
+        var len: c_uint = 0;
+        SSL_get0_alpn_selected(c.ssl, &data, &len);
+        const d = data orelse return null;
+        return Protocol.ofId(d[0..len]);
     }
 
     fn initCtx(c: *Conn, ctx: *SSL_CTX, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{OutOfMemory}!void {
@@ -1126,7 +1161,7 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     var client = try Client.init(ca_file, &diag);
     defer client.deinit();
     var c: Conn = undefined;
-    try c.initClient(&client, name, &raw_in.interface, &raw_out.interface, &.{}, &.{});
+    try c.initClient(&client, name, &.{}, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
     // OpenSSL's one inverted return: 0 is success.
     if (offer) |o| try std.testing.expectEqual(@as(c_int, 0), SSL_set_alpn_protos(c.ssl, o.ptr, @intCast(o.len)));

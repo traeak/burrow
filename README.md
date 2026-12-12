@@ -41,6 +41,7 @@ tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
+tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
 ```
 
@@ -220,13 +221,15 @@ HTTPS on or off, or changing `https_port`, takes a restart.
 that ask for it (ALPN `h2`), and over plain HTTP to those that start with
 its preface (prior knowledge, §3.3; there is no `Upgrade: h2c`). It is
 off by default; a reload turns it on or off for new connections.
-Requests go through the same rules and cache as HTTP/1.1's; parents are
-still asked over HTTP/1.1, with `Host` from `:authority` and cookies
-joined into one field (§8.2.3).
+Requests go through the same rules and cache as HTTP/1.1's; a parent
+asked over HTTP/1.1 gets `Host` from `:authority` and cookies joined
+into one field (§8.2.3). Parents can be asked over HTTP/2 too: see
+[HTTP/2 to parents](#http2-to-parents).
 
-Each request (stream) is served on a task of its own, at most 100 at
-once per connection (more are refused, `REFUSED_STREAM`, for the client
-to retry). Malformed requests (§8.1.1: upper-case names, connection
+Each request (stream) is served on a task of its own, at most
+`http2_max_concurrent_streams` (default 100) at once per connection
+(more are refused, `REFUSED_STREAM`, for the client to retry; a reload
+takes up a change for new connections). Malformed requests (§8.1.1: upper-case names, connection
 fields, a body unlike its `content-length` and the rest) are reset, and
 broken frames end the connection with RFC 9113's error codes. Header
 lists over 64 KiB are answered 431. The client timeouts apply per
@@ -237,6 +240,56 @@ stalled on the client's flow-control window is reset) and per connection
 once the streams in progress finish. DSCP and SO_MARK are the
 connection's: the last stream to set them wins. `tools/check-h2.sh`
 checks it end to end, with curl, nghttp, h2load and frames of its own.
+
+## HTTP/2 to parents
+
+Each `to` in remap.zon says how its parent is asked, with `protocol`:
+
+```zon
+.to = .{
+    .{ .url = "https://mid.example", .protocol = .http2 },
+},
+```
+
+| `protocol` | `https://` parent | `http://` parent |
+|---|---|---|
+| `.auto` (the default) | ALPN offers `h2` and `http/1.1`; the parent chooses (RFC 7301) | HTTP/1.1 |
+| `.http2` | ALPN offers `h2` alone | HTTP/2 by prior knowledge (RFC 9113 §3.3) |
+| `.http1` | HTTP/1.1, no ALPN | HTTP/1.1 |
+
+Over HTTP/2, all requests to a parent share one connection, each on a
+stream of its own: the first request to need it makes it, and the others
+wait for it (within their connect timeout). A connection the parent
+ends, or sends GOAWAY on, is replaced at the next request; its streams
+in progress finish. A parent that chose HTTP/1.1 under `.auto` is asked
+over HTTP/1.1 for the next 5 minutes without waiting, then asked again.
+
+- **A parent that doesn't speak HTTP/2** under `.http2` (ALPN chose
+  nothing, or refused `h2` alone; or its answer to the preface wasn't
+  HTTP/2) fails that attempt before anything is sent, like an unreachable
+  parent: the retry goes to the next parent, whatever the method, and the
+  client gets 502 when none answer. The stats count it as
+  `protocol_mismatch`, and stderr says which parent.
+- **Requests the parent refuses unprocessed** (`REFUSED_STREAM`, or
+  streams above a GOAWAY's last) are sent again, up to twice, whatever
+  the method (RFC 9113 §8.7): on the same connection, or on a new one
+  if the parent is going away; then on the next parent (`unprocessed` in
+  the stats).
+- **Fields.** Those of the connection only (`Connection` and what it
+  names, `Keep-Alive`, `Transfer-Encoding`, `TE` but `trailers`,
+  `Upgrade`) are not sent; `Host` goes as `:authority` (a rules file's
+  `Host` too); names are lower-cased. Responses with fields HTTP/2 has no
+  place for, or a body unlike their `content-length`, fail as malformed.
+- **Timeouts** are as for HTTP/1.1, per request: a timed-out request ends
+  its stream (`RST_STREAM`), not the connection. A connection whose
+  parent stops reading what burrow sends ends after 60 s without
+  progress.
+- **Through a proxy**, an `https://` parent's tunnel carries HTTP/2 as it
+  would directly; an `http://` parent's proxy gets HTTP/1.1, so
+  `.http2` there is refused when the rules load.
+- Server push is never taken (`SETTINGS_ENABLE_PUSH` 0).
+
+`tools/check-h2-parent.sh` checks it end to end, burrow asking burrow.
 
 ## Reload and shutdown
 
@@ -250,7 +303,8 @@ rules files they name), plus these
 burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
-`connection_close`, `parent_request_timeout_ms`,
+`connection_close`, `http2`, `http2_max_concurrent_streams`,
+`parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
 `shutdown_timeout_ms`, `max_object_bytes`, `share_window_bytes`, and
 `cert_file` and
@@ -746,7 +800,8 @@ one:
   "hit_ratio": 0.25,
   "parent_errors": {
     "connect_failed": 1, "connect_timeout": 0, "header_timeout": 1,
-    "timeout": 0, "body_too_long": 0, "bad_response": 0, "failed": 0
+    "timeout": 0, "body_too_long": 0, "bad_response": 0,
+    "protocol_mismatch": 0, "unprocessed": 0, "failed": 0
   },
   "parents": [
     { "rule": "lab", "url": "http://127.0.0.1:18082", "attempts": 7,
@@ -856,8 +911,7 @@ The response is `no-store`; other methods get 405.
 
 ## Not ported yet
 
-- **HTTP/2 to parents**: burrow asks parents over HTTP/1.1 ([HTTP/2](#http2)
-  is for clients). No server push.
+- **HTTP/2 server push**, either way.
 - **WebSocket** and other `Upgrade` pass-through.
 - **Go grove's cache inspector** (`http_cacheinspector`), a page listing
   what the cache holds.

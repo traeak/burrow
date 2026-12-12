@@ -299,10 +299,16 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         break :plain std.mem.eql(u8, in.peek(4) catch return, "PRI ");
     };
     if (http2) {
+        const max_streams = max: {
+            const g = h.acquire();
+            defer g.release();
+            break :max g.http2_max_concurrent_streams;
+        };
         var c: h2.Conn = undefined;
         c.init(gpa, io, in, out, &client, deadline, h.watchdog, .{ .context = h, .call = serveErased }, &h.draining, body_buffer, .{
             .timeouts = t,
             .first_by = first_head_by,
+            .max_concurrent_streams = max_streams,
         }) catch return;
         defer c.deinit();
         c.run();

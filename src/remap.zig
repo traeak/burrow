@@ -35,6 +35,8 @@ pub const To = struct {
     proxy_url: ?[]const u8 = null,
     /// `proxy_url`, parsed: the parent is asked through this proxy.
     proxy: ?parent.Proxy = null,
+    /// HTTP/1.1 or HTTP/2 to the parent (`parent.Protocol`).
+    protocol: parent.Protocol = .auto,
     timeout_ms: u32,
     /// Time from having a connection to the whole response head; null:
     /// `parent_response_header_timeout_ms` from the config.
@@ -247,6 +249,7 @@ const ToFile = struct {
     weight: ?f64 = null,
     retry_num: ?u32 = null,
     proxy_url: ?[]const u8 = null,
+    protocol: parent.Protocol = .auto,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     retry_codes: ?[]const u16 = null,
@@ -367,7 +370,11 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             if (jt.retry_codes) |cs| for (cs) |c| if (!validCode(c)) return fail(diag, arena, "to {s}: retry code invalid: {d}", .{ jt.url, c });
             const proxy_url = nonEmpty(jt.proxy_url);
             const proxy = if (proxy_url) |p| try parseProxy(arena, jt.url, p, diag) else null;
-            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
+            // Through a proxy, an http parent's requests go to the proxy,
+            // in HTTP/1.1; only an https parent's tunnel can carry HTTP/2.
+            if (jt.protocol == .http2 and proxy != null and !std.ascii.startsWithIgnoreCase(jt.url, "https://"))
+                return fail(diag, arena, "to {s}: protocol http2 through proxy_url needs an https parent", .{jt.url});
+            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .protocol = jt.protocol, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
         }
 
         r.* = .{
@@ -682,6 +689,11 @@ test "proxy_url is parsed when the rules load, and bad ones are refused" {
     try testing.expectEqualStrings("proxy.example:3128", p.name);
     // base64("u@x:p")
     try testing.expectEqualStrings("Basic dUB4OnA=", p.authorization.?);
+    try testing.expectEqual(parent.Protocol.auto, rs.rules[0].to[0].protocol);
+    // An https parent's tunnel carries HTTP/2.
+    var rs2 = try parse(testing.allocator, a.allocator(), head ++ "\"https://b\", .proxy_url = \"http://proxy:3128\", .protocol = .http2 }} }} }", &diag);
+    defer rs2.deinit(testing.allocator);
+    try testing.expectEqual(parent.Protocol.http2, rs2.rules[0].to[0].protocol);
 
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "\"http://b\", .proxy_url = \"https://proxy\"", "must be an http:// proxy" },
@@ -690,6 +702,7 @@ test "proxy_url is parsed when the rules load, and bad ones are refused" {
         .{ "\"http://b\", .proxy_url = \"http://proxy/path\"", "must be http://[user:password@]host[:port]" },
         .{ "\"http://b\", .proxy_url = \"http://proxy:99999\"", "must be http://[user:password@]host[:port]" },
         .{ "\"http://b\", .proxy_url = \"http://:3128\"", "must be http://[user:password@]host[:port]" },
+        .{ "\"http://b\", .proxy_url = \"http://proxy:3128\", .protocol = .http2", "protocol http2 through proxy_url needs an https parent" },
     };
     for (cases) |c| {
         diag = .{};
