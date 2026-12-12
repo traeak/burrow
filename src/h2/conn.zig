@@ -1318,6 +1318,9 @@ test "streams are served at once, bodies read and written, fields as HTTP/1.1 pa
     defer _ = task.cancel(io) catch {};
 
     const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    // On a failure, before the server task is canceled: its streams would
+    // otherwise block writing to a client no one reads.
+    errdefer stream.close(io);
     var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
     defer cl.decoder.deinit();
     defer cl.encoder.deinit(testing.allocator);
@@ -1369,6 +1372,9 @@ test "streams with bodies to send take turns at the writer" {
     defer _ = task.cancel(io) catch {};
 
     const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    // On a failure, before the server task is canceled: its streams would
+    // otherwise block writing to a client no one reads.
+    errdefer stream.close(io);
     var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
     defer cl.decoder.deinit();
     defer cl.encoder.deinit(testing.allocator);
