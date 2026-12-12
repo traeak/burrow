@@ -25,8 +25,8 @@ Decided 2026-12-12:
 - The burrows have to know when to start telling clients to close and
   reconnect, so those clients are steered to the other instance.
 - A separate program owns the BPF program and runs the migration, as a
-  subcommand of the burrow binary (its name is open, below; this draft
-  says `burrow migrate`).
+  subcommand of the burrow binary: `burrow migrate` for now, names to be
+  fixed as it is built.
 - It has to know when the old instance is idle, so it can stop it
   gracefully.
 - Upgrading the cache process itself must not lose the disk tier.
@@ -40,6 +40,8 @@ Decided 2026-12-12:
 - Instances do not share a management port.
 - The front door (`burrow migrate`'s management port) owns config
   writes: it writes the files once, then has every instance reload.
+- Management as proposed below: one TCP management port on `burrow
+  migrate`, which dispatches to a Unix socket per instance.
 
 ## The pieces
 
@@ -60,10 +62,10 @@ Decided 2026-12-12:
 An *instance* is a burrow and the cache process it uses. Two run side
 by side during an upgrade; nothing assumes there are only two.
 
-## Management ports (proposed)
+## Management ports
 
 Instances must not share a management port, and the operator should
-not have to know which port each one got. Proposed:
+not have to know which port each one got. Agreed 2026-12-12:
 
 - **`burrow migrate` holds the one TCP management port** (9900 by
   default, on 127.0.0.1, as today). It is the front door for people and
@@ -414,14 +416,11 @@ between tiers, is a goal.
 
 ## Open
 
-- **Management ports:** the proposal above (one TCP port on `burrow
-  migrate`, a Unix socket per instance) is not yet agreed. Config
-  writes through the front door are.
 - **The data path:** through the socket, or burrows reading the files
   (above); decided by step 3's numbers.
-- **Naming:** the existing command line takes `-format-disk` as its
-  first argument. Do the subcommands follow that (`-migrate`,
-  `-cache`) or read as words (`burrow migrate`)?
+- **Naming:** `burrow migrate` and `burrow cache` for now; the existing
+  command line's `-format-disk` style may be brought in line as it is
+  built.
 
 ## Steps
 
