@@ -12,9 +12,12 @@
 //! - A request's task opens its stream (`Conn.request`: HEADERS, then the
 //!   body as DATA as the windows allow), waits for the response head
 //!   (`Stream.head`), reads the body, and closes the stream.
-//! - Frames are written whole under `write_mutex`, each write flushed; a
-//!   field block's HEADERS and CONTINUATION go together (§4.3), and stream
-//!   ids go out in the order they were taken (§5.1.1).
+//! - Frames are written whole under `write_mutex`; a field block's HEADERS
+//!   and CONTINUATION go together (§4.3), and stream ids go out in the
+//!   order they were taken (§5.1.1). Leaving the writer flushes, unless
+//!   another task waits for it: its frames then go in the same write.
+//! - Each stream waits on its own condition, woken by what concerns it,
+//!   or by what concerns them all (`wakeAll`).
 //!
 //! A frame is written whole, whatever happens to the task writing it: the
 //! write is not a cancelation point (`lockWriter`), as a frame cut short
@@ -130,10 +133,15 @@ pub const Conn = struct {
     payload: []u8,
 
     mutex: Io.Mutex = .init,
-    /// Broadcast on any change a stream may wait for: a head, data, a
-    /// window, a reset, a free stream, the connection's end, a deadline.
+    /// For waits on the connection: a free stream, the first SETTINGS. A
+    /// stream's own waits are on its `cond`, woken only by what concerns
+    /// it, or the whole connection (`wakeAll`): on io_uring each futex
+    /// wait and wake is a ring operation.
     cond: Io.Condition = .init,
     write_mutex: Io.Mutex = .init,
+    /// Tasks waiting for the writer: while there are any, the one leaving
+    /// it leaves its frames to them to flush (`unlockWriter`).
+    writers_waiting: std.atomic.Value(u32) = .init(0),
 
     // The writer's (under `write_mutex`).
     encoder: hpack.Encoder = .{},
@@ -270,7 +278,7 @@ pub const Conn = struct {
             c.goaway_sent = true;
             c.cond.broadcast(c.io);
         }
-        c.writeFrame(frame.writeGoAway, .{ 0, .no_error, "" }) catch {};
+        c.sendGoAway(.no_error);
         return true;
     }
 
@@ -297,7 +305,7 @@ pub const Conn = struct {
         c.readFrames() catch {};
         c.mutex.lockUncancelable(c.io);
         c.closed = true;
-        c.cond.broadcast(c.io);
+        c.wakeAll();
         c.mutex.unlock(c.io);
     }
 
@@ -341,7 +349,7 @@ pub const Conn = struct {
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         // The parent opens no streams: none of its was processed.
-        if (!sent) c.writeFrame(frame.writeGoAway, .{ 0, .no_error, "" }) catch {};
+        if (!sent) c.sendGoAway(.no_error);
     }
 
     const ReadError = error{ Closed, ReadFailed, EndOfStream, OutOfMemory };
@@ -428,7 +436,7 @@ pub const Conn = struct {
                 while (it.next()) |st| if (st.*.id > last) {
                     st.*.refused = true;
                 };
-                c.cond.broadcast(c.io);
+                c.wakeAll();
             },
             .window_update => |u| try c.windowUpdate(u.stream, u.increment),
             .rst_stream => |r| {
@@ -438,7 +446,7 @@ pub const Conn = struct {
                 if (c.streams.get(r.stream)) |s| {
                     s.reset = true;
                     s.peer_code = r.code;
-                    c.cond.broadcast(c.io);
+                    s.cond.broadcast(c.io);
                 }
             },
             .headers => |hd| {
@@ -472,7 +480,7 @@ pub const Conn = struct {
         c.failure = .protocol;
         c.goaway_sent = true;
         c.mutex.unlock(c.io);
-        c.writeFrame(frame.writeGoAway, .{ 0, code, "" }) catch {};
+        c.sendGoAway(code);
         return error.Closed;
     }
 
@@ -490,7 +498,7 @@ pub const Conn = struct {
             st.*.send_window += delta;
             if (st.*.send_window > frame.max_window) over = true;
         }
-        c.cond.broadcast(c.io);
+        c.wakeAll();
         c.mutex.unlock(c.io);
         if (over) return c.connectionError(.flow_control_error);
     }
@@ -501,7 +509,7 @@ pub const Conn = struct {
         if (stream == 0) {
             c.send_window += increment;
             const over = c.send_window > frame.max_window;
-            c.cond.broadcast(c.io);
+            c.wakeAll();
             c.mutex.unlock(c.io);
             if (over) return c.connectionError(.flow_control_error);
             return;
@@ -513,7 +521,7 @@ pub const Conn = struct {
         };
         s.send_window += increment;
         const over = s.send_window > frame.max_window;
-        c.cond.broadcast(c.io);
+        s.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         if (over) try c.resetStream(stream, .flow_control_error);
     }
@@ -576,7 +584,7 @@ pub const Conn = struct {
         const padding: u31 = @intCast(d.flow_length - d.data.len);
         s.recv_window += padding;
         if (malformed) c.markMalformed(s);
-        c.cond.broadcast(c.io);
+        s.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         if (malformed) return c.writeFrame(frame.writeRstStream, .{ d.stream, .protocol_error });
         // Padding is not the body: its share of the window comes back now.
@@ -643,7 +651,7 @@ pub const Conn = struct {
             malformed = malformed or (st.bodyLimited() and st.received != st.content_length.?);
         }
         if (malformed) c.markMalformed(st);
-        c.cond.broadcast(c.io);
+        st.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         if (malformed) try c.writeFrame(frame.writeRstStream, .{ id, .protocol_error });
     }
@@ -654,7 +662,7 @@ pub const Conn = struct {
         s.malformed = true;
         s.reset = true;
         c.noteReset(s.id);
-        c.cond.broadcast(c.io);
+        s.cond.broadcast(c.io);
     }
 
     /// Sends RST_STREAM, and drops what comes on the stream after.
@@ -663,7 +671,7 @@ pub const Conn = struct {
         c.noteReset(id);
         if (c.streams.get(id)) |s| {
             s.reset = true;
-            c.cond.broadcast(c.io);
+            s.cond.broadcast(c.io);
         }
         c.mutex.unlock(c.io);
         try c.writeFrame(frame.writeRstStream, .{ id, code });
@@ -730,13 +738,21 @@ pub const Conn = struct {
     /// cancelation is seen at the task's next cancelation point after),
     /// and bounded by the write deadline instead.
     fn lockWriter(c: *Conn) Io.CancelProtection {
+        _ = c.writers_waiting.fetchAdd(1, .monotonic);
         c.write_mutex.lockUncancelable(c.io);
+        _ = c.writers_waiting.fetchSub(1, .monotonic);
         const old = c.io.swapCancelProtection(.blocked);
         if (c.options.write_deadline) |d| d.arm(.write, c.options.write_ms);
         return old;
     }
 
+    /// Flushes what is written, unless another task waits for the writer:
+    /// then it goes with that task's frames, in one write. The last to
+    /// leave flushes.
     fn unlockWriter(c: *Conn, old: Io.CancelProtection) void {
+        if (c.writers_waiting.load(.monotonic) == 0) {
+            c.out.flush() catch c.markClosed();
+        }
         if (c.options.write_deadline) |d| d.disarm();
         _ = c.io.swapCancelProtection(old);
         c.write_mutex.unlock(c.io);
@@ -745,8 +761,17 @@ pub const Conn = struct {
     fn markClosed(c: *Conn) void {
         c.mutex.lockUncancelable(c.io);
         c.closed = true;
-        c.cond.broadcast(c.io);
+        c.wakeAll();
         c.mutex.unlock(c.io);
+    }
+
+    /// Under `mutex`: a change every wait may care about (the end, a
+    /// GOAWAY, the connection's window, SETTINGS). A condition no one
+    /// waits on costs no wake.
+    fn wakeAll(c: *Conn) void {
+        c.cond.broadcast(c.io);
+        var it = c.streams.valueIterator();
+        while (it.next()) |st| st.*.cond.broadcast(c.io);
     }
 
     /// A write failed: nothing more can be written. Under the writer.
@@ -755,13 +780,24 @@ pub const Conn = struct {
         return error.Closed;
     }
 
-    /// Writes one frame with `write(c.out, args...)`, and flushes it.
+    /// Writes one frame with `write(c.out, args...)`; it is flushed
+    /// leaving the writer.
     fn writeFrame(c: *Conn, comptime write: anytype, args: anytype) error{Closed}!void {
         const protect = c.lockWriter();
         defer c.unlockWriter(protect);
         if (c.isClosed()) return error.Closed;
         @call(.auto, write, .{c.out} ++ args) catch return c.failOut();
-        c.out.flush() catch return c.failOut();
+    }
+
+    /// Writes GOAWAY (no stream processed: the parent opens none) and
+    /// flushes it now, whoever else waits for the writer: the connection
+    /// may end next.
+    fn sendGoAway(c: *Conn, code: frame.ErrorCode) void {
+        const protect = c.lockWriter();
+        defer c.unlockWriter(protect);
+        if (c.isClosed()) return;
+        frame.writeGoAway(c.out, 0, code, "") catch return c.markClosed();
+        c.out.flush() catch return c.markClosed();
     }
 
     fn isClosed(c: *Conn) bool {
@@ -838,6 +874,9 @@ pub const Stream = struct {
     head_request: bool,
     /// Counts toward the connection's open streams (`Conn.reserve`).
     reserved: bool = false,
+    /// Its own waits (`head`, `read`, a window), on the connection's
+    /// `mutex`.
+    cond: Io.Condition = .init,
 
     // Under the connection's `mutex`.
     status: u16 = 0,
@@ -878,6 +917,8 @@ pub const Stream = struct {
         const s: *Stream = @ptrCast(@alignCast(context));
         const c = s.conn;
         c.mutex.lockUncancelable(c.io);
+        s.cond.broadcast(c.io);
+        // It may be waiting for a free stream yet (`reserve`).
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
     }
@@ -923,7 +964,7 @@ pub const Stream = struct {
             // A body found malformed already is `read`'s to report.
             if (s.head_ready) return .{ .status = s.status, .fields = s.fields };
             if (s.failed()) |err| return err;
-            c.cond.wait(c.io, &c.mutex) catch return error.Canceled;
+            s.cond.wait(c.io, &c.mutex) catch return error.Canceled;
         }
     }
 
@@ -963,7 +1004,7 @@ pub const Stream = struct {
                 c.mutex.unlock(c.io);
                 return err;
             }
-            c.cond.wait(c.io, &c.mutex) catch {
+            s.cond.wait(c.io, &c.mutex) catch {
                 c.mutex.unlock(c.io);
                 return error.Canceled;
             };
@@ -1020,7 +1061,6 @@ pub const Stream = struct {
             c.mutex.unlock(c.io);
             // Not all of it may have gone: the connection is no use.
             frame.writeHeaders(c.out, s.id, c.block.items, end, max) catch return c.failOut();
-            c.out.flush() catch return c.failOut();
         }
         if (!end) try s.sendData(req.body.?, true);
     }
@@ -1066,7 +1106,8 @@ pub const Stream = struct {
         if (!c.closed and !s.reset and !s.remote_ended) return null;
         c.send_window += @intCast(n);
         s.send_window += @intCast(n);
-        c.cond.broadcast(c.io);
+        // The connection's window: any stream's.
+        c.wakeAll();
         if (s.remote_ended) return {};
         return s.failed() orelse error.Closed;
     }
@@ -1096,7 +1137,7 @@ pub const Stream = struct {
                         s.send_window -= @intCast(n);
                         break;
                     }
-                    c.cond.wait(c.io, &c.mutex) catch return error.Canceled;
+                    s.cond.wait(c.io, &c.mutex) catch return error.Canceled;
                 }
             } else if (!end) return;
             const last = end and n == rest.len;
@@ -1106,7 +1147,6 @@ pub const Stream = struct {
                 if (s.unsent(n)) |stop| return stop;
                 frame.writeDataHeader(c.out, s.id, @intCast(n), last) catch return c.failOut();
                 c.out.writeAll(rest[0..n]) catch return c.failOut();
-                c.out.flush() catch return c.failOut();
             }
             rest = rest[n..];
             if (last) {
@@ -1545,7 +1585,7 @@ const RawServer = struct {
     }
 };
 
-const Scenario = enum { goaway, failures, not_http2, early_response, settings, stall, slow_reader, stops_reading };
+const Scenario = enum { goaway, failures, not_http2, early_response, settings, stall, slow_reader, stops_reading, drops };
 
 const ok_head: []const Field = &.{.{ .name = ":status", .value = "200" }};
 
@@ -1667,6 +1707,16 @@ fn rawServe(listener: *Io.net.Server, scenario: Scenario) anyerror!void {
             try r.headers(id2, ok_head, true);
             r.drain();
         },
+        .drops => {
+            // Two requests: 3 gets half its body, 1 nothing; then, while
+            // both wait, the connection ends.
+            try r.handshake(&.{});
+            _ = try r.request();
+            const id, _ = try r.request();
+            try r.headers(id, &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "10" } }, false);
+            try r.data(id, "abcde", false);
+            try testing.io.sleep(.fromMilliseconds(200), .awake);
+        },
         .slow_reader => {
             // As fast as the window lets it: 4 MiB, the window 16 KiB.
             try r.handshake(&.{});
@@ -1775,6 +1825,38 @@ test "refused, reset, malformed, informational, trailers, and the connection's e
     s.close();
     try testing.expectError(error.Refused, tc.conn.request(req, tc.limits(10_000)));
     // No wait was left for its deadline to end.
+    try testing.expect(watchdog.nowMs(io) - start < 5_000);
+}
+
+fn readRest(s: *Stream) Error!usize {
+    var buf: [64]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = try s.read(&buf);
+        if (k == 0) return n;
+        n += k;
+    }
+}
+
+test "the connection's end wakes every stream waiting on it: for a head, for the body" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .drops, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    const start = watchdog.nowMs(io);
+    const s1 = try tc.req("GET", "/1", null);
+    defer s1.close();
+    const s3 = try tc.req("GET", "/3", null);
+    defer s3.close();
+    try testing.expectEqual(200, (try s3.head()).status);
+    // Each waits until the end: woken by it, not by its deadline.
+    var body = try io.concurrent(readRest, .{s3});
+    try testing.expectError(error.Closed, s1.head());
+    try testing.expectError(error.Closed, body.await(io));
+    try server.await(io);
     try testing.expect(watchdog.nowMs(io) - start < 5_000);
 }
 

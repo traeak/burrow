@@ -57,6 +57,10 @@ while [ $# -gt 0 ]; do
 done
 [[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "--rounds takes a count of 1 or more" >&2; exit 2; }
 command -v h2load >/dev/null || { echo "h2load is needed (nghttp2)" >&2; exit 2; }
+# 1000 at once over HTTP/1.1 takes a descriptor a client and one a
+# connection to the parent, in the child: past a soft limit of 1024.
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+[ "$(ulimit -n)" = unlimited ] || [ "$(ulimit -n)" -ge 4096 ] || echo "warning: open files limited to $(ulimit -n): HTTP/1.1 at 1000 at once may fail" >&2
 ncpu=$(nproc)
 [ $((cores * 3 + 2)) -le "$ncpu" ] || { echo "--cores $cores needs $((cores * 3 + 2)) CPUs, have $ncpu" >&2; exit 2; }
 
