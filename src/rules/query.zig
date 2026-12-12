@@ -167,8 +167,8 @@ fn write(w: *std.Io.Writer, query: []const u8, change: Edit) std.Io.Writer.Error
 }
 
 /// The most parameters sorted can order. The parameters are collected on
-/// the stack, 16 bytes each, and the query is at most 32 KiB, so a client
-/// could otherwise send thousands.
+/// the stack, 48 bytes each (12 KiB in all), and the query is at most
+/// 32 KiB, so a client could otherwise send thousands.
 pub const max_sorted_params = 256;
 
 /// Writes query's parameters into dst ordered by name, then by the whole

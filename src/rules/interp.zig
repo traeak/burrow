@@ -384,11 +384,12 @@ fn Context(comptime Host: type) type {
         /// The target is checked whole before the Location or the status
         /// changes, so a refused one leaves the response as it was.
         noinline fn responseRedirect(self: *Self, target: Target, code: u16, value: Value) Error!void {
-            if (!plan_mod.redirectValueAllowed(try self.buildValue(value))) {
+            // Built once, so the Location written is the one checked.
+            const location = try self.buildValue(value);
+            if (!plan_mod.redirectValueAllowed(location)) {
                 return error.InvalidUrlValue;
             }
-            // Builds the value again, from the same unchanged message.
-            try self.setHeader(target, "Location", value, true);
+            try self.setHeaderBytes(target, "Location", location, true);
             try self.host.setStatus(try self.hdr(target), code);
         }
 
@@ -847,7 +848,12 @@ fn Context(comptime Host: type) type {
         /// or create one. Otherwise always append a new field.
         fn setHeader(self: *Self, target: Target, name: []const u8, value: Value, replace: bool) Error!void {
             // Build first: the value may read the header being changed.
-            const bytes = try self.buildValue(value);
+            try self.setHeaderBytes(target, name, try self.buildValue(value), replace);
+        }
+
+        /// Sets or adds the field name of target's message to bytes, a
+        /// value already built.
+        fn setHeaderBytes(self: *Self, target: Target, name: []const u8, bytes: []const u8, replace: bool) Error!void {
             const hd = try self.hdr(target);
             if (replace) {
                 if (try self.host.fieldFind(hd, name)) |first| {
