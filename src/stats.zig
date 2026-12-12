@@ -5,6 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const remap = @import("remap.zig");
+const log_socket = @import("access_log_socket.zig");
 
 const Counter = std.atomic.Value(u64);
 
@@ -112,6 +113,8 @@ pub const Counters = struct {
     /// 1xx to 5xx, sent to clients.
     status_classes: [5]Counter = @splat(.init(0)),
     ranges: [3]Counter = @splat(.init(0)),
+    /// The access log's socket sinks (`access_log.path` a socket).
+    access_log: log_socket.Counters = .{},
     /// Per parent, by rule (name and `from`) and URL, kept across config
     /// reloads so
     /// they count since start. Never freed before `deinit`: a parent
@@ -205,6 +208,11 @@ pub const Counters = struct {
                 .not_satisfiable = c.ranges[@backingInt(RangeResult.not_satisfiable)].load(.monotonic),
             },
             .hit_ratio = if (lookups == 0) null else @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(lookups)),
+            .access_log = .{
+                .sent = c.access_log.sent.load(.monotonic),
+                .dropped = c.access_log.dropped.load(.monotonic),
+                .connects = c.access_log.connects.load(.monotonic),
+            },
             .parent_errors = totals,
             .parents = parents.items,
             .counters = try c.rules.report(arena, io),
@@ -266,7 +274,12 @@ pub const Report = struct {
     parents: []const ParentReport,
     /// Rules files' counters (`burrow.counter`), by name.
     counters: []const NamedCount,
+    /// An access log sent to a socket: lines sent and dropped, and
+    /// connections made (all 0 for a file).
+    access_log: LogCounts,
 };
+
+pub const LogCounts = struct { sent: u64, dropped: u64, connects: u64 };
 
 test "counts and the hit ratio" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -150,7 +150,7 @@ pub const Live = struct {
         errdefer if (certs) |c| c.deinit();
 
         var why: []const u8 = "";
-        var log_sink = access_log.Sink.open(arena, cfg.access_log, &why) catch |err| switch (err) {
+        var log_sink = access_log.Sink.open(arena, cfg.access_log, .{ .gpa = gpa, .counters = &counters.access_log }, &why) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.set("config '{s}': {s}", .{ cfg_path, why });

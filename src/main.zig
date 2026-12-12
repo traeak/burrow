@@ -306,6 +306,13 @@ pub fn main(init: std.process.Init) !void {
         t.stop();
         disk_stopped = true;
     };
+    // An access log sent to a socket: what is queued is sent (for about a
+    // second, at most two, each sink at once), sinks of earlier configs
+    // included.
+    if (server.activeConnections() == 0) {
+        if (handler.live.access_log) |*s| s.close();
+        burrow.access_log.socket.awaitWriters(3000);
+    }
     switch (drained) {
         .clean => std.debug.print("burrow: stopped\n", .{}),
         .timed_out, .aborted => |why| {

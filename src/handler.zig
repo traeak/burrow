@@ -2385,6 +2385,8 @@ const Stats = struct {
     parents: []const stats.ParentReport,
     /// Rules files' counters.
     counters: []const stats.NamedCount,
+    /// An access log sent to a socket.
+    access_log: stats.LogCounts,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -2417,6 +2419,7 @@ const Stats = struct {
             .parent_errors = rep.parent_errors,
             .parents = rep.parents,
             .counters = rep.counters,
+            .access_log = rep.access_log,
             .caches = caches,
         };
     }

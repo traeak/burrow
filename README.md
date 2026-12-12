@@ -722,10 +722,22 @@ pairs, in a fixed order.
 
 ```zig
 .access_log = .{
-    .path = "/var/log/burrow/access.log", // or "stdout" or "stderr"; "" (the default) for none
+    .path = "/var/log/burrow/access.log", // or "stdout" or "stderr", or a socket (below); "" (the default) for none
     .query = true, // log the query (it can hold tokens)
     .headers = .{ "User-Agent", "Referer" }, // request fields to log
 },
+```
+
+`path` can name a Unix domain socket instead of a file, for a log
+collector on the same host (Vector, Fluent Bit, rsyslog, syslog-ng):
+
+| `path` | Sends |
+| --- | --- |
+| `unix:/run/vector/burrow.sock` | lines over a Unix stream socket, each ending in a newline |
+| `unixgram:/run/vector/burrow.sock` | a Unix datagram per line, without the newline |
+
+```zig
+.access_log = .{ .path = "unix:/run/vector/burrow.sock", .buffer_bytes = 4194304 },
 ```
 
 ```
@@ -757,12 +769,33 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
   a byte over 0x7e are quoted, with `\"`, `\\`, `\n`, `\r`, `\t` and
   `\xNN` escapes, so a client can't forge a line. A value over 512 bytes
   is cut, ending in `...`, so the other keys always fit.
-- **Writing.** Each line is one appending write, so lines from requests
-  in parallel never interleave. A failed write is reported once on
-  stderr, and those lines are lost.
+- **Writing to a file.** Each line is one appending write, so lines from
+  requests in parallel never interleave. A failed write is reported once
+  on stderr, and those lines are lost.
+- **Writing to a socket.** A request never waits on the collector. Lines
+  queue in a buffer of `buffer_bytes` (4 MiB by default; there are two,
+  one filling while the other is sent), which a thread of its own sends
+  from. When the buffer is full, a line is dropped. The [stats](#stats)
+  count lines sent and dropped, and connections made.
+  - A collector that isn't listening is no error at startup or on a
+    reload: burrow connects when it can, trying again from 100 ms up to
+    every 5 s.
+  - A stream that fails is connected again, and sending resumes at the
+    start of the line it failed in, so the collector may see that line
+    cut short and then again whole. Lines the kernel had taken before
+    the collector went away are lost and not counted: a socket is not
+    guaranteed delivery.
+  - A datagram receiver that restarts (binds a new socket at the path)
+    gets the lines after it.
+  - A datagram that can't be sent is dropped and counted: no one is at
+    the path, the receiver's queue stays full for 100 ms, or the line
+    is too big for one.
+  - At shutdown, what is queued is sent, for about a second per sink
+    (at most two). A crash loses what was queued.
 - **Rotation.** A reload (`SIGHUP`) opens the file again: rename it, then
   send `SIGHUP` (logrotate's `postrotate`). Requests already running
-  finish their lines in the old file.
+  finish their lines in the old file. A socket is connected again the
+  same way; the old one sends what was queued for it, then closes.
 - **Request ids.** A request keeps the client's `X-Request-Id` when it is
   1-128 visible ASCII characters without quotes or backslashes; otherwise
   burrow makes one (a random prefix chosen at startup, then a count). The
@@ -826,6 +859,7 @@ one:
       "responses_5xx": 2, "errors": { "header_timeout": 1, ... } }
   ],
   "counters": [ { "name": "rules.denied", "value": 3 } ],
+  "access_log": { "sent": 0, "dropped": 0, "connects": 0 },
   "caches": [
     { "name": "", "bytes": 148, "objects": 1,
       "admission": { "slots": 1024, "used": 2, "threshold": 2,
@@ -871,6 +905,9 @@ requests are not counted.
   errors by kind.
 - **`counters`**: the counters rules files declare, by name
   ([docs/rules.md](docs/rules.md#counters)).
+- **`access_log`**: for an access log sent to a socket, lines sent and
+  dropped, and connections made (more than one: it reconnected); all 0
+  for a file.
 - **`caches`**: per memory cache (`name` is `""` for the default one,
   else the disk tier's name); `admission` is null without an
   admission table, `disk` without a disk tier: `hits` and `misses` are

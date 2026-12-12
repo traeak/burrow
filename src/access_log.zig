@@ -7,21 +7,35 @@
 //! escapes. A field with no value for a request (no parent was asked, say)
 //! is left out.
 //!
-//! Each line is one appending write(2), so lines from requests running at
-//! once never interleave, and nothing is held in a buffer a crash could
-//! lose. A `Sink` belongs to one version of the config (`Live`): a reload
-//! opens the file again, which is how a rotated log is taken up, and the
-//! old one is closed once the last request using it has ended.
+//! To a file, each line is one appending write(2), so lines from requests
+//! running at once never interleave, and nothing is held in a buffer a
+//! crash could lose. To a socket (src/access_log_socket.zig), lines queue
+//! in a bounded buffer a thread sends from, and are dropped (counted) when
+//! it is full: requests never wait on the socket. A `Sink` belongs to one
+//! version of the config (`Live`): a reload opens the file or socket
+//! again, which is how a rotated log is taken up, and the old one is
+//! closed once the last request using it has ended.
 
 const std = @import("std");
 const linux = std.os.linux;
 const Io = std.Io;
 const http = @import("http.zig");
+pub const socket = @import("access_log_socket.zig");
+
+test {
+    _ = socket;
+}
 
 /// `access_log` in burrow.zon.
 pub const Options = struct {
-    /// A file, appended to; "stdout" or "stderr"; "" for no access log.
+    /// A file, appended to; "stdout" or "stderr"; a Unix domain socket:
+    /// `unix:PATH` (a stream) or `unixgram:PATH` (datagrams); "" for no
+    /// access log.
     path: []const u8 = "",
+    /// A socket sink's buffer of lines waiting to be sent (two of them:
+    /// one fills while the other is sent). Past it, lines are dropped and
+    /// counted.
+    buffer_bytes: u32 = 4 * 1024 * 1024,
     /// Log the query. Queries can carry tokens and personal data.
     query: bool = true,
     /// Request fields to log, by name. Each is logged under its name in
@@ -31,18 +45,29 @@ pub const Options = struct {
 
 /// Where lines go.
 pub const Sink = struct {
+    /// A file's (-1 for a socket).
     fd: linux.fd_t,
     /// Ours to close: not stdout or stderr.
     owned: bool,
+    /// A socket's.
+    remote: ?*socket.Remote = null,
     options: Options,
     /// Log keys for `options.headers`, in their order.
     header_keys: []const []const u8,
 
     pub const OpenError = error{ OpenFailed, InvalidHeaderName, OutOfMemory };
 
+    /// What a socket sink needs: memory of its own (it outlives the
+    /// config), and the counts across reloads.
+    pub const Sockets = struct {
+        gpa: std.mem.Allocator,
+        counters: *socket.Counters,
+    };
+
     /// Null for no access log. `arena` holds the header keys, and must
-    /// outlive the sink.
-    pub fn open(arena: std.mem.Allocator, options: Options, why: *[]const u8) OpenError!?Sink {
+    /// outlive the sink. A socket target needs `sockets`. A socket no one
+    /// listens on yet is no error: the sink connects when it can.
+    pub fn open(arena: std.mem.Allocator, options: Options, sockets: ?Sockets, why: *[]const u8) OpenError!?Sink {
         if (options.path.len == 0) return null;
         const keys = try arena.alloc([]const u8, options.headers.len);
         for (options.headers, keys) |name, *key| {
@@ -57,6 +82,25 @@ pub const Sink = struct {
         }
         if (std.mem.eql(u8, options.path, "stdout")) return .{ .fd = 1, .owned = false, .options = options, .header_keys = keys };
         if (std.mem.eql(u8, options.path, "stderr")) return .{ .fd = 2, .owned = false, .options = options, .header_keys = keys };
+        var target_why: []const u8 = "";
+        if (socket.parseTarget(options.path, &target_why) catch {
+            why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, target_why }) catch "access_log: a bad socket";
+            return error.OpenFailed;
+        }) |target| {
+            const env = sockets orelse {
+                why.* = "access_log: a socket is not possible here";
+                return error.OpenFailed;
+            };
+            if (options.buffer_bytes < max_line_len) {
+                why.* = std.fmt.allocPrint(arena, "access_log buffer_bytes: at least {d}, a line's most", .{max_line_len}) catch "access_log: buffer_bytes is too small";
+                return error.OpenFailed;
+            }
+            const r = socket.Remote.start(env.gpa, target, options.buffer_bytes, env.counters) catch |err| {
+                why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, @errorName(err) }) catch "access_log: cannot start the socket's thread";
+                return error.OpenFailed;
+            };
+            return .{ .fd = -1, .owned = false, .remote = r, .options = options, .header_keys = keys };
+        }
         const path_z = try arena.dupeSentinel(u8, options.path, 0);
         const rc = linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
         switch (linux.errno(rc)) {
@@ -69,13 +113,20 @@ pub const Sink = struct {
         return .{ .fd = @intCast(rc), .owned = true, .options = options, .header_keys = keys };
     }
 
+    /// A socket's thread sends what is queued, then ends: this does not
+    /// wait for it (`socket.awaitWriters` does). Closing twice is safe.
     pub fn close(s: *Sink) void {
+        if (s.remote) |r| r.finish();
+        s.remote = null;
         if (s.owned) _ = linux.close(s.fd);
+        s.owned = false;
     }
 
-    /// Writes `line`, which ends in a newline. A failure is reported once
-    /// for the whole process, and the line is lost.
+    /// Writes `line`, which ends in a newline. To a file, a failure is
+    /// reported once for the whole process, and the line is lost; to a
+    /// socket, it is queued (or dropped, counted, when the queue is full).
     pub fn write(s: *const Sink, line: []const u8) void {
+        if (s.remote) |r| return r.push(line);
         var rest = line;
         while (rest.len > 0) {
             const rc = linux.write(s.fd, rest.ptr, rest.len);
@@ -323,7 +374,7 @@ fn testSink(arena: std.mem.Allocator, options: Options) !Sink {
     var why: []const u8 = "";
     var opts = options;
     if (opts.path.len == 0) opts.path = "stdout";
-    return (try Sink.open(arena, opts, &why)).?;
+    return (try Sink.open(arena, opts, null, &why)).?;
 }
 
 test "a line has its fields in order, and leaves out the absent ones" {
@@ -388,7 +439,7 @@ test "header keys" {
     try testing.expectError(error.ReservedKey, headerKey(a.allocator(), "Host"));
     try testing.expectError(error.InvalidHeaderName, headerKey(a.allocator(), "a b"));
     var why: []const u8 = "";
-    try testing.expectError(error.InvalidHeaderName, Sink.open(a.allocator(), .{ .path = "stdout", .headers = &.{"Path"} }, &why));
+    try testing.expectError(error.InvalidHeaderName, Sink.open(a.allocator(), .{ .path = "stdout", .headers = &.{"Path"} }, null, &why));
     try testing.expect(std.mem.indexOf(u8, why, "Path") != null);
 }
 
@@ -425,11 +476,11 @@ test "a file sink appends whole lines" {
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(a.allocator(), ".zig-cache/tmp/{s}/access.log", .{tmp.sub_path});
     var why: []const u8 = "";
-    var sink = (try Sink.open(a.allocator(), .{ .path = dir }, &why)).?;
+    var sink = (try Sink.open(a.allocator(), .{ .path = dir }, null, &why)).?;
     sink.write("one\n");
     sink.write("two\n");
     sink.close();
-    var again = (try Sink.open(a.allocator(), .{ .path = dir }, &why)).?;
+    var again = (try Sink.open(a.allocator(), .{ .path = dir }, null, &why)).?;
     again.write("three\n");
     again.close();
     const got = try tmp.dir.readFileAlloc(testing.io, "access.log", a.allocator(), .limited(1024));
