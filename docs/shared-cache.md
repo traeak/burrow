@@ -1,0 +1,456 @@
+# A disk cache shared between burrows (design draft)
+
+The disk tier (docs/disk.md) moves out of burrow into a process of its
+own, which several burrows use at once. The aim is upgrades nobody
+notices: a new burrow starts beside the old one, with the disk cache
+already warm. A BPF program moves new connections over a percentage at
+a time, the old burrow asks its clients to reconnect, and it stops once
+it is idle. A `burrow migrate` subcommand drives all of it.
+
+This lives on the `shared-cache` branch. The in-process tier stays on
+main, so the two can be benchmarked against each other before either
+is chosen.
+
+It reverses one of docs/disk.md's decisions of 2026-12-09: "burrow
+writes it, in-process; no daemon, no shared page". Everything else
+there (the record format, the checkpoint and recovery, eviction,
+tombstones) carries over unchanged, moved into the cache process.
+
+Decided 2026-12-12:
+
+- Disk access moves to a separate process shared by burrow instances,
+  on a branch of its own, to compare against the in-process tier.
+- Steering: a BPF program sends a percentage of new connections to
+  each instance, changed as a migration goes.
+- The burrows have to know when to start telling clients to close and
+  reconnect, so those clients are steered to the other instance.
+- A separate program owns the BPF program and runs the migration, as a
+  subcommand of the burrow binary (its name is open, below; this draft
+  says `burrow migrate`).
+- It has to know when the old instance is idle, so it can stop it
+  gracefully.
+- Upgrading the cache process itself must not lose the disk tier.
+- Several instances may run in production, not only during an upgrade:
+  keeping customers apart that way may be explored later, but is not
+  built here.
+- If a cache process dies, the instance still alive gets all new
+  connections.
+- The migration subcommand takes its commands through a management
+  port, not as one-shot command lines.
+- Instances do not share a management port.
+- The front door (`burrow migrate`'s management port) owns config
+  writes: it writes the files once, then has every instance reload.
+
+## The pieces
+
+- **The cache process** (`burrow cache`, say) owns the stores: their
+  index, the writer, checkpoints, recovery, eviction and tombstones,
+  all of `src/disk/` and the writing half of `src/disk_tier.zig`. It
+  outlives any one burrow.
+- **burrows** keep their memory cache and do everything else. In place
+  of a `DiskTier` they hold a client of the cache process, with the
+  same operations: `keep`, `freshen`, `drop` and `awaitTombstone`,
+  `find` and `promote`, `stats`.
+- **`burrow migrate`** loads and owns the BPF program, starts the new
+  burrow, moves the percentage, tells the old one to drain, watches for
+  it to be idle, and stops it. It can also move the percentage back. It
+  runs for as long as the instances do, and takes its commands on a
+  management port (below).
+
+An *instance* is a burrow and the cache process it uses. Two run side
+by side during an upgrade; nothing assumes there are only two.
+
+## Management ports (proposed)
+
+Instances must not share a management port, and the operator should
+not have to know which port each one got. Proposed:
+
+- **`burrow migrate` holds the one TCP management port** (9900 by
+  default, on 127.0.0.1, as today). It is the front door for people and
+  automation: its own commands (start an instance, move the
+  percentage, retire, roll back, list instances), and each instance's
+  endpoints passed through under `/instances/NAME/...`
+  (`GET /instances/blue/stats`, `PATCH /instances/blue/config`).
+- **Each instance listens on a Unix socket of its own**, named by the
+  instance: `/run/burrow/NAME/manage.sock`, say. The same HTTP API as
+  today, so nothing in the endpoints changes. No port to allocate, two
+  instances can't collide, and the socket's file permissions decide who
+  may use it (better than today's TCP port, which anything on the
+  machine can reach). The cache process does the same for its own
+  stats and commands.
+- **An instance's name** comes from its command line (`-instance blue`),
+  which `burrow migrate` sets when it starts one. It appears in the
+  socket's path, the stats, and the access log.
+- **Liveness without polling:** `burrow migrate` starts the instances,
+  so it holds a pidfd for each process and learns at once when one
+  dies (and the instance's socket stops answering).
+- **Remote management** goes to `burrow migrate`'s port, through a remap
+  rule as today. A rule pointing at an instance's port would reach
+  whichever instance BPF picked for the connection.
+- **A burrow run alone**, with no `burrow migrate`, keeps today's TCP
+  management port, so nothing changes for one that is not part of
+  this.
+
+### How the front door dispatches
+
+`burrow migrate` starts every instance, so it keeps the table of them:
+name, pid and pidfd, binary version, management socket, state
+(serving, retiring, idle), and share of new connections. The table is
+the truth, and the pidfd keeps it so when a process dies.
+
+A request for an instance, `PATCH /instances/blue/config` say:
+
+1. The path splits into the instance (`/instances/blue`) and the
+   endpoint on it (`/config`).
+2. The name is looked up in the table: an unknown name is a 404, a
+   dead instance a 503 that says so.
+3. The request goes to `/run/burrow/blue/manage.sock` with the same
+   method, the endpoint's path, the headers that matter
+   (`Content-Type`) and the body.
+4. The instance's answer comes back as it is: status, headers, body.
+
+The requests are small JSON, so each is buffered whole over a fresh
+connection: no streaming, no pool. burrow has the HTTP server (the
+management port's) and an HTTP client (its parents'); what is new is
+the client connecting to a Unix socket, the table, and the split.
+
+What the front door answers itself:
+
+| Method and path | What |
+| --- | --- |
+| `GET /instances` | the table |
+| `POST /instances` | start an instance (binary, name) |
+| `PUT /steering` | each instance's share of new connections, `{"blue": 90, "green": 10}`, set in the BPF map |
+| `POST /instances/NAME/retire` | `POST /retire` to that instance, then watch it for idle |
+| `POST /rollback` | the shares back, retiring cleared |
+| `GET /config`, `PUT /config`, `PATCH /config`, and the `/remap` endpoints | as today's management port, for every instance at once (below) |
+
+For a look at one instance alone, its socket answers directly:
+`curl --unix-socket /run/burrow/green/manage.sock http://localhost/stats`.
+
+Client traffic is not dispatched here: the BPF program picks a listener
+for each new connection in the kernel. The front door only sets the
+shares.
+
+Considered: instances connecting out to `burrow migrate` and holding
+the connection, rather than listening. Registration and liveness come
+free, and it works for instances `burrow migrate` did not start; but
+no one can reach one instance on its own when something is wrong. The
+pidfd already gives liveness, so instances listen.
+
+### Config writes
+
+Today a change through the management port is written back to the
+config file or remap rules file it changes, and that burrow reloads.
+Instances started from the same files share them, so a change through
+one would rewrite the other's files without reloading it: the other
+would take the change at some later reload, unasked.
+
+So the front door owns config writes:
+
+- `PUT` and `PATCH` of `/config` and `/remap` (and the `/remap/rules/`
+  endpoints) go to the front door, which checks the change as today,
+  writes the file once, then sends `POST /reload` to every instance.
+  Its answer lists each instance's result, and the keys only a restart
+  takes (`restart_required`, as today).
+- An instance's own socket refuses config writes (409, saying to use
+  the front door) when it was started by `burrow migrate`. Reads still
+  work, so each instance's `GET /config/effective` shows what it runs.
+- If an instance fails to reload (it refuses the new file), it keeps
+  the config it had, as a SIGHUP's failed reload does now. The answer
+  says which instance, and why. The file is already written, so the
+  other instances run the new config, and the operator fixes it or puts
+  the old one back.
+- During an upgrade, two versions read the same files, so a new version
+  must accept the file the old one ran with. It must do so anyway, to
+  start from an existing config.
+- `burrow migrate` is the only writer, so two changes never race on a
+  file. It applies them one at a time, as the management port does
+  today.
+
+## The data path (open)
+
+How bodies move between a burrow and the cache process is the choice
+that decides most of the performance, so it is what the branch
+measures. Two ways, the plainer first:
+
+1. **Through the socket.** A burrow sends a whole object to store, and
+   receives a whole object on a hit, over a Unix socket. The cache
+   process reads and writes the disk itself, as the tier does now. It
+   is simple, and the cache process stays the only one touching the
+   files. The cost is a copy each way on top of today's read, and the
+   cache process's CPU becomes a shared bottleneck (today each burrow
+   checks the body CRC on its own threads; 2/3 of a 256 KiB disk hit's
+   user CPU).
+2. **burrows read and write the files themselves.** The cache process
+   passes each store's descriptor once (SCM_RIGHTS) and answers
+   lookups with an offset, a length and a seq. The burrow `pread`s the
+   record and checks it as today, then checks the seq is still live
+   against a counter on a page shared with the cache process (today's
+   `oldest_live`). To store, a burrow asks for space, writes the
+   record there, then commits it. That keeps today's copies and CPU in
+   the burrows, but puts the record format and the eviction race in
+   every burrow that maps the page.
+
+Proposed: step 3 builds the first, and the second only if the first
+costs too much.
+
+## Two memory caches over one store
+
+Today's tier keeps "what the store has for a key is never older than
+what memory had" within one process. With two burrows running at once,
+each has its own memory cache in front of the same store:
+
+- A store through one burrow replaces the key in the shared store. The
+  other burrow may still hold the older object in memory, and serve it
+  while it is fresh. That is what two caches in front of one origin do
+  anyway, so it breaks nothing RFC 9111 promises.
+- An invalidation is a choice. RFC 9111 §4.4 has a cache invalidate
+  the target URI after an unsafe request's non-error response, but only
+  in "the caches it travels through", and says this "does not guarantee
+  that all appropriate responses are invalidated globally". Two burrows
+  are two caches, so the RFC does not require the other burrow to drop
+  its copy. But a client steered between instances mid-migration could
+  POST through one and then GET the old object through the other.
+  Proposed: the cache process, which knows every connected burrow,
+  passes each tombstone on to all of them, and `awaitTombstone` waits
+  until every burrow has dropped the key as well as for the
+  tombstone's write.
+- That wait needs a bound, or one slow or hung burrow (a retiring one,
+  say) stalls the other's answers to unsafe requests. Proposed: a
+  burrow that has not confirmed a drop within a timeout (100 ms, say)
+  is disconnected by the cache process. A burrow whose connection to
+  the cache process ends empties its memory cache before it serves
+  from it again: it can no longer know what was invalidated.
+- Each burrow's own `drop` already waits for the tombstone's write
+  before answering. That stays.
+
+## When a cache process dies
+
+The instance still alive gets all new connections. `burrow migrate`
+sees the death (pidfd), sets the percentage to send every new
+connection to the instances whose cache process lives, and retires the
+burrow that lost its cache. That burrow's open connections close after
+their next response, as in a migration.
+
+Until it is retired, a burrow whose cache process has gone answers from
+its memory cache and parents, without a disk tier: it must not fail
+requests because its disk went away. After a restart, a cache process
+recovers its store from the checkpoint and the records after it, as the
+tier does today.
+
+## Upgrading the cache process without losing the disk tier
+
+The disk tier keeps answering throughout. A new cache process takes the
+store over from the old one, catching up first, as recovery does:
+
+1. The new cache process opens the store read-only and loads the newest
+   checkpoint and the records after it, while the old one keeps
+   writing.
+2. It goes on following the log: each record carries its seq and checks
+   itself, so the new process reads what the old one writes, as replay
+   does, and stays close behind.
+3. The hand-over: the old process stops taking writes (stores queue in
+   the burrows meanwhile), finishes the write in progress, and writes a
+   checkpoint. The new one reads the last records and becomes the
+   writer. A lock on the store (an fcntl lock) makes sure only one
+   process ever writes it.
+4. burrows reconnect to the new process. Reads go on meanwhile: the
+   records do not move, and both processes can answer lookups from the
+   same log while the writer changes hands.
+
+Stores are paused only for step 3, about one write and one checkpoint.
+To check: how long a checkpoint takes for a large store, since the
+writer waits for it.
+
+## Customer separation (not built)
+
+Running an instance per customer group may be explored later. Nothing
+here builds it. What the design keeps possible: instances are named,
+each with its own stores (a label each, docs/disk.md) and cache
+process, and nothing assumes there are only two. How a connection would
+reach its customer's instance (an address or port per group, or BPF
+choosing by destination) is left until it is explored.
+
+## Compatibility between versions
+
+During a migration two burrow versions share one cache, and the cache
+process may be a third. What has to agree:
+
+- the protocol between a burrow and the cache process, versioned in
+  its first message, with the cache process refusing a version it
+  doesn't speak;
+- the record format and `meta.zig`'s metadata version (with the data
+  path that has burrows reading records, every burrow must read the
+  cache process's format);
+- the key, and how it is hashed (`keyHash`): a burrow that keys
+  differently misses every time, which is safe but defeats the point;
+- the superblock's label and set id (docs/disk.md), which the cache
+  process checks for every burrow as the tier does now.
+
+How the cache process itself is upgraded is open (below).
+
+## Draining without stopping
+
+Today's `Server.drain` is one way. It closes the listeners, marks the
+server draining (HTTP/1.1 responses then close their connection, and
+HTTP/2 sends GOAWAY), and waits for the connections to end. A migration
+needs the middle part on its own, and reversible:
+
+- **Retiring:** the listeners stay open (BPF may still send connections
+  while the percentage moves, and must be able to send them back on a
+  rollback). Requests on existing connections are answered. Each one
+  closes its connection after its response: `Connection: close` for
+  HTTP/1.1, GOAWAY for HTTP/2. A rate limit spreads the reconnects, so
+  thousands of clients don't all arrive at once.
+- Idle connections are closed too, or idle waits for each client's own
+  idle timeout. Today a draining burrow closes idle HTTP/1.1
+  connections (the watchdog), but an HTTP/2 connection gets GOAWAY only
+  when a stream arrives or ends (src/h2/conn.zig): retiring has to send
+  it on idle ones as well. Closing an idle HTTP/1.1 connection races a
+  request the client may be sending on it at that moment. Clients retry
+  an idempotent request that fails that way (RFC 9112 §9.3.1), but not
+  a POST, so idle HTTP/1.1 connections are closed only after a short
+  quiet spell, and the rest close after their next response.
+- **Back to normal:** clearing retiring stops the closes.
+- **Idle**, reported to `burrow migrate`: no client connections, no
+  requests waiting on a parent, nothing left in this burrow's disk
+  queue, no tombstone waiting. Only then is it stopped (SIGTERM, which
+  drains what is left as today).
+
+The instance's management socket is where `burrow migrate` asks for
+these: `POST /retire`, `DELETE /retire`, and the idle state in
+`GET /stats` or a `GET /retire`.
+
+Children connect to a parent over long-lived HTTP/2 connections. A
+retiring parent sends GOAWAY. Streams above its last stream id come back
+to the child as `error.Refused` (src/h2/client.zig), which may be sent
+again. To check: that the child retries those on a new connection and
+fails none, with a test.
+
+## Two burrows from one config
+
+Both instances bind the same client ports, but other things are per
+instance: the management socket (by the instance's name, above), and the
+access log if it is a file both would append to (a socket sink, being
+built on main, avoids that). `burrow migrate` passes the instance's name
+on the command line of each instance it starts.
+
+## Steering with BPF (to verify)
+
+The plan as understood. Each point is to verify before building on it.
+
+- Both burrows bind the client ports with SO_REUSEPORT, as one reuseport
+  group per port (same user). `src/listen.zig` binds exclusively on
+  purpose, so a second burrow can't split a port by accident. That
+  changes, but only when started for a migration.
+- An `SK_REUSEPORT` program, attached to the group, picks the socket for
+  each new connection from a `REUSEPORT_SOCKARRAY` map: the new
+  instance's for a hash of the connection under the percentage, the old
+  one's otherwise. `burrow migrate` sets the percentage in a map.
+- To verify:
+  - how each burrow's listening sockets (HTTP and HTTPS) get into the
+    map: passed to `burrow migrate` over a Unix socket (SCM_RIGHTS),
+    or taken with `pidfd_getfd`;
+  - what the kernel does when the program selects no socket, or the
+    one it selects has closed: falling back to hashing across the
+    group would leak connections to an instance that is retiring;
+  - whether the program must be attached before the second burrow
+    binds, so no connection is spread by the default hash meanwhile;
+  - what loading and attaching need (CAP_BPF, CAP_NET_ADMIN), and so
+    what user `burrow migrate` runs as;
+  - how io_uring accepts behave on a socket in a reuseport group.
+
+## Comparing it with the in-process tier
+
+The branch exists to measure this, so the comparison is part of the
+design:
+
+- Scenarios: a disk hit (tools/bench.sh's disk-256k, memory too small
+  to hold the object), a miss that stores, and a memory hit as a
+  control, which must not change.
+- CPU: the cache process's CPU is added to the burrow's, per request,
+  and given apart too. The in-process tier spends the same work inside
+  burrow, so only the sum compares.
+- The same CPUs for both: the burrow and the cache process together
+  get what the in-process burrow gets alone, pinned by physical core
+  as bench.sh pins now.
+- The store on ext4, not tmpfs (io_uring punts buffered reads from
+  tmpfs to worker threads).
+- Rounds interleaved, in-process and shared taking turns, medians.
+- bench.sh requires `--ats` and counts one process's CPU, so it needs a
+  burrow-only mode and a second process to count; or a script of its
+  own, as tools/bench-h2-parent.sh is.
+
+## RDMA (later)
+
+On one machine RDMA adds nothing: a burrow and the cache process can
+already share memory and descriptors, which is what the second data
+path does. It fits between machines, in three places:
+
+- **A cache shared across hosts.** burrows on several hosts use one
+  cache process's store. The second data path's shape carries over:
+  a small message asks for a key, the answer gives a location, a
+  length and a seq, a one-sided RDMA READ copies the body with no CPU
+  on the cache's host, and the seq is checked again after the read.
+  But RDMA reads memory, not disk. Bodies would have to be in
+  registered memory on the cache's host (a RAM tier there), or the
+  store on NVMe over Fabrics, where burrows read blocks and only the
+  cache process writes.
+- **Between tiers.** A child and its parent burrow move bodies over
+  TCP and HTTP/2 now. Most of the child's and parent's CPU for 1 MiB
+  bodies goes to moving bytes, which RDMA would take off the CPU.
+- **Not to clients:** they speak HTTP over TCP.
+
+What it costs: RoCE or InfiniBand NICs; libibverbs beside io_uring,
+which has no RDMA operations (its completion channel is a descriptor
+io_uring can poll); no TLS, so the rack network is the trust boundary.
+
+What to do now: make the protocol between a burrow and the cache
+process ask for a location and check a seq after reading, so a
+transport other than a Unix socket could be put under it later. Build
+nothing RDMA until a cache shared across hosts, or bulk transfer
+between tiers, is a goal.
+
+## Open
+
+- **Management ports:** the proposal above (one TCP port on `burrow
+  migrate`, a Unix socket per instance) is not yet agreed. Config
+  writes through the front door are.
+- **The data path:** through the socket, or burrows reading the files
+  (above); decided by step 3's numbers.
+- **Naming:** the existing command line takes `-format-disk` as its
+  first argument. Do the subcommands follow that (`-migrate`,
+  `-cache`) or read as words (`burrow migrate`)?
+
+## Steps
+
+1. **What the transport needs.** Unix-socket listen, connect and
+   accept, and `sendmsg` with SCM_RIGHTS, under both backends (the
+   io_uring fork has Unix sockets and SENDMSG, but std's `net_send` is
+   a TODO there). The access log's socket output rests on the same.
+2. **The boundary in-process.** Put `DiskTier`'s operations behind an
+   interface burrow calls, still in-process, with no change in
+   behaviour. Benchmark it against main to show it costs nothing.
+3. **The cache process, first data path.** `burrow cache` and a client
+   speaking to it over a Unix socket. tools/check-disk.sh and the
+   disk tier's tests pass against it. Benchmark disk hits and misses
+   against the in-process tier, as "Comparing it with the in-process
+   tier" says.
+4. **Two burrows on one cache.** Tombstones passed on to every burrow;
+   a test that an invalidation through one is seen through the other.
+5. **Retiring and idle** on the management socket, with tests: retiring
+   closes connections after their responses (HTTP/1.1 and HTTP/2),
+   can be cleared, and idle is reported only once everything is done.
+   Children retry what a retiring parent refused.
+6. **Steering.** The BPF program and `burrow migrate`, with its TCP
+   management port (dispatch to instances, config writes and reloads
+   for all of them) and the instances' Unix sockets: start the new
+   instance, move the percentage, retire the old one, stop it at idle,
+   move back on a rollback, and move everything to the live instance
+   when a cache process dies. A check script that upgrades a burrow
+   under load (h2load) and counts failed requests: none.
+7. **Upgrading the cache process:** following the log, the hand-over,
+   the writer's lock. A check that upgrades it under load and counts
+   disk misses that should have been hits: none.
+8. **The second data path**, if step 3's numbers ask for it.
