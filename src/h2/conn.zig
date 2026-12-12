@@ -152,6 +152,7 @@ pub const Conn = struct {
         std.debug.assert(c.streams.count() == 0);
         c.streams.deinit(c.gpa);
         c.decoder.deinit();
+        c.encoder.deinit(c.gpa);
         c.field_block.deinit(c.gpa);
         c.block.deinit(c.gpa);
         c.scratch.deinit();
@@ -299,6 +300,7 @@ pub const Conn = struct {
         defer c.mutex.unlock(c.io);
         const old = c.peer.initial_window_size;
         c.peer.apply(s);
+        c.encoder.setPeerLimit(c.peer.header_table_size);
         // §6.9.2: a new initial window changes every stream's by the
         // difference.
         const delta = @as(i64, c.peer.initial_window_size) - old;
@@ -521,7 +523,8 @@ pub const Conn = struct {
         const max = try c.lockOut();
         defer c.unlockOut();
         c.block.clearRetainingCapacity();
-        c.encoder.encode(&c.block, c.gpa, &.{.{ .name = ":status", .value = status }}) catch return error.OutOfMemory;
+        // A block encoded and not sent parts the tables (the encoder's).
+        c.encoder.encode(&c.block, c.gpa, &.{.{ .name = ":status", .value = status }}) catch return c.failOut();
         frame.writeHeaders(c.out, id, c.block.items, true, max) catch return c.failOut();
         c.out.flush() catch return c.failOut();
     }
@@ -676,6 +679,12 @@ pub const Stream = struct {
     continued: bool = false,
     /// The final response's END_STREAM went.
     ended: bool = false,
+    /// A streamed body's bytes still to send, where its length is known:
+    /// the DATA frame that sends the last of them carries END_STREAM.
+    body_left: ?u64 = null,
+    /// Its HEADERS wait in the connection's buffer for the body's first
+    /// DATA: flushed before any wait for a window.
+    unflushed: bool = false,
     /// A final response's HEADERS went.
     responded: bool = false,
     body_reader: Io.Reader,
@@ -856,7 +865,7 @@ pub const Stream = struct {
         // §10.1.1).
         if (s.expect_continue and !s.continued) {
             s.continued = true;
-            s.sendHeaders("100", &.{}, null, false) catch return error.ReadFailed;
+            s.sendHeaders("100", &.{}, null, false, true) catch return error.ReadFailed;
         }
         c.mutex.lockUncancelable(c.io);
         var n: usize = 0;
@@ -910,18 +919,24 @@ pub const Stream = struct {
     /// The final response, all of it.
     pub fn respond(s: *Stream, status: u16, headers: []const Header, body: []const u8) !void {
         const end = s.head or body.len == 0;
-        try s.sendHeaders(try s.statusText(status), headers, body.len, end);
+        // Flushed with the body's DATA, in one write.
+        try s.sendHeaders(try s.statusText(status), headers, body.len, end, end);
         if (!end) try s.sendData(body, true);
     }
 
     /// A 304, 204 or 1xx: HEADERS alone (a 1xx not ending the stream).
     pub fn respondNoBody(s: *Stream, status: u16, headers: []const Header) !void {
-        try s.sendHeaders(try s.statusText(status), headers, null, status >= 200);
+        try s.sendHeaders(try s.statusText(status), headers, null, status >= 200, true);
     }
 
     /// The response's HEADERS, its body to come through the `BodyWriter`.
     pub fn respondStreaming(s: *Stream, status: u16, headers: []const Header, length: ?u64) !BodyWriter {
-        try s.sendHeaders(try s.statusText(status), headers, length, s.head);
+        const end = s.head or length == 0;
+        // Not flushed if a body follows: it goes with the body's first
+        // DATA (as HTTP/1.1's head waits in its buffer for the body), or
+        // with any other stream's next frame.
+        try s.sendHeaders(try s.statusText(status), headers, length, end, end);
+        if (!end) s.body_left = length;
         const buffer: []u8 = if (s.head) &.{} else try s.arena_state.allocator().alloc(u8, body_buffer_len);
         return .{ .stream = s, .writer = .{
             .buffer = buffer,
@@ -936,7 +951,7 @@ pub const Stream = struct {
     /// Sends a HEADERS frame (and CONTINUATION frames): `:status`, then
     /// `headers` without the fields HTTP/2 has no place for (§8.2.2), and
     /// `content-length: length` in place of any given.
-    fn sendHeaders(s: *Stream, status: []const u8, headers: []const Header, length: ?u64, end_stream: bool) !void {
+    fn sendHeaders(s: *Stream, status: []const u8, headers: []const Header, length: ?u64, end_stream: bool, flush: bool) !void {
         const c = s.conn;
         const arena = s.arena_state.allocator();
         var list: std.ArrayList(Field) = try .initCapacity(arena, headers.len + 2);
@@ -952,9 +967,10 @@ pub const Stream = struct {
         const max = try c.lockOutFor(s);
         defer c.unlockOut();
         c.block.clearRetainingCapacity();
-        try c.encoder.encode(&c.block, c.gpa, list.items);
+        // A block encoded and not sent parts the tables (the encoder's).
+        c.encoder.encode(&c.block, c.gpa, list.items) catch return c.failOut();
         frame.writeHeaders(c.out, s.id, c.block.items, end_stream, max) catch return c.failOut();
-        c.out.flush() catch return c.failOut();
+        if (flush) c.out.flush() catch return c.failOut() else s.unflushed = true;
         const frames = (c.block.items.len + max - 1) / max;
         s.tally.add(c.block.items.len + frame.header_len * @max(frames, 1));
         if (status[0] != '1') s.responded = true;
@@ -963,8 +979,11 @@ pub const Stream = struct {
 
     /// Sends `bytes` as DATA frames, as the windows allow, the last with
     /// END_STREAM if `end`.
-    fn sendData(s: *Stream, bytes: []const u8, end: bool) Io.Writer.Error!void {
+    fn sendData(s: *Stream, bytes: []const u8, end_asked: bool) Io.Writer.Error!void {
         const c = s.conn;
+        if (s.ended) return;
+        // The last of a body of known length ends the stream.
+        const end = end_asked or if (s.body_left) |l| l == bytes.len else false;
         var rest = bytes;
         while (true) {
             var n: usize = 0;
@@ -982,6 +1001,18 @@ pub const Stream = struct {
                         s.send_window -= @intCast(n);
                         break;
                     }
+                    if (s.unflushed) {
+                        // The client has the head while the body waits.
+                        c.mutex.unlock(c.io);
+                        {
+                            _ = c.lockOutFor(s) catch return error.WriteFailed;
+                            defer c.unlockOut();
+                            c.out.flush() catch return c.failWrite();
+                        }
+                        s.unflushed = false;
+                        c.mutex.lockUncancelable(c.io);
+                        continue;
+                    }
                     c.cond.waitUncancelable(c.io, &c.mutex);
                 }
                 c.mutex.unlock(c.io);
@@ -994,8 +1025,10 @@ pub const Stream = struct {
                 c.out.writeAll(rest[0..n]) catch return c.failWrite();
                 c.out.flush() catch return c.failWrite();
             }
+            s.unflushed = false;
             s.tally.add(frame.header_len + n);
             s.deadline.renew();
+            if (s.body_left) |*l| l.* -|= n;
             rest = rest[n..];
             if (last) {
                 s.ended = true;
@@ -1240,6 +1273,7 @@ test "streams are served at once, bodies read and written, fields as HTTP/1.1 pa
     const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
     var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
     defer cl.decoder.deinit();
+    defer cl.encoder.deinit(testing.allocator);
     defer cl.block.deinit(testing.allocator);
     cl.in = stream.reader(io, &cl.rbuf);
     cl.out = stream.writer(io, &cl.wbuf);

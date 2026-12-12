@@ -116,33 +116,53 @@ asks a child burrow, which stores nothing and asks a parent burrow for
 everything; the parent answers from its memory cache. Only how the child
 asks the parent changes: `h1` HTTP/1.1, `h2` HTTP/2 by prior knowledge,
 `h1s` and `h2s` the same over TLS. The child, the parent and h2load had
-4 CPUs (2 physical cores) each; burrow ee4cc5b, ReleaseFast, io_uring;
-`--rounds 3`, medians. Every measured request was a hit at the parent and
+4 CPUs (2 physical cores) each; burrow with this section's last
+revision (HTTP/2 tuned, below), ReleaseFast, io_uring; `--rounds 2`,
+medians. Every measured request was a hit at the parent and
 none reached the origin; none failed. conns is the most child-to-parent
 connections seen while measuring (for HTTP/1.1, idle ones from before
 count too).
 
 | scenario | variant | req/s | p50 ms | p99 ms | child cpu-s/10k | parent cpu-s/10k | conns |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 1k, 64 at once | h1 | 144137 | 0.42 | 0.73 | 0.237 | 0.062 | 100 |
-| | h2 | 86684 | 0.38 | 3.09 | 0.340 | 0.144 | 4 |
-| | h1s | 117733 | 0.52 | 0.88 | 0.294 | 0.098 | 64 |
-| | h2s | 73324 | 0.66 | 2.42 | 0.429 | 0.231 | 4 |
-| 1m, 64 at once | h1 | 4004 | 15.37 | 28.55 | 9.050 | 3.717 | 64 |
-| | h2 | 4006 | 14.61 | 28.41 | 8.567 | 4.817 | 4 |
-| | h1s | 3262 | 19.43 | 22.53 | 11.233 | 5.300 | 64 |
-| | h2s | 2612 | 14.91 | 106.70 | 14.200 | 7.667 | 4 |
-| 1k, 1000 at once | h1 | 66106 | 12.60 | 49.97 | 0.469 | 0.110 | 579 |
-| | h2 | 58129 | 14.33 | 58.04 | 0.591 | 0.166 | 4 |
-| | h1s | 30681 | 10.81 | 272.00 | 1.056 | 1.212 | 996 |
-| | h2s | 51856 | 16.05 | 61.56 | 0.647 | 0.243 | 4 |
+| 1k, 64 at once | h1 | 146910 | 0.41 | 0.74 | 0.231 | 0.062 | 64 |
+|  | h2 | 95424 | 0.37 | 2.68 | 0.309 | 0.086 | 4 |
+|  | h1s | 118342 | 0.52 | 0.85 | 0.293 | 0.098 | 64 |
+|  | h2s | 79048 | 0.58 | 2.19 | 0.374 | 0.146 | 4 |
+| 1m, 64 at once | h1 | 3952 | 15.52 | 30.20 | 9.242 | 3.817 | 63 |
+|  | h2 | 4037 | 14.38 | 39.69 | 8.408 | 4.508 | 4 |
+|  | h1s | 3272 | 19.38 | 22.39 | 11.267 | 5.609 | 64 |
+|  | h2s | 2621 | 13.86 | 99.64 | 14.117 | 7.600 | 4 |
+| 1k, 1000 at once | h1 | 66532 | 12.48 | 49.25 | 0.466 | 0.111 | 646 |
+|  | h2 | 59138 | 13.69 | 60.60 | 0.573 | 0.108 | 4 |
+|  | h1s | 23500 | 14.84 | 311.69 | 1.246 | 1.560 | 974 |
+|  | h2s | 54658 | 14.96 | 62.75 | 0.613 | 0.177 | 4 |
 
 HTTP/2 holds one connection per child thread (4) however many requests
 are in progress, where HTTP/1.1 needs one each. Over TLS with 1000 at
 once, that is the difference: HTTP/1.1 kept making TLS connections (p99
-272 ms, the parent's CPU per request 5 times HTTP/2's). Elsewhere HTTP/2
-costs more CPU per request at both ends (small bodies: 1.4 times at the
-child, 2 to 2.4 times at the parent) and gives a worse p99 at 64 at once;
-1 MiB bodies over TLS are slower. Each request's body goes through the
-connection's reader task as DATA frames of 16 KiB at most, where HTTP/1.1
-reads its own socket: tuning that is still to do.
+312 ms, the parent's CPU per request 9 times HTTP/2's). With 1000 at once
+in the clear the parent spends no more on HTTP/2 than on HTTP/1.1.
+
+Before the tuning (ee4cc5b, `--rounds 3`), small bodies at 64 at once cost
+the parent 0.144 (h2) and 0.231 (h2s) cpu-s/10k, and the child 0.340 and
+0.429, at 86684 and 73324 req/s. Three changes brought those down:
+- the parent writes a small response in one write: HEADERS wait in the
+  buffer for the body's first DATA (unless that DATA must wait for a
+  window), and the DATA frame that completes a body of known length
+  carries END_STREAM, where it took three before (HEADERS, DATA, an empty
+  DATA to end the stream). Its kernel time per request halved;
+- HPACK's Huffman decoding a nibble at a time from a table, not a bit at
+  a time, and the static table looked up by name, not scanned;
+- the encoder keeps a dynamic table (RFC 7541 §2.3.2), so fields that
+  repeat go as one byte: a parent's response HEADERS of 98 bytes, 22 on a
+  connection's later responses. It saves bytes more than CPU here, on
+  loopback.
+
+HTTP/2 still costs more per request than HTTP/1.1 at the child (about 1.35
+times at 1 KiB), likely because each request's HEADERS are flushed on
+their own and every stream waiting on a connection is woken by any frame
+for it: on io_uring the child makes about four more futex operations a
+request over HTTP/2. 1 MiB bodies over TLS are slower, and their
+p99 worse: each body goes through the connection's reader as DATA frames
+of 16 KiB at most, each written and flushed on its own.

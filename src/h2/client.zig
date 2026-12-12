@@ -204,6 +204,7 @@ pub const Conn = struct {
         std.debug.assert(c.streams.count() == 0);
         c.streams.deinit(c.gpa);
         c.decoder.deinit();
+        c.encoder.deinit(c.gpa);
         c.field_block.deinit(c.gpa);
         c.block.deinit(c.gpa);
         c.scratch.deinit();
@@ -479,6 +480,7 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         const old = c.peer.initial_window_size;
         c.peer.apply(s);
+        c.encoder.setPeerLimit(c.peer.header_table_size);
         // §6.9.2: a new initial window changes every stream's by the
         // difference.
         const delta = @as(i64, c.peer.initial_window_size) - old;
@@ -991,10 +993,6 @@ pub const Stream = struct {
         {
             const protect = c.lockWriter();
             defer c.unlockWriter(protect);
-            // Before the stream has a number: one that fails here was
-            // never opened (no dynamic table, so the order is free).
-            c.block.clearRetainingCapacity();
-            c.encoder.encode(&c.block, c.gpa, list) catch return error.OutOfMemory;
             c.mutex.lockUncancelable(c.io);
             if (!c.usableLocked()) {
                 c.mutex.unlock(c.io);
@@ -1004,6 +1002,14 @@ pub const Stream = struct {
                 c.mutex.unlock(c.io);
                 return error.OutOfMemory;
             };
+            c.mutex.unlock(c.io);
+            // Only once it will go (the writer held throughout): every
+            // block encoded must reach the parent, in order, or the
+            // tables part (the encoder's dynamic table). One that fails
+            // here leaves the stream unopened, and the connection no use.
+            c.block.clearRetainingCapacity();
+            c.encoder.encode(&c.block, c.gpa, list) catch return c.failOut();
+            c.mutex.lockUncancelable(c.io);
             s.id = @intCast(c.next_id);
             c.next_id += 2;
             c.opened += 1;
@@ -1469,6 +1475,7 @@ const RawServer = struct {
     fn deinit(r: *RawServer) void {
         r.stream.close(testing.io);
         r.decoder.deinit();
+        r.encoder.deinit(testing.allocator);
         r.block.deinit(testing.allocator);
         r.arena.deinit();
     }

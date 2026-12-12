@@ -8,13 +8,15 @@
 //! whole, so the table stays in step with the peer's, and the result says
 //! the list was too large (RFC 9113 §4.3, §6.5.2).
 //!
-//! `Encoder` makes header blocks. It never adds to its dynamic table: its
-//! first block sets the table's size to 0 (§4.2 lets an encoder use less
-//! than the peer allows), so no later change to the peer's setting can
-//! require an update. Fields go out as static-table references where one
-//! matches, else as literals not indexed; credentials and cookies as
-//! never indexed (§7.1.3). Names are written in lower case (RFC 9113
-//! §8.2.1).
+//! `Encoder` makes header blocks. Fields go out as references to the
+//! static or dynamic table where one matches; else as literals the peer
+//! adds to its table (and this side to its copy of it), but for values
+//! that seldom repeat (`not_indexed`), large ones, and credentials and
+//! cookies, which go never indexed (§7.1.3). The table is at most 4096
+//! bytes, less if the peer's SETTINGS_HEADER_TABLE_SIZE says so (§4.2).
+//! Blocks must reach the peer in the order they were made, and every one
+//! made must: the two tables move together. Names are written in lower
+//! case (RFC 9113 §8.2.1).
 
 const std = @import("std");
 const Field = @import("../http.zig").Field;
@@ -116,8 +118,109 @@ const canonical: Canonical = blk: {
     break :blk c;
 };
 
-/// Decodes a Huffman-coded string into `out`, which it appends to.
+/// The code's tree walked four bits at a time: a state is an inner node
+/// (0 the root); for each state and nibble, the state after it, and the
+/// symbol it completes, if any. The shortest code is 5 bits, so a nibble
+/// completes at most one.
+const Nibble = packed struct(u16) {
+    next: u8,
+    /// `sym` is emitted.
+    emit: bool,
+    /// The nibble reaches EOS (§5.2: an error).
+    fail: bool,
+    _: u6 = 0,
+};
+
+const Fsm = struct {
+    step: [256][16]Nibble,
+    sym: [256][16]u8,
+    /// A string may end in this state: at the root, or within at most 7
+    /// bits of EOS's leading ones (§5.2's padding).
+    accept: [256]bool,
+};
+
+const fsm: Fsm = blk: {
+    @setEvalBranchQuota(2_000_000);
+    // The tree: inner nodes by index, children an inner node's index or
+    // a leaf's symbol.
+    const Child = union(enum) { none, inner: u16, leaf: u16 };
+    var kids: [256][2]Child = @splat(.{ .none, .none });
+    var depth: [256]u8 = @splat(0);
+    var ones: [256]bool = @splat(false);
+    ones[0] = true;
+    var nodes: u16 = 1;
+    for (tables.huffman, 0..) |code, sym| {
+        var node: u16 = 0;
+        var i: u8 = code.len;
+        while (i > 1) {
+            i -= 1;
+            const bit = (code.code >> i) & 1;
+            switch (kids[node][bit]) {
+                .none => {
+                    kids[node][bit] = .{ .inner = nodes };
+                    depth[nodes] = depth[node] + 1;
+                    ones[nodes] = ones[node] and bit == 1;
+                    node = nodes;
+                    nodes += 1;
+                },
+                .inner => |n| node = n,
+                .leaf => @compileError("Huffman code is not prefix-free"),
+            }
+        }
+        kids[node][code.code & 1] = .{ .leaf = sym };
+    }
+    if (nodes != 256) @compileError("Huffman tree is not 256 inner nodes");
+    var f: Fsm = .{ .step = undefined, .sym = @splat(@splat(0)), .accept = undefined };
+    for (0..256) |state| {
+        f.accept[state] = state == 0 or (ones[state] and depth[state] <= 7);
+        for (0..16) |nib| {
+            var node: u16 = state;
+            var t: Nibble = .{ .next = 0, .emit = false, .fail = false };
+            var b: u3 = 4;
+            while (b > 0) {
+                b -= 1;
+                switch (kids[node][(nib >> b) & 1]) {
+                    .none => unreachable,
+                    .inner => |n| node = n,
+                    .leaf => |sym| {
+                        if (sym == 256) t.fail = true else {
+                            t.emit = true;
+                            f.sym[state][nib] = sym;
+                        }
+                        node = 0;
+                    },
+                }
+            }
+            t.next = node;
+            f.step[state][nib] = t;
+        }
+    }
+    break :blk f;
+};
+
+/// Decodes a Huffman-coded string into `out`, which it appends to: a
+/// nibble at a time (`fsm`).
 fn huffmanDecode(in: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator) Error!void {
+    // Each byte decodes to at most 1.6 (at 5 bits a symbol).
+    try out.ensureUnusedCapacity(gpa, in.len * 8 / 5 + 1);
+    var state: u8 = 0;
+    for (in) |byte| {
+        inline for (.{ byte >> 4, byte & 15 }) |nib| {
+            const t = fsm.step[state][nib];
+            // §5.2: the EOS symbol in a string is an error.
+            if (t.fail) return error.CompressionError;
+            if (t.emit) out.appendAssumeCapacity(fsm.sym[state][nib]);
+            state = t.next;
+        }
+    }
+    // §5.2: padding is at most 7 bits, and the most significant bits of
+    // EOS (all ones).
+    if (!fsm.accept[state]) return error.CompressionError;
+}
+
+/// `huffmanDecode` a bit at a time, by the canonical code: what the tests
+/// check it against.
+fn huffmanDecodeBits(in: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator) Error!void {
     var code: u32 = 0;
     var len: u5 = 0;
     for (in) |byte| {
@@ -368,33 +471,195 @@ pub const Decoder = struct {
 /// Fields whose values are not to be indexed by anyone (§7.1.3).
 const never_indexed = [_][]const u8{ "authorization", "proxy-authorization", "cookie", "set-cookie" };
 
+/// A name in the static table: its first index, the entries of it that
+/// have values, and whether its values are never to be indexed.
+const StaticValue = struct { value: []const u8, index: u8 };
+const StaticName = struct {
+    first: u8,
+    values: []const StaticValue = &.{},
+    never: bool = false,
+};
+
+/// Every name of the static table, and the never-indexed ones, by name
+/// in any case: one lookup a field, not a scan of the table.
+const static_names = blk: {
+    @setEvalBranchQuota(100_000);
+    const KV = struct { []const u8, StaticName };
+    var kvs: []const KV = &.{};
+    for (tables.static, 1..) |e, i| {
+        const seen = for (kvs) |kv| {
+            if (std.mem.eql(u8, kv[0], e.name)) break true;
+        } else false;
+        if (seen) continue;
+        var values: []const StaticValue = &.{};
+        for (tables.static[i - 1 ..], i..) |e2, j| {
+            if (std.mem.eql(u8, e2.name, e.name) and e2.value.len > 0) values = values ++ .{StaticValue{ .value = e2.value, .index = j }};
+        }
+        const never = for (never_indexed) |n| {
+            if (std.mem.eql(u8, n, e.name)) break true;
+        } else false;
+        kvs = kvs ++ .{KV{ e.name, .{ .first = i, .values = values, .never = never } }};
+    }
+    for (never_indexed) |n| {
+        const seen = for (kvs) |kv| {
+            if (std.mem.eql(u8, kv[0], n)) break true;
+        } else false;
+        if (!seen) kvs = kvs ++ .{KV{ n, .{ .first = 0, .never = true } }};
+    }
+    break :blk std.StaticStringMapWithEql(StaticName, std.static_string_map.eqlAsciiIgnoreCase).initComptime(kvs);
+};
+
+/// Fields not worth a place in the table: each value is nearly always
+/// new (a length, a validator, a date of change, a request's own id or
+/// path, a range), and would push out ones that repeat.
+const not_indexed = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{":path"},         .{"content-length"},    .{"etag"},     .{"last-modified"},
+    .{"age"},           .{"x-request-id"},      .{"range"},    .{"content-range"},
+    .{"if-none-match"}, .{"if-modified-since"}, .{"if-range"},
+});
+
 /// Makes header blocks; see the file's comment.
 pub const Encoder = struct {
-    /// The size update (to 0) went out, in the first block.
-    sized: bool = false,
+    /// The table as the peer's decoder holds it, made at the first block
+    /// (with the allocator `encode` is given, which must be the same).
+    table: ?Table = null,
+    /// Entries ever added: the newest is number `added - 1`, and number
+    /// `n` is dynamic index `added - n` while in the table.
+    added: u64 = 0,
+    /// Each entry's number, by its name and value, and the newest entry's
+    /// number by each name alone; entries leave both as they are evicted.
+    by_field: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    by_name: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// The peer's SETTINGS_HEADER_TABLE_SIZE, latest and least since the
+    /// last block (set by the connection's reader, read by `encode`).
+    peer_limit: std.atomic.Value(u32) = .init(default_limit),
+    peer_least: std.atomic.Value(u32) = .init(default_limit),
 
-    /// Appends the block for `fields` to `out`.
+    /// The size a table starts at (RFC 9113 §6.5.2), and the most this
+    /// encoder uses, whatever the peer allows.
+    pub const default_limit = 4096;
+
+    pub fn deinit(e: *Encoder, gpa: std.mem.Allocator) void {
+        if (e.table) |*t| t.deinit(gpa);
+        e.by_field.deinit(gpa);
+        e.by_name.deinit(gpa);
+        e.* = .{};
+    }
+
+    /// The peer's SETTINGS_HEADER_TABLE_SIZE changed: the next block
+    /// starts with the size updates that requires (§4.2).
+    pub fn setPeerLimit(e: *Encoder, limit: u32) void {
+        e.peer_limit.store(limit, .release);
+        _ = e.peer_least.fetchMin(limit, .acq_rel);
+    }
+
+    fn nameHash(name: []const u8) u64 {
+        return std.hash.Wyhash.hash(1, name);
+    }
+
+    /// Of a field: its value's, seeded with its name's.
+    fn fieldHash(name_hash: u64, value: []const u8) u64 {
+        return std.hash.Wyhash.hash(name_hash, value);
+    }
+
+    /// Entry number `n`, if still in the table.
+    fn live(e: *const Encoder, n: u64) ?tables.Entry {
+        const t = &e.table.?;
+        if (n >= e.added or e.added - n > t.len) return null;
+        return t.get(@intCast(e.added - n));
+    }
+
+    /// Drops the oldest entry, and its numbers.
+    fn evictOldest(e: *Encoder, gpa: std.mem.Allocator) void {
+        const t = &e.table.?;
+        const n = e.added - t.len;
+        const old = t.get(t.len).?;
+        const nh = nameHash(old.name);
+        const fh = fieldHash(nh, old.value);
+        if (e.by_field.get(fh)) |m| if (m == n) {
+            _ = e.by_field.remove(fh);
+        };
+        if (e.by_name.get(nh)) |m| if (m == n) {
+            _ = e.by_name.remove(nh);
+        };
+        t.evict(gpa);
+    }
+
+    fn setMax(e: *Encoder, gpa: std.mem.Allocator, max: usize) void {
+        const t = &e.table.?;
+        while (t.size > max) e.evictOldest(gpa);
+        t.setMax(gpa, max);
+    }
+
+    /// Adds `name` (lower case) and `value` as the peer's decoder will.
+    fn add(e: *Encoder, gpa: std.mem.Allocator, name: []const u8, value: []const u8) Error!void {
+        const t = &e.table.?;
+        const size = fieldSize(name, value);
+        try e.by_field.ensureUnusedCapacity(gpa, 1);
+        try e.by_name.ensureUnusedCapacity(gpa, 1);
+        while (t.len > 0 and t.size + size > t.max_size) e.evictOldest(gpa);
+        // An entry larger than the table empties it, and is not added
+        // (§4.4).
+        if (size > t.max_size) return;
+        try t.add(gpa, name, value);
+        const n = e.added;
+        e.added += 1;
+        const nh = nameHash(name);
+        e.by_field.putAssumeCapacity(fieldHash(nh, value), n);
+        e.by_name.putAssumeCapacity(nh, n);
+    }
+
+    /// Appends the block for `fields` to `out`. On error the table may
+    /// no longer match the peer's: the connection is no use.
     pub fn encode(e: *Encoder, out: *std.ArrayList(u8), gpa: std.mem.Allocator, fields: []const Field) Error!void {
-        if (!e.sized) {
-            try writeInt(out, gpa, 0x20, 5, 0);
-            e.sized = true;
+        if (e.table == null) e.table = try .init(gpa, default_limit);
+        // §4.2: the least size the peer allowed since the last block, if
+        // under the table's, then the size to use now.
+        const latest = e.peer_limit.load(.acquire);
+        const least = e.peer_least.swap(latest, .acq_rel);
+        const want: usize = @min(latest, default_limit);
+        if (least < want or want != e.table.?.max_size) {
+            if (least < want) {
+                try writeInt(out, gpa, 0x20, 5, least);
+                e.setMax(gpa, least);
+            }
+            try writeInt(out, gpa, 0x20, 5, want);
+            e.setMax(gpa, want);
         }
-        for (fields) |f| {
-            var name_index: usize = 0;
-            for (tables.static, 1..) |s, i| {
-                if (!std.ascii.eqlIgnoreCase(s.name, f.name)) continue;
-                if (std.mem.eql(u8, s.value, f.value)) {
-                    // §6.1: the whole field is in the static table.
-                    try writeInt(out, gpa, 0x80, 7, i);
-                    break;
+        var lower_buf: [256]u8 = undefined;
+        fields: for (fields) |f| {
+            const known = static_names.get(f.name) orelse StaticName{ .first = 0 };
+            for (known.values) |v| if (std.mem.eql(u8, v.value, f.value)) {
+                // §6.1: the whole field is in the static table.
+                try writeInt(out, gpa, 0x80, 7, v.index);
+                continue :fields;
+            };
+            // Names go in lower case (RFC 9113 §8.2.1), and are kept so.
+            const name = if (f.name.len <= lower_buf.len) std.ascii.lowerString(lower_buf[0..f.name.len], f.name) else null;
+            const indexable = name != null and !known.never and not_indexed.get(f.name) == null and
+                fieldSize(f.name, f.value) <= e.table.?.max_size / 2;
+            const nh = if (name) |n| nameHash(n) else 0;
+            if (name) |n| if (e.by_field.get(fieldHash(nh, f.value))) |num| if (e.live(num)) |en| {
+                if (std.mem.eql(u8, en.name, n) and std.mem.eql(u8, en.value, f.value)) {
+                    // §6.1: the whole field is in the dynamic table.
+                    try writeInt(out, gpa, 0x80, 7, tables.static.len + e.added - num);
+                    continue :fields;
                 }
-                if (name_index == 0) name_index = i;
+            };
+            var name_index: u64 = known.first;
+            if (name_index == 0) if (name) |n| if (e.by_name.get(nh)) |num| if (e.live(num)) |en| {
+                if (std.mem.eql(u8, en.name, n)) name_index = tables.static.len + e.added - num;
+            };
+            if (indexable) {
+                // §6.2.1: a literal the peer adds to its table, as this
+                // side does.
+                try writeInt(out, gpa, 0x40, 6, name_index);
+                if (name_index == 0) try writeString(out, gpa, name.?, false);
+                try writeString(out, gpa, f.value, false);
+                try e.add(gpa, name.?, f.value);
             } else {
-                const never = for (never_indexed) |n| {
-                    if (std.ascii.eqlIgnoreCase(n, f.name)) break true;
-                } else false;
                 // §6.2.2 without indexing, §6.2.3 never indexed.
-                try writeInt(out, gpa, if (never) 0x10 else 0x00, 4, name_index);
+                try writeInt(out, gpa, if (known.never) 0x10 else 0x00, 4, name_index);
                 if (name_index == 0) try writeString(out, gpa, f.name, true);
                 try writeString(out, gpa, f.value, false);
             }
@@ -494,6 +759,47 @@ test "Huffman: padding and EOS are checked (§5.2)" {
     out.clearRetainingCapacity();
     try huffmanDecode("", &out, gpa);
     try testing.expectEqual(0, out.items.len);
+}
+
+test "Huffman: the nibble decoder agrees with the bitwise one on any bytes" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x48504143);
+    const rand = prng.random();
+    var a: std.ArrayList(u8) = .empty;
+    defer a.deinit(gpa);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    var buf: [40]u8 = undefined;
+    var oks: usize = 0;
+    for (0..200_000) |i| {
+        const in = buf[0 .. i % buf.len];
+        rand.bytes(in);
+        // Mostly ones, to reach EOS's long codes and the padding's edge.
+        if (i % 3 == 0) for (in) |*x| {
+            x.* |= rand.int(u8);
+        };
+        a.clearRetainingCapacity();
+        b.clearRetainingCapacity();
+        const ra = huffmanDecode(in, &a, gpa);
+        const rb = huffmanDecodeBits(in, &b, gpa);
+        if (rb) |_| {
+            try ra;
+            try testing.expectEqualStrings(b.items, a.items);
+            oks += 1;
+        } else |err| try testing.expectError(err, ra);
+    }
+    // Random strings, coded and decoded.
+    var text: [64]u8 = undefined;
+    for (0..20_000) |i| {
+        const t = text[0 .. i % text.len];
+        rand.bytes(t);
+        a.clearRetainingCapacity();
+        try huffmanEncode(t, &a, gpa);
+        b.clearRetainingCapacity();
+        try huffmanDecode(a.items, &b, gpa);
+        try testing.expectEqualSlices(u8, t, b.items);
+    }
+    try testing.expect(oks > 1000);
 }
 
 fn expectFields(want: []const tables.Entry, got: []const Field) !void {
@@ -656,6 +962,7 @@ test "the encoder: static references, literals, lower-case names, round trip" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var e: Encoder = .{};
+    defer e.deinit(gpa);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     const fields = [_]Field{
@@ -665,10 +972,12 @@ test "the encoder: static references, literals, lower-case names, round trip" {
         .{ .name = "Set-Cookie", .value = "a=1" },
         .{ .name = "cache-control", .value = "" },
         .{ .name = "x-empty", .value = "" },
+        .{ .name = "Content-Length", .value = "123" },
     };
     try e.encode(&out, gpa, &fields);
-    // The size update to 0, then :status 200 as static index 8.
-    try testing.expectEqualSlices(u8, &.{ 0x20, 0x88 }, out.items[0..2]);
+    // No size update (the table starts at the peer's 4096), then :status
+    // 200 as static index 8.
+    try testing.expectEqual(0x88, out.items[0]);
     var d: Decoder = try .init(gpa, 4096);
     defer d.deinit();
     const r = try d.decode(arena.allocator(), out.items, 1 << 20);
@@ -678,14 +987,93 @@ test "the encoder: static references, literals, lower-case names, round trip" {
         try testing.expectEqualStrings(std.ascii.lowerString(&lower, f.name), g.name);
         try testing.expectEqualStrings(f.value, g.value);
     }
-    // Nothing was indexed: the peer's table stays empty.
-    try testing.expectEqual(0, d.table.len);
-    // Set-Cookie went never-indexed (0x1N), by its static name (55).
+    // Indexed: content-type, x-custom, cache-control, x-empty, in lower
+    // case; not Set-Cookie (never indexed: 0x1N, by its static name 55)
+    // nor Content-Length (not worth it).
+    try testing.expectEqual(4, d.table.len);
+    try testing.expectEqualStrings("x-empty", d.table.get(1).?.name);
+    try testing.expectEqualStrings("content-type", d.table.get(4).?.name);
     try testing.expect(std.mem.indexOf(u8, out.items, &.{ 0x1f, 0x28 }) != null);
-    // The second block has no size update.
+    try testing.expectEqual(e.table.?.len, d.table.len);
+    // The second block: those four as one byte each.
     out.clearRetainingCapacity();
-    try e.encode(&out, gpa, fields[0..1]);
-    try testing.expectEqualSlices(u8, &.{0x88}, out.items);
+    try e.encode(&out, gpa, fields[0..3]);
+    try testing.expectEqualSlices(u8, &.{ 0x88, 0x80 | 65, 0x80 | 64 }, out.items);
+    const r2 = try d.decode(arena.allocator(), out.items, 1 << 20);
+    for (fields[0..3], r2.fields) |f, g| try testing.expectEqualStrings(f.value, g.value);
+}
+
+test "the encoder's table moves with the peer's: eviction, a new value of a name, size updates (§4.2)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var e: Encoder = .{};
+    defer e.deinit(gpa);
+    var d: Decoder = try .init(gpa, 4096);
+    defer d.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var prng: std.Random.DefaultPrng = .init(7541);
+    const rand = prng.random();
+    const names = [_][]const u8{ "x-a", "X-B", "server", "via", "x-long", "date", "etag", "cookie" };
+    var values: [8][300]u8 = undefined;
+    var block: [6]Field = undefined;
+    for (0..3000) |round| {
+        // The peer's limit moves now and then, down and back up.
+        if (round % 97 == 0) e.setPeerLimit(@intCast(rand.uintLessThan(u32, 5000)));
+        if (round % 97 == 1) e.setPeerLimit(4096);
+        for (&block, 0..) |*f, i| {
+            const v = &values[i];
+            // Few distinct values, so most repeat; some long.
+            const len = if (rand.uintLessThan(u8, 10) == 0) 200 + rand.uintLessThan(usize, 100) else 1 + rand.uintLessThan(usize, 12);
+            @memset(v[0..len], 'a' + @as(u8, @intCast(rand.uintLessThan(u8, 4))));
+            f.* = .{ .name = names[rand.uintLessThan(usize, names.len)], .value = v[0..len] };
+        }
+        out.clearRetainingCapacity();
+        try e.encode(&out, gpa, &block);
+        _ = arena.reset(.retain_capacity);
+        const r = try d.decode(arena.allocator(), out.items, 1 << 20);
+        try testing.expectEqual(block.len, r.fields.len);
+        for (block, r.fields) |f, g| try testing.expectEqualStrings(f.value, g.value);
+        // The two tables hold the same, entry for entry.
+        const t = &e.table.?;
+        try testing.expectEqual(t.len, d.table.len);
+        try testing.expectEqual(t.max_size, d.table.max_size);
+        for (1..t.len + 1) |i| {
+            try testing.expectEqualStrings(t.get(i).?.name, d.table.get(i).?.name);
+            try testing.expectEqualStrings(t.get(i).?.value, d.table.get(i).?.value);
+        }
+        // Nothing evicted is still looked up.
+        try testing.expect(e.by_field.count() <= t.len and e.by_name.count() <= t.len);
+    }
+}
+
+test "the encoder signals the least size between blocks, then the size now (§4.2)" {
+    const gpa = testing.allocator;
+    var e: Encoder = .{};
+    defer e.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const f = [_]Field{.{ .name = "x-a", .value = "1" }};
+    try e.encode(&out, gpa, &f);
+    try testing.expectEqual(1, e.table.?.len);
+    // Down to 0 and back between blocks: the entry goes; both sizes are
+    // signalled, the least first.
+    e.setPeerLimit(0);
+    e.setPeerLimit(4096);
+    out.clearRetainingCapacity();
+    try e.encode(&out, gpa, &f);
+    try testing.expectEqualSlices(u8, &.{ 0x20, 0x3f, 0xe1, 0x1f }, out.items[0..4]);
+    // A larger limit than 4096: no update, the table stays at 4096.
+    e.setPeerLimit(65536);
+    out.clearRetainingCapacity();
+    try e.encode(&out, gpa, &f);
+    try testing.expectEqualSlices(u8, &.{0x80 | 62}, out.items);
+    // Lower: one update to it.
+    e.setPeerLimit(100);
+    out.clearRetainingCapacity();
+    try e.encode(&out, gpa, &f);
+    try testing.expectEqualSlices(u8, &.{ 0x3f, 0x45 }, out.items[0..2]);
 }
 
 test "random bytes: errors or fields, never a crash" {
