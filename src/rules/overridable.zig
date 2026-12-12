@@ -167,4 +167,5 @@ pub const settings = [_]Setting{
     .{ .name = "proxy.config.http.bypass_parent", .type = .int },
     .{ .name = "proxy.config.http.reject_head_with_content", .type = .int },
     .{ .name = "proxy.config.ssl.client.CA.rpk.filename", .type = .string },
+    .{ .name = "proxy.config.http.cache.query_method", .type = .int },
 };
