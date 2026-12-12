@@ -1341,6 +1341,10 @@ const TestConn = struct {
     reader: ?Io.Future(void) = null,
     wd: watchdog.Watchdog = undefined,
     wd_task: ?Io.Future(void) = null,
+    /// If set, the socket's deadline for writes (`Options.write_deadline`),
+    /// for this long.
+    write_ms: ?u32 = null,
+    socket_deadline: Deadline = undefined,
 
     fn open(t: *TestConn, address: Io.net.IpAddress, options: Options) !void {
         const io = t.io;
@@ -1349,7 +1353,14 @@ const TestConn = struct {
         t.stream = try address.connect(io, .{ .mode = .stream });
         t.in = t.stream.reader(io, &t.rbuf);
         t.out = t.stream.writer(io, &t.wbuf);
-        try t.conn.init(testing.allocator, io, &t.in.interface, &t.out.interface, &t.payload, options);
+        var opts = options;
+        if (t.write_ms) |ms| {
+            t.socket_deadline = .init(io, t.stream);
+            t.wd.register(&t.socket_deadline);
+            opts.write_deadline = &t.socket_deadline;
+            opts.write_ms = ms;
+        }
+        try t.conn.init(testing.allocator, io, &t.in.interface, &t.out.interface, &t.payload, opts);
         try t.conn.start();
         t.reader = try io.concurrent(Conn.run, .{&t.conn});
     }
@@ -1370,6 +1381,7 @@ const TestConn = struct {
         if (t.reader) |*f| f.await(io);
         t.stream.close(io);
         t.conn.deinit();
+        if (t.write_ms != null) t.wd.unregister(&t.socket_deadline);
         if (t.wd_task) |*f| f.cancel(io);
     }
 };
@@ -1529,6 +1541,11 @@ const RawServer = struct {
 
     fn next(r: *RawServer) !struct { frame.Header, []const u8 } {
         const h: frame.Header = .parse(try r.in.interface.takeArray(frame.header_len));
+        if (h.length > r.payload.len) {
+            // Larger than any frame looked into: passed over.
+            try r.in.interface.discardAll(h.length);
+            return .{ h, &.{} };
+        }
         const p = r.payload[0..h.length];
         try r.in.interface.readSliceAll(p);
         if (h.type == .settings and h.flags & frame.flags.ack != 0) r.acks += 1;
@@ -1585,7 +1602,7 @@ const RawServer = struct {
     }
 };
 
-const Scenario = enum { goaway, failures, not_http2, early_response, settings, stall, slow_reader, stops_reading, drops };
+const Scenario = enum { goaway, failures, not_http2, early_response, settings, stall, slow_reader, stops_reading, drops, stops_for_good, window_back, holds };
 
 const ok_head: []const Field = &.{.{ .name = ":status", .value = "200" }};
 
@@ -1717,6 +1734,59 @@ fn rawServe(listener: *Io.net.Server, scenario: Scenario) anyerror!void {
             try r.data(id, "abcde", false);
             try testing.io.sleep(.fromMilliseconds(200), .awake);
         },
+        .stops_for_good => {
+            // Windows as large as can be; after two requests' heads,
+            // nothing more is read, and the connection stays (until the
+            // test ends).
+            try r.handshake(&.{.{ .id = .initial_window_size, .value = frame.max_window }});
+            try r.write(frame.writeWindowUpdate, .{ 0, frame.max_window - 65535 });
+            _ = try r.request();
+            _ = try r.request();
+            try testing.io.sleep(.fromSeconds(30), .awake);
+        },
+        .holds => {
+            // One request's head; then nothing read or written, the
+            // connection kept (until the test ends).
+            try r.handshake(&.{});
+            _ = try r.request();
+            try testing.io.sleep(.fromSeconds(30), .awake);
+        },
+        .window_back => {
+            // No stream may send until given a window; frames as large as
+            // can be, so /x takes its whole window in one, and the
+            // connection's window is /x's and /a's together.
+            try r.handshake(&.{ .{ .id = .initial_window_size, .value = 0 }, .{ .id = .max_frame_size, .value = frame.max_max_frame_size } });
+            try r.write(frame.writeWindowUpdate, .{ 0, window_back_x + 1000 - 65535 });
+            var a: u31 = 0;
+            var b: u31 = 0;
+            var x: u31 = 0;
+            for (0..3) |_| {
+                const id, const fields = try r.request();
+                const path = http.get(fields, ":path").?;
+                if (std.mem.eql(u8, path, "/a")) a = id else if (std.mem.eql(u8, path, "/b")) b = id else x = id;
+            }
+            // /x's one frame fills the socket, its writer holding the
+            // connection's writer; /a takes the rest of the connection's
+            // window and waits for the writer; /b waits for a window.
+            try r.write(frame.writeWindowUpdate, .{ x, window_back_x });
+            try testing.io.sleep(.fromMilliseconds(300), .awake);
+            try r.write(frame.writeWindowUpdate, .{ a, 1000 });
+            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            try r.write(frame.writeWindowUpdate, .{ b, 500 });
+            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            // /a is reset before it writes: its share must go to /b.
+            try r.write(frame.writeRstStream, .{ a, .cancel });
+            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            var left: u32 = 2;
+            while (left > 0) {
+                const h, _ = try r.next();
+                if (h.type != .data or h.flags & frame.flags.end_stream == 0) continue;
+                try testing.expect(h.stream == b or h.stream == x);
+                try r.headers(h.stream, ok_head, true);
+                left -= 1;
+            }
+            r.drain();
+        },
         .slow_reader => {
             // As fast as the window lets it: 4 MiB, the window 16 KiB.
             try r.handshake(&.{});
@@ -1825,6 +1895,93 @@ test "refused, reset, malformed, informational, trailers, and the connection's e
     s.close();
     try testing.expectError(error.Refused, tc.conn.request(req, tc.limits(10_000)));
     // No wait was left for its deadline to end.
+    try testing.expect(watchdog.nowMs(io) - start < 5_000);
+}
+
+/// More than the socket buffers hold, in one DATA frame.
+const window_back_x = frame.max_max_frame_size - 1000;
+
+fn post(tc: *TestConn, path: []const u8, body: []const u8) Error!u16 {
+    const s = try tc.req("POST", path, body);
+    defer s.close();
+    return (try s.head()).status;
+}
+
+fn getStatus(tc: *TestConn, path: []const u8) Error!u16 {
+    const s = try tc.req("GET", path, null);
+    defer s.close();
+    return (try s.head()).status;
+}
+
+test "a write that times out ends the connection for every stream waiting on it" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io, .write_ms = 200 };
+    var server = try rawOpen(&tc, &listener, .stops_for_good, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    const start = watchdog.nowMs(io);
+    var waiting = try io.concurrent(getStatus, .{ &tc, "/wait" });
+    try io.sleep(.fromMilliseconds(50), .awake);
+    // More than the socket buffers hold: its write blocks, until the
+    // deadline shuts the socket for writes. The parent is still there.
+    const body = try testing.allocator.alloc(u8, 64 << 20);
+    defer testing.allocator.free(body);
+    @memset(body, 'p');
+    try testing.expectError(error.Closed, post(&tc, "/big", body));
+    // The head's wait ends with it: woken, not at its deadline.
+    try testing.expectError(error.Closed, waiting.await(io));
+    try testing.expect(watchdog.nowMs(io) - start < 5_000);
+}
+
+test "a write that fails ends the connection for every stream waiting on it, the reader still reading" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .holds, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    const start = watchdog.nowMs(io);
+    var waiting = try io.concurrent(getStatus, .{ &tc, "/wait" });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    // Nothing more can be sent; the parent is still there, and silent.
+    try tc.stream.shutdown(io, .send);
+    try testing.expectError(error.Closed, getStatus(&tc, "/next"));
+    // The head's wait ends with it: woken, not at its deadline.
+    try testing.expectError(error.Closed, waiting.await(io));
+    try testing.expect(watchdog.nowMs(io) - start < 5_000);
+}
+
+test "a window a stream took and never used goes to the others waiting for one" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .window_back, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    const start = watchdog.nowMs(io);
+    const x_body = try testing.allocator.alloc(u8, window_back_x);
+    defer testing.allocator.free(x_body);
+    @memset(x_body, 'x');
+    const a_body: [1000]u8 = @splat('a');
+    const b_body: [500]u8 = @splat('b');
+    // In this order, each HEADERS out before the next request.
+    var a = try io.concurrent(post, .{ &tc, "/a", &a_body });
+    try io.sleep(.fromMilliseconds(50), .awake);
+    var b = try io.concurrent(post, .{ &tc, "/b", &b_body });
+    try io.sleep(.fromMilliseconds(50), .awake);
+    var x = try io.concurrent(post, .{ &tc, "/x", x_body });
+    try testing.expectError(error.Reset, a.await(io));
+    try testing.expectEqual(200, try b.await(io));
+    try testing.expectEqual(200, try x.await(io));
+    tc.stream.shutdown(io, .both) catch {};
+    try server.await(io);
     try testing.expect(watchdog.nowMs(io) - start < 5_000);
 }
 
