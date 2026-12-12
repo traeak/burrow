@@ -42,6 +42,7 @@ tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
+tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
 ```
 
@@ -301,7 +302,12 @@ parents no longer named close when idle.
   `.http2` there is refused when the rules load.
 - Server push is never taken (`SETTINGS_ENABLE_PUSH` 0).
 
-`tools/check-h2-parent.sh` checks it end to end, burrow asking burrow.
+`tools/check-h2-parent.sh` checks it end to end, burrow asking burrow;
+`tools/check-h2-origins.sh` asks `tools/h2-bad-origin.py`, a parent
+that breaks the rules on purpose (refused streams, GOAWAY, resets and
+closes mid-body, malformed responses, DATA past the window, one stream at
+a time), and nghttpd. `tools/bench-h2-parent.sh` measures HTTP/1.1
+against HTTP/2 between two burrows (docs/benchmarks.md).
 
 ## Reload and shutdown
 
