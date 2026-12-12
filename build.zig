@@ -82,10 +82,12 @@ pub fn build(b: *std.Build) void {
     });
 
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plugin_test })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rules })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
+    // `zig build test -Dtest-filter=TEXT`: only tests whose names have it.
+    const filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Run only the tests whose names contain this")) |f| &.{f} else &.{};
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plugin_test, .filters = filters })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = filters })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rules, .filters = filters })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .filters = filters })).step);
 }
 
 /// examples/plugins/stamp.zig, as a shared library, labelled `label`.

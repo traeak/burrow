@@ -1,0 +1,1791 @@
+//! An HTTP/2 connection (RFC 9113) as a client uses one: burrow's to a
+//! parent. Many requests at once, each on a stream of its own.
+//!
+//! Who does what:
+//! - The reader (`run`) reads every frame, decodes every field block (the
+//!   HPACK table is the connection's), keeps the streams' states and
+//!   windows, and answers SETTINGS and PING. It never waits on a stream:
+//!   a response body is held in its stream, at most the stream's window
+//!   of it (`Options.stream_window`), which goes back to the parent only
+//!   as the body is read (`Stream.read`). A slow reader holds up its own
+//!   stream and no other.
+//! - A request's task opens its stream (`Conn.request`: HEADERS, then the
+//!   body as DATA as the windows allow), waits for the response head
+//!   (`Stream.head`), reads the body, and closes the stream.
+//! - Frames are written whole under `write_mutex`, each write flushed; a
+//!   field block's HEADERS and CONTINUATION go together (§4.3), and stream
+//!   ids go out in the order they were taken (§5.1.1).
+//!
+//! Locks, in this order: `write_mutex`, then `mutex` (the state: streams,
+//! windows, settings; held for no I/O).
+//!
+//! What failed, as a request's error (`Error`), says whether the request
+//! may be sent again: `error.Refused` when the parent did not process it
+//! (REFUSED_STREAM, a stream above a GOAWAY's last, or never sent), so any
+//! method may go again (§8.7); `error.Closed` when the connection ended
+//! and it may have.
+//!
+//! Timeouts: each stream has a deadline (`Stream.deadline`, a wake), on
+//! the watchdog given to `request` (`Limits`), armed from the start, so it
+//! covers the wait for a free stream and the request body; the owner arms
+//! it again as it goes. A wait on the stream ends with `error.Timeout`
+//! once it fires. Waits are cancelable.
+
+const std = @import("std");
+const Io = std.Io;
+const frame = @import("frame.zig");
+const hpack = @import("hpack.zig");
+const http = @import("../http.zig");
+const Field = http.Field;
+const watchdog = @import("../watchdog.zig");
+const Deadline = watchdog.Deadline;
+const Phase = watchdog.Phase;
+
+pub const Options = struct {
+    /// Each stream's receive window (SETTINGS_INITIAL_WINDOW_SIZE): the
+    /// most of a response body held before it is read.
+    stream_window: u31 = 1 << 20,
+    /// The connection's receive window: what all streams' bodies may have
+    /// in flight together.
+    connection_window: u31 = 16 << 20,
+    /// The largest response header list (§6.5.2's count); a larger one
+    /// fails its stream.
+    max_header_list_size: u32 = 64 * 1024,
+};
+
+pub const Error = error{
+    /// The parent did not process the request: it may go again, on
+    /// another connection, whatever its method.
+    Refused,
+    /// The connection ended; the parent may have processed the request.
+    Closed,
+    /// The parent reset the stream once it had the request.
+    Reset,
+    /// The response broke HTTP/2's rules (§8.1.1, §8.3.2).
+    Malformed,
+    /// The stream's deadline passed.
+    Timeout,
+    Canceled,
+    OutOfMemory,
+};
+
+/// A request: the pseudo-header fields, then the fields (as for HTTP/1.1:
+/// any case; those HTTP/2 has no place for are left out, §8.2.2), and the
+/// body.
+pub const Request = struct {
+    method: []const u8,
+    scheme: []const u8,
+    authority: []const u8,
+    path: []const u8,
+    fields: []const Field = &.{},
+    body: ?[]const u8 = null,
+};
+
+/// A request's time limit: its stream's deadline, on `watchdog`, armed
+/// (phase `parent`) at `until_ms` on the awake clock (`watchdog.nowMs`).
+pub const Limits = struct {
+    watchdog: ?*watchdog.Watchdog = null,
+    until_ms: ?i64 = null,
+};
+
+/// A final response's head: the status, and the fields but `:status`, in
+/// the stream's arena.
+pub const Head = struct {
+    status: u16,
+    fields: []const Field,
+};
+
+/// Why the connection ended, if it did for a reason of its own.
+pub const Failure = enum {
+    /// The parent's first frame was not SETTINGS: it does not speak
+    /// HTTP/2 (an HTTP/1.1 server answering a preface, say).
+    not_http2,
+    /// The parent broke the protocol; burrow sent GOAWAY.
+    protocol,
+};
+
+/// Fields HTTP/2 has no place for (§8.2.2), and Host, which `:authority`
+/// carries (§8.3.1).
+const dropped_fields = [_][]const u8{ "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade", "host" };
+
+pub const Conn = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    in: *Io.Reader,
+    out: *Io.Writer,
+    options: Options,
+    /// A frame's payload, as read (at most our SETTINGS_MAX_FRAME_SIZE,
+    /// the default).
+    payload: []u8,
+
+    mutex: Io.Mutex = .init,
+    /// Broadcast on any change a stream may wait for: a head, data, a
+    /// window, a reset, a free stream, the connection's end, a deadline.
+    cond: Io.Condition = .init,
+    write_mutex: Io.Mutex = .init,
+
+    // The writer's (under `write_mutex`).
+    encoder: hpack.Encoder = .{},
+    block: std.ArrayList(u8) = .empty,
+
+    // The reader's own.
+    decoder: hpack.Decoder,
+    field_block: frame.FieldBlock,
+    /// For field blocks no stream keeps (1xx, trailers, closed streams).
+    scratch: std.heap.ArenaAllocator,
+
+    // Under `mutex`.
+    peer: frame.Settings = .{},
+    /// The parent's first SETTINGS came: it speaks HTTP/2.
+    settled: bool = false,
+    send_window: i64 = 65535,
+    /// What the parent may still send on the connection, all streams.
+    recv_window: i64 = 65535,
+    streams: std.AutoHashMapUnmanaged(u31, *Stream) = .empty,
+    /// The next stream id (odd, §5.1.1); past the largest, none is left.
+    next_id: u32 = 1,
+    /// Streams open or being opened: at most the parent's
+    /// SETTINGS_MAX_CONCURRENT_STREAMS.
+    active: u32 = 0,
+    /// Streams opened on the connection so far.
+    opened: u32 = 0,
+    /// Nothing more is read or written: the reader ended, or a write
+    /// failed.
+    closed: bool = false,
+    failure: ?Failure = null,
+    /// A GOAWAY's last stream: streams above it were not processed, and no
+    /// new ones may open.
+    goaway_last: ?u31 = null,
+    /// burrow sent GOAWAY: no new streams.
+    goaway_sent: bool = false,
+    /// Streams burrow closed or reset lately: frames in flight on them
+    /// are dropped (§5.1, §6.4), not taken as errors.
+    reset_ids: [32]u31 = @splat(0),
+    reset_next: usize = 0,
+
+    /// `payload` is at least `frame.min_max_frame_size` bytes.
+    pub fn init(c: *Conn, gpa: std.mem.Allocator, io: Io, in: *Io.Reader, out: *Io.Writer, payload: []u8, options: Options) !void {
+        std.debug.assert(payload.len >= frame.min_max_frame_size);
+        c.* = .{
+            .gpa = gpa,
+            .io = io,
+            .in = in,
+            .out = out,
+            .options = options,
+            .payload = payload,
+            .decoder = try .init(gpa, 4096),
+            .field_block = .{ .max_bytes = 2 * @as(usize, options.max_header_list_size), .max_frames = 128 },
+            .scratch = .init(gpa),
+        };
+    }
+
+    /// After `run` has returned and every stream is closed.
+    pub fn deinit(c: *Conn) void {
+        std.debug.assert(c.streams.count() == 0);
+        c.streams.deinit(c.gpa);
+        c.decoder.deinit();
+        c.field_block.deinit(c.gpa);
+        c.block.deinit(c.gpa);
+        c.scratch.deinit();
+    }
+
+    /// Sends the client's preface (§3.4): the magic, SETTINGS, and the
+    /// connection's larger window. Before `run`; requests may follow at
+    /// once, without waiting for the parent's SETTINGS.
+    pub fn start(c: *Conn) error{Closed}!void {
+        c.write_mutex.lockUncancelable(c.io);
+        defer c.write_mutex.unlock(c.io);
+        c.out.writeAll(frame.preface) catch return c.failOut();
+        frame.writeSettings(c.out, &.{
+            .{ .id = .enable_push, .value = 0 },
+            .{ .id = .initial_window_size, .value = c.options.stream_window },
+            .{ .id = .max_header_list_size, .value = c.options.max_header_list_size },
+        }) catch return c.failOut();
+        if (c.options.connection_window > 65535)
+            frame.writeWindowUpdate(c.out, 0, c.options.connection_window - 65535) catch return c.failOut();
+        c.out.flush() catch return c.failOut();
+        c.mutex.lockUncancelable(c.io);
+        c.recv_window = c.options.connection_window;
+        c.mutex.unlock(c.io);
+    }
+
+    /// Reads the parent's frames until the connection ends (the parent
+    /// closes it, an error, or the task is canceled); then every stream
+    /// still waiting is told.
+    pub fn run(c: *Conn) void {
+        c.readFrames() catch {};
+        c.mutex.lockUncancelable(c.io);
+        c.closed = true;
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+    }
+
+    /// Waits for the parent's first SETTINGS: whether it speaks HTTP/2.
+    /// `error.Closed` if the connection ended first (`failure` says why).
+    pub fn awaitSettings(c: *Conn) error{ Closed, Canceled }!void {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        while (!c.settled) {
+            if (c.closed) return error.Closed;
+            try c.cond.wait(c.io, &c.mutex);
+        }
+    }
+
+    /// Whether a new request may be sent here now or once a stream is
+    /// free: not after either side's GOAWAY, nor once closed or out of
+    /// stream ids.
+    pub fn usable(c: *Conn) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.usableLocked();
+    }
+
+    fn usableLocked(c: *const Conn) bool {
+        return !c.closed and c.goaway_last == null and !c.goaway_sent and c.next_id <= std.math.maxInt(u31);
+    }
+
+    /// Streams open or being opened.
+    pub fn activeStreams(c: *Conn) u32 {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.active;
+    }
+
+    /// Opens no more streams, and tells the parent so (GOAWAY, NO_ERROR):
+    /// those open go on.
+    pub fn goAway(c: *Conn) void {
+        c.mutex.lockUncancelable(c.io);
+        const sent = c.goaway_sent;
+        c.goaway_sent = true;
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+        // The parent opens no streams: none of its was processed.
+        if (!sent) c.writeFrame(frame.writeGoAway, .{ 0, .no_error, "" }) catch {};
+    }
+
+    const ReadError = error{ Closed, ReadFailed, EndOfStream, OutOfMemory };
+
+    fn readFrames(c: *Conn) ReadError!void {
+        var first = true;
+        while (true) {
+            const h: frame.Header = .parse(try c.in.takeArray(frame.header_len));
+            // §3.4: the server's preface is a SETTINGS frame. Anything
+            // else (an HTTP/1.1 status line, read as a frame header) is
+            // not HTTP/2.
+            if (first and (h.type != .settings or h.stream != 0 or h.flags & frame.flags.ack != 0 or h.length % 6 != 0)) {
+                c.mutex.lockUncancelable(c.io);
+                c.failure = .not_http2;
+                c.mutex.unlock(c.io);
+                return error.Closed;
+            }
+            h.checkLength(frame.min_max_frame_size) catch |err| return c.goAway2(frame.failure(err).code);
+            c.field_block.check(h) catch |err| return c.goAway2(frame.failure(err).code);
+            const payload = c.payload[0..h.length];
+            try c.in.readSliceAll(payload);
+            const f = frame.Frame.parse(h, payload) catch |err| {
+                c.frameError(err, h.stream) catch |e| switch (e) {
+                    error.ConnectionError => return,
+                    else => |x| return x,
+                };
+                continue;
+            };
+            if (first) {
+                first = false;
+                c.mutex.lockUncancelable(c.io);
+                c.settled = true;
+                c.cond.broadcast(c.io);
+                c.mutex.unlock(c.io);
+            }
+            c.dispatch(f) catch |err| switch (err) {
+                error.ConnectionError => return,
+                else => |e| return e,
+            };
+        }
+    }
+
+    const DispatchError = ReadError || error{ConnectionError};
+
+    /// A frame's error: a connection error ends the connection (GOAWAY), a
+    /// stream error its stream (RST_STREAM).
+    fn frameError(c: *Conn, err: frame.Error, stream: u31) DispatchError!void {
+        const fl = frame.failure(err);
+        if (fl.connection or stream == 0 or c.idle(stream)) return c.connectionError(fl.code);
+        try c.resetStream(stream, fl.code);
+    }
+
+    /// Whether `id` names a stream burrow never opened (§5.1: idle).
+    fn idle(c: *Conn, id: u31) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return id % 2 == 0 or id >= c.next_id;
+    }
+
+    fn dispatch(c: *Conn, f: frame.Frame) DispatchError!void {
+        switch (f) {
+            .settings => |s| if (!s.ack) {
+                try c.applySettings(s);
+                try c.writeFrame(frame.writeSettingsAck, .{});
+            },
+            .ping => |p| if (!p.ack) try c.writeFrame(frame.writePing, .{ p.data, true }),
+            .goaway => |g| {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                // A later GOAWAY may lower the last stream, never raise it
+                // (§6.8).
+                const last = if (c.goaway_last) |l| @min(l, g.last_stream) else g.last_stream;
+                c.goaway_last = last;
+                var it = c.streams.valueIterator();
+                while (it.next()) |st| if (st.*.id > last) {
+                    st.*.refused = true;
+                };
+                c.cond.broadcast(c.io);
+            },
+            .window_update => |u| try c.windowUpdate(u.stream, u.increment),
+            .rst_stream => |r| {
+                if (c.idle(r.stream)) return c.connectionError(.protocol_error);
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                if (c.streams.get(r.stream)) |s| {
+                    s.reset = true;
+                    s.peer_code = r.code;
+                    c.cond.broadcast(c.io);
+                }
+            },
+            .headers => |hd| {
+                const block = c.field_block.begin(c.gpa, hd) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => |e| return c.frameError(e, hd.stream),
+                };
+                if (block) |b| try c.fieldBlock(hd.stream, b, c.field_block.end_stream);
+            },
+            .continuation => |ct| {
+                const block = c.field_block.more(c.gpa, ct) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => |e| return c.frameError(e, ct.stream),
+                };
+                if (block) |b| try c.fieldBlock(ct.stream, b, c.field_block.end_stream);
+            },
+            .data => |d| try c.data(d),
+            .priority, .unknown => {},
+        }
+    }
+
+    fn connectionError(c: *Conn, code: frame.ErrorCode) DispatchError {
+        try c.goAway2(code);
+        return error.ConnectionError;
+    }
+
+    /// A connection error: GOAWAY with `code`, after which the connection
+    /// ends.
+    fn goAway2(c: *Conn, code: frame.ErrorCode) error{Closed}!void {
+        c.mutex.lockUncancelable(c.io);
+        c.failure = .protocol;
+        c.goaway_sent = true;
+        c.mutex.unlock(c.io);
+        c.writeFrame(frame.writeGoAway, .{ 0, code, "" }) catch {};
+        return error.Closed;
+    }
+
+    fn applySettings(c: *Conn, s: frame.Frame.SettingsFrame) DispatchError!void {
+        c.mutex.lockUncancelable(c.io);
+        const old = c.peer.initial_window_size;
+        c.peer.apply(s);
+        // §6.9.2: a new initial window changes every stream's by the
+        // difference.
+        const delta = @as(i64, c.peer.initial_window_size) - old;
+        var over = false;
+        var it = c.streams.valueIterator();
+        while (it.next()) |st| {
+            st.*.send_window += delta;
+            if (st.*.send_window > frame.max_window) over = true;
+        }
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+        if (over) return c.connectionError(.flow_control_error);
+    }
+
+    fn windowUpdate(c: *Conn, stream: u31, increment: u31) DispatchError!void {
+        if (stream != 0 and c.idle(stream)) return c.connectionError(.protocol_error);
+        c.mutex.lockUncancelable(c.io);
+        if (stream == 0) {
+            c.send_window += increment;
+            const over = c.send_window > frame.max_window;
+            c.cond.broadcast(c.io);
+            c.mutex.unlock(c.io);
+            if (over) return c.connectionError(.flow_control_error);
+            return;
+        }
+        const s = c.streams.get(stream) orelse {
+            // Closed: frames in flight are expected (§6.9).
+            c.mutex.unlock(c.io);
+            return;
+        };
+        s.send_window += increment;
+        const over = s.send_window > frame.max_window;
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+        if (over) try c.resetStream(stream, .flow_control_error);
+    }
+
+    fn data(c: *Conn, d: frame.Frame.Data) DispatchError!void {
+        // The connection's window counts every DATA frame, whatever its
+        // stream's state (§6.9).
+        c.mutex.lockUncancelable(c.io);
+        if (d.flow_length > c.recv_window) {
+            c.mutex.unlock(c.io);
+            return c.connectionError(.flow_control_error);
+        }
+        c.recv_window -= d.flow_length;
+        var refill: u31 = 0;
+        if (c.recv_window < c.options.connection_window / 2) {
+            refill = @intCast(c.options.connection_window - c.recv_window);
+            c.recv_window = c.options.connection_window;
+        }
+        c.mutex.unlock(c.io);
+        if (refill > 0) try c.writeFrame(frame.writeWindowUpdate, .{ 0, refill });
+
+        if (c.idle(d.stream)) return c.connectionError(.protocol_error);
+        c.mutex.lockUncancelable(c.io);
+        if (std.mem.indexOfScalar(u31, &c.reset_ids, d.stream) != null) {
+            c.mutex.unlock(c.io);
+            return;
+        }
+        const s = c.streams.get(d.stream) orelse {
+            c.mutex.unlock(c.io);
+            // Closed (§5.1).
+            return c.resetStream(d.stream, .stream_closed);
+        };
+        if (s.remote_ended) {
+            c.mutex.unlock(c.io);
+            return c.resetStream(d.stream, .stream_closed);
+        }
+        // §8.1: DATA only after the final response's head.
+        if (!s.head_ready) {
+            c.markMalformed(s);
+            c.mutex.unlock(c.io);
+            return c.writeFrame(frame.writeRstStream, .{ d.stream, .protocol_error });
+        }
+        if (d.flow_length > s.recv_window) {
+            c.mutex.unlock(c.io);
+            return c.resetStream(d.stream, .flow_control_error);
+        }
+        s.recv_window -= d.flow_length;
+        s.recv.appendSlice(c.gpa, d.data) catch {
+            c.mutex.unlock(c.io);
+            return error.OutOfMemory;
+        };
+        s.received += d.data.len;
+        // §8.1.1: a body longer, or (at its end) other, than its
+        // content-length is malformed.
+        var malformed = s.bodyLimited() and s.received > s.content_length.?;
+        if (d.end_stream) {
+            s.remote_ended = true;
+            malformed = malformed or (s.bodyLimited() and s.received != s.content_length.?);
+        }
+        const padding: u31 = @intCast(d.flow_length - d.data.len);
+        s.recv_window += padding;
+        if (malformed) c.markMalformed(s);
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+        if (malformed) return c.writeFrame(frame.writeRstStream, .{ d.stream, .protocol_error });
+        // Padding is not the body: its share of the window comes back now.
+        if (padding > 0 and !d.end_stream) try c.writeFrame(frame.writeWindowUpdate, .{ d.stream, padding });
+    }
+
+    /// A whole field block: a response head (informational or final), or
+    /// trailers. Every block is decoded, for the table, whatever becomes
+    /// of it.
+    fn fieldBlock(c: *Conn, id: u31, block: []const u8, end_stream: bool) DispatchError!void {
+        // Push is off, so the parent opens no streams (§8.4).
+        if (c.idle(id)) return c.connectionError(.protocol_error);
+        // Decoded here, as the stream's owner may close it meanwhile; a
+        // final head is copied into the stream's arena, under the lock.
+        _ = c.scratch.reset(.retain_capacity);
+        const r = c.decoder.decode(c.scratch.allocator(), block, c.options.max_header_list_size) catch |err| switch (err) {
+            error.CompressionError => return c.connectionError(.compression_error),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+
+        c.mutex.lockUncancelable(c.io);
+        const gone = std.mem.indexOfScalar(u31, &c.reset_ids, id) != null;
+        const st = (if (gone) null else c.streams.get(id)) orelse {
+            c.mutex.unlock(c.io);
+            // Closed by burrow: dropped. Else closed some other way: §5.1.
+            if (gone) return;
+            return c.resetStream(id, .stream_closed);
+        };
+        if (st.remote_ended) {
+            c.mutex.unlock(c.io);
+            return c.resetStream(id, .stream_closed);
+        }
+        var malformed = r.too_large;
+        if (!st.head_ready) {
+            if (!malformed) if (parseHead(r.fields)) |head| {
+                if (head.status < 200) {
+                    // §8.1: an informational response does not end the
+                    // stream; it is passed over.
+                    malformed = end_stream;
+                } else if (http.dupe(st.arena_state.allocator(), r.fields[1..])) |fields| {
+                    st.status = head.status;
+                    st.fields = fields;
+                    st.content_length = head.content_length;
+                    st.head_ready = true;
+                    if (end_stream) {
+                        st.remote_ended = true;
+                        malformed = st.bodyLimited() and st.content_length.? != 0;
+                    }
+                } else |_| {
+                    c.mutex.unlock(c.io);
+                    return error.OutOfMemory;
+                }
+            } else |_| {
+                malformed = true;
+            };
+        } else {
+            // Trailers: they end the stream, and have no pseudo-header
+            // fields (§8.1, §8.3). Not kept.
+            malformed = malformed or !end_stream;
+            for (r.fields) |f| if (f.name.len > 0 and f.name[0] == ':' or !validField(f.name, f.value)) {
+                malformed = true;
+            };
+            st.remote_ended = true;
+            malformed = malformed or (st.bodyLimited() and st.received != st.content_length.?);
+        }
+        if (malformed) c.markMalformed(st);
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+        if (malformed) try c.writeFrame(frame.writeRstStream, .{ id, .protocol_error });
+    }
+
+    /// Under `mutex`: the response on `s` broke the rules; nothing more of
+    /// it is taken (an RST_STREAM follows).
+    fn markMalformed(c: *Conn, s: *Stream) void {
+        s.malformed = true;
+        s.reset = true;
+        c.noteReset(s.id);
+        c.cond.broadcast(c.io);
+    }
+
+    /// Sends RST_STREAM, and drops what comes on the stream after.
+    fn resetStream(c: *Conn, id: u31, code: frame.ErrorCode) error{Closed}!void {
+        c.mutex.lockUncancelable(c.io);
+        c.noteReset(id);
+        if (c.streams.get(id)) |s| {
+            s.reset = true;
+            c.cond.broadcast(c.io);
+        }
+        c.mutex.unlock(c.io);
+        try c.writeFrame(frame.writeRstStream, .{ id, code });
+    }
+
+    /// Under `mutex`.
+    fn noteReset(c: *Conn, id: u31) void {
+        c.reset_ids[c.reset_next] = id;
+        c.reset_next = (c.reset_next + 1) % c.reset_ids.len;
+    }
+
+    // Requests.
+
+    /// Opens a stream for `req`: HEADERS, then its body. Waits for a free
+    /// stream while the parent's limit is reached. The stream is the
+    /// caller's to `close`.
+    pub fn request(c: *Conn, req: Request, limits: Limits) Error!*Stream {
+        const s = try c.gpa.create(Stream);
+        s.* = .{
+            .conn = c,
+            .id = 0,
+            .arena_state = .init(c.gpa),
+            .deadline = .initWake(c.io, .{ .context = s, .call = Stream.wake }),
+            .watchdog = limits.watchdog,
+            .head_request = std.mem.eql(u8, req.method, "HEAD"),
+            .recv_window = c.options.stream_window,
+        };
+        if (limits.until_ms) |at| s.deadline.armAt(.parent, at);
+        if (limits.watchdog) |w| w.register(&s.deadline);
+        // The fields, before any lock.
+        const list = requestFields(s.arena_state.allocator(), req) catch {
+            s.destroy();
+            return error.OutOfMemory;
+        };
+
+        // A free stream: reserved, then numbered as the HEADERS go out.
+        {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            while (true) {
+                if (!c.usableLocked()) {
+                    s.destroy();
+                    return error.Refused;
+                }
+                if (c.active < c.peer.max_concurrent_streams) break;
+                if (s.deadline.fired() != null) {
+                    s.destroy();
+                    return error.Timeout;
+                }
+                c.cond.wait(c.io, &c.mutex) catch {
+                    s.destroy();
+                    return error.Canceled;
+                };
+            }
+            c.active += 1;
+        }
+
+        const end = if (req.body) |b| b.len == 0 else true;
+        const sent: Error!void = sent: {
+            c.write_mutex.lockUncancelable(c.io);
+            defer c.write_mutex.unlock(c.io);
+            c.mutex.lockUncancelable(c.io);
+            if (!c.usableLocked()) {
+                c.active -= 1;
+                c.cond.broadcast(c.io);
+                c.mutex.unlock(c.io);
+                s.destroy();
+                return error.Refused;
+            }
+            s.id = @intCast(c.next_id);
+            c.next_id += 2;
+            c.opened += 1;
+            s.send_window = c.peer.initial_window_size;
+            s.local_ended = end;
+            c.streams.put(c.gpa, s.id, s) catch {
+                c.active -= 1;
+                c.mutex.unlock(c.io);
+                s.destroy();
+                return error.OutOfMemory;
+            };
+            const max = c.peer.max_frame_size;
+            c.mutex.unlock(c.io);
+            c.block.clearRetainingCapacity();
+            c.encoder.encode(&c.block, c.gpa, list) catch break :sent error.OutOfMemory;
+            // Not all of it may have gone: the connection is no use.
+            frame.writeHeaders(c.out, s.id, c.block.items, end, max) catch break :sent c.failOut();
+            c.out.flush() catch break :sent c.failOut();
+        };
+        sent catch |err| {
+            s.close();
+            return err;
+        };
+        if (!end) s.sendData(req.body.?, true) catch |err| {
+            s.close();
+            return err;
+        };
+        return s;
+    }
+
+    fn markClosed(c: *Conn) void {
+        c.mutex.lockUncancelable(c.io);
+        c.closed = true;
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+    }
+
+    /// A write failed: nothing more can be written. Under the writer.
+    fn failOut(c: *Conn) error{Closed} {
+        c.markClosed();
+        return error.Closed;
+    }
+
+    /// Writes one frame with `write(c.out, args...)`, and flushes it.
+    fn writeFrame(c: *Conn, comptime write: anytype, args: anytype) error{Closed}!void {
+        c.write_mutex.lockUncancelable(c.io);
+        defer c.write_mutex.unlock(c.io);
+        if (c.isClosed()) return error.Closed;
+        @call(.auto, write, .{c.out} ++ args) catch return c.failOut();
+        c.out.flush() catch return c.failOut();
+    }
+
+    fn isClosed(c: *Conn) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.closed;
+    }
+};
+
+/// The request's field list: pseudo-header fields first (§8.3.1), then
+/// the fields with lower-case names (§8.2.1), without those HTTP/2 has no
+/// place for, those Connection names, and TE but "trailers" (§8.2.2);
+/// Content-Length the body's.
+fn requestFields(arena: std.mem.Allocator, req: Request) error{OutOfMemory}![]const Field {
+    var list: std.ArrayList(Field) = try .initCapacity(arena, req.fields.len + 5);
+    list.appendAssumeCapacity(.{ .name = ":method", .value = req.method });
+    list.appendAssumeCapacity(.{ .name = ":scheme", .value = req.scheme });
+    list.appendAssumeCapacity(.{ .name = ":authority", .value = req.authority });
+    list.appendAssumeCapacity(.{ .name = ":path", .value = req.path });
+    for (req.fields) |f| {
+        const skip = for (dropped_fields) |n| {
+            if (std.ascii.eqlIgnoreCase(f.name, n)) break true;
+        } else http.listedInConnection(req.fields, f.name) or
+            std.ascii.eqlIgnoreCase(f.name, "content-length") or
+            (std.ascii.eqlIgnoreCase(f.name, "te") and !std.ascii.eqlIgnoreCase(f.value, "trailers"));
+        if (skip) continue;
+        const name = try arena.alloc(u8, f.name.len);
+        _ = std.ascii.lowerString(name, f.name);
+        list.appendAssumeCapacity(.{ .name = name, .value = f.value });
+    }
+    if (req.body) |b| list.appendAssumeCapacity(.{ .name = "content-length", .value = try std.fmt.allocPrint(arena, "{d}", .{b.len}) });
+    return list.items;
+}
+
+const ParsedHead = struct { status: u16, content_length: ?u64 };
+
+/// Checks a response head's fields (§8.3.2, §8.2): `:status` first and
+/// alone of the pseudo-header fields, three digits; valid names and
+/// values; none HTTP/2 has no place for; a content-length of digits,
+/// repeated only as itself. 101 has no place in HTTP/2 (§8.6).
+fn parseHead(list: []const Field) error{Malformed}!ParsedHead {
+    if (list.len == 0 or !std.mem.eql(u8, list[0].name, ":status")) return error.Malformed;
+    const v = list[0].value;
+    if (v.len != 3) return error.Malformed;
+    for (v) |ch| if (!std.ascii.isDigit(ch)) return error.Malformed;
+    const status = std.fmt.parseInt(u16, v, 10) catch return error.Malformed;
+    if (status < 100 or status > 599 or status == 101) return error.Malformed;
+    var content_length: ?u64 = null;
+    for (list[1..]) |f| {
+        if (!validField(f.name, f.value) or f.name[0] == ':') return error.Malformed;
+        for (dropped_fields[0 .. dropped_fields.len - 1]) |n| if (std.mem.eql(u8, f.name, n)) return error.Malformed;
+        if (std.mem.eql(u8, f.name, "content-length")) {
+            if (f.value.len == 0) return error.Malformed;
+            for (f.value) |ch| if (!std.ascii.isDigit(ch)) return error.Malformed;
+            const n = std.fmt.parseInt(u64, f.value, 10) catch return error.Malformed;
+            if (content_length != null and content_length.? != n) return error.Malformed;
+            content_length = n;
+        }
+    }
+    return .{ .status = status, .content_length = content_length };
+}
+
+/// One request and its response.
+pub const Stream = struct {
+    conn: *Conn,
+    id: u31,
+    arena_state: std.heap.ArenaAllocator,
+    /// A wait on the stream ends with `error.Timeout` once this fires. On
+    /// `watchdog`, if any; the owner may arm it again.
+    deadline: Deadline,
+    watchdog: ?*watchdog.Watchdog,
+    head_request: bool,
+
+    // Under the connection's `mutex`.
+    status: u16 = 0,
+    fields: []const Field = &.{},
+    head_ready: bool = false,
+    /// The response's content-length, when it gave one.
+    content_length: ?u64 = null,
+    recv: std.ArrayList(u8) = .empty,
+    recv_off: usize = 0,
+    received: u64 = 0,
+    remote_ended: bool = false,
+    local_ended: bool = false,
+    recv_window: i64,
+    send_window: i64 = 65535,
+    /// RST_STREAM sent or received: nothing more is sent or taken.
+    reset: bool = false,
+    /// The parent's RST_STREAM code, if it sent one.
+    peer_code: ?frame.ErrorCode = null,
+    /// Above a GOAWAY's last stream: never processed.
+    refused: bool = false,
+    malformed: bool = false,
+
+    // The owner's.
+    /// Body bytes read but not yet given back to the window.
+    unacked: u32 = 0,
+
+    fn destroy(s: *Stream) void {
+        if (s.watchdog) |w| w.unregister(&s.deadline);
+        s.recv.deinit(s.conn.gpa);
+        s.arena_state.deinit();
+        s.conn.gpa.destroy(s);
+    }
+
+    fn wake(context: *anyopaque, phase: Phase) void {
+        _ = phase;
+        const s: *Stream = @ptrCast(@alignCast(context));
+        const c = s.conn;
+        c.mutex.lockUncancelable(c.io);
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+    }
+
+    /// Whether the body's length must be the content-length: not for HEAD,
+    /// 204 or 304 (§8.1.1).
+    fn bodyLimited(s: *const Stream) bool {
+        return s.content_length != null and !s.head_request and s.status != 204 and s.status != 304;
+    }
+
+    /// Under the connection's `mutex`: why the stream can go no further,
+    /// if it cannot.
+    fn failed(s: *const Stream) ?Error {
+        const c = s.conn;
+        if (s.malformed) return error.Malformed;
+        if (s.refused) return error.Refused;
+        if (s.reset) return if (s.peer_code == .refused_stream) error.Refused else error.Reset;
+        if (c.closed) {
+            if (c.goaway_last) |l| if (s.id > l) return error.Refused;
+            return error.Closed;
+        }
+        if (s.deadline.fired() != null) return error.Timeout;
+        return null;
+    }
+
+    /// Waits for the final response's head; informational responses are
+    /// passed over. The fields are in the stream's arena.
+    pub fn head(s: *Stream) Error!Head {
+        const c = s.conn;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        while (true) {
+            // A body found malformed already is `read`'s to report.
+            if (s.head_ready) return .{ .status = s.status, .fields = s.fields };
+            if (s.failed()) |err| return err;
+            c.cond.wait(c.io, &c.mutex) catch return error.Canceled;
+        }
+    }
+
+    /// Reads up to `dest.len` bytes of the body; 0 at its end. A body cut
+    /// short (reset, the connection's end) or other than its
+    /// content-length fails.
+    pub fn read(s: *Stream, dest: []u8) Error!usize {
+        if (dest.len == 0) return 0;
+        const c = s.conn;
+        c.mutex.lockUncancelable(c.io);
+        var n: usize = 0;
+        while (true) {
+            if (s.malformed) {
+                c.mutex.unlock(c.io);
+                return error.Malformed;
+            }
+            const there = s.recv.items[s.recv_off..];
+            if (there.len > 0) {
+                n = @min(there.len, dest.len);
+                @memcpy(dest[0..n], there[0..n]);
+                s.recv_off += n;
+                // What is read goes once it is as much as what is not:
+                // the buffer stays within twice the window.
+                const unread = s.recv.items.len - s.recv_off;
+                if (s.recv_off >= unread) {
+                    std.mem.copyForwards(u8, s.recv.items[0..unread], s.recv.items[s.recv_off..]);
+                    s.recv.shrinkRetainingCapacity(unread);
+                    s.recv_off = 0;
+                }
+                break;
+            }
+            if (s.remote_ended) {
+                c.mutex.unlock(c.io);
+                return 0;
+            }
+            if (s.failed()) |err| {
+                c.mutex.unlock(c.io);
+                return err;
+            }
+            c.cond.wait(c.io, &c.mutex) catch {
+                c.mutex.unlock(c.io);
+                return error.Canceled;
+            };
+        }
+        // Read: its room in the window goes back to the parent, in batches
+        // of half the window.
+        s.unacked += @intCast(n);
+        var credit: u31 = 0;
+        if (!s.remote_ended and !s.reset and s.unacked >= c.options.stream_window / 2) {
+            credit = @intCast(s.unacked);
+            s.recv_window += credit;
+            s.unacked = 0;
+        }
+        c.mutex.unlock(c.io);
+        if (credit > 0) c.writeFrame(frame.writeWindowUpdate, .{ s.id, credit }) catch return error.Closed;
+        return n;
+    }
+
+    /// Whether the whole body has been read.
+    pub fn complete(s: *Stream) bool {
+        const c = s.conn;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return s.remote_ended and !s.malformed and s.recv_off == s.recv.items.len;
+    }
+
+    /// Ends the stream and frees it: one not yet ended both ways is reset
+    /// (CANCEL: the response is no longer wanted), and anything that comes
+    /// on it after is dropped.
+    pub fn close(s: *Stream) void {
+        const c = s.conn;
+        c.mutex.lockUncancelable(c.io);
+        // Not one the parent refused: it never had it.
+        const reset = s.id != 0 and !s.reset and !s.refused and !(s.remote_ended and s.local_ended);
+        if (s.id != 0) {
+            c.noteReset(s.id);
+            _ = c.streams.remove(s.id);
+            c.active -= 1;
+        }
+        c.cond.broadcast(c.io);
+        c.mutex.unlock(c.io);
+        if (reset) c.writeFrame(frame.writeRstStream, .{ s.id, .cancel }) catch {};
+        s.destroy();
+    }
+
+    /// Before a DATA frame of `n` bytes goes, under the writer: whether it
+    /// should not after all (the stream or connection gone meanwhile, or
+    /// the response whole), and then the window it took goes back, and
+    /// `sendData` returns this.
+    fn unsent(s: *Stream, n: usize) ?Error!void {
+        const c = s.conn;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        if (!c.closed and !s.reset and !s.remote_ended) return null;
+        c.send_window += @intCast(n);
+        s.send_window += @intCast(n);
+        c.cond.broadcast(c.io);
+        if (s.remote_ended) return {};
+        return s.failed() orelse error.Closed;
+    }
+
+    /// Sends `bytes` as DATA frames, as the windows allow, the last with
+    /// END_STREAM if `end`.
+    fn sendData(s: *Stream, bytes: []const u8, end: bool) Error!void {
+        const c = s.conn;
+        var rest = bytes;
+        while (true) {
+            var n: usize = 0;
+            if (rest.len > 0) {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                while (true) {
+                    // A whole response may come before the whole request
+                    // (a 413, say), even with RST_STREAM NO_ERROR after:
+                    // the rest is not wanted, the response is (§8.1).
+                    if (s.remote_ended) return;
+                    if (s.failed()) |err| return err;
+                    const room = @min(c.send_window, s.send_window, c.peer.max_frame_size);
+                    if (room > 0) {
+                        n = @min(@as(usize, @intCast(room)), rest.len);
+                        c.send_window -= @intCast(n);
+                        s.send_window -= @intCast(n);
+                        break;
+                    }
+                    c.cond.wait(c.io, &c.mutex) catch return error.Canceled;
+                }
+            } else if (!end) return;
+            const last = end and n == rest.len;
+            {
+                c.write_mutex.lockUncancelable(c.io);
+                defer c.write_mutex.unlock(c.io);
+                if (s.unsent(n)) |stop| return stop;
+                frame.writeDataHeader(c.out, s.id, @intCast(n), last) catch return c.failOut();
+                c.out.writeAll(rest[0..n]) catch return c.failOut();
+                c.out.flush() catch return c.failOut();
+            }
+            rest = rest[n..];
+            if (last) {
+                c.mutex.lockUncancelable(c.io);
+                s.local_ended = true;
+                c.mutex.unlock(c.io);
+                return;
+            }
+            if (rest.len == 0) return;
+        }
+    }
+};
+
+/// §8.2.1's checks: a name of lower-case visible characters, without a
+/// colon but a pseudo-header's leading one; a value without NUL, CR or
+/// LF, nor whitespace at either end.
+fn validField(name: []const u8, value: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name, 0..) |ch, i| {
+        if (ch <= 0x20 or (ch >= 0x41 and ch <= 0x5a) or ch >= 0x7f) return false;
+        if (ch == ':' and i != 0) return false;
+    }
+    if (name[0] == ':' and name.len == 1) return false;
+    for (value) |ch| if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    if (value.len > 0) {
+        const ws = " \t";
+        if (std.mem.indexOfScalar(u8, ws, value[0]) != null or std.mem.indexOfScalar(u8, ws, value[value.len - 1]) != null) return false;
+    }
+    return true;
+}
+
+test parseHead {
+    const ok = try parseHead(&.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "5" }, .{ .name = "content-length", .value = "5" } });
+    try std.testing.expectEqual(200, ok.status);
+    try std.testing.expectEqual(5, ok.content_length.?);
+    const bad = [_][]const Field{
+        &.{},
+        &.{.{ .name = "x", .value = "1" }},
+        &.{.{ .name = ":status", .value = "20" }},
+        &.{.{ .name = ":status", .value = "+20" }},
+        &.{.{ .name = ":status", .value = "101" }},
+        &.{.{ .name = ":status", .value = "600" }},
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = ":status", .value = "200" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = ":path", .value = "/" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = "X-Upper", .value = "1" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = "connection", .value = "close" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = "transfer-encoding", .value = "chunked" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "1" }, .{ .name = "content-length", .value = "2" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "-1" } },
+    };
+    for (bad) |list| try std.testing.expectError(error.Malformed, parseHead(list));
+}
+
+test requestFields {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const got = try requestFields(a.allocator(), .{
+        .method = "POST",
+        .scheme = "https",
+        .authority = "o.example",
+        .path = "/p?q",
+        .fields = &.{
+            .{ .name = "Host", .value = "o.example" },
+            .{ .name = "Connection", .value = "keep-alive, X-Hop" },
+            .{ .name = "X-Hop", .value = "1" },
+            .{ .name = "Keep-Alive", .value = "timeout=5" },
+            .{ .name = "TE", .value = "gzip" },
+            .{ .name = "Content-Length", .value = "99" },
+            .{ .name = "X-Request-Id", .value = "abc" },
+        },
+        .body = "hello",
+    });
+    const want = [_]Field{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "o.example" },
+        .{ .name = ":path", .value = "/p?q" },
+        .{ .name = "x-request-id", .value = "abc" },
+        .{ .name = "content-length", .value = "5" },
+    };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try std.testing.expectEqualStrings(w.name, g.name);
+        try std.testing.expectEqualStrings(w.value, g.value);
+    }
+}
+
+// Tests: against burrow's own server (`conn.zig`), on both backends, and
+// against a server of the test's own made of `frame` and `hpack`, for what
+// a good server never does. Every request has a deadline, so a wait that
+// is never woken fails the test rather than hanging it.
+
+const testing = std.testing;
+const server_conn = @import("conn.zig");
+const Exchange = @import("../exchange.zig").Exchange;
+const HandlerClient = @import("../handler.zig").Handler.Client;
+const dscp = @import("../dscp.zig");
+const Counted = @import("../counted.zig").Counted;
+const Evented = @import("../io_uring.zig");
+
+/// Byte `i` of a test body.
+fn bodyByte(i: usize) u8 {
+    return @truncate(i *% 31 +% (i >> 9));
+}
+
+const TestOrigin = struct {
+    io: Io,
+    go: Io.Event = .unset,
+    max_streams: u32 = 100,
+
+    fn serve(context: *anyopaque, arena: std.mem.Allocator, ex: *Exchange, client: *const HandlerClient, deadline: *Deadline) anyerror!bool {
+        _ = .{ client, deadline };
+        const t: *TestOrigin = @ptrCast(@alignCast(context));
+        const target = ex.target();
+        if (std.mem.startsWith(u8, target, "/len/")) {
+            const n = try std.fmt.parseInt(usize, target[5..], 10);
+            var bw = try ex.respondStreaming(200, null, &.{.{ .name = "X-Len", .value = target[5..] }}, n, true);
+            var buf: [4096]u8 = undefined;
+            var i: usize = 0;
+            while (i < n) {
+                const k = @min(buf.len, n - i);
+                for (buf[0..k], i..) |*b, j| b.* = bodyByte(j);
+                try bw.writer().writeAll(buf[0..k]);
+                i += k;
+            }
+            try bw.end();
+        } else if (std.mem.eql(u8, target, "/echo")) {
+            var body: Io.Writer.Allocating = .init(arena);
+            const r = try ex.bodyReader();
+            _ = try r.streamRemaining(&body.writer);
+            var sum: u64 = 0;
+            for (body.written()) |b| sum += b;
+            var host: []const u8 = "";
+            var it = ex.fields();
+            while (it.next()) |f| if (std.mem.eql(u8, f.name, "host")) {
+                host = f.value;
+            };
+            const text = try std.fmt.allocPrint(arena, "{s} {s} {s} {d} {d}", .{ ex.method(), target, host, body.written().len, sum });
+            try ex.respond(201, null, &.{}, text, true);
+        } else if (std.mem.eql(u8, target, "/wait")) {
+            try t.go.wait(t.io);
+            try ex.respond(200, null, &.{}, "waited", true);
+        } else if (std.mem.eql(u8, target, "/go")) {
+            t.go.set(t.io);
+            try ex.respond(200, null, &.{}, "went", true);
+        } else {
+            try ex.respond(404, null, &.{}, "", true);
+        }
+        return true;
+    }
+
+    fn run(t: *TestOrigin, listener: *Io.net.Server) !void {
+        const io = t.io;
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var rbuf: [16 * 1024]u8 = undefined;
+        var wbuf: [16 * 1024]u8 = undefined;
+        var raw_in = stream.reader(io, &rbuf);
+        var raw_out = stream.writer(io, &wbuf);
+        var mark: dscp.Mark = .{ .handle = null };
+        var word: u64 = 0;
+        var counted: Counted = .tally();
+        const client: HandlerClient = .{
+            .address = stream.socket.address,
+            .ip = .fromAddress(stream.socket.address),
+            .secure = false,
+            .mark = &mark,
+            .session_word = &word,
+            .counted = &counted,
+        };
+        var deadline: Deadline = .init(io, stream);
+        var draining: std.atomic.Value(bool) = .init(false);
+        var payload: [frame.min_max_frame_size]u8 = undefined;
+        var c: server_conn.Conn = undefined;
+        try c.init(testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = t, .call = serve }, &draining, &payload, .{ .max_concurrent_streams = t.max_streams });
+        defer c.deinit();
+        c.run();
+    }
+};
+
+/// A client connection over a loopback socket, its reader and a watchdog
+/// on tasks.
+const TestConn = struct {
+    io: Io,
+    stream: Io.net.Stream = undefined,
+    in: Io.net.Stream.Reader = undefined,
+    out: Io.net.Stream.Writer = undefined,
+    rbuf: [32 * 1024]u8 = undefined,
+    wbuf: [32 * 1024]u8 = undefined,
+    payload: [frame.min_max_frame_size]u8 = undefined,
+    conn: Conn = undefined,
+    reader: ?Io.Future(void) = null,
+    wd: watchdog.Watchdog = undefined,
+    wd_task: ?Io.Future(void) = null,
+
+    fn open(t: *TestConn, address: Io.net.IpAddress, options: Options) !void {
+        const io = t.io;
+        t.wd = .{ .io = io, .tick_ms = 10 };
+        t.wd_task = try io.concurrent(watchdog.Watchdog.run, .{&t.wd});
+        t.stream = try address.connect(io, .{ .mode = .stream });
+        t.in = t.stream.reader(io, &t.rbuf);
+        t.out = t.stream.writer(io, &t.wbuf);
+        try t.conn.init(testing.allocator, io, &t.in.interface, &t.out.interface, &t.payload, options);
+        try t.conn.start();
+        t.reader = try io.concurrent(Conn.run, .{&t.conn});
+    }
+
+    /// A request's limits: `ms` from now.
+    fn limits(t: *TestConn, ms: u32) Limits {
+        return .{ .watchdog = &t.wd, .until_ms = watchdog.nowMs(t.io) + ms };
+    }
+
+    fn req(t: *TestConn, method: []const u8, path: []const u8, body: ?[]const u8) Error!*Stream {
+        return t.conn.request(.{ .method = method, .scheme = "http", .authority = "o.test", .path = path, .body = body }, t.limits(10_000));
+    }
+
+    /// Closes the socket, which ends the reader.
+    fn close(t: *TestConn) void {
+        const io = t.io;
+        t.stream.shutdown(io, .both) catch {};
+        if (t.reader) |*f| f.await(io);
+        t.stream.close(io);
+        t.conn.deinit();
+        if (t.wd_task) |*f| f.cancel(io);
+    }
+};
+
+const Fetched = struct { status: u16, fields: []const Field, body: []const u8 };
+
+/// A whole response, in `arena`.
+fn fetch(t: *TestConn, arena: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) !Fetched {
+    const s = try t.req(method, path, body);
+    defer s.close();
+    const h = try s.head();
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [7000]u8 = undefined;
+    while (true) {
+        const n = try s.read(&buf);
+        if (n == 0) break;
+        try out.appendSlice(arena, buf[0..n]);
+    }
+    try testing.expect(s.complete());
+    return .{ .status = h.status, .fields = try http.dupe(arena, h.fields), .body = out.items };
+}
+
+fn expectBody(n: usize, got: []const u8) !void {
+    try testing.expectEqual(n, got.len);
+    for (got, 0..) |b, i| if (b != bodyByte(i)) return error.TestUnexpectedByte;
+}
+
+fn fetchBody(t: *TestConn, a: std.mem.Allocator, path: []const u8) anyerror![]const u8 {
+    return (try fetch(t, a, "GET", path, null)).body;
+}
+
+fn getLen(t: *TestConn, n: usize) anyerror!void {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const path = try std.fmt.allocPrint(a.allocator(), "/len/{d}", .{n});
+    const r = try fetch(t, a.allocator(), "GET", path, null);
+    try testing.expectEqual(200, r.status);
+    try expectBody(n, r.body);
+}
+
+fn againstServer(io: Io) !void {
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: TestOrigin = .{ .io = io };
+    var task = try io.concurrent(TestOrigin.run, .{ &origin, &listener });
+    defer _ = task.cancel(io) catch {};
+
+    var tc: TestConn = .{ .io = io };
+    // Small windows, so the bodies go through many updates of them.
+    try tc.open(listener.socket.address, .{ .stream_window = 32 * 1024, .connection_window = 96 * 1024 });
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A stream that can end only once another has run at once with it.
+    var wa: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer wa.deinit();
+    var waiter = try io.concurrent(fetchBody, .{ &tc, wa.allocator(), "/wait" });
+    try testing.expectEqualStrings("went", (try fetch(&tc, arena, "GET", "/go", null)).body);
+    try testing.expectEqualStrings("waited", try waiter.await(io));
+
+    // Many at once, some larger than every window.
+    const sizes = [_]usize{ 0, 1, 16384, 16385, 100_000, 300_000, 777, 65535, 65536, 250_001 };
+    var futures: [sizes.len]Io.Future(anyerror!void) = undefined;
+    for (&futures, sizes) |*f, n| f.* = try io.concurrent(getLen, .{ &tc, n });
+    for (&futures) |*f| try f.await(io);
+
+    // A request body past the server's windows.
+    const big = try arena.alloc(u8, 200_000);
+    var sum: u64 = 0;
+    for (big, 0..) |*b, i| {
+        b.* = bodyByte(i);
+        sum += b.*;
+    }
+    const echo = try fetch(&tc, arena, "POST", "/echo", big);
+    try testing.expectEqual(201, echo.status);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "POST /echo o.test 200000 {d}", .{sum}), echo.body);
+
+    // HEAD: a content-length, no body.
+    const head = try fetch(&tc, arena, "HEAD", "/len/5000", null);
+    try testing.expectEqual(200, head.status);
+    try testing.expectEqual(0, head.body.len);
+    try testing.expectEqualStrings("5000", http.get(head.fields, "content-length").?);
+    try testing.expectEqual(0, tc.conn.activeStreams());
+    try testing.expectEqual(14, tc.conn.opened);
+}
+
+test "against burrow's server: concurrent streams, bodies past the windows, a request body, HEAD" {
+    try againstServer(testing.io);
+}
+
+test "against burrow's server, on io_uring" {
+    var ev: Evented = undefined;
+    try ev.init(testing.allocator, .{ .log2_ring_entries = 8, .thread_limit = 2 });
+    defer ev.deinit();
+    Evented.placeChildrenInTurn();
+    try againstServer(ev.io());
+}
+
+test "against burrow's server: past its stream limit, requests wait for a free stream" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: TestOrigin = .{ .io = io, .max_streams = 1 };
+    var task = try io.concurrent(TestOrigin.run, .{ &origin, &listener });
+    defer _ = task.cancel(io) catch {};
+    var tc: TestConn = .{ .io = io };
+    try tc.open(listener.socket.address, .{});
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    var futures: [6]Io.Future(anyerror!void) = undefined;
+    for (&futures) |*f| f.* = try io.concurrent(getLen, .{ &tc, 50_000 });
+    for (&futures) |*f| try f.await(io);
+    try testing.expectEqual(6, tc.conn.opened);
+}
+
+/// A server of the test's own: frames written as a scenario says.
+const RawServer = struct {
+    stream: Io.net.Stream = undefined,
+    in: Io.net.Stream.Reader = undefined,
+    out: Io.net.Stream.Writer = undefined,
+    rbuf: [32 * 1024]u8 = undefined,
+    wbuf: [32 * 1024]u8 = undefined,
+    payload: [frame.min_max_frame_size]u8 = undefined,
+    encoder: hpack.Encoder = .{},
+    decoder: hpack.Decoder,
+    block: std.ArrayList(u8) = .empty,
+    arena: std.heap.ArenaAllocator,
+    /// SETTINGS ACKs seen.
+    acks: u32 = 0,
+
+    fn accept(r: *RawServer, listener: *Io.net.Server) !void {
+        const io = testing.io;
+        r.stream = try listener.accept(io);
+        r.in = r.stream.reader(io, &r.rbuf);
+        r.out = r.stream.writer(io, &r.wbuf);
+    }
+
+    fn deinit(r: *RawServer) void {
+        r.stream.close(testing.io);
+        r.decoder.deinit();
+        r.block.deinit(testing.allocator);
+        r.arena.deinit();
+    }
+
+    /// The client's preface; then the server's SETTINGS.
+    fn handshake(r: *RawServer, params: []const frame.Param) !void {
+        const magic = try r.in.interface.takeArray(frame.preface.len);
+        try testing.expectEqualStrings(frame.preface, magic);
+        try r.write(frame.writeSettings, .{params});
+    }
+
+    fn next(r: *RawServer) !struct { frame.Header, []const u8 } {
+        const h: frame.Header = .parse(try r.in.interface.takeArray(frame.header_len));
+        const p = r.payload[0..h.length];
+        try r.in.interface.readSliceAll(p);
+        if (h.type == .settings and h.flags & frame.flags.ack != 0) r.acks += 1;
+        return .{ h, p };
+    }
+
+    /// Reads frames up to the next request's head; returns its stream and
+    /// fields (in the arena).
+    fn request(r: *RawServer) !struct { u31, []const Field } {
+        while (true) {
+            const h, const p = try r.next();
+            if (h.type != .headers) continue;
+            const f = try frame.Frame.parse(h, p);
+            try testing.expect(f.headers.end_headers);
+            const d = try r.decoder.decode(r.arena.allocator(), f.headers.fragment, 1 << 20);
+            return .{ h.stream, d.fields };
+        }
+    }
+
+    /// Reads frames until `n` bytes of DATA on stream `id` have come;
+    /// whether the last ended the stream.
+    fn readData(r: *RawServer, id: u31, n: usize) !bool {
+        var got: usize = 0;
+        while (true) {
+            const h, _ = try r.next();
+            if (h.type != .data) continue;
+            try testing.expectEqual(id, h.stream);
+            got += h.length;
+            try testing.expect(got <= n);
+            if (got == n) return h.flags & frame.flags.end_stream != 0;
+        }
+    }
+
+    /// Reads until the client closes.
+    fn drain(r: *RawServer) void {
+        while (true) _ = r.next() catch return;
+    }
+
+    fn headers(r: *RawServer, id: u31, fields: []const Field, end: bool) !void {
+        r.block.clearRetainingCapacity();
+        try r.encoder.encode(&r.block, testing.allocator, fields);
+        try r.write(frame.writeHeaders, .{ id, r.block.items, end, frame.min_max_frame_size });
+    }
+
+    fn data(r: *RawServer, id: u31, bytes: []const u8, end: bool) !void {
+        try frame.writeDataHeader(&r.out.interface, id, @intCast(bytes.len), end);
+        try r.out.interface.writeAll(bytes);
+        try r.out.interface.flush();
+    }
+
+    fn write(r: *RawServer, comptime w: anytype, args: anytype) !void {
+        try @call(.auto, w, .{&r.out.interface} ++ args);
+        try r.out.interface.flush();
+    }
+};
+
+const Scenario = enum { goaway, failures, not_http2, early_response, settings, stall, slow_reader };
+
+const ok_head: []const Field = &.{.{ .name = ":status", .value = "200" }};
+
+fn rawServe(listener: *Io.net.Server, scenario: Scenario) anyerror!void {
+    var r: RawServer = .{ .decoder = try .init(testing.allocator, 4096), .arena = .init(testing.allocator) };
+    try r.accept(listener);
+    defer r.deinit();
+    switch (scenario) {
+        .goaway => {
+            try r.handshake(&.{});
+            const a, _ = try r.request();
+            const b, _ = try r.request();
+            try testing.expectEqual(1, a);
+            try testing.expectEqual(3, b);
+            // Stream 3 was not processed; stream 1 is answered.
+            try r.write(frame.writeGoAway, .{ 1, .no_error, "" });
+            try r.headers(1, ok_head, false);
+            try r.data(1, "ok", true);
+            // The client sends nothing more but frames on stream 1.
+            while (true) {
+                const h, _ = r.next() catch return;
+                try testing.expect(h.stream <= 1);
+            }
+        },
+        .failures => {
+            try r.handshake(&.{});
+            // 1: refused; 3: reset once processing.
+            var id, _ = try r.request();
+            try r.write(frame.writeRstStream, .{ id, .refused_stream });
+            id, _ = try r.request();
+            try r.write(frame.writeRstStream, .{ id, .internal_error });
+            // 5: a body shorter than its content-length.
+            id, _ = try r.request();
+            try r.headers(id, &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "10" } }, false);
+            try r.data(id, "12345", true);
+            // 7: DATA before the head.
+            id, _ = try r.request();
+            try r.data(id, "early", true);
+            // 9: a 103, the head, the body, trailers.
+            id, const fields = try r.request();
+            try testing.expectEqualStrings("x-request-id", fields[4].name);
+            try r.headers(id, &.{ .{ .name = ":status", .value = "103" }, .{ .name = "link", .value = "</a>" } }, false);
+            try r.headers(id, &.{ .{ .name = ":status", .value = "200" }, .{ .name = "x-y", .value = "z" } }, false);
+            try r.data(id, "abc", false);
+            try r.headers(id, &.{.{ .name = "x-trailer", .value = "1" }}, true);
+            // 11: the connection ends mid-body.
+            id, _ = try r.request();
+            try r.headers(id, ok_head, false);
+            try r.data(id, "ab", false);
+        },
+        .not_http2 => {
+            _ = try r.in.interface.takeArray(frame.preface.len);
+            try r.out.interface.writeAll("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            try r.out.interface.flush();
+        },
+        .early_response => {
+            // A 413 before the body, which is never read, then RST_STREAM
+            // NO_ERROR (§8.1).
+            try r.handshake(&.{});
+            const id, _ = try r.request();
+            try r.headers(id, &.{ .{ .name = ":status", .value = "413" }, .{ .name = "content-length", .value = "0" } }, true);
+            try r.write(frame.writeRstStream, .{ id, .no_error });
+            // The connection goes on: a second request's body goes once
+            // the connection's window is open again.
+            const id2, _ = try r.request();
+            try testing.expectEqual(3, id2);
+            try r.write(frame.writeWindowUpdate, .{ 0, 70_000 });
+            try testing.expect(try r.readData(id2, 65535));
+            try r.headers(id2, ok_head, true);
+            r.drain();
+        },
+        .settings => {
+            // One stream at a time; windows of 100 bytes.
+            try r.handshake(&.{ .{ .id = .max_concurrent_streams, .value = 1 }, .{ .id = .initial_window_size, .value = 100 } });
+            try r.write(frame.writePing, .{ "pingdata".*, false });
+            while (true) {
+                const h, const p = try r.next();
+                if (h.type != .ping) continue;
+                try testing.expect(h.flags & frame.flags.ack != 0);
+                try testing.expectEqualStrings("pingdata", p);
+                break;
+            }
+            const id, _ = try r.request();
+            try testing.expect(!try r.readData(id, 100));
+            // §6.9.2: a larger initial window gives the open stream the
+            // difference at once.
+            try r.write(frame.writeSettings, .{&[_]frame.Param{.{ .id = .initial_window_size, .value = 150 }}});
+            try testing.expect(!try r.readData(id, 50));
+            try r.write(frame.writeWindowUpdate, .{ id, 150 });
+            try testing.expect(try r.readData(id, 150));
+            try testing.expectEqual(2, r.acks);
+            try r.headers(id, ok_head, true);
+            const id2, _ = try r.request();
+            try testing.expectEqual(3, id2);
+            try r.headers(id2, &.{.{ .name = ":status", .value = "204" }}, true);
+            r.drain();
+        },
+        .stall => {
+            // One stream at a time. /silent: no answer; else half a body.
+            try r.handshake(&.{.{ .id = .max_concurrent_streams, .value = 1 }});
+            while (true) {
+                const id, const fields = r.request() catch return;
+                if (std.mem.eql(u8, http.get(fields, ":path").?, "/silent")) continue;
+                try r.headers(id, &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "10" } }, false);
+                try r.data(id, "abcde", false);
+            }
+        },
+        .slow_reader => {
+            // As fast as the window lets it: 4 MiB, the window 16 KiB.
+            try r.handshake(&.{});
+            const id, _ = try r.request();
+            try r.headers(id, ok_head, false);
+            var window: i64 = 16 * 1024;
+            var sent: usize = 0;
+            const total = 4 << 20;
+            var chunk: [16 * 1024]u8 = undefined;
+            while (sent < total) {
+                if (window > 0) {
+                    const n = @min(@as(usize, @intCast(window)), total - sent, chunk.len);
+                    for (chunk[0..n], sent..) |*b, i| b.* = bodyByte(i);
+                    try r.data(id, chunk[0..n], sent + n == total);
+                    sent += n;
+                    window -= @intCast(n);
+                    continue;
+                }
+                const h, const p = try r.next();
+                if (h.type == .window_update and h.stream == id) window += std.mem.readInt(u32, p[0..4], .big) & 0x7fff_ffff;
+            }
+            r.drain();
+        },
+    }
+}
+
+fn rawOpen(tc: *TestConn, listener: *Io.net.Server, scenario: Scenario, options: Options) !Io.Future(anyerror!void) {
+    const io = testing.io;
+    const server = try io.concurrent(rawServe, .{ listener, scenario });
+    try tc.open(listener.socket.address, options);
+    return server;
+}
+
+fn loopback() !Io.net.Server {
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    return addr.listen(testing.io, .{});
+}
+
+test "a GOAWAY: streams above its last are refused, those below finish, no new ones open" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .goaway, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    const start = watchdog.nowMs(io);
+    const s1 = try tc.req("GET", "/1", null);
+    const s3 = try tc.req("GET", "/3", null);
+    try testing.expectError(error.Refused, s3.head());
+    s3.close();
+    try testing.expectEqual(200, (try s1.head()).status);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(2, try s1.read(&buf));
+    try testing.expectEqual(0, try s1.read(&buf));
+    try testing.expect(s1.complete());
+    s1.close();
+    try testing.expect(!tc.conn.usable());
+    try testing.expectError(error.Refused, tc.req("POST", "/x", "b"));
+    tc.stream.shutdown(io, .both) catch {};
+    try server.await(io);
+    // No wait was left for its deadline to end.
+    try testing.expect(watchdog.nowMs(io) - start < 5_000);
+}
+
+test "refused, reset, malformed, informational, trailers, and the connection's end mid-body" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .failures, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    const start = watchdog.nowMs(io);
+    const req: Request = .{ .method = "GET", .scheme = "http", .authority = "o.test", .path = "/", .fields = &.{.{ .name = "X-Request-Id", .value = "r1" }} };
+    var buf: [64]u8 = undefined;
+
+    var s = try tc.conn.request(req, tc.limits(10_000));
+    try testing.expectError(error.Refused, s.head());
+    s.close();
+    s = try tc.conn.request(req, tc.limits(10_000));
+    try testing.expectError(error.Reset, s.head());
+    s.close();
+    s = try tc.conn.request(req, tc.limits(10_000));
+    try testing.expectEqual(200, (try s.head()).status);
+    try testing.expectError(error.Malformed, s.read(&buf));
+    s.close();
+    s = try tc.conn.request(req, tc.limits(10_000));
+    try testing.expectError(error.Malformed, s.head());
+    s.close();
+    s = try tc.conn.request(req, tc.limits(10_000));
+    const h = try s.head();
+    try testing.expectEqual(200, h.status);
+    try testing.expectEqualStrings("z", http.get(h.fields, "x-y").?);
+    try testing.expectEqual(3, try s.read(&buf));
+    try testing.expectEqualStrings("abc", buf[0..3]);
+    try testing.expectEqual(0, try s.read(&buf));
+    try testing.expect(s.complete());
+    s.close();
+    s = try tc.conn.request(req, tc.limits(10_000));
+    try testing.expectEqual(200, (try s.head()).status);
+    try server.await(io);
+    try testing.expectEqual(2, try s.read(&buf));
+    try testing.expectError(error.Closed, s.read(&buf));
+    try testing.expect(!s.complete());
+    s.close();
+    try testing.expectError(error.Refused, tc.conn.request(req, tc.limits(10_000)));
+    // No wait was left for its deadline to end.
+    try testing.expect(watchdog.nowMs(io) - start < 5_000);
+}
+
+test "a parent that answers the preface in HTTP/1.1 does not speak HTTP/2" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .not_http2, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    try testing.expectError(error.Closed, tc.conn.awaitSettings());
+    try testing.expectEqual(Failure.not_http2, tc.conn.failure.?);
+    try testing.expectError(error.Refused, tc.req("GET", "/", null));
+    try server.await(io);
+}
+
+test "§8.1: a whole response before the whole request body is kept; the connection goes on" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .early_response, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    const body = try testing.allocator.alloc(u8, 200_000);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    const s = try tc.req("POST", "/upload", body);
+    try testing.expectEqual(413, (try s.head()).status);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(0, try s.read(&buf));
+    s.close();
+    const s2 = try tc.req("POST", "/upload", body[0..65535]);
+    try testing.expectEqual(200, (try s2.head()).status);
+    s2.close();
+    tc.stream.shutdown(io, .both) catch {};
+    try server.await(io);
+}
+
+fn openAndHead(tc: *TestConn, method: []const u8, body: ?[]const u8) anyerror!*Stream {
+    const s = try tc.req(method, "/", body);
+    errdefer s.close();
+    _ = try s.head();
+    return s;
+}
+
+test "SETTINGS: the parent's stream limit and windows, a window changed mid-stream; PING answered" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .settings, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    const body: [300]u8 = @splat('b');
+    const s1 = try tc.req("POST", "/", &body);
+    try testing.expectEqual(200, (try s1.head()).status);
+    // The limit is one stream: the next waits for this one's end.
+    var second = try io.concurrent(openAndHead, .{ &tc, "GET", null });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(1, tc.conn.opened);
+    s1.close();
+    const s2 = try second.await(io);
+    try testing.expectEqual(204, s2.status);
+    s2.close();
+    tc.stream.shutdown(io, .both) catch {};
+    try server.await(io);
+}
+
+fn headOf(s: *Stream) Error!u16 {
+    return (try s.head()).status;
+}
+
+fn readOf(s: *Stream) Error!usize {
+    var buf: [16]u8 = undefined;
+    return s.read(&buf);
+}
+
+fn requestOf(tc: *TestConn) Error!*Stream {
+    return tc.req("GET", "/stall", null);
+}
+
+test "waits end when canceled, or at the deadline: for the head, the body, a free stream" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .stall, .{});
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    try tc.conn.awaitSettings();
+    var buf: [16]u8 = undefined;
+
+    // Canceled, waiting for a head.
+    var s = try tc.req("GET", "/silent", null);
+    var task = try io.concurrent(headOf, .{s});
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectError(error.Canceled, task.cancel(io));
+    s.close();
+
+    // Canceled, waiting for the body.
+    s = try tc.req("GET", "/stall", null);
+    _ = try s.head();
+    try testing.expectEqual(5, try s.read(&buf));
+    var reading = try io.concurrent(readOf, .{s});
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectError(error.Canceled, reading.cancel(io));
+    s.close();
+
+    // At the deadline, waiting for the body.
+    const held = try tc.conn.request(.{ .method = "GET", .scheme = "http", .authority = "o.test", .path = "/stall" }, tc.limits(200));
+    _ = try held.head();
+    try testing.expectEqual(5, try held.read(&buf));
+    try testing.expectError(error.Timeout, held.read(&buf));
+
+    // The one stream is in use: canceled, then at the deadline, waiting
+    // for it.
+    var opening = try io.concurrent(requestOf, .{&tc});
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectError(error.Canceled, opening.cancel(io));
+    try testing.expectError(error.Timeout, tc.conn.request(.{ .method = "GET", .scheme = "http", .authority = "o.test", .path = "/stall" }, tc.limits(200)));
+    try testing.expectEqual(3, tc.conn.opened);
+
+    // Freed, the connection goes on.
+    held.close();
+    s = try tc.req("GET", "/stall", null);
+    try testing.expectEqual(200, (try s.head()).status);
+    s.close();
+    try testing.expectEqual(0, tc.conn.activeStreams());
+    tc.stream.shutdown(io, .both) catch {};
+    try server.await(io);
+}
+
+test "a slow reader: the body held stays within the window" {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var tc: TestConn = .{ .io = io };
+    var server = try rawOpen(&tc, &listener, .slow_reader, .{ .stream_window = 16 * 1024 });
+    defer _ = server.cancel(io) catch {};
+    defer tc.close();
+    const s = try tc.req("GET", "/", null);
+    _ = try s.head();
+    var buf: [3000]u8 = undefined;
+    var got: usize = 0;
+    var most: usize = 0;
+    while (true) {
+        const n = try s.read(&buf);
+        if (n == 0) break;
+        for (buf[0..n], got..) |b, i| if (b != bodyByte(i)) return error.TestUnexpectedByte;
+        got += n;
+        tc.conn.mutex.lockUncancelable(io);
+        most = @max(most, s.recv.capacity);
+        tc.conn.mutex.unlock(io);
+    }
+    try testing.expectEqual(4 << 20, got);
+    try testing.expect(most <= 4 * 16 * 1024);
+    s.close();
+    tc.stream.shutdown(io, .both) catch {};
+    try server.await(io);
+}
