@@ -74,6 +74,7 @@ done
 [ -n "$ats" ] || { echo "usage: $0 --ats ATS_PREFIX [--cores N] [--only NAME,...] [--work DIR]" >&2; exit 2; }
 [ -x "$ats/bin/traffic_server" ] || { echo "no $ats/bin/traffic_server" >&2; exit 2; }
 command -v h2load >/dev/null || { echo "h2load is needed (nghttp2)" >&2; exit 2; }
+zig_dsl=$(find "$ats" -name zig_dsl.so -print -quit)
 ncpu=$(nproc)
 [ $((cores + 2 + cores)) -le "$ncpu" ] || { echo "--cores $cores needs $((cores * 2 + 2)) CPUs, have $ncpu" >&2; exit 2; }
 
@@ -155,6 +156,7 @@ EOF
     .rules = .{
         .{ .name = "bench", .from = "http://127.0.0.1:$proxy_port", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
         .{ .name = "heavy", .from = "http://heavy.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
+        .{ .name = "heavyz", .from = "http://heavyz.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
     },
 }
 EOF
@@ -179,6 +181,9 @@ start_ats() { # RAM_BYTES
   {
     echo "map http://127.0.0.1:$proxy_port/ http://127.0.0.1:$origin_port/"
     echo "map http://heavy.bench/ http://127.0.0.1:$origin_port/ @plugin=header_rewrite.so @pparam=$here/bench-rules/heavy.conf"
+    if [ -n "$zig_dsl" ]; then
+      echo "map http://heavyz.bench/ http://127.0.0.1:$origin_port/ @plugin=zig_dsl.so @pparam=$here/bench-rules/heavy_ats.zig"
+    fi
   } > "$etc/remap.config"
   : > "$etc/plugin.config"
   truncate -s "$disk_size" "$d/span.db"
@@ -285,6 +290,12 @@ scenarios=(
   "disk-256k 1048576 u-disk-256k 32 100000 1 n"
   "heavy-1k 268435456 u-heavy 64 550000 1 n"
 )
+# heavyz-1k: heavy-1k with ATS running the same rules in zig_dsl, the
+# remap plugin burrow's rules came from; burrow runs heavy-1k's again.
+# Only when the ATS installation has zig_dsl (an experimental plugin).
+if [ -n "$zig_dsl" ]; then
+  scenarios+=("heavyz-1k 268435456 u-heavy 64 550000 1 n")
+fi
 # heavy-1k: hit-1k with rules, heavy.rw4u's 46 (tools/bench-rules), as
 # burrow rules and as ATS's header_rewrite, on a host of its own. The
 # request matches 8 equalities, 8 sets and one pattern, as zig_dsl's
@@ -319,8 +330,8 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   # heavy-1k's host picks the rule with the rules; its headers are what
   # they test.
   local -a hdrs=()
-  if [ "$name" = heavy-1k ]; then
-    hdrs=(-H ":authority: heavy.bench")
+  if [ "$name" = heavy-1k ] || [ "$name" = heavyz-1k ]; then
+    hdrs=(-H ":authority: ${name%-1k}.bench")
     for i in 0 1 2 3 4 5 6 7; do hdrs+=(-H "X-H$i: v$i"); done
   fi
   if [ "$warm" = 1 ]; then
