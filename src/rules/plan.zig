@@ -1012,83 +1012,115 @@ const NoCaseContext = struct {
 /// Flags, for Plan.cache_flags, the ops that read a header or URL part
 /// that a later op reads again before any op changes it: only there does
 /// the read cache save asking the host again, and elsewhere it would cost
-/// its copies and lookups for nothing. It also flags the ops that change a
-/// value some op before them reads through the cache, the only ones that
-/// need to drop it. Jumps only go forward, so plan order holds every path's
-/// order: a read that a path skips costs one copy, and a change is flagged
-/// whether or not an earlier change ran. Returns an empty slice when no
-/// read repeats.
+/// its copies and lookups for nothing. A flagged op reads every value it
+/// reads through the cache, the ones that don't repeat too, so it also
+/// flags each op that changes a value some flagged op before it reads: the
+/// only ones that need to drop it. Jumps only go forward, so plan order
+/// holds every path's order: a read that a path skips costs one copy, and a
+/// change is flagged whether or not an earlier change ran. Returns an empty
+/// slice when no read repeats.
 pub fn markRepeatedReads(gpa: std.mem.Allocator, plan: Plan) std.mem.Allocator.Error![]const CacheFlags {
     var names: std.HashMapUnmanaged([]const u8, u16, NoCaseContext, std.hash_map.default_max_load_percentage) = .empty;
     defer names.deinit(gpa);
-    // The op that last read each value since anything changed it.
-    var last: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer last.deinit(gpa);
-    // The values any op so far reads through the cache. A change never
-    // removes one: a path may skip that change and keep the value cached.
-    var cached: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer cached.deinit(gpa);
     const flags = try gpa.alloc(CacheFlags, plan.ops.len);
     @memset(flags, .{});
+    var keys: [max_value_parts + 1]u32 = undefined;
 
-    for (plan.ops, 0..) |op, i| {
-        var reads: [max_value_parts + 1]?Read = @splat(null);
-        var n: usize = 0;
-        if (op == .cond) {
-            reads[0] = subjectRead(op.cond.subject);
-            n = 1;
-        }
-        if (opValue(op)) |v| {
-            const end = @min(@as(usize, v.start) + v.len, plan.parts.len);
-            for (plan.parts[@min(v.start, end)..end]) |part| {
-                if (n == reads.len) {
-                    break;
+    // The reads that repeat, and the ops that make them.
+    var any_read = false;
+    {
+        // The op that last read each value since anything changed it.
+        var last: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer last.deinit(gpa);
+        for (plan.ops, 0..) |op, i| {
+            for (try opReadKeys(gpa, plan, op, &names, &keys)) |key| {
+                const prev = try last.getOrPut(gpa, key);
+                if (prev.found_existing) {
+                    flags[prev.value_ptr.*].read = true;
+                    flags[i].read = true;
+                    any_read = true;
                 }
-                reads[n] = partRead(part);
-                n += 1;
+                prev.value_ptr.* = i;
             }
-        }
-        for (reads[0..n]) |maybe| {
-            const read = maybe orelse continue;
-            const key = switch (read) {
-                .url => |part| url_read_key | @backingInt(part),
-                .header => |h| blk: {
-                    if (plan.strings.len <= h.name) {
-                        continue;
-                    }
-                    const got = try names.getOrPut(gpa, plan.strings[h.name]);
-                    if (!got.found_existing) {
-                        got.value_ptr.* = @intCast(names.count() - 1);
-                    }
-                    break :blk headerReadKey(h.target, got.value_ptr.*);
+            switch (opChange(plan, op)) {
+                .none => {},
+                .header => |h| if (names.get(h.name)) |id| {
+                    _ = last.remove(headerReadKey(h.target, id));
                 },
-            };
-            const prev = try last.getOrPut(gpa, key);
-            if (prev.found_existing) {
-                flags[prev.value_ptr.*].read = true;
-                flags[i].read = true;
-                try cached.put(gpa, key, {});
+                .all => last.clearRetainingCapacity(),
             }
-            prev.value_ptr.* = i;
-        }
-        switch (opChange(plan, op)) {
-            .none => {},
-            .header => |h| if (names.get(h.name)) |id| {
-                const key = headerReadKey(h.target, id);
-                _ = last.remove(key);
-                flags[i].forget = cached.contains(key);
-            },
-            .all => {
-                last.clearRetainingCapacity();
-                flags[i].forget = cached.count() != 0;
-            },
         }
     }
-    if (cached.count() == 0) {
+    if (!any_read) {
         gpa.free(flags);
         return &.{};
     }
+
+    // The changes to what the flagged ops cache.
+    {
+        // Every value a flagged op so far reads. A change never removes
+        // one: a path may skip that change and keep the value cached.
+        var cached: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer cached.deinit(gpa);
+        for (plan.ops, 0..) |op, i| {
+            // An op's change runs after its reads, so an op that reads
+            // what it changes drops it.
+            if (flags[i].read) {
+                for (try opReadKeys(gpa, plan, op, &names, &keys)) |key| {
+                    try cached.put(gpa, key, {});
+                }
+            }
+            switch (opChange(plan, op)) {
+                .none => {},
+                .header => |h| if (names.get(h.name)) |id| {
+                    flags[i].forget = cached.contains(headerReadKey(h.target, id));
+                },
+                .all => flags[i].forget = cached.count() != 0,
+            }
+        }
+    }
     return flags;
+}
+
+/// The cache keys of the headers and URL parts op reads, in out. Header
+/// names get their ids from names, case ignored, in the order they are
+/// first seen.
+fn opReadKeys(gpa: std.mem.Allocator, plan: Plan, op: Op, names: anytype, out: *[max_value_parts + 1]u32) std.mem.Allocator.Error![]const u32 {
+    var reads: [max_value_parts + 1]?Read = @splat(null);
+    var n: usize = 0;
+    if (op == .cond) {
+        reads[0] = subjectRead(op.cond.subject);
+        n = 1;
+    }
+    if (opValue(op)) |v| {
+        const end = @min(@as(usize, v.start) + v.len, plan.parts.len);
+        for (plan.parts[@min(v.start, end)..end]) |part| {
+            if (n == reads.len) {
+                break;
+            }
+            reads[n] = partRead(part);
+            n += 1;
+        }
+    }
+    var count: usize = 0;
+    for (reads[0..n]) |maybe| {
+        const read = maybe orelse continue;
+        out[count] = switch (read) {
+            .url => |part| url_read_key | @backingInt(part),
+            .header => |h| blk: {
+                if (plan.strings.len <= h.name) {
+                    continue;
+                }
+                const got = try names.getOrPut(gpa, plan.strings[h.name]);
+                if (!got.found_existing) {
+                    got.value_ptr.* = @intCast(names.count() - 1);
+                }
+                break :blk headerReadKey(h.target, got.value_ptr.*);
+            },
+        };
+        count += 1;
+    }
+    return out[0..count];
 }
 
 const url_read_key: u32 = 1 << 31;
