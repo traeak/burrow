@@ -477,6 +477,7 @@ const Conn = struct {
             k.stream = null;
             k.mutex.unlock(io);
         }
+        proto.tuneSocket(stream.socket.handle);
         var rbuf: [64 * 1024]u8 = undefined;
         var sr = stream.reader(io, &rbuf);
         const r = &sr.interface;

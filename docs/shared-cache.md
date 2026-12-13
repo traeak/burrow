@@ -551,14 +551,16 @@ process on burrow's 4 CPUs, CPU counted together, 3-5 rounds):
 | disk-256k | 65-70k req/s, p99 0.9 ms, 0.50 cpu-s/10k | 29k, p99 5.4 ms, 1.14 |
 
 The CPU per disk hit doubles, and with the CPUs shared that caps it.
-Where it goes is not established yet: perf there samples user time only
-(mostly the same CRC in both, with more memcpy and allocation in
-burrow), and two processes run 8 io_uring threads on 4 CPUs. The body
-crossing the socket adds two copies in the kernel, a likely part. Before
-step 5 decides on the second data path: user and system CPU per process,
-then the cheap fixes (the body read straight into the object rather
-than through the reader's buffer, header and body written as one
-vector, socket buffers of at least a frame, fewer ring threads). The
+Split per process (/proc/PID/stat), per 1000 hits: in-process burrow
+user 10-12 ms, system 32-38 ms; through the cache process, burrow 14 and
+47, the cache process 6-8 and 48. Most of the extra is system time, about
+what two more 256 KiB copies cost (the cache process's write to the
+socket, burrow's read from it). Cheap fixes tried: socket buffers of
+4 MiB on both ends, kept (31.4k req/s, p99 3.1 ms, from 28.7k and 5.5
+ms); the body read straight into the object, no change; 2 or 3 ring
+threads rather than one per CPU, a little worse. Header and body already
+go out as one vector. What is left is the copies: the second data path's
+case, for step 5 to weigh. The
 cache process's fibers had to be spread over its io_uring threads (at
 first every find ran on one: 21k req/s, p99 14 ms).
 

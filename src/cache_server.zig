@@ -76,6 +76,7 @@ pub const Server = struct {
             c.waits.cancel(s.io);
             stream.close(s.io);
         }
+        proto.tuneSocket(stream.socket.handle);
         var rbuf: [64 * 1024]u8 = undefined;
         var sr = stream.reader(s.io, &rbuf);
         c.run(&sr.interface) catch |err| switch (err) {
