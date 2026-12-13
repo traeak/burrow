@@ -8,16 +8,18 @@ const burrow = @import("burrow");
 
 const usage =
     \\usage: burrow -cfg FILE
-    \\       burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME]
+    \\       burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
     \\made with -format-disk (or several: .disk.paths, formatted with -set).
     \\
-    \\-format-disk makes a store of SIZE bytes (K, M, G or T suffixes) in the
-    \\file PATH, created if missing. It refuses a file with anything in its
-    \\first MiB, or a store, unless -force; and anything but a regular file.
+    \\-format-disk makes a store of SIZE bytes (K, M, G or T suffixes) at
+    \\PATH: a file (created if missing) or a block device (the whole device
+    \\if SIZE is left out). It refuses anything with data in its first MiB,
+    \\or a store, unless -force; a device mounted or otherwise claimed; and
+    \\anything but a regular file or a block device.
     \\-avg-object sizes the index (default 64K): the store holds at most
     \\SIZE / BYTES objects. -cache labels the store for the cache it serves
     \\(remap's cache_name; the default cache if not given), the one burrow
@@ -345,7 +347,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// `burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME]
+/// `burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
 /// [-set SET_ID] [-force]`.
 fn formatDisk(io: Io, args: []const []const u8) !void {
     var path: ?[]const u8 = null;
@@ -377,13 +379,16 @@ fn formatDisk(io: Io, args: []const []const u8) !void {
             size = parseSize(a) orelse fatal("bad size '{s}'", .{a});
         } else fatal("unknown argument '{s}'\n\n{s}", .{ a, usage });
     }
-    const p = path orelse fatal("-format-disk needs a path and a size\n\n{s}", .{usage});
-    const n = size orelse fatal("-format-disk needs a size\n\n{s}", .{usage});
+    const p = path orelse fatal("-format-disk needs a path\n\n{s}", .{usage});
+    const n = size orelse 0;
     const sb = burrow.disk.store.formatStore(io, Io.Dir.cwd(), p, n, opts) catch |err| switch (err) {
         error.NotEmpty => fatal("'{s}' is not empty (its first MiB holds data); -force formats it anyway", .{p}),
         error.AlreadyABurrowStore => fatal("'{s}' is a burrow store already; -force formats it again, emptying it", .{p}),
         error.InUse => fatal("'{s}' is in use (a running burrow?)", .{p}),
-        error.NotAFile => fatal("'{s}' is not a regular file (only files are supported yet)", .{p}),
+        error.NotAFile => fatal("'{s}' is neither a regular file nor a block device", .{p}),
+        error.DeviceBusy => fatal("'{s}' is claimed by the system (mounted, or part of a RAID or LVM volume)", .{p}),
+        error.DeviceTooSmall => fatal("'{s}' is smaller than {d} bytes", .{ p, n }),
+        error.SizeNeeded => fatal("-format-disk needs a size for a file\n\n{s}", .{usage}),
         error.TooSmall => fatal("{d} bytes is too small for a store", .{n}),
         error.BadLabel => fatal("bad cache name '{s}': at most {d} bytes, no control characters", .{ opts.label, burrow.disk.format.max_label }),
         else => fatal("formatting '{s}': {s}", .{ p, @errorName(err) }),

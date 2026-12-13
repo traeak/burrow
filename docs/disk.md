@@ -61,10 +61,22 @@ either: this tier holds what memory kept. A read error is a miss.
 ## On disk
 
 One file or block device per store, of fixed size, formatted only by an
-explicit command (`burrow -format-disk PATH SIZE`). burrow refuses to
-format, or to open, anything it does not recognise: an ATS span (cyclone's
-span header), a filesystem signature, or any non-zero byte in the first
-1 MiB, unless told `-force`.
+explicit command (`burrow -format-disk PATH [SIZE]`; a device's whole
+length if SIZE is left out). burrow refuses to format, or to open,
+anything it does not recognise: an ATS span (cyclone's span header), a
+filesystem signature, or any non-zero byte in the first 1 MiB, unless
+told `-force`.
+
+A block device is opened with `O_EXCL`. The kernel then refuses a device
+that is mounted or part of a RAID or LVM volume (`DeviceBusy`, never
+waited for), and holds the claim against them while burrow has it open.
+burrow locks it with `flock`, as it locks a file. Both belong to the open
+file description, so a burrow holding the store's passed fd
+(docs/shared-cache.md) holds both. When the exclusive open is refused,
+the lock tells the two cases apart: held means a burrow has the store
+(`InUse`, which a cache process waits for); free means something else
+has claimed the device. A device's length comes from `BLKGETSIZE64`. A
+store may be smaller than its device; I/O is buffered, as for files.
 
 ```
 superblock (4 KiB)   magic "BURROWD1", version (2), store id (128 bits,
@@ -443,8 +455,8 @@ removed between runs.
    `lookup` in the handler (memory, then disk; a
    disk hit is promoted to memory if admitted), the `disk_*` results and
    each cache's `disk` stats. The store is locked against a second
-   process, refuses anything but a regular file (a device's size is not
-   found yet), and must be as long as it was formatted.
+   process, refuses anything but a regular file or a block device, and
+   must be as long as it was formatted.
    Tests:
    - in `store.zig`: a put canceled during its write is never filed
      (control: without the flag, filing undoes the drop); a second open
@@ -470,8 +482,18 @@ removed between runs.
      formatting a store again, or one in use, is refused. Control: on an
      empty store all 40 come from the origin.
 
-   Still open:
-   - Block devices.
+   Block devices (2026-12-13), checked on two loop devices on strix-agent
+   (8 GiB each, `--direct-io=on`, over NVMe):
+   - in `store.zig`, run with `BURROW_TEST_DEVICE`: format the whole
+     device; a size past its end refused; a device claimed by another
+     exclusive open refused as `DeviceBusy` (control: without `O_EXCL`,
+     burrow formats over it); a second open and a format refused as
+     `InUse` while burrow has it; objects back after a reopen, from the
+     checkpoint and replayed;
+   - `tools/check-disk.sh` with `BURROW_TEST_DEVICE` (in process,
+     `--remote`, and `--remote` on threads), and
+     `tools/check-disk-set.sh` with `BURROW_TEST_DEVICES` (two stores on
+     the devices, reached through symlinks): all pass.
 4. Updates and tombstones. Done: `Store.putUpdate` (with `refOf`, which
    finds the body an entry has) and `Store.putTombstone`; replay files
    updates as the writer does (only while their body's record is live)

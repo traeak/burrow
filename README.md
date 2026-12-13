@@ -68,10 +68,11 @@ column too, and name the key:
     burrow: config conf/burrow.json:3:9: unknown field 'prot'
 
 burrow's own disk tier is the `disk` field, on a store made by
-`burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME] [-set SET_ID]
-[-force]` (a regular file; SIZE takes K, M, G or T). Formatting refuses a
-file with anything in its first MiB, or a store, unless `-force`, and a
-store a running burrow has open. `-cache` labels the store with the cache
+`burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME] [-set SET_ID]
+[-force]`: a block device (the whole device if SIZE is left out) or a
+regular file (SIZE takes K, M, G or T). Formatting refuses anything with
+data in its first MiB, or a store, unless `-force`; a store a running
+burrow has open; and a device that is mounted or otherwise claimed. `-cache` labels the store with the cache
 it serves (without it, the default cache); `-set` gives it another
 store's set id, printed when that one was formatted, for a cache on
 several disks ([docs/disk.md](docs/disk.md#on-disk)):

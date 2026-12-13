@@ -8,6 +8,9 @@
 # opened only for the cache its label names. Negative control:
 # restarted on an empty store, the same check fails.
 #
+# BURROW_TEST_DEVICE=/dev/X puts the main store on that block device (its
+# first MiB zeroed and the store formatted over it, so all on it is lost).
+#
 # usage: tools/check-disk.sh   (after `zig build`; needs python3 and curl)
 set -eu
 
@@ -15,6 +18,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 burrow="$here/../zig-out/bin/burrow"
 [ -x "$burrow" ] || { echo "build burrow first (zig build)" >&2; exit 1; }
 T=$(mktemp -d)
+store=${BURROW_TEST_DEVICE:-$T/store}
 origin_pid=
 burrow_pid=
 cleanup() {
@@ -119,9 +123,14 @@ fetch_all() {
     done
 }
 
-"$burrow" -format-disk "$T/store" 64M -avg-object 16K
+if [ -n "${BURROW_TEST_DEVICE:-}" ]; then
+    [ -b "$store" ] || { echo "BURROW_TEST_DEVICE=$store is not a block device" >&2; exit 1; }
+    dd if=/dev/zero of="$store" bs=1M count=1 conv=notrunc status=none
+    echo "check-disk: the store on block device $store"
+fi
+"$burrow" -format-disk "$store" 64M -avg-object 16K
 "$burrow" -format-disk "$T/empty" 64M -avg-object 16K
-if "$burrow" -format-disk "$T/store" 64M 2> "$T/err"; then
+if "$burrow" -format-disk "$store" 64M 2> "$T/err"; then
     echo "FAIL: formatting a store again was not refused" >&2; exit 1
 fi
 
@@ -145,7 +154,7 @@ curl -s "http://127.0.0.1:$bport/_stats" | python3 -c 'import json,sys; s=json.l
 stop
 echo "ok: without .disk.name, the store's label picks the cache"
 
-write_config "$T/store"
+write_config "$store"
 start
 grep -q "(cache '', set [0-9a-f]\{32\})" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: label not reported" >&2; exit 1; }
 fetch_all
@@ -155,7 +164,7 @@ until [ "$(stat written)" -ge $n ]; do
     i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: not all written" >&2; exit 1; }
     sleep 0.1
 done
-if "$burrow" -format-disk "$T/store" 64M -force 2> "$T/err"; then
+if "$burrow" -format-disk "$store" 64M -force 2> "$T/err"; then
     echo "FAIL: formatting a store in use was not refused" >&2; exit 1
 fi
 grep -q 'in use' "$T/err"
@@ -181,7 +190,7 @@ echo "ok: a POST invalidates the disk copy"
 # An invalidation outlasts a SIGKILL: no checkpoint after it (interval 0),
 # so only its tombstone keeps /o/6 gone.
 stop
-write_config "$T/store" 0
+write_config "$store" 0
 start
 curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/6"
 i=0
@@ -192,7 +201,7 @@ done
 kill -9 "$burrow_pid"
 wait "$burrow_pid" 2>/dev/null || true
 burrow_pid=
-write_config "$T/store"
+write_config "$store"
 start
 before=$(origin_gets)
 curl -sf -o /dev/null "http://127.0.0.1:$bport/o/6"
