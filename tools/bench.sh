@@ -4,11 +4,14 @@
 #
 #   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
 #                  [--work DIR] [--quick] [--rev REV | --burrow BIN]
-#                  [--proxies ats,burrow] [--rounds N]
+#                  [--proxies ats,burrow] [--rounds N] [--stores N]
 #
 # --rev builds that commit of burrow (default HEAD); --burrow BIN uses a
 # binary already built instead (say, of uncommitted work: build it
-# ReleaseFast). --proxies burrow (or ats) runs only that one.
+# ReleaseFast). --proxies burrow (or ats) runs only that one; with
+# burrow alone, --ats is not needed.
+# --stores N splits burrow's disk cache into a set of N stores
+# (.disk.paths), together the size of the one store it has otherwise.
 # --quick sends a tenth of the requests, to check the setup.
 # --rounds N runs the whole sweep N times (default 1), the proxies in
 # turn first, and reports each figure's median: anything else on the
@@ -55,6 +58,7 @@ build_rev=HEAD
 burrow_bin=""
 proxies="ats burrow"
 rounds=1
+stores=1
 while [ $# -gt 0 ]; do
   case $1 in
     --ats) ats=$2; shift 2 ;;
@@ -66,15 +70,20 @@ while [ $# -gt 0 ]; do
     --burrow) burrow_bin=$2; shift 2 ;;
     --proxies) proxies=${2//,/ }; shift 2 ;;
     --rounds) rounds=$2; shift 2 ;;
+    --stores) stores=$2; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "--rounds takes a count of 1 or more, not $rounds" >&2; exit 2; }
-[ -n "$ats" ] || { echo "usage: $0 --ats ATS_PREFIX [--cores N] [--only NAME,...] [--work DIR]" >&2; exit 2; }
-[ -x "$ats/bin/traffic_server" ] || { echo "no $ats/bin/traffic_server" >&2; exit 2; }
+[[ $stores =~ ^[1-9][0-9]*$ ]] || { echo "--stores takes a count of 1 or more, not $stores" >&2; exit 2; }
+zig_dsl=""
+if [[ " $proxies " == *" ats "* ]]; then
+  [ -n "$ats" ] || { echo "usage: $0 --ats ATS_PREFIX [--cores N] [--only NAME,...] [--work DIR]" >&2; exit 2; }
+  [ -x "$ats/bin/traffic_server" ] || { echo "no $ats/bin/traffic_server" >&2; exit 2; }
+  zig_dsl=$(find "$ats" -name zig_dsl.so -print -quit)
+fi
 command -v h2load >/dev/null || { echo "h2load is needed (nghttp2)" >&2; exit 2; }
-zig_dsl=$(find "$ats" -name zig_dsl.so -print -quit)
 ncpu=$(nproc)
 [ $((cores + 2 + cores)) -le "$ncpu" ] || { echo "--cores $cores needs $((cores * 2 + 2)) CPUs, have $ncpu" >&2; exit 2; }
 
@@ -92,6 +101,7 @@ wide_cpus=$(cpus $((cores + 2)) "$wide_n")
 origin_port=18901
 proxy_port=18900
 disk_size=2G
+disk_bytes=$((2 << 30))
 
 pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
@@ -135,7 +145,24 @@ proxy_pid=""
 start_burrow() { # RAM_BYTES
   local d=$work/burrow-run
   rm -rf "$d"; mkdir -p "$d"
-  "$burrow" -format-disk "$d/store" "$disk_size" >/dev/null
+  local disk_cfg
+  if [ "$stores" = 1 ]; then
+    "$burrow" -format-disk "$d/store" "$disk_size" >/dev/null
+    disk_cfg=".path = \"$d/store\""
+  else
+    # The first store starts the set; the others join it.
+    local i set paths=""
+    for i in $(seq 0 $((stores - 1))); do
+      if [ "$i" = 0 ]; then
+        set=$("$burrow" -format-disk "$d/store0" $((disk_bytes / stores)) 2>&1 | sed -n 's/.*, set \([0-9a-f]*\)$/\1/p')
+        [ -n "$set" ] || { echo "formatting $d/store0 printed no set id" >&2; exit 1; }
+      else
+        "$burrow" -format-disk "$d/store$i" $((disk_bytes / stores)) -set "$set" >/dev/null 2>&1
+      fi
+      paths+="\"$d/store$i\", "
+    done
+    disk_cfg=".paths = .{ $paths}, .state = \"$d/disk.state\""
+  fi
   cat > "$d/burrow.zon" <<EOF
 .{
     .port = $proxy_port,
@@ -144,7 +171,7 @@ start_burrow() { # RAM_BYTES
     .cache_size_bytes = $1,
     .max_object_bytes = $(( $1 < 33554432 ? $1 : 33554432 )),
     .max_connections = 4096,
-    .disk = .{ .path = "$d/store" },
+    .disk = .{ $disk_cfg },
 }
 EOF
   cat > "$d/remap.zon" <<EOF
@@ -454,7 +481,8 @@ for proxy in proxies:
         print("\t".join(line))
 PY
 
-ats_version=$("$ats/bin/traffic_server" -V 2>&1 | head -1)
+ats_version="(not run)"
+[ -z "$ats" ] || ats_version=$("$ats/bin/traffic_server" -V 2>&1 | head -1)
 chart=""
 if [[ " $proxies " == *" ats "* && " $proxies " == *" burrow "* ]]; then
   if [ "$rounds" = 1 ]; then runs="One round"; else runs="Medians of $rounds rounds"; fi
@@ -472,7 +500,7 @@ fi
 echo
 column -t -s $'\t' "$results"
 echo
-echo "burrow $rev; ATS $ats_version"
+echo "burrow $rev ($stores disk store(s)); ATS $ats_version"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
 echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."
