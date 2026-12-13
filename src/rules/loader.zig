@@ -669,6 +669,7 @@ const Lowerer = struct {
                 p.captures = self.captures.items;
                 p.cidr_lists = self.cidr_lists.items;
                 p.string_sets = self.string_sets.items;
+                p.cache_flags = try plan.markRepeatedReads(self.a, p.*);
                 var vd: plan.Diagnostic = .{};
                 plan.validate(p.*, &vd) catch |err| {
                     const tokens = self.op_tokens[i];

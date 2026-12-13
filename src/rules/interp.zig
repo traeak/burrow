@@ -180,8 +180,105 @@ const CaptureStore = struct {
     ends: [plan_mod.max_capture_slots]usize,
 };
 
+/// Values a run has read from its messages, copied out so that a change to
+/// a message can't alter them: a rule set that tests one header or the path
+/// many times asks core for it once. An op that may change a message drops
+/// what it may have changed (Context.forget). A value that doesn't fit, or
+/// one read after the entries are full, is used without being kept.
+const ReadCache = struct {
+    const max_entries = 16;
+    const buf_len = 1024;
+    /// Keys at or above url_key are URL parts; below, a header's target in
+    /// the high 16 bits and its name's StrId in the low.
+    const url_key: u32 = 1 << 31;
+
+    const Entry = struct {
+        key: u32,
+        /// Null for a header the message lacks.
+        value: ?[]const u8,
+    };
+
+    entries: [max_entries]Entry = undefined,
+    count: u8 = 0,
+    used: u16 = 0,
+    buf: [buf_len]u8 = undefined,
+
+    fn headerKey(target: Target, name: plan_mod.StrId) u32 {
+        return @as(u32, @backingInt(target)) << 16 | name;
+    }
+
+    fn urlKey(part: plan_mod.UrlPart) u32 {
+        return url_key | @backingInt(part);
+    }
+
+    fn get(self: *const ReadCache, key: u32) ?*const Entry {
+        for (self.entries[0..self.count]) |*e| {
+            if (e.key == key) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /// Keeps value under key if there is room, and returns what the caller
+    /// should use: the kept copy, or value itself.
+    fn put(self: *ReadCache, key: u32, value: ?[]const u8) ?[]const u8 {
+        if (self.count == max_entries) {
+            return value;
+        }
+        var kept = value;
+        if (value) |v| {
+            if (buf_len - self.used < v.len) {
+                return value;
+            }
+            const dst = self.buf[self.used..][0..v.len];
+            @memcpy(dst, v);
+            self.used += @intCast(v.len);
+            kept = dst;
+        }
+        self.entries[self.count] = .{ .key = key, .value = kept };
+        self.count += 1;
+        return kept;
+    }
+
+    /// Drops the entries for header name of target, whatever the case of
+    /// the name each was read under.
+    fn forgetHeader(self: *ReadCache, plan: Plan, target: Target, name: []const u8) void {
+        var i: usize = 0;
+        while (i < self.count) {
+            const key = self.entries[i].key;
+            const id: plan_mod.StrId = @truncate(key);
+            if (key < url_key and key >> 16 == @backingInt(target) and id < plan.strings.len and
+                std.ascii.eqlIgnoreCase(plan.strings[id], name))
+            {
+                self.count -= 1;
+                self.entries[i] = self.entries[self.count];
+            } else {
+                i += 1;
+            }
+        }
+        if (self.count == 0) {
+            self.used = 0;
+        }
+    }
+
+    fn clear(self: *ReadCache) void {
+        self.count = 0;
+        self.used = 0;
+    }
+};
+
 inline fn runWith(comptime Host: type, host: *Host, plan: Plan, scratch: []u8, store: ?*CaptureStore) Result {
-    var ctx: Context(Host) = .{ .host = host, .plan = plan, .scratch = scratch, .store = store };
+    // With safety on, Zig fills the read cache's undefined buffer with 0xAA
+    // on every run. Only bytes the cache wrote are read, and execute keeps
+    // its own safety checks.
+    @setRuntimeSafety(false);
+    // Apart from ctx, so a run sets up only its two counts: as a field,
+    // ctx's initializer copies the whole cache in on every run.
+    var reads: ReadCache = undefined;
+    reads.count = 0;
+    reads.used = 0;
+    var ctx: Context(Host) = .{ .host = host, .plan = plan, .scratch = scratch, .store = store, .reads = &reads };
     defer ctx.releaseAll();
 
     ctx.execute() catch |err| {
@@ -225,6 +322,11 @@ fn Context(comptime Host: type) type {
         /// The time the first time test read, so every test in the run
         /// sees the same instant.
         utc: ?plan_mod.Utc = null,
+        reads: *ReadCache,
+        /// Whether the op being run reads through reads: the loader marks
+        /// the ops whose reads repeat (plan.markRepeatedReads), and the
+        /// changes that must drop what they read.
+        cache_op: bool = false,
 
         fn execute(self: *Self) Error!void {
             const ops = self.plan.ops;
@@ -232,6 +334,8 @@ fn Context(comptime Host: type) type {
                 const pc = self.pc;
                 self.op_index = pc;
                 self.pc += 1;
+                const cache = if (pc < self.plan.cache_flags.len) self.plan.cache_flags[pc] else plan_mod.CacheFlags{};
+                self.cache_op = cache.read;
                 switch (ops[pc]) {
                     .cond => |c| {
                         // Literal tests are most conditions; one compare keeps
@@ -354,7 +458,39 @@ fn Context(comptime Host: type) type {
                         }
                     },
                 }
+                if (cache.forget and self.reads.count != 0) {
+                    self.forget(ops[pc]);
+                }
             }
+        }
+
+        /// Drops the values op may have changed from the read cache. It
+        /// runs after op, whose own value may have read what it changes.
+        fn forget(self: *Self, op: Op) void {
+            switch (plan_mod.opChange(self.plan, op)) {
+                .none => {},
+                .header => |h| self.reads.forgetHeader(self.plan, h.target, h.name),
+                .all => self.reads.clear(),
+            }
+        }
+
+        /// The value of the first field named name_id in target's message,
+        /// or null when it has none. In a marked op it is read from core
+        /// once a run while no op changes the field; otherwise the slice is
+        /// valid only until the next call that changes the message.
+        fn headerValue(self: *Self, target: Target, name_id: plan_mod.StrId) Error!?[]const u8 {
+            const key = ReadCache.headerKey(target, name_id);
+            if (self.cache_op) {
+                if (self.reads.get(key)) |e| {
+                    return e.value;
+                }
+            }
+            const hd = try self.hdr(target);
+            const field = (try self.host.fieldFind(hd, try self.str(name_id))) orelse
+                return if (self.cache_op) self.reads.put(key, null) else null;
+            defer self.host.fieldRelease(hd, field);
+            const value = try self.host.fieldValue(hd, field);
+            return if (self.cache_op) self.reads.put(key, value) else value;
         }
 
         /// Built and checked before the URL is fetched: the value may read
@@ -514,13 +650,11 @@ fn Context(comptime Host: type) type {
             const expected = if (match.kind == .exists) "" else try self.str(match.value);
             switch (subject) {
                 .header => |h| {
-                    const hd = try self.hdr(h.target);
-                    const field = (try self.host.fieldFind(hd, try self.str(h.name))) orelse return false;
-                    defer self.host.fieldRelease(hd, field);
+                    const value = (try self.headerValue(h.target, h.name)) orelse return false;
                     if (match.kind == .exists) {
                         return true;
                     }
-                    return matches(match, try self.host.fieldValue(hd, field), expected);
+                    return matches(match, value, expected);
                 },
                 .url => |part| {
                     if (match.kind == .exists) {
@@ -569,10 +703,8 @@ fn Context(comptime Host: type) type {
             const decode = subject == .header_decoded or subject == .url_decoded or subject == .query_param_decoded;
             switch (subject) {
                 .header, .header_decoded => |h| {
-                    const hd = try self.hdr(h.target);
-                    const field = (try self.host.fieldFind(hd, try self.str(h.name))) orelse return false;
-                    defer self.host.fieldRelease(hd, field);
-                    return self.testText(match, capture, decode, try self.host.fieldValue(hd, field));
+                    const value = (try self.headerValue(h.target, h.name)) orelse return false;
+                    return self.testText(match, capture, decode, value);
                 },
                 .url, .url_decoded => |part| return self.testText(match, capture, decode, try self.urlPart(part)),
                 .cookie => |c| {
@@ -681,18 +813,28 @@ fn Context(comptime Host: type) type {
             store.masks[c.slot] = c.groups;
         }
 
-        /// The slice is valid only until the next call that changes the
-        /// client request, so callers compare or copy it immediately.
+        /// A part of the client request's URL; in a marked op, read from
+        /// core once a run while no op changes the URL. The slice is valid
+        /// only until the next call that changes the client request, so
+        /// callers compare or copy it immediately.
         fn urlPart(self: *Self, part: plan_mod.UrlPart) Error![]const u8 {
+            const key = ReadCache.urlKey(part);
+            const cache = self.cache_op and part != .port;
+            if (cache) {
+                if (self.reads.get(key)) |e| {
+                    return e.value.?;
+                }
+            }
             const hd = try self.hdr(.client_request);
             const url = try self.clientUrl();
-            return switch (part) {
+            const value = switch (part) {
                 .host => try self.host.urlHost(hd, url),
                 .path => try self.host.urlPath(hd, url),
                 .query => try self.host.urlQuery(hd, url),
                 .scheme => try self.host.urlScheme(hd, url),
-                .port => std.fmt.bufPrint(&self.port_text, "{d}", .{try self.host.urlPort(hd, url)}) catch unreachable,
+                .port => return std.fmt.bufPrint(&self.port_text, "{d}", .{try self.host.urlPort(hd, url)}) catch unreachable,
             };
+            return if (cache) self.reads.put(key, value).? else value;
         }
 
         /// Concatenates the value's parts into scratch. Host slices are copied
@@ -716,20 +858,12 @@ fn Context(comptime Host: type) type {
             for (self.plan.parts[value.start..end]) |part| {
                 switch (part) {
                     .literal => |id| try self.append(&len, try self.str(id)),
-                    .header => |h| {
-                        const hd = try self.hdr(h.target);
-                        if (try self.host.fieldFind(hd, try self.str(h.name))) |field| {
-                            defer self.host.fieldRelease(hd, field);
-                            try self.appendFromMessage(&len, try self.host.fieldValue(hd, field));
-                        }
+                    .header => |h| if (try self.headerValue(h.target, h.name)) |v| {
+                        try self.appendFromMessage(&len, v);
                     },
                     .url => |p| try self.appendFromMessage(&len, try self.urlPart(p)),
-                    .header_decoded => |h| {
-                        const hd = try self.hdr(h.target);
-                        if (try self.host.fieldFind(hd, try self.str(h.name))) |field| {
-                            defer self.host.fieldRelease(hd, field);
-                            try self.appendDecoded(&len, try self.host.fieldValue(hd, field));
-                        }
+                    .header_decoded => |h| if (try self.headerValue(h.target, h.name)) |v| {
+                        try self.appendDecoded(&len, v);
                     },
                     .url_decoded => |p| try self.appendDecoded(&len, try self.urlPart(p)),
                     .cookie => |c| if (try self.findCookie(try self.hdr(c.target), try self.str(c.name))) |found| {

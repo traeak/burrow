@@ -891,8 +891,211 @@ pub const Plan = struct {
     cidr_lists: []const []const Cidr = &.{},
     /// The strings each oneOf test compares against, as Plan.strings ids.
     string_sets: []const []const StrId = &.{},
+    /// Empty, or one entry per op saying how it uses the interpreter's read
+    /// cache (see markRepeatedReads). Empty means no op uses it.
+    cache_flags: []const CacheFlags = &.{},
     on_error: ErrorPolicy = .fail_closed,
 };
+
+/// How an op uses the interpreter's read cache.
+pub const CacheFlags = packed struct(u8) {
+    /// Its reads are kept in the cache and looked up there; otherwise they
+    /// go to the host.
+    read: bool = false,
+    /// It may change a value an op before it kept, so the interpreter drops
+    /// what it changes from the cache once it has run.
+    forget: bool = false,
+    _: u6 = 0,
+};
+
+/// A value the interpreter's read cache keeps: the first field of a
+/// header, or a URL part. A cookie or query parameter is read through the
+/// header or the query that holds it.
+pub const Read = union(enum) {
+    header: FieldRef,
+    url: UrlPart,
+};
+
+/// What an op may change of what a run has read.
+pub const Change = union(enum) {
+    none,
+    /// The fields of target's message named name, in any case.
+    header: struct { target: Target, name: []const u8 },
+    /// Anything: the URL, or whatever a called plugin changes.
+    all,
+};
+
+/// The values a condition reads, as the read cache keeps them.
+pub fn subjectRead(subject: Subject) ?Read {
+    return switch (subject) {
+        .header, .header_decoded => |h| .{ .header = h },
+        .url, .url_decoded => |part| if (part == .port) null else .{ .url = part },
+        .query_param, .query_param_decoded => .{ .url = .query },
+        .method, .client_ip, .cookie, .cache_status, .state => null,
+    };
+}
+
+/// The value a part of a built value reads, as the read cache keeps it.
+pub fn partRead(part: Part) ?Read {
+    return switch (part) {
+        .header, .header_decoded => |h| .{ .header = h },
+        .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
+        .query_param, .query_param_decoded, .query_suffix, .sorted_query => .{ .url = .query },
+        .literal, .cookie, .method, .capture, .client_ip, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
+    };
+}
+
+/// The value op builds, if any.
+pub fn opValue(op: Op) ?Value {
+    return switch (op) {
+        .set_header => |h| h.value,
+        .add_header => |h| h.value,
+        .set_cookie => |c| c.value,
+        .set_cookie_attribute => |c| c.value,
+        .set_reason, .replace_url, .set_cache_key, .set_effective_address => |v| v,
+        .set_url => |u| u.value,
+        .set_query_param => |q| q.value,
+        .redirect => |r| r.value,
+        .response_redirect => |r| r.value,
+        .respond => |r| r.body,
+        .set_body => |b| b.body,
+        .set_body_from => |b| b.url,
+        .set_state => |st| st.value,
+        .set_session => |st| st.value,
+        .cond, .status_in, .time_in, .number_in, .jump, .jump_if_true, .jump_if_false, .rm_header, .rm_cookie => null,
+        .set_status, .call_plugin, .rm_query_params, .set_port, .set_config, .set_http_cntl, .set_origin_timeout => null,
+        .set_debug, .set_ip_source, .increment, .set_strategy, .set_dscp, .set_mark, .set_congestion_control => null,
+    };
+}
+
+/// What op may change of the values a run has read, once it has run: its
+/// own value is built first, so it reads what it changes as it was.
+pub fn opChange(plan: Plan, op: Op) Change {
+    const header: struct { Target, StrId } = switch (op) {
+        .set_header => |h| .{ h.target, h.name },
+        .add_header => |h| .{ h.target, h.name },
+        .rm_header => |r| .{ r.target, r.name },
+        .set_cookie => |c| return .{ .header = .{ .target = c.target, .name = "Cookie" } },
+        .rm_cookie => |c| return .{ .header = .{ .target = c.target, .name = "Cookie" } },
+        .set_cookie_attribute => |c| return .{ .header = .{ .target = c.target, .name = "Set-Cookie" } },
+        .response_redirect => |r| return .{ .header = .{ .target = r.target, .name = "Location" } },
+        .cond, .status_in, .time_in, .number_in, .jump, .jump_if_true, .jump_if_false => return .none,
+        // These change no header field or URL: the status line, the
+        // transaction's settings and state, or what core does later.
+        .set_status, .set_reason, .set_config, .set_debug, .set_ip_source, .set_http_cntl, .set_origin_timeout => return .none,
+        .increment, .set_strategy, .set_dscp, .set_mark, .set_congestion_control, .set_session, .set_state => return .none,
+        .set_cache_key, .set_effective_address, .set_body_from => return .none,
+        .set_url, .set_query_param, .rm_query_params, .replace_url, .set_port, .call_plugin => return .all,
+        .redirect, .respond, .set_body => return .all,
+    };
+    if (plan.strings.len <= header[1]) {
+        return .all;
+    }
+    return .{ .header = .{ .target = header[0], .name = plan.strings[header[1]] } };
+}
+
+/// Header names compared as the MIME API compares them, without case.
+const NoCaseContext = struct {
+    pub fn hash(_: NoCaseContext, name: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (name) |ch| {
+            h.update(&.{std.ascii.toLower(ch)});
+        }
+        return h.final();
+    }
+
+    pub fn eql(_: NoCaseContext, a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
+/// Flags, for Plan.cache_flags, the ops that read a header or URL part
+/// that a later op reads again before any op changes it: only there does
+/// the read cache save asking the host again, and elsewhere it would cost
+/// its copies and lookups for nothing. It also flags the ops that change a
+/// value some op before them reads through the cache, the only ones that
+/// need to drop it. Jumps only go forward, so plan order holds every path's
+/// order: a read that a path skips costs one copy, and a change is flagged
+/// whether or not an earlier change ran. Returns an empty slice when no
+/// read repeats.
+pub fn markRepeatedReads(gpa: std.mem.Allocator, plan: Plan) std.mem.Allocator.Error![]const CacheFlags {
+    var names: std.HashMapUnmanaged([]const u8, u16, NoCaseContext, std.hash_map.default_max_load_percentage) = .empty;
+    defer names.deinit(gpa);
+    // The op that last read each value since anything changed it.
+    var last: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer last.deinit(gpa);
+    // The values any op so far reads through the cache. A change never
+    // removes one: a path may skip that change and keep the value cached.
+    var cached: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer cached.deinit(gpa);
+    const flags = try gpa.alloc(CacheFlags, plan.ops.len);
+    @memset(flags, .{});
+
+    for (plan.ops, 0..) |op, i| {
+        var reads: [max_value_parts + 1]?Read = @splat(null);
+        var n: usize = 0;
+        if (op == .cond) {
+            reads[0] = subjectRead(op.cond.subject);
+            n = 1;
+        }
+        if (opValue(op)) |v| {
+            const end = @min(@as(usize, v.start) + v.len, plan.parts.len);
+            for (plan.parts[@min(v.start, end)..end]) |part| {
+                if (n == reads.len) {
+                    break;
+                }
+                reads[n] = partRead(part);
+                n += 1;
+            }
+        }
+        for (reads[0..n]) |maybe| {
+            const read = maybe orelse continue;
+            const key = switch (read) {
+                .url => |part| url_read_key | @backingInt(part),
+                .header => |h| blk: {
+                    if (plan.strings.len <= h.name) {
+                        continue;
+                    }
+                    const got = try names.getOrPut(gpa, plan.strings[h.name]);
+                    if (!got.found_existing) {
+                        got.value_ptr.* = @intCast(names.count() - 1);
+                    }
+                    break :blk headerReadKey(h.target, got.value_ptr.*);
+                },
+            };
+            const prev = try last.getOrPut(gpa, key);
+            if (prev.found_existing) {
+                flags[prev.value_ptr.*].read = true;
+                flags[i].read = true;
+                try cached.put(gpa, key, {});
+            }
+            prev.value_ptr.* = i;
+        }
+        switch (opChange(plan, op)) {
+            .none => {},
+            .header => |h| if (names.get(h.name)) |id| {
+                const key = headerReadKey(h.target, id);
+                _ = last.remove(key);
+                flags[i].forget = cached.contains(key);
+            },
+            .all => {
+                last.clearRetainingCapacity();
+                flags[i].forget = cached.count() != 0;
+            },
+        }
+    }
+    if (cached.count() == 0) {
+        gpa.free(flags);
+        return &.{};
+    }
+    return flags;
+}
+
+const url_read_key: u32 = 1 << 31;
+
+fn headerReadKey(target: Target, name: u16) u32 {
+    return @as(u32, @backingInt(target)) << 16 | name;
+}
 
 pub const ValidationError = error{
     TooManyOps,
@@ -2411,5 +2614,42 @@ test "time tests hold a range within the field's values, on any hook" {
     };
     for (bad) |op| {
         try expectInvalid(error.InvalidTimeRange, .{ .hook = .remap, .ops = &.{op}, .strings = &.{}, .parts = &.{} }, 0);
+    }
+}
+
+test "markRepeatedReads marks reads repeated before a change, in any case" {
+    const strings = [_][]const u8{ "X-A", "x-a", "X-B", "1" };
+    const parts = [_]Part{ .{ .header = .{ .target = .client_request, .name = 1 } }, .{ .url = .path }, .{ .literal = 3 } };
+    const read_a: Op = .{ .cond = .{ .subject = .{ .header = .{ .target = .client_request, .name = 0 } }, .match = .{ .kind = .exists, .value = 0 } } };
+    const read_path: Op = .{ .cond = .{ .subject = .{ .url = .path }, .match = .{ .kind = .exists, .value = 0 } } };
+    const copy_a: Op = .{ .set_header = .{ .target = .client_request, .name = 2, .value = .{ .start = 0, .len = 1 } } };
+    const write_a: Op = .{ .set_header = .{ .target = .client_request, .name = 1, .value = .{ .start = 2, .len = 1 } } };
+    const write_a_from_path: Op = .{ .set_header = .{ .target = .client_request, .name = 1, .value = .{ .start = 1, .len = 1 } } };
+    const bump_a: Op = .{ .set_header = .{ .target = .client_request, .name = 1, .value = .{ .start = 0, .len = 1 } } };
+    const read_a_response: Op = .{ .cond = .{ .subject = .{ .header = .{ .target = .client_response, .name = 0 } }, .match = .{ .kind = .exists, .value = 0 } } };
+
+    const none: CacheFlags = .{};
+    const read: CacheFlags = .{ .read = true };
+    const forget: CacheFlags = .{ .forget = true };
+    const read_forget: CacheFlags = .{ .read = true, .forget = true };
+    const Case = struct { description: []const u8, ops: []const Op, expected: []const CacheFlags };
+    const cases = [_]Case{
+        .{ .description = "a header read in a condition and a value, under two cases", .ops = &.{ read_a, copy_a }, .expected = &.{ read, read } },
+        .{ .description = "a change between the reads", .ops = &.{ read_a, write_a, copy_a }, .expected = &.{} },
+        .{ .description = "a change after the reads drops them", .ops = &.{ read_a, read_a, write_a }, .expected = &.{ read, read, forget } },
+        .{ .description = "a change that reads the value it changes", .ops = &.{ read_a, bump_a }, .expected = &.{ read, read_forget } },
+        .{ .description = "a change that reads a repeated value", .ops = &.{ read_path, write_a_from_path, read_path }, .expected = &.{ read, read, read } },
+        .{ .description = "a change after another change, which a path may skip", .ops = &.{ read_a, read_a, write_a, write_a }, .expected = &.{ read, read, forget, forget } },
+        .{ .description = "a change of a value nothing caches", .ops = &.{ read_path, read_path, write_a }, .expected = &.{ read, read, none } },
+        .{ .description = "a plugin call between the reads", .ops = &.{ read_path, .{ .call_plugin = 0 }, read_path }, .expected = &.{} },
+        .{ .description = "a plugin call after them", .ops = &.{ read_path, read_path, .{ .call_plugin = 0 } }, .expected = &.{ read, read, forget } },
+        .{ .description = "the same name in another message", .ops = &.{ read_a, read_a_response }, .expected = &.{} },
+        .{ .description = "a jump between the reads", .ops = &.{ read_a, .{ .jump_if_false = 2 }, read_a }, .expected = &.{ read, none, read } },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        const flags = try markRepeatedReads(std.testing.allocator, .{ .hook = .remap, .ops = c.ops, .strings = &strings, .parts = &parts });
+        defer std.testing.allocator.free(flags);
+        try std.testing.expectEqualSlices(CacheFlags, c.expected, flags);
     }
 }
