@@ -99,9 +99,22 @@ fn openDevice(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
     };
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     errdefer file.close(io);
-    if (!try file.tryLock(io, .exclusive)) return error.InUse;
+    // Exclusive open got, the lock held: not by a burrow (its open is
+    // exclusive too, so ours would have been refused) but by udev, which
+    // holds a shared lock while it probes a device after any process
+    // closes it from writing: burrow's own close as it stops, a format.
+    // Waited for briefly.
+    var tries: u32 = 0;
+    while (!try file.tryLock(io, .exclusive)) {
+        tries += 1;
+        if (tries == device_lock_tries) return error.InUse;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
     return file;
 }
+
+/// How often a device's lock is tried, 20 ms apart, before `InUse`.
+const device_lock_tries = 50;
 
 /// Whether another open file description holds `path`'s lock.
 fn lockHeld(io: Io, dir: Io.Dir, path: []const u8) bool {
@@ -2086,6 +2099,24 @@ test "a store on a block device (BURROW_TEST_DEVICE, emptied; skipped without it
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const body = "on a device";
+    // A shared lock held without an exclusive open, as udev holds one
+    // while it probes the device: waited for while brief; past the wait,
+    // `InUse`.
+    for ([_]u64{ 200, 3000 }) |hold_ms| {
+        const f = try dir.openFile(io, path, .{});
+        try testing.expect(try f.tryLock(io, .shared));
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(tio: Io, tf: Io.File, ms: u64) void {
+                tio.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch {};
+                tf.close(tio);
+            }
+        }.run, .{ io, f, hold_ms });
+        defer th.join();
+        if (hold_ms < device_lock_tries * 20) {
+            var s = try Store.open(testing.allocator, io, dir, path, .{});
+            s.close();
+        } else try testing.expectError(error.InUse, Store.open(testing.allocator, io, dir, path, .{}));
+    }
     {
         var s = try Store.open(testing.allocator, io, dir, path, .{});
         defer s.close();
