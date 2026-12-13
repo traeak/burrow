@@ -17,6 +17,8 @@
 # and half of the h2loads; the second on 4 CPUs of its own. CPS="0 1 2":
 # each, taking turns each round (the stores column then reads 1, 1cp or
 # 1cp2). The cpu column splits per process: front[+front B]+cache.
+# DEVICE=/dev/X: a single store on that block device, formatted over each
+# round (all on it is lost), in place of a file in WORK.
 set -euo pipefail
 CP=${CP:-0}
 B=$1 W=$2 N=$3 STORES=$4 ROUNDS=$5 QUEUE=${6:-0}
@@ -104,7 +106,12 @@ for r in $(seq 1 "$ROUNDS"); do
   for s in $STORES; do
     d=$W/front; rm -rf "$d"; mkdir -p "$d"; sync -f "$W" 2>/dev/null || sync
     per=$((2 * N * obj / s))
-    if [ "$s" = 1 ]; then
+    if [ "$s" = 1 ] && [ -n "${DEVICE:-}" ]; then
+      # Formatted over each round: its first MiB zeroed first.
+      dd if=/dev/zero of="$DEVICE" bs=1M count=1 conv=notrunc status=none
+      "$B" -format-disk "$DEVICE" "$per" >/dev/null 2>&1 || { echo "formatting $DEVICE failed" >&2; exit 1; }
+      dcfg=".path = \"$DEVICE\""
+    elif [ "$s" = 1 ]; then
       "$B" -format-disk "$d/store" "$per" >/dev/null 2>&1
       dcfg=".path = \"$d/store\""
     else

@@ -75,7 +75,12 @@ file description, so a burrow holding the store's passed fd
 (docs/shared-cache.md) holds both. When the exclusive open is refused,
 the lock tells the two cases apart: held means a burrow has the store
 (`InUse`, which a cache process waits for); free means something else
-has claimed the device. A device's length comes from `BLKGETSIZE64`. A
+has claimed the device. A lock held after the exclusive open succeeded
+is not a burrow's: it is udev's, which holds a shared lock while it
+probes a device after any process closes it from writing (a format,
+burrow's own close as it stops). That is waited for, up to a second;
+without the wait, 7 of 20 formats right after a write were refused as
+in use. A device's length comes from `BLKGETSIZE64`. A
 store may be smaller than its device; I/O is buffered, as for files.
 
 ```

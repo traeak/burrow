@@ -946,12 +946,30 @@ Why the CPU grows (2026-12-13, strix-agent, 2 GiB queue, means of
 - **The glibc malloc thresholds don't matter here** (3.80 tuned against
   3.82); burrow already sets them.
 
-Open:
-- Cutting the spinning: for example, pin every process's io_uring write
-  workers for a store to one small shared CPU set
-  (`IORING_REGISTER_IOWQ_AFF`), so that the writers into a file rarely
-  run at once; or aligned `O_DIRECT` body writes, which ext4 runs under
-  a shared lock (needs 4 KiB-aligned bodies, a format change). Untested.
+On a block device the spinning is gone (2026-12-13, strix-agent, the
+store on a loop device: 8 GiB, `--direct-io=on`, over NVMe; same fill,
+same layouts; `DEVICE=/dev/loop0 tools/bench-fill.sh`). Means of 3 rounds,
+the ext4 file's from 4 rounds the same day:
+
+| cpu-s/10k | file, 1 burrow | file, 2 burrows | device, 1 burrow | device, 2 burrows |
+|---|---|---|---|---|
+| total | 2.88 | 3.76 | 2.47 | 2.91 |
+| cache process: its write worker | 0.23 | 0.49 | 0.06 | 0.06 |
+| burrows: their write workers | 0.90 | 1.04 | 0.57 | 0.59 |
+| burrows: their request threads | 1.63 | 1.97 | 1.59 | 1.96 |
+| req/s | 15.6k | 25.0k | 16.5k | 26.6k |
+| p99 ms | 4.6 | 2.4 | 4.0 | 2.2 |
+
+- The write workers cost the same with one burrow or two, and less than
+  on the file even with one. Through the cache process a fill costs 14%
+  less CPU than on the file with one burrow, 23% less with two.
+- What still grows with two burrows (+0.37) is in the burrows' request
+  threads, the same on file and device: the fill spread over 8 CPUs, as
+  one burrow on 8 CPUs costs too. Not the store's.
+- In-process (one writer) costs 2.15 on both.
+
+Burrow is meant to run on devices (block devices, and RAM disks for some
+content), so the ext4 workarounds above are not pursued.
 - A stopped burrow pins what it has reserved: open bytes count against
   `queue_bytes`, with no timeout, and a connection may take all of it,
   so other burrows' keeps are dropped meanwhile. A smaller share per
