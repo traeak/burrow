@@ -110,6 +110,28 @@ pub const MemCache = struct {
         c.freeEntry(e);
     }
 
+    /// Drops every object.
+    pub fn clear(c: *MemCache) void {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var it = c.map.valueIterator();
+        while (it.next()) |e| c.freeEntry(e.*);
+        c.map.clearRetainingCapacity();
+        c.lru = .{};
+        c.bytes = 0;
+    }
+
+    /// For a cache process's client (`cache_client.Peer`).
+    pub fn evictFn(ctx: *anyopaque, key: []const u8) void {
+        const c: *MemCache = @ptrCast(@alignCast(ctx));
+        c.remove(key);
+    }
+
+    pub fn clearFn(ctx: *anyopaque) void {
+        const c: *MemCache = @ptrCast(@alignCast(ctx));
+        c.clear();
+    }
+
     fn freeEntry(c: *MemCache, e: *Entry) void {
         e.obj.release();
         c.gpa.free(e.key);

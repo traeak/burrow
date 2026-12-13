@@ -12,7 +12,10 @@
 # docs/shared-cache.md) that burrow reaches on a socket: the same checks,
 # a SIGKILL killing both, and two of its own: burrow killed alone finds
 # everything still there; the cache process killed alone, burrow answers
-# from the origin, waits on nothing, and is back on disk when it returns.
+# from the origin, waits on nothing, and is back on disk when it returns;
+# stalled, it holds nothing up; stopped under load, no request fails; and
+# two burrows on it, on ports of their own, a POST through one takes the
+# object out of the other's memory.
 #
 # usage: tools/check-disk.sh [--remote]   (after `zig build`; needs python3 and curl)
 set -eu
@@ -25,9 +28,11 @@ burrow="$here/../zig-out/bin/burrow"
 T=$(mktemp -d)
 origin_pid=
 burrow_pid=
+burrow2_pid=
 cache_pid=
 cleanup() {
     if [ -n "$burrow_pid" ]; then kill -9 "$burrow_pid" 2>/dev/null || true; fi
+    if [ -n "$burrow2_pid" ]; then kill -9 "$burrow2_pid" 2>/dev/null || true; fi
     if [ -n "$cache_pid" ]; then kill -9 "$cache_pid" 2>/dev/null || true; fi
     if [ -n "$origin_pid" ]; then kill "$origin_pid" 2>/dev/null || true; fi
     rm -rf "${T:?}"
@@ -122,12 +127,16 @@ start() {
 }
 
 stat() { # a field of the default cache's disk stats, or of requests
-    curl -s "http://127.0.0.1:$bport/_stats" | python3 -c '
+    stat_at "$bport" "$1"
+}
+
+stat_at() { # port field: as stat, of the burrow on port
+    curl -s "http://127.0.0.1:$1/_stats" | python3 -c '
 import json, sys
 s = json.load(sys.stdin)
 d = [c for c in s["caches"] if c["name"] == ""][0]["disk"]
 k = sys.argv[1]
-print(s["requests"][k[9:]] if k.startswith("requests.") else d[k])' "$1"
+print(s["requests"][k[9:]] if k.startswith("requests.") else d[k])' "$2"
 }
 
 origin_gets() {
@@ -352,6 +361,42 @@ if [ $remote = 1 ]; then
     curl -sf -o /dev/null "http://127.0.0.1:$bport/o/20"
     [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: after SIGCONT, /o/20 not from disk" >&2; exit 1; }
     echo "ok: a stalled cache process: nothing waits; an invalidation meanwhile kept"
+
+    # Two burrows on one cache process, the second on a port of its own.
+    # Its requests carry the first's Host, as when both bind the same
+    # ports in a migration: the same cache keys. A POST through either
+    # takes the object out of the other's memory, not only off the disk.
+    b2port=$(free_port)
+    sed "s/\.port = $bport,/.port = $b2port,/" "$T/burrow.zon" > "$T/burrow2.zon"
+    "$burrow" -cfg "$T/burrow2.zon" > "$T/burrow2.out" 2>&1 &
+    burrow2_pid=$!
+    i=0
+    until curl -s -o /dev/null "http://127.0.0.1:$b2port/_stats"; do
+        i=$((i + 1)); [ $i -lt 100 ] || { cat "$T/burrow2.out" >&2; echo "FAIL: the second burrow did not start" >&2; exit 1; }
+        sleep 0.1
+    done
+    sleep 0.5
+    get1() { curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$1"; }
+    get2() { curl -sf -o /dev/null -H "Host: 127.0.0.1:$bport" "http://127.0.0.1:$b2port/o/$1"; }
+    for k in 30 31 32; do get1 $k; get2 $k; get1 $k; get2 $k; done
+    # From memory in both: neither the origin nor either disk asked. (Else
+    # a POST's tombstone alone would send the next GET to the origin.)
+    before=$(origin_gets)
+    dh1=$(stat_at "$bport" requests.disk_hit); dh2=$(stat_at "$b2port" requests.disk_hit)
+    for k in 30 31 32; do get1 $k; get2 $k; done
+    [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: two burrows: /o/30-32 not cached in both" >&2; exit 1; }
+    [ "$(stat_at "$bport" requests.disk_hit)" -eq "$dh1" ] && [ "$(stat_at "$b2port" requests.disk_hit)" -eq "$dh2" ] || { echo "FAIL: two burrows: /o/30-32 not in both memories" >&2; exit 1; }
+    curl -sf -o /dev/null -X POST --data x -H "Host: 127.0.0.1:$bport" "http://127.0.0.1:$b2port/o/30"
+    get1 30
+    [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: two burrows: a POST through the second left /o/30 in the first's memory" >&2; exit 1; }
+    curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/31"
+    get2 31
+    [ "$(origin_gets)" -eq $((before + 2)) ] || { echo "FAIL: two burrows: a POST through the first left /o/31 in the second's memory" >&2; exit 1; }
+    get1 32; get2 32
+    [ "$(origin_gets)" -eq $((before + 2)) ] || { echo "FAIL: two burrows: /o/32, not invalidated, went to the origin" >&2; exit 1; }
+    kill -TERM "$burrow2_pid"; wait "$burrow2_pid" 2>/dev/null || true; burrow2_pid=
+    get1 33
+    echo "ok: two burrows on one cache process: a POST through either takes the object out of the other's memory"
 
     # SIGTERM to the cache process under load: it stops within seconds, and
     # burrow's requests go on succeeding (from the origin).

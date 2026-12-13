@@ -9,6 +9,15 @@
 //! done apart: a find's read, and a drop's wait for its tombstone, each on
 //! a fiber of its own, answering when done. Answers are written whole,
 //! one at a time.
+//!
+//! A drop is passed on to every other burrow connected (by the instance
+//! id in their hellos): once its tombstone is written, an `evict` goes to
+//! one connection of each, and the drop is answered when each has
+//! answered or, after `evict_timeout_ms`, been disconnected (a burrow
+//! whose connection ends empties its memory cache, so it serves nothing
+//! it may have missed an evict for). Connections are counted references:
+//! a drop's fiber may still be writing to another burrow's connection as
+//! it ends.
 
 const std = @import("std");
 const Io = std.Io;
@@ -30,6 +39,14 @@ pub const Server = struct {
     /// The accept loop and every connection's fiber.
     group: Io.Group = .init,
     connections: std.atomic.Value(u32) = .init(0),
+    /// How long a drop waits for each other burrow's `evicted`.
+    evict_timeout_ms: u32 = 100,
+    /// A negative control for tests: drops not passed on.
+    skip_fanout: bool = false,
+    /// Connections past their hello, each with a reference held here.
+    reg_mutex: Io.Mutex = .init,
+    registry: std.ArrayList(*Conn) = .empty,
+    next_evict: std.atomic.Value(u64) = .init(1),
 
     /// Starts accepting on `listener` (a Unix socket), on a fiber.
     pub fn start(s: *Server) !void {
@@ -41,6 +58,85 @@ pub const Server = struct {
     pub fn stop(s: *Server) void {
         s.group.cancel(s.io);
         s.listener.deinit(s.io);
+        s.registry.deinit(s.gpa);
+    }
+
+    fn register(s: *Server, c: *Conn) !void {
+        s.reg_mutex.lockUncancelable(s.io);
+        defer s.reg_mutex.unlock(s.io);
+        try s.registry.append(s.gpa, c);
+        c.retain();
+    }
+
+    fn unregister(s: *Server, c: *Conn) void {
+        s.reg_mutex.lockUncancelable(s.io);
+        defer s.reg_mutex.unlock(s.io);
+        for (s.registry.items, 0..) |x, i| if (x == c) {
+            _ = s.registry.swapRemove(i);
+            c.release();
+            return;
+        };
+    }
+
+    /// `key` out of every other burrow's memory: an `evict` on one live
+    /// connection of each, waited for until `evict_timeout_ms`; one not
+    /// answered by then is disconnected.
+    fn fanOut(s: *Server, from: u64, key: []const u8) void {
+        const io = s.io;
+        const gpa = s.gpa;
+        const Out = struct { conn: *Conn, id: u64, event: Io.Event = .unset, sent: bool = false };
+        var outs: std.ArrayList(Out) = .empty;
+        defer outs.deinit(gpa);
+        {
+            s.reg_mutex.lockUncancelable(io);
+            defer s.reg_mutex.unlock(io);
+            next: for (s.registry.items) |x| {
+                if (x.instance == from or x.dead.load(.acquire)) continue;
+                for (outs.items) |o| if (o.conn.instance == x.instance) continue :next;
+                outs.append(gpa, .{ .conn = x, .id = 0 }) catch break;
+                x.retain();
+            }
+        }
+        defer for (outs.items) |o| o.conn.release();
+        if (outs.items.len == 0) return;
+        // The bound counts from here, the sending included: a connection
+        // whose socket is full (a burrow not reading) may hold its writer
+        // a long time. Each is written on a fiber of its own, and one not
+        // answered in time is shut down, which ends its write. The writes
+        // are the server's fibers, not awaited here (each holds its own
+        // key and reference): this fiber may be canceled meanwhile, and on
+        // io_uring one canceled while awaiting a group of its own was not
+        // woken (src/cache_client.zig, `stop`).
+        const deadline: Io.Timeout = .{ .deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(s.evict_timeout_ms), .clock = .awake }) };
+        // Every event's address is fixed from here on.
+        for (outs.items) |*o| {
+            o.id = s.next_evict.fetchAdd(1, .monotonic);
+            o.sent = o.conn.addEvict(o.id, &o.event);
+            if (!o.sent) continue;
+            const own = gpa.dupe(u8, key) catch {
+                o.conn.kill();
+                continue;
+            };
+            o.conn.retain();
+            s.group.concurrent(io, Conn.writeEvict, .{ o.conn, o.id, own }) catch o.conn.writeEvict(o.id, own);
+        }
+        for (outs.items) |*o| {
+            if (!o.sent) continue;
+            o.event.waitTimeout(io, deadline) catch |err| switch (err) {
+                // The dropping burrow's connection ended: no one waits.
+                error.Canceled => {
+                    _ = o.conn.forgetEvict(o.id);
+                    continue;
+                },
+                error.Timeout => {},
+            };
+            if (o.conn.forgetEvict(o.id)) {
+                // Not answered: that burrow empties its memory as its
+                // connection ends.
+                std.debug.print("burrow cache: a burrow did not evict in {d} ms; disconnected\n", .{s.evict_timeout_ms});
+                o.conn.kill();
+            }
+        }
     }
 
     fn acceptLoop(s: *Server) void {
@@ -69,12 +165,20 @@ pub const Server = struct {
         io_uring.placeChildrenInTurn();
         _ = s.connections.fetchAdd(1, .monotonic);
         defer _ = s.connections.fetchSub(1, .monotonic);
-        var c: Conn = .{ .srv = s, .stream = stream, .wbuf = undefined, .w = undefined };
+        const c = s.gpa.create(Conn) catch {
+            stream.close(s.io);
+            return;
+        };
+        c.* = .{ .srv = s, .stream = stream, .wbuf = undefined, .w = undefined };
         c.w = stream.writer(s.io, &c.wbuf);
         defer {
-            // Finds and drops still waiting answer no one now.
+            // Finds and drops still waiting answer no one now; evicts
+            // sent on it count as unanswered.
             c.waits.cancel(s.io);
-            stream.close(s.io);
+            s.unregister(c);
+            c.kill();
+            c.failEvicts();
+            c.release();
         }
         proto.tuneSocket(stream.socket.handle);
         var rbuf: [64 * 1024]u8 = undefined;
@@ -95,6 +199,85 @@ const Conn = struct {
     wmutex: Io.Mutex = .init,
     /// Finds and drops waiting.
     waits: Io.Group = .init,
+    /// The burrow's, from its hello.
+    instance: u64 = 0,
+    /// Its fiber's, the registry's, and each drop's writing to it.
+    refs: std.atomic.Value(u32) = .init(1),
+    /// Shut down: no evict is sent on it.
+    dead: std.atomic.Value(bool) = .init(false),
+    /// Evicts sent, waiting for `evicted`: set (under `emutex`) when
+    /// answered or the connection ends.
+    emutex: Io.Mutex = .init,
+    evicts: std.AutoHashMapUnmanaged(u64, *Io.Event) = .empty,
+    ended: bool = false,
+
+    fn retain(c: *Conn) void {
+        _ = c.refs.fetchAdd(1, .monotonic);
+    }
+
+    /// The last reference closes the socket (not before: a drop's fiber
+    /// may still write to it) and frees it.
+    fn release(c: *Conn) void {
+        if (c.refs.fetchSub(1, .acq_rel) != 1) return;
+        const s = c.srv;
+        c.stream.close(s.io);
+        c.evicts.deinit(s.gpa);
+        s.gpa.destroy(c);
+    }
+
+    fn kill(c: *Conn) void {
+        c.dead.store(true, .release);
+        c.stream.shutdown(c.srv.io, .both) catch {};
+    }
+
+    /// Evict `id` to wait for, `event` set when it is answered; false if
+    /// the connection is ending (as good as answered: the burrow empties
+    /// its memory).
+    fn addEvict(c: *Conn, id: u64, event: *Io.Event) bool {
+        const io = c.srv.io;
+        c.emutex.lockUncancelable(io);
+        defer c.emutex.unlock(io);
+        if (c.ended) return false;
+        c.evicts.put(c.srv.gpa, id, event) catch return false;
+        return true;
+    }
+
+    /// Takes `key` and a reference.
+    fn writeEvict(c: *Conn, id: u64, key: []u8) void {
+        const io = c.srv.io;
+        defer c.release();
+        defer c.srv.gpa.free(key);
+        if (c.dead.load(.acquire)) return;
+        c.wmutex.lockUncancelable(io);
+        defer c.wmutex.unlock(io);
+        proto.writeStringFrame(&c.w.interface, .evict, id, key) catch return c.kill();
+        c.w.interface.flush() catch c.kill();
+    }
+
+    /// True if evict `id` was still unanswered (it is forgotten now).
+    fn forgetEvict(c: *Conn, id: u64) bool {
+        const io = c.srv.io;
+        c.emutex.lockUncancelable(io);
+        defer c.emutex.unlock(io);
+        return c.evicts.remove(id);
+    }
+
+    fn evicted(c: *Conn, id: u64) void {
+        const io = c.srv.io;
+        c.emutex.lockUncancelable(io);
+        defer c.emutex.unlock(io);
+        if (c.evicts.fetchRemove(id)) |kv| kv.value.set(io);
+    }
+
+    fn failEvicts(c: *Conn) void {
+        const io = c.srv.io;
+        c.emutex.lockUncancelable(io);
+        defer c.emutex.unlock(io);
+        c.ended = true;
+        var it = c.evicts.valueIterator();
+        while (it.next()) |e| e.*.set(io);
+        c.evicts.clearRetainingCapacity();
+    }
 
     fn run(c: *Conn, r: *Io.Reader) !void {
         const s = c.srv;
@@ -107,10 +290,15 @@ const Conn = struct {
         defer if (hello.name) |n| gpa.free(n);
         if (hello.version != proto.version) return c.refuse("protocol version not spoken here");
         if (hello.name) |n| if (!std.mem.eql(u8, n, s.label)) return c.refuse("the stores are labeled for another cache");
+        c.instance = hello.instance;
         {
+            // Evicts from other burrows' drops come from now on, written
+            // after the answer: the burrow empties its memory as it reads
+            // it, and misses none after.
             try c.wmutex.lock(s.io);
             defer c.wmutex.unlock(s.io);
-            try proto.writeHello(&c.w.interface, .hello_ok, s.label);
+            try s.register(c);
+            try proto.writeHello(&c.w.interface, .hello_ok, s.label, 0);
             try c.w.interface.flush();
         }
 
@@ -131,7 +319,12 @@ const Conn = struct {
                     defer gpa.free(key);
                     if (left != 0) return error.BadFrame;
                     const ticket = s.set.drop(key);
-                    c.waits.concurrent(s.io, awaitDrop, .{ c, h.id, ticket }) catch awaitDrop(c, h.id, ticket);
+                    const own = try gpa.dupe(u8, key);
+                    c.waits.concurrent(s.io, awaitDrop, .{ c, h.id, ticket, own }) catch awaitDrop(c, h.id, ticket, own);
+                },
+                .evicted => {
+                    try proto.skip(r, left);
+                    c.evicted(h.id);
                 },
                 .find => {
                     const key = try proto.readString(r, gpa, &left, s.limits.max_key);
@@ -176,8 +369,11 @@ const Conn = struct {
         return error.Refused;
     }
 
-    fn awaitDrop(c: *Conn, id: u64, ticket: DiskSet.Ticket) void {
-        c.srv.set.awaitTombstone(ticket);
+    fn awaitDrop(c: *Conn, id: u64, ticket: DiskSet.Ticket, key: []u8) void {
+        const s = c.srv;
+        defer s.gpa.free(key);
+        s.set.awaitTombstone(ticket);
+        if (!s.skip_fanout) s.fanOut(c.instance, key);
         c.answer(.dropped, id, "") catch {};
     }
 

@@ -116,6 +116,7 @@ pub const DiskCache = union(enum) {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const MemCache = @import("memcache.zig").MemCache;
 const Evented = @import("io_uring.zig");
 
 /// The Io the tests below run on: std's threads, or an io_uring test's.
@@ -504,7 +505,7 @@ test "remote: a stalled cache process ends the connection; nothing waits past th
     if (hello.name) |n| testing.allocator.free(n);
     var wbuf: [256]u8 = undefined;
     var ww = conn.writer(tio, &wbuf);
-    try cache_proto.writeHello(&ww.interface, .hello_ok, "");
+    try cache_proto.writeHello(&ww.interface, .hello_ok, "", 0);
     try ww.interface.flush();
     try awaitUp(t.client.?);
     const t0 = std.Io.Clock.awake.now(tio);
@@ -563,4 +564,188 @@ test "remote on io_uring: the calls, the cache process stopped under load and ba
     try awaitUp(t.client.?);
     const hit = (try d.find("GET:http://k/9")) orelse return error.NotBack;
     hit.obj.release();
+
+    // A second burrow: drops through the first leave its memory, under
+    // finds on both.
+    const b = try OtherBurrow.start(t, .{ .path = "", .max_body = 1 << 20, .connections = 2 });
+    defer b.stop();
+    var more: std.Io.Group = .init;
+    for (0..2) |_| try more.concurrent(tio, findMany, .{ b.client, 200 });
+    for (10..30) |i| {
+        const key = try std.fmt.bufPrint(&kb, "GET:http://k/{d}", .{i});
+        try b.load(key);
+        d.awaitTombstone(d.drop(key));
+        try testing.expect(!b.holds(key));
+    }
+    try more.await(tio);
+}
+
+/// A second burrow on `t`'s cache process: its client, with a memory
+/// cache in front that other burrows' drops take keys out of.
+const OtherBurrow = struct {
+    mem: MemCache,
+    peer: cache_client.Peer = undefined,
+    client: *cache_client.Client = undefined,
+
+    fn start(t: *TestDisk, opts: cache_client.Options) !*OtherBurrow {
+        const b = try testing.allocator.create(OtherBurrow);
+        errdefer testing.allocator.destroy(b);
+        b.* = .{ .mem = .init(testing.allocator, tio, 1 << 20) };
+        b.peer = .{ .ctx = &b.mem, .evict = MemCache.evictFn, .lost = MemCache.clearFn };
+        var o = opts;
+        o.path = t.sock;
+        b.client = try cache_client.Client.start(testing.allocator, tio, o);
+        b.client.setPeer(&b.peer);
+        try awaitUp(b.client);
+        return b;
+    }
+
+    fn stop(b: *OtherBurrow) void {
+        b.client.stop();
+        b.mem.deinit();
+        testing.allocator.destroy(b);
+    }
+
+    /// `key` read through this burrow into its memory.
+    fn load(b: *OtherBurrow, key: []const u8) !void {
+        const hit = (try b.client.find(key)) orelse return error.NotFound;
+        defer hit.obj.release();
+        b.client.promote(key, hit, &b.mem);
+        if (b.mem.peek(key)) |o| o.release() else return error.NotPromoted;
+    }
+
+    fn holds(b: *OtherBurrow, key: []const u8) bool {
+        const o = b.mem.peek(key) orelse return false;
+        o.release();
+        return true;
+    }
+};
+
+fn keepAll(d: DiskCache, keys: []const []const u8) !void {
+    for (keys) |key| {
+        const o = try testObj(key);
+        defer o.release();
+        d.keep(key, o);
+    }
+    try awaitWritten(d, keys.len);
+}
+
+test "two burrows: a drop through one is out of the other's memory when it returns; control: not passed on, it stays" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    const b = try OtherBurrow.start(t, .{ .path = "", .max_body = 1 << 20, .connections = 2 });
+    defer b.stop();
+    try keepAll(d, &.{ "GET:http://k/1", "GET:http://k/2" });
+
+    try b.load("GET:http://k/1");
+    d.awaitTombstone(d.drop("GET:http://k/1"));
+    try testing.expect(!b.holds("GET:http://k/1"));
+    try testing.expect(try b.client.find("GET:http://k/1") == null);
+
+    // The control: the cache process does not pass drops on.
+    t.srv.?.skip_fanout = true;
+    try b.load("GET:http://k/2");
+    d.awaitTombstone(d.drop("GET:http://k/2"));
+    try testing.expect(b.holds("GET:http://k/2"));
+}
+
+test "two burrows: a find through one before the other's drop is not promoted after it; control: unchecked, it is" {
+    for ([_]bool{ false, true }) |unchecked| {
+        const t = try TestDisk.init(.remote);
+        defer t.deinit();
+        const d = t.cache();
+        const b = try OtherBurrow.start(t, .{ .path = "", .max_body = 1 << 20, .skip_promote_check = unchecked });
+        defer b.stop();
+        try keepAll(d, &.{"GET:http://k/1"});
+        const hit = (try b.client.find("GET:http://k/1")).?;
+        defer hit.obj.release();
+        d.awaitTombstone(d.drop("GET:http://k/1"));
+        b.client.promote("GET:http://k/1", hit, &b.mem);
+        try testing.expectEqual(unchecked, b.holds("GET:http://k/1"));
+    }
+}
+
+const Sleep = struct {
+    ms: i64,
+    fn run(ctx: *anyopaque) void {
+        const s: *Sleep = @ptrCast(@alignCast(ctx));
+        tio.sleep(.fromMilliseconds(s.ms), .awake) catch {};
+    }
+};
+
+test "two burrows: one slow to evict is disconnected in the bound, and its memory emptied; the drop returns" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    var slow: Sleep = .{ .ms = 1000 };
+    const b = try OtherBurrow.start(t, .{ .path = "", .max_body = 1 << 20, .connections = 1, .evict_hook = .{ .ctx = &slow, .f = Sleep.run } });
+    defer b.stop();
+    try keepAll(d, &.{ "GET:http://k/1", "GET:http://k/2" });
+    try b.load("GET:http://k/1");
+    try b.load("GET:http://k/2");
+
+    const t0 = std.Io.Clock.awake.now(tio);
+    d.awaitTombstone(d.drop("GET:http://k/1"));
+    const took = t0.durationTo(std.Io.Clock.awake.now(tio)).toMilliseconds();
+    try testing.expect(took < 600);
+    try testing.expect(!b.holds("GET:http://k/1"));
+    // Disconnected: everything it held is gone once its connection ends,
+    // and it is back after.
+    for (0..400) |_| {
+        if (!b.holds("GET:http://k/2")) break;
+        try tio.sleep(.fromMilliseconds(5), .awake);
+    } else return error.NotEmptied;
+    slow.ms = 0;
+    try awaitUp(b.client);
+    try b.load("GET:http://k/2");
+}
+
+test "two burrows: a drop's bound holds while another burrow's connection is stuffed with hits it does not read" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    const big = try testing.allocator.alloc(u8, 512 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const o = try testObj(big);
+    defer o.release();
+    d.keep("GET:http://k/big", o);
+    try keepAll(d, &.{"GET:http://k/1"});
+
+    // A burrow that asks for many hits and reads none of them.
+    const addr = try std.Io.net.UnixAddress.init(t.sock);
+    const conn = try addr.connect(tio);
+    defer conn.close(tio);
+    var wbuf: [4096]u8 = undefined;
+    var ww = conn.writer(tio, &wbuf);
+    try cache_proto.writeHello(&ww.interface, .hello, null, 0x5107);
+    for (0..32) |i| try cache_proto.writeStringFrame(&ww.interface, .find, i + 1, "GET:http://k/big");
+    try ww.interface.flush();
+    try tio.sleep(.fromMilliseconds(300), .awake);
+
+    const t0 = std.Io.Clock.awake.now(tio);
+    d.awaitTombstone(d.drop("GET:http://k/1"));
+    const took = t0.durationTo(std.Io.Clock.awake.now(tio)).toMilliseconds();
+    try testing.expect(took < 600);
+}
+
+test "two burrows: one with a backlog of keeps answers an evict in time, not disconnected" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    const b = try OtherBurrow.start(t, .{ .path = "", .max_body = 1 << 20, .connections = 1 });
+    defer b.stop();
+    try keepAll(d, &.{ "GET:http://k/1", "GET:http://k/2" });
+    try b.load("GET:http://k/2");
+    const body = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(body);
+    @memset(body, 'y');
+    const o = try testObj(body);
+    defer o.release();
+    var kb: [32]u8 = undefined;
+    for (0..200) |i| b.client.keep(try std.fmt.bufPrint(&kb, "GET:http://f/{d}", .{i}), o);
+    d.awaitTombstone(d.drop("GET:http://k/1"));
+    // Not disconnected: its memory still holds what it loaded.
+    try testing.expect(b.holds("GET:http://k/2"));
 }

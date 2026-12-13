@@ -166,16 +166,24 @@ pub fn main(init: std.process.Init) !void {
             break :local .{ .{ .local = opened.set }, opened.name };
         };
         disk_tier = t;
-        for (caches.items) |*c| {
+        const mem = for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, name)) {
                 c.disk = t;
-                break;
+                break c.mem;
             }
-        } else {
+        } else new: {
             const m = try arena.create(burrow.memcache.MemCache);
             m.* = .init(gpa, io, cfg.file_mem_bytes);
             disk_mem = m;
             try caches.append(arena, .{ .name = name, .mem = m, .disk = t });
+            break :new m;
+        };
+        // Other burrows' drops, through the cache process, take keys out
+        // of the memory in front of it.
+        if (t == .remote) {
+            const p = try arena.create(burrow.cache_client.Peer);
+            p.* = .{ .ctx = mem, .evict = burrow.memcache.MemCache.evictFn, .lost = burrow.memcache.MemCache.clearFn };
+            t.remote.setPeer(p);
         }
     }
     // Stopped after the handler's fills (which keep objects) are done:

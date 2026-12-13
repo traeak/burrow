@@ -64,8 +64,20 @@ pub const Options = struct {
     skip_replay: bool = false,
     split_bump: bool = false,
     gap_hook: ?Hook = null,
+    /// For tests: called after an evict is applied, before it is
+    /// answered (a burrow slow to answer).
+    evict_hook: ?Hook = null,
 
     pub const Hook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
+};
+
+/// The memory cache in front of the disk, for other burrows' drops:
+/// `evict` takes a key out of it, `lost` empties it (a connection ended:
+/// an evict may have been missed).
+pub const Peer = struct {
+    ctx: *anyopaque,
+    evict: *const fn (ctx: *anyopaque, key: []const u8) void,
+    lost: *const fn (ctx: *anyopaque) void,
 };
 
 pub const Stats = DiskTier.Stats;
@@ -88,6 +100,11 @@ pub const Client = struct {
     /// Under the key's connection's `mutex`.
     gens: [gen_slots]u64 = @splat(0),
 
+    /// Sent in each hello: the cache process passes on other burrows'
+    /// drops by it, and not this one's own.
+    instance: u64,
+    peer: std.atomic.Value(?*const Peer) = .init(null),
+
     label_mutex: Io.Mutex = .init,
     label: ?[]u8 = null,
     label_ready: Io.Event = .unset,
@@ -104,7 +121,9 @@ pub const Client = struct {
         errdefer if (o.name) |n| gpa.free(n);
         const conns = try gpa.alloc(Conn, @max(opts.connections, 1));
         errdefer gpa.free(conns);
-        c.* = .{ .gpa = gpa, .io = io, .opts = o, .conns = conns, .limits = .{ .max_body = opts.max_body } };
+        var instance: u64 = 0;
+        while (instance == 0) io.random(std.mem.asBytes(&instance));
+        c.* = .{ .gpa = gpa, .io = io, .opts = o, .conns = conns, .limits = .{ .max_body = opts.max_body }, .instance = instance };
         for (conns) |*k| k.* = .{ .client = c };
         for (conns) |*k| {
             _ = c.running.fetchAdd(1, .acq_rel);
@@ -221,6 +240,23 @@ pub const Client = struct {
         mem.add(key, hit.obj) catch {};
     }
 
+    /// The memory cache other burrows' drops take keys out of; `p` lives
+    /// as long as the client.
+    pub fn setPeer(c: *Client, p: *const Peer) void {
+        c.peer.store(p, .release);
+    }
+
+    /// Another burrow dropped `key`: no find under way promotes it, and
+    /// it is out of memory, before the evict is answered.
+    fn evictKey(c: *Client, key: []const u8) void {
+        const h = hashOf(key);
+        const k = c.connOf(h);
+        k.mutex.lockUncancelable(c.io);
+        c.gens[h % gen_slots] += 1;
+        k.mutex.unlock(c.io);
+        if (c.peer.load(.acquire)) |p| p.evict(p.ctx, key);
+    }
+
     /// Takes `name` for the stores' label if no connection has said one
     /// yet: a cache process that later says another is not used.
     pub fn pinLabel(c: *Client, name: []const u8) void {
@@ -283,6 +319,9 @@ const Conn = struct {
     broken: bool = false,
     out: std.ArrayList(Out) = .empty,
     out_bytes: u64 = 0,
+    /// Evicts' answers, written ahead of `out` (between its objects): the
+    /// cache process disconnects a burrow slow to answer.
+    answers: std.ArrayList(u64) = .empty,
     pending: std.AutoHashMapUnmanaged(u64, *Wait) = .empty,
     dirty: std.StringHashMapUnmanaged(void) = .empty,
     overflow: bool = false,
@@ -293,6 +332,7 @@ const Conn = struct {
         const gpa = k.client.gpa;
         k.failAll();
         k.out.deinit(gpa);
+        k.answers.deinit(gpa);
         k.pending.deinit(gpa);
         var it = k.dirty.keyIterator();
         while (it.next()) |key| gpa.free(key.*);
@@ -416,6 +456,7 @@ const Conn = struct {
         for (k.out.items) |o| if (o.obj) |obj| obj.release();
         k.out.clearRetainingCapacity();
         k.out_bytes = 0;
+        k.answers.clearRetainingCapacity();
         var it = k.pending.valueIterator();
         while (it.next()) |wp| {
             const w = wp.*;
@@ -485,7 +526,7 @@ const Conn = struct {
         var sw = stream.writer(io, &wbuf);
         const w = &sw.interface;
 
-        try proto.writeHello(w, .hello, c.opts.name);
+        try proto.writeHello(w, .hello, c.opts.name, c.instance);
         try w.flush();
         const hh = try proto.readHeader(r, c.limits);
         switch (hh.kind) {
@@ -507,6 +548,9 @@ const Conn = struct {
             },
             else => return error.BadFrame,
         }
+        // Evicts come from now on; what memory took meanwhile may have
+        // missed one.
+        if (c.peer.load(.acquire)) |p| p.lost(p.ctx);
 
         // The keys invalidated while down go first, before anything else
         // may be sent: dropped, and their tombstones written. Keys that
@@ -551,13 +595,31 @@ const Conn = struct {
             var it = replay.keyIterator();
             while (it.next()) |key| try proto.writeStringFrame(w, .drop, 0, key.*);
             try w.flush();
-            for (0..replay.count()) |_| {
+            var answered: usize = 0;
+            while (answered < replay.count()) {
                 const h = try proto.readHeader(r, c.limits);
-                if (h.kind != .dropped) return error.BadFrame;
-                try proto.skip(r, h.len);
+                switch (h.kind) {
+                    .dropped => {
+                        try proto.skip(r, h.len);
+                        answered += 1;
+                    },
+                    .evict => {
+                        var left: u64 = h.len;
+                        const key = try proto.readString(r, gpa, &left, c.limits.max_key);
+                        defer gpa.free(key);
+                        if (left != 0) return error.BadFrame;
+                        c.evictKey(key);
+                        try proto.writeHeader(w, .{ .len = 0, .kind = .evicted, .id = h.id });
+                        try w.flush();
+                    },
+                    else => return error.BadFrame,
+                }
             }
         }
         defer k.failAll();
+        // Evicts may be missed from here until it is back up: memory
+        // forgets everything first.
+        defer if (c.peer.load(.acquire)) |p| p.lost(p.ctx);
 
         var reading: Io.Group = .init;
         try reading.concurrent(io, readLoop, .{ k, r });
@@ -573,11 +635,15 @@ const Conn = struct {
         const gpa = c.gpa;
         var batch: std.ArrayList(Out) = .empty;
         defer batch.deinit(gpa);
+        var ids: std.ArrayList(u64) = .empty;
+        defer ids.deinit(gpa);
         while (true) {
+            try k.writeAnswers(w, &ids);
             {
                 k.mutex.lockUncancelable(io);
                 defer k.mutex.unlock(io);
-                while (k.out.items.len == 0 and !k.broken and !c.stopping.load(.acquire)) {
+                if (k.answers.items.len != 0) continue;
+                while (k.out.items.len == 0 and k.answers.items.len == 0 and !k.broken and !c.stopping.load(.acquire)) {
                     k.cond.waitUncancelable(io, &k.mutex);
                 }
                 if (k.broken or c.stopping.load(.acquire)) return;
@@ -588,17 +654,20 @@ const Conn = struct {
                 for (batch.items) |o| if (o.obj) |obj| obj.release();
                 batch.clearRetainingCapacity();
             }
-            for (batch.items) |o| switch (o.kind) {
-                .keep, .freshen => {
-                    const obj = o.obj.?;
-                    const m = try proto.metaOf(obj).encode(gpa);
-                    defer gpa.free(m);
-                    try proto.writeObject(w, o.kind, o.id, o.key, m, obj.body);
-                },
-                .drop, .find => try proto.writeStringFrame(w, o.kind, o.id, o.key),
-                .stats => try proto.writeHeader(w, .{ .len = 0, .kind = .stats, .id = o.id }),
-                else => unreachable,
-            };
+            for (batch.items) |o| {
+                try k.writeAnswers(w, &ids);
+                switch (o.kind) {
+                    .keep, .freshen => {
+                        const obj = o.obj.?;
+                        const m = try proto.metaOf(obj).encode(gpa);
+                        defer gpa.free(m);
+                        try proto.writeObject(w, o.kind, o.id, o.key, m, obj.body);
+                    },
+                    .drop, .find => try proto.writeStringFrame(w, o.kind, o.id, o.key),
+                    .stats => try proto.writeHeader(w, .{ .len = 0, .kind = .stats, .id = o.id }),
+                    else => unreachable,
+                }
+            }
             try w.flush();
         }
     }
@@ -624,6 +693,16 @@ const Conn = struct {
                 defer gpa.free(why);
                 std.debug.print("burrow: disk: the cache process ended the connection: {s}\n", .{why});
                 return error.Refused;
+            }
+            if (h.kind == .evict) {
+                var left: u64 = h.len;
+                const key = try proto.readString(r, gpa, &left, c.limits.max_key);
+                defer gpa.free(key);
+                if (left != 0) return error.BadFrame;
+                c.evictKey(key);
+                if (c.opts.evict_hook) |g| g.f(g.ctx);
+                k.queueAnswer(h.id);
+                continue;
             }
             const w = k.take(h.id) orelse {
                 try proto.skip(r, h.len);
@@ -658,6 +737,30 @@ const Conn = struct {
             }
             if (w.detached) k.free(w) else w.event.set(io);
         }
+    }
+
+    /// An evict's answer, ahead of what is queued.
+    fn queueAnswer(k: *Conn, id: u64) void {
+        const io = k.client.io;
+        k.mutex.lockUncancelable(io);
+        defer k.mutex.unlock(io);
+        if (!k.up) return;
+        k.answers.append(k.client.gpa, id) catch return;
+        k.cond.signal(io);
+    }
+
+    /// Writes the evicts' answers waiting, if any.
+    fn writeAnswers(k: *Conn, w: *Io.Writer, ids: *std.ArrayList(u64)) !void {
+        const io = k.client.io;
+        {
+            k.mutex.lockUncancelable(io);
+            defer k.mutex.unlock(io);
+            if (k.answers.items.len == 0) return;
+            std.mem.swap(std.ArrayList(u64), ids, &k.answers);
+        }
+        defer ids.clearRetainingCapacity();
+        for (ids.items) |id| try proto.writeHeader(w, .{ .len = 0, .kind = .evicted, .id = id });
+        try w.flush();
     }
 
     /// `w` back in `pending`, for `failAll` to answer.

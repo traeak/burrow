@@ -4,12 +4,19 @@
 //! Every message is a frame: a 16-byte header (the payload's length, the
 //! kind, three zero bytes, an id; little-endian) and the payload. A
 //! burrow's requests carry ids of its own choosing; the answer to one
-//! carries the same id, in any order. Id 0 is for messages the cache
-//! process sends unasked (step 4's invalidations).
+//! carries the same id, in any order. The cache process's `evict` carries
+//! an id of its own, which the burrow's `evicted` answers.
 //!
-//! The first frame each way is the hello: the protocol version, and the
-//! cache name the burrow puts the disk behind (when its config gives one)
-//! or the stores' label (the answer). A version the other end does not
+//! The first frame each way is the hello: the protocol version, the cache
+//! name the burrow puts the disk behind (when its config gives one) or
+//! the stores' label (the answer), and the burrow's instance id (random,
+//! chosen as it starts: its connections share it; 0 in the answer).
+//!
+//! A drop through one burrow is passed on to every other: once its
+//! tombstone is written, the cache process sends `evict` (the key) on one
+//! connection of each other burrow, and answers the drop `dropped` when
+//! each has answered `evicted` (the key gone from its memory) or has been
+//! disconnected for not answering in time. A version the other end does not
 //! speak, or a name that is not the stores' label, ends the connection
 //! with an `err` frame saying why.
 //!
@@ -22,7 +29,7 @@ const std = @import("std");
 const Io = std.Io;
 const meta = @import("disk/meta.zig");
 
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 
 /// Both ends' socket buffers (SO_SNDBUF, SO_RCVBUF), the kernel's limit
 /// permitting: a 256 KiB body crosses in one or two writes, not many
@@ -50,6 +57,8 @@ pub const Kind = enum(u8) {
     find = 5,
     /// The counts: answered `stats` (JSON).
     stats = 6,
+    /// The answer to an `evict` (its id; no payload).
+    evicted = 7,
 
     // The cache process's.
     hello_ok = 64,
@@ -60,6 +69,9 @@ pub const Kind = enum(u8) {
     stats_reply = 69,
     /// Why the connection ends (a string).
     err = 70,
+    /// Another burrow dropped the key (a string): out of memory with it,
+    /// and answer `evicted`.
+    evict = 71,
     _,
 };
 
@@ -73,7 +85,7 @@ pub const Header = struct {
     pub fn encode(h: Header) [header_len]u8 {
         var b: [header_len]u8 = @splat(0);
         std.mem.writeInt(u32, b[0..4], h.len, .little);
-        b[4] = @intFromEnum(h.kind);
+        b[4] = @backingInt(h.kind);
         std.mem.writeInt(u64, b[8..16], h.id, .little);
         return b;
     }
@@ -82,7 +94,7 @@ pub const Header = struct {
         if (b[5] != 0 or b[6] != 0 or b[7] != 0) return error.BadFrame;
         return .{
             .len = std.mem.readInt(u32, b[0..4], .little),
-            .kind = @enumFromInt(b[4]),
+            .kind = @fromBackingInt(@intCast(b[4])),
             .id = std.mem.readInt(u64, b[8..16], .little),
         };
     }
@@ -145,15 +157,16 @@ pub fn writeStringFrame(w: *Io.Writer, kind: Kind, id: u64, s: []const u8) Io.Wr
 }
 
 /// The hello's payload: the version, a flag, and the name.
-pub fn writeHello(w: *Io.Writer, kind: Kind, name: ?[]const u8) Io.Writer.Error!void {
+pub fn writeHello(w: *Io.Writer, kind: Kind, name: ?[]const u8, instance: u64) Io.Writer.Error!void {
     const s = name orelse "";
-    try writeHeader(w, .{ .len = @intCast(2 + 1 + 4 + s.len), .kind = kind, .id = 0 });
+    try writeHeader(w, .{ .len = @intCast(2 + 1 + 4 + s.len + 8), .kind = kind, .id = 0 });
     try w.writeInt(u16, version, .little);
     try w.writeByte(@intFromBool(name != null));
     try writeString(w, s);
+    try w.writeInt(u64, instance, .little);
 }
 
-pub const Hello = struct { version: u16, name: ?[]u8 };
+pub const Hello = struct { version: u16, name: ?[]u8, instance: u64 = 0 };
 
 pub fn readHello(r: *Io.Reader, gpa: std.mem.Allocator, h: Header) ReadError!Hello {
     var left: u64 = h.len;
@@ -161,16 +174,21 @@ pub fn readHello(r: *Io.Reader, gpa: std.mem.Allocator, h: Header) ReadError!Hel
     const v = try r.takeInt(u16, .little);
     const given = try r.takeByte();
     left -= 3;
-    const name = try readString(r, gpa, &left, 1024);
-    if (left != 0) {
-        gpa.free(name);
-        return error.BadFrame;
-    }
-    if (given == 0) {
-        gpa.free(name);
+    // Another version's hello may be laid out otherwise: only its version
+    // is read, for the answer to say so.
+    if (v != version) {
+        try skip(r, left);
         return .{ .version = v, .name = null };
     }
-    return .{ .version = v, .name = name };
+    const name = try readString(r, gpa, &left, 1024);
+    errdefer gpa.free(name);
+    if (left != 8) return error.BadFrame;
+    const instance = try r.takeInt(u64, .little);
+    if (given == 0) {
+        gpa.free(name);
+        return .{ .version = v, .name = null, .instance = instance };
+    }
+    return .{ .version = v, .name = name, .instance = instance };
 }
 
 /// An object frame (`keep`, `freshen`): key, meta, body.
@@ -226,7 +244,7 @@ test "a header goes and comes back; nonzero padding and an oversized frame are r
 test "hello and an object frame read back; a string past its frame is refused" {
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try writeHello(&w, .hello, "media");
+    try writeHello(&w, .hello, "media", 0xfeed);
     try writeObject(&w, .keep, 7, "GET:http://k/1", "META", "body!");
     try writeStringFrame(&w, .find, 8, "GET:http://k/2");
 
@@ -238,6 +256,7 @@ test "hello and an object frame read back; a string past its frame is refused" {
     defer if (hello.name) |n| testing.allocator.free(n);
     try testing.expectEqual(version, hello.version);
     try testing.expectEqualStrings("media", hello.name.?);
+    try testing.expectEqual(@as(u64, 0xfeed), hello.instance);
 
     const kh = try readHeader(&r, limits);
     try testing.expectEqual(Kind.keep, kh.kind);

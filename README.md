@@ -122,8 +122,13 @@ the cache process, burrow answers from memory and its parents, and waits
 on nothing; an invalidation made meanwhile is sent when it is back,
 before anything else (more than 65536 of them, and burrow's disk tier is
 off until it restarts); one that stops answering (2 s) is treated as
-gone until it answers again. A disk hit through the cache process costs,
-as measured so far, about twice the CPU of one in-process.
+gone until it answers again. With several burrows on one cache process,
+an invalidation through one also takes the object out of every other's
+memory before it is answered; a burrow that does not confirm in 100 ms
+is disconnected, and a burrow whose connection ends, or comes back,
+empties the memory cache in front of the disk (it may have missed one).
+A disk hit through the cache process costs, as measured so far, about
+twice the CPU of one in-process.
 
 Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if

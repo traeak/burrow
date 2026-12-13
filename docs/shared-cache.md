@@ -533,6 +533,44 @@ the in-process tier gets from its lock:
   label from the first answer, or `""` if none comes in 2 s, and refuses
   a cache process that later says another.
 
+Step 4 (two burrows on one cache process), as "Two memory caches over
+one store" proposes:
+
+- **Drops passed on:** each burrow's hello carries an instance id
+  (random, shared by its connections; protocol version 2). Once a
+  drop's tombstone is written, the cache process sends `evict` (the
+  key) on one connection of every other instance, and answers the drop
+  when each has answered `evicted` or, after 100 ms, been disconnected.
+  The 100 ms counts from before the evicts are written, each on a fiber
+  of its own (a burrow not reading its socket may hold the writer), and
+  a burrow writes its answers ahead of the keeps it has queued.
+  A burrow applies an evict by bumping the key's generation (a find of
+  it under way is not promoted) and taking it out of memory, then
+  answers. A drop canceled because its own burrow left disconnects no
+  one.
+- **Memory emptied when evicts may have been missed:** as a connection's
+  hello is answered (evicts come from then on) and as it ends. So a
+  restart of the cache process empties every burrow's memory cache in
+  front of the disk, a burrow run alone on it too: the price of not
+  knowing whether another burrow was there. Connections on the cache
+  process's side are counted references, so a drop's fiber can still
+  write an evict to a connection that is ending.
+- **Keeps are not passed on:** another burrow may serve its older copy
+  while it is fresh, as two caches in front of one origin do.
+
+Checked: a drop through one burrow is out of the other's memory when it
+returns (control: not passed on, it stays); a find before the other's
+drop is not promoted after it (control: unchecked, it is); a burrow slow
+to evict is disconnected within the bound, its memory emptied, and back
+after; the bound holds while another burrow's connection is stuffed with
+hits it does not read (failed before the evicts were written apart); a
+burrow with a backlog of keeps is not disconnected (passed before
+answers went ahead of the queue as well: a guard); drops passed on under finds on io_uring; and in
+tools/check-disk.sh --remote, two burrows on their own ports, a POST
+through either making the other go to the origin, after checking both
+served it from memory (control, a one-off build without passing drops
+on: fails).
+
 Checked: the interface's tests over both kinds; the remote cases above
 with negative controls (promote unchecked; dirty list not replayed; the
 generation bumped apart from queueing, with a find forced into the gap:
