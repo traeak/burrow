@@ -11,6 +11,10 @@
 #  - a store that won't open is left out, and burrow serves from the rest;
 #  - .paths without .state, and a store of another set, refuse to start.
 #
+# BURROW_TEST_DEVICES="/dev/X /dev/Y" puts stores a and b on those block
+# devices (reached through symlinks; their first MiB zeroed and a store
+# formatted over each, so all on them is lost).
+#
 # usage: tools/check-disk-set.sh   (after `zig build`; needs python3 and
 # curl. BURROW_IO is passed on.)
 set -eu
@@ -123,6 +127,13 @@ wait_written() { # COUNT
     done
 }
 
+if [ -n "${BURROW_TEST_DEVICES:-}" ]; then
+    set -- $BURROW_TEST_DEVICES
+    [ $# -eq 2 ] && [ -b "$1" ] && [ -b "$2" ] || { echo "BURROW_TEST_DEVICES: two block devices" >&2; exit 1; }
+    for d in "$1" "$2"; do dd if=/dev/zero of="$d" bs=1M count=1 conv=notrunc status=none; done
+    ln -s "$1" "$T/a"; ln -s "$2" "$T/b"
+    echo "check-disk-set: stores a and b on block devices $1 and $2"
+fi
 "$burrow" -format-disk "$T/a" 32M -avg-object 16K > "$T/fmt.out" 2>&1
 set_id=$(grep -o 'set [0-9a-f]\{32\}' "$T/fmt.out" | head -1 | cut -d' ' -f2)
 [ -n "$set_id" ] || { cat "$T/fmt.out"; echo "FAIL: no set id printed" >&2; exit 1; }

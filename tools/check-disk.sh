@@ -17,6 +17,9 @@
 # two burrows on it, on ports of their own, a POST through one takes the
 # object out of the other's memory.
 #
+# BURROW_TEST_DEVICE=/dev/X puts the main store on that block device (its
+# first MiB zeroed and the store formatted over it, so all on it is lost).
+#
 # usage: tools/check-disk.sh [--remote]   (after `zig build`; needs python3 and curl)
 set -eu
 remote=0
@@ -26,6 +29,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 burrow="$here/../zig-out/bin/burrow"
 [ -x "$burrow" ] || { echo "build burrow first (zig build)" >&2; exit 1; }
 T=$(mktemp -d)
+store=${BURROW_TEST_DEVICE:-$T/store}
 origin_pid=
 burrow_pid=
 burrow2_pid=
@@ -193,9 +197,14 @@ fetch_all() {
     done
 }
 
-"$burrow" -format-disk "$T/store" 64M -avg-object 16K
+if [ -n "${BURROW_TEST_DEVICE:-}" ]; then
+    [ -b "$store" ] || { echo "BURROW_TEST_DEVICE=$store is not a block device" >&2; exit 1; }
+    dd if=/dev/zero of="$store" bs=1M count=1 conv=notrunc status=none
+    echo "check-disk: the store on block device $store"
+fi
+"$burrow" -format-disk "$store" 64M -avg-object 16K
 "$burrow" -format-disk "$T/empty" 64M -avg-object 16K
-if "$burrow" -format-disk "$T/store" 64M 2> "$T/err"; then
+if "$burrow" -format-disk "$store" 64M 2> "$T/err"; then
     echo "FAIL: formatting a store again was not refused" >&2; exit 1
 fi
 
@@ -221,7 +230,7 @@ curl -s "http://127.0.0.1:$bport/_stats" | python3 -c 'import json,sys; s=json.l
 stop
 echo "ok: without .disk.name, the store's label picks the cache"
 
-write_config "$T/store"
+write_config "$store"
 start
 disk_log | grep -q "(cache '', set [0-9a-f]\{32\})" || { disk_log >&2; echo "FAIL: label not reported" >&2; exit 1; }
 fetch_all
@@ -238,7 +247,7 @@ if [ $remote = 1 ]; then
     [ "$(stat open_bytes)" -eq 0 ] || { echo "FAIL: reservations left open" >&2; exit 1; }
     echo "ok: $(stat reserved) of $n bodies written into the store by burrow"
 fi
-if "$burrow" -format-disk "$T/store" 64M -force 2> "$T/err"; then
+if "$burrow" -format-disk "$store" 64M -force 2> "$T/err"; then
     echo "FAIL: formatting a store in use was not refused" >&2; exit 1
 fi
 grep -q 'in use' "$T/err"
@@ -262,7 +271,7 @@ echo "ok: a POST invalidates the disk copy"
 # An invalidation outlasts a SIGKILL: no checkpoint after it (interval 0),
 # so only its tombstone keeps /o/6 gone.
 stop
-write_config "$T/store" 0
+write_config "$store" 0
 start
 curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/6"
 i=0
@@ -271,7 +280,7 @@ until [ "$(stat tombstones)" -ge 1 ]; do
     sleep 0.1
 done
 crash
-write_config "$T/store"
+write_config "$store"
 start
 before=$(origin_gets)
 curl -sf -o /dev/null "http://127.0.0.1:$bport/o/6"

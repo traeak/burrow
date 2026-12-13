@@ -42,19 +42,30 @@ pub const FormatError = error{
     /// system, anything not zero.
     NotEmpty,
     AlreadyABurrowStore,
+    /// A block device smaller than the size asked for.
+    DeviceTooSmall,
+    /// A size of 0 (the whole device) for a file.
+    SizeNeeded,
 } || LockError || std.mem.Allocator.Error || Superblock.Error || Io.File.OpenError || Io.File.ReadPositionalError || Io.File.WritePositionalError || Io.File.SetLengthError || Io.File.LengthError || Io.File.SyncError;
 
 pub const LockError = error{
     /// Another process (a running burrow, a format) has the store open.
     InUse,
-    /// Only regular files are supported yet: a block device's size is
-    /// not found the way a file's is.
+    /// Neither a regular file nor a block device.
     NotAFile,
-} || Io.File.StatError;
+    /// A block device something other than burrow has claimed: mounted,
+    /// or part of a RAID or LVM volume (its exclusive open was refused).
+    DeviceBusy,
+} || Io.File.StatError || Io.File.LockError;
 
-/// Opens `path` for reading and writing, locked against every other
-/// process that opens it this way, and refuses what is not a regular file.
+/// Opens `path` (a regular file, or a block device) for reading and
+/// writing, locked against every other process that opens it this way.
 fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
+    const st: ?Io.File.Stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    if (st) |x| if (x.kind == .block_device) return openDevice(io, dir, path);
     const file = dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
         error.WouldBlock => return error.InUse,
         error.FileNotFound => if (create)
@@ -71,18 +82,64 @@ fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
     return file;
 }
 
-/// Makes a store of `size` bytes at `path` (a file, created if missing).
-/// Refuses anything whose first `probe_len` bytes are not all zero unless
-/// `opts.force`.
+/// A block device, opened exclusively (O_EXCL: the kernel refuses a
+/// device that is mounted or otherwise claimed, and claims it against
+/// them while open) and locked as a file is. The claim and the lock
+/// belong to the open file description, so a burrow holding the store's
+/// passed fd holds both.
+fn openDevice(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
+    const fd = std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDWR, .EXCL = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        // Claimed: by burrow (the lock is held), or by the system.
+        error.DeviceBusy => return if (lockHeld(io, dir, path)) error.InUse else error.DeviceBusy,
+        error.FileNotFound => return error.FileNotFound,
+        error.AccessDenied => return error.AccessDenied,
+        error.PermissionDenied => return error.PermissionDenied,
+        error.NoDevice => return error.NoDevice,
+        else => return error.Unexpected,
+    };
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    errdefer file.close(io);
+    if (!try file.tryLock(io, .exclusive)) return error.InUse;
+    return file;
+}
+
+/// Whether another open file description holds `path`'s lock.
+fn lockHeld(io: Io, dir: Io.Dir, path: []const u8) bool {
+    const f = dir.openFile(io, path, .{}) catch return false;
+    defer f.close(io);
+    const got = f.tryLock(io, .shared) catch return false;
+    if (got) f.unlock(io);
+    return !got;
+}
+
+/// A store's length: a file's, or a block device's (BLKGETSIZE64).
+pub fn storeLength(io: Io, file: Io.File) !u64 {
+    if ((try file.stat(io)).kind != .block_device) return file.length(io);
+    const blkgetsize64 = 0x80081272; // _IOR(0x12, 114, u64)
+    var n: u64 = 0;
+    const rc = std.os.linux.ioctl(file.handle, blkgetsize64, @intFromPtr(&n));
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    return n;
+}
+
+/// Makes a store of `size` bytes at `path`: a file (created if missing,
+/// and grown to `size`), or a block device (at least `size` bytes; 0 for
+/// the whole device). Refuses anything whose first `probe_len` bytes are
+/// not all zero unless `opts.force`.
 pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: FormatOptions) FormatError!Superblock {
+    const file = try openLocked(io, dir, path, true);
+    defer file.close(io);
+    const device = (try file.stat(io)).kind == .block_device;
+    const have = if (device) try storeLength(io, file) else 0;
+    const want = if (size != 0) size else if (device) have else return error.SizeNeeded;
+    if (device and want > have) return error.DeviceTooSmall;
+
     var id: format.StoreId = undefined;
     io.random(&id);
-    var sb = try Superblock.layout(id, size, opts.avg_object_bytes);
+    var sb = try Superblock.layout(id, want, opts.avg_object_bytes);
     try sb.setLabel(opts.label);
     if (opts.set_id) |set| sb.set_id = set else io.random(&sb.set_id);
 
-    const file = try openLocked(io, dir, path, true);
-    defer file.close(io);
     if (!opts.force) {
         const probe = try std.heap.page_allocator.alloc(u8, probe_len);
         defer std.heap.page_allocator.free(probe);
@@ -92,7 +149,7 @@ pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: Forma
         }
         for (probe[0..n]) |b| if (b != 0) return error.NotEmpty;
     }
-    if (try file.length(io) < size) try file.setLength(io, size);
+    if (!device and try file.length(io) < want) try file.setLength(io, want);
     try writeFirstCheckpoint(io, file, sb);
     var b: [block]u8 align(block) = @splat(0);
     sb.encode(&b);
@@ -368,7 +425,7 @@ pub const Store = struct {
         var b: [block]u8 = undefined;
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
-        if (try file.length(io) < sb.size) return error.Truncated;
+        if (try storeLength(io, file) < sb.size) return error.Truncated;
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b) };
         errdefer s.freeMemory();
         try s.recover();
@@ -2273,12 +2330,70 @@ test "a store is used by one process at a time, and must be whole" {
         try f.setLength(io, 3 << 20);
     }
     try testing.expectError(error.Truncated, Store.open(testing.allocator, io, t.tmp.dir, "store", .{}));
-    // A device is refused before anything is written to it.
+    // Neither a file nor a block device (a character device): refused
+    // before anything is written to it.
     try testing.expectError(error.NotAFile, formatStore(io, Io.Dir.cwd(), "/dev/null", 4 << 20, .{ .force = true }));
     try testing.expectError(error.NotAFile, Store.open(testing.allocator, io, Io.Dir.cwd(), "/dev/null", .{}));
     // Reopened for deinit.
     _ = try formatStore(io, t.tmp.dir, "store", 4 << 20, .{ .force = true, .avg_object_bytes = 4096 });
     t.store = try Store.open(testing.allocator, io, t.tmp.dir, "store", .{});
+}
+
+test "a store on a block device (BURROW_TEST_DEVICE, emptied; skipped without it)" {
+    const io = testing.io;
+    const path = std.mem.span(std.c.getenv("BURROW_TEST_DEVICE") orelse return error.SkipZigTest);
+    const dir = Io.Dir.cwd();
+    // Zero the first MiB, so the format's emptiness check passes.
+    {
+        const f = try dir.openFile(io, path, .{ .mode = .read_write });
+        defer f.close(io);
+        const zeros = try testing.allocator.alloc(u8, probe_len);
+        defer testing.allocator.free(zeros);
+        @memset(zeros, 0);
+        try f.writePositionalAll(io, zeros, 0);
+    }
+    const f0 = try dir.openFile(io, path, .{});
+    const have = try storeLength(io, f0);
+    f0.close(io);
+    try testing.expect(have >= 64 << 20);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectError(error.SizeNeeded, formatStore(io, tmp.dir, "f", 0, .{}));
+    try testing.expectError(error.DeviceTooSmall, formatStore(io, dir, path, have + 4096, .{}));
+    // Claimed by something else (as a mount would: an exclusive open,
+    // with no lock): refused, and not taken for burrow's.
+    {
+        const fd = try std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .EXCL = true, .CLOEXEC = true }, 0);
+        defer _ = std.os.linux.close(fd);
+        try testing.expectError(error.DeviceBusy, formatStore(io, dir, path, 0, .{}));
+        try testing.expectError(error.DeviceBusy, Store.open(testing.allocator, io, dir, path, .{}));
+    }
+    // The whole device when no size is given.
+    const sb = try formatStore(io, dir, path, 0, .{ .avg_object_bytes = 1 << 20 });
+    try testing.expectEqual(have, sb.size);
+    try testing.expectError(error.AlreadyABurrowStore, formatStore(io, dir, path, 0, .{}));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const body = "on a device";
+    {
+        var s = try Store.open(testing.allocator, io, dir, path, .{});
+        defer s.close();
+        // Held: by this open (its exclusive claim and its lock).
+        try testing.expectError(error.InUse, Store.open(testing.allocator, io, dir, path, .{}));
+        try testing.expectError(error.InUse, formatStore(io, dir, path, 0, .{ .force = true }));
+        _ = try s.put("GET http://dev", testMeta(200), body);
+        try s.checkpoint();
+        _ = try s.put("GET http://dev/after", testMeta(200), body);
+    }
+    // Reopened: one from the checkpoint, one replayed.
+    var s = try Store.open(testing.allocator, io, dir, path, .{});
+    defer s.close();
+    for ([_][]const u8{ "GET http://dev", "GET http://dev/after" }) |key| {
+        const got = (try s.get(arena_state.allocator(), key)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, body.len), got.body_len);
+    }
 }
 
 /// A body that says which key and version it is: 16 bytes of (key,
