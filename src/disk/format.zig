@@ -20,6 +20,68 @@ const super_crc_at = 180;
 /// The longest label a store may have.
 pub const max_label = 64;
 
+// ----------------------------------------------------------------- set state
+
+/// What a store of a set last ran with (docs/disk.md, "Several stores"):
+/// the set's generation and a digest of its members. Kept in two slots in
+/// the superblock's block, past the superblock, written in turn: the valid
+/// one with the higher `serial` is the state. Both zero (a store formatted
+/// before there were sets): generation 0.
+pub const SetState = struct {
+    /// +1 per write, to tell the newer slot.
+    serial: u64 = 0,
+    gen: u64 = 0,
+    /// `membersDigest` of the stores the set ran with at `gen`.
+    members: u64 = 0,
+
+    pub const slot_len = 512;
+    /// Where the slots are: in block 0, past the superblock.
+    pub const slots = [2]u64{ 2048, 3072 };
+    const magic = "BSET";
+    const version: u16 = 1;
+    const crc_at = 32;
+
+    pub fn encode(st: SetState, out: *[slot_len]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..4], magic);
+        put(u16, out, 4, version);
+        put(u64, out, 8, st.serial);
+        put(u64, out, 16, st.gen);
+        put(u64, out, 24, st.members);
+        put(u32, out, crc_at, Crc.hash(out[0..crc_at]));
+    }
+
+    /// The state a slot holds, or null if it holds none that checks.
+    pub fn decode(b: *const [slot_len]u8) ?SetState {
+        if (!std.mem.eql(u8, b[0..4], magic)) return null;
+        if (get(u32, b, crc_at) != Crc.hash(b[0..crc_at])) return null;
+        if (get(u16, b, 4) != version) return null;
+        return .{ .serial = get(u64, b, 8), .gen = get(u64, b, 16), .members = get(u64, b, 24) };
+    }
+
+    /// The state of block 0's two slots: the newer that checks, or
+    /// generation 0 if neither does.
+    pub fn read(block0: *const [block]u8) SetState {
+        const a = decode(block0[slots[0]..][0..slot_len]);
+        const b = decode(block0[slots[1]..][0..slot_len]);
+        if (a) |x| if (b) |y| return if (y.serial > x.serial) y else x;
+        return a orelse b orelse .{};
+    }
+
+    /// The slot the state after `st` goes in: the one `st` is not in.
+    pub fn nextSlot(st: SetState) u64 {
+        return slots[@intCast((st.serial + 1) % 2)];
+    }
+};
+
+/// A digest of a set's members: their store ids, in any order.
+pub fn membersDigest(ids: []const StoreId) u64 {
+    // Order-free: the sum of each id's own hash.
+    var sum: u64 = 0;
+    for (ids) |id| sum +%= std.hash.Wyhash.hash(0x6275_7272_6f77, &id);
+    return sum;
+}
+
 /// Bytes a checkpoint spends on its header and on each index entry.
 pub const checkpoint_header_len = 64;
 pub const checkpoint_entry_len = 56;
@@ -28,7 +90,7 @@ pub const Superblock = struct {
     store_id: StoreId,
     /// The set of stores this one belongs to: random at format, or the
     /// set's it joins. Stores serving one cache from several disks share
-    /// it; nothing reads it yet.
+    /// it; a set refuses a store of another (`disk_set.zig`).
     set_id: StoreId = @splat(0),
     /// The name of the cache the store is for (remap's `cache_name`; ""
     /// the default cache): `label()`.
@@ -474,4 +536,22 @@ test "a record checks itself" {
     // One bit of the key changed: the header CRC catches it.
     rec[header_len] ^= 0x20;
     try testing.expectError(error.BadHeaderCrc, checkPrefix(rec, id));
+}
+
+test "set state: the newer slot that checks wins" {
+    var b: [block]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u64, 0), SetState.read(&b).gen);
+    var st: SetState = .{};
+    for (1..4) |g| {
+        const next: SetState = .{ .serial = st.serial + 1, .gen = g, .members = 7 };
+        next.encode(b[st.nextSlot()..][0..SetState.slot_len]);
+        st = next;
+        try std.testing.expectEqual(@as(u64, g), SetState.read(&b).gen);
+    }
+    // A write torn in the newer slot: the older one is the state.
+    const newest = SetState.slots[@intCast(st.serial % 2)];
+    b[newest + 20] ^= 1;
+    try std.testing.expectEqual(@as(u64, 2), SetState.read(&b).gen);
+    try std.testing.expectEqual(membersDigest(&.{ @splat(1), @splat(2) }), membersDigest(&.{ @splat(2), @splat(1) }));
+    try std.testing.expect(membersDigest(&.{@splat(1)}) != membersDigest(&.{ @splat(1), @splat(2) }));
 }

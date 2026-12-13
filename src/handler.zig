@@ -15,6 +15,7 @@ const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
 const DiskTier = @import("disk_tier.zig").DiskTier;
+const DiskSet = @import("disk_set.zig").DiskSet;
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
@@ -43,7 +44,7 @@ pub const NamedCache = struct {
     name: []const u8,
     mem: *MemCache,
     /// Written through: every whole object memory keeps (`keep`).
-    disk: ?*DiskTier = null,
+    disk: ?*DiskSet = null,
     /// Which new objects the memory cache takes; null: all.
     admission: ?*udi.Table = null,
 
@@ -139,7 +140,7 @@ pub const NamedCache = struct {
     }
 
     fn keepAt(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
-        var tombstone: u64 = 0;
+        var tombstone: DiskSet.Ticket = .{};
         if (c.disk) |d| {
             if (!obj.storable or !obj.complete() or obj.size > c.mem.max_bytes) {
                 // Not written: what the disk has for the key is out of date.
@@ -2396,8 +2397,12 @@ const Stats = struct {
         objects: u64,
         /// Null when the cache has no admission table.
         admission: ?udi.Table.Stats,
-        /// Null when the cache has no disk tier.
+        /// Null when the cache has no disk tier. With several stores,
+        /// their counts added up (`recovery` the first's).
         disk: ?DiskTier.Stats,
+        /// Each store's own, with its path and id (empty without a disk
+        /// tier).
+        disk_stores: []const DiskSet.StoreStats,
     };
 
     fn of(h: *Handler, g: *const Live, arena: std.mem.Allocator) !Stats {
@@ -2408,6 +2413,7 @@ const Stats = struct {
             .objects = c.mem.count(),
             .admission = if (c.admission) |t| t.stats() else null,
             .disk = if (c.disk) |d| d.stats() else null,
+            .disk_stores = if (c.disk) |d| try d.storeStats(arena) else &.{},
         };
         const rep = try h.counters.report(arena, h.io, g.rules.rules, g.parents);
         return .{

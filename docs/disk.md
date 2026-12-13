@@ -98,8 +98,8 @@ The label says which cache the store is for (`-format-disk -cache NAME`;
 none, the default cache). The config's `.disk.name` may leave it to the
 label; if it names a cache, burrow refuses to start on a store labelled
 for another, so a disk moved or renamed can't serve the wrong cache. The set id is random at format, or another store's
-(`-set`): stores serving one cache from several disks share it. Nothing
-reads it yet; one store serves one cache. Records carry the store id,
+(`-set`): stores serving one cache from several disks share it, and a set
+refuses a store of another (see "Several stores"). Records carry the store id,
 not the label or the set id, so either could be rewritten without the
 data.
 
@@ -279,6 +279,95 @@ written outside it with cyclone-d's lock order, the fault hooks
 (`*_FAULT`, `*_PAUSE`), and the check-script habits (negative controls, no
 leaked temporary directories). Not taken: the ATS decoders, key
 derivation, directory layout and the port of ATS's recovery.
+
+## Several stores
+
+Decided 2026-12-12: one cache can be kept on several stores (files or
+devices, each formatted on its own), and stores can be added and
+removed between runs.
+
+- **Placement.** Each key goes to one store, by consistent hashing:
+  weighted rendezvous (highest random weight). Each store scores the key
+  `w / -ln(u)`, `u` a uniform hash of the key and the store's id in
+  (0, 1), `w` the size of its log; the highest score has it. A store's
+  score depends on nothing but the key and itself, so adding a store
+  moves to it only the keys it wins, removing one moves only its keys,
+  and each gets keys in proportion to its size. (A ring of points was
+  tried first: its points per store were scaled to the set's total size,
+  so adding a store moved keys between the others too, and points scaled
+  to absolute size would run to hundreds of thousands a store.) A key is
+  placed by the top 64 bits of its `KeyHash` (SHA-256), which the store's
+  index already holds: who owns an entry can be told from the index
+  alone. Keys that move are misses until fetched again; the copies left
+  behind are dropped (below).
+- **Configuration.** `.disk.paths` lists the stores (`.disk.path` stays
+  for one). Every store must have the same set id (`-format-disk -set`)
+  and label: one of another set or cache refuses startup, as it would
+  otherwise be emptied. Changes take effect on restart; a reload reports
+  them pending.
+- **A store that won't open** (missing, unreadable, damaged) is left out,
+  logged, and its keys go to the others. If none opens, burrow refuses
+  to start.
+- **Stale copies.** When a key's store changes, its old copy stays in
+  the old store; if the change is undone later (a store removed comes
+  back, or one added is taken away), that copy would be served again,
+  even if the key was invalidated or replaced meanwhile in the store
+  that held it then. So the set has a *generation*, +1 at each change of
+  members, kept in a state file (`.disk.state`, required with
+  `.disk.paths`) and in every store, and at start:
+  - if the members are the state file's and every store is at its
+    generation, nothing changes;
+  - otherwise the generation goes up by one. A store at the state
+    file's generation and members (it ran in the set's last run) keeps
+    only the entries it owns under the new members; any other (it missed
+    a run, while its keys were served by others, or is new) is emptied. Each
+    is checkpointed, then its new generation written; then the state
+    file; only then is anything served.
+
+  So at any generation a store holds only keys it owns under that
+  generation's members, and everything written for those keys went to
+  it: the copies it keeps are the newest.
+  - **Why a file, not only the stores.** The stores that know of the
+    newest generation may all be missing: run A and B, then A alone (B
+    down), then B alone (A down). B, at the newest generation of the
+    stores opened, would keep entries A invalidated in between. (The
+    model test found this before the file existed.) The file belongs
+    on a disk that is not one of the stores'.
+  - **Crashes.** A crash after some stores took the new generation, but
+    before the state file did, leaves them past the file's generation:
+    the next start empties them. A generation alone is not enough to
+    keep a store: a crashed change can leave a store at a generation a
+    later change of other members reaches too (A alone crashes at G+1;
+    B alone commits G+1 and invalidates a key A holds), so a store must
+    match the file's members as well. Any later change with the same
+    members opened that store, and so went past its generation. (Keeping
+    stores one past the file's generation was tried, and a directed test
+    showed two crashed changes in a row bring stale copies back.) A
+    crash before a store's checkpoint leaves it at the old generation
+    with its old index, which the next start filters or empties again.
+    The file is replaced by a rename and its directory synced; a rename
+    lost to a power cut leaves the file a generation behind, and the
+    stores past it are emptied.
+  - **A lost state file** (with stores that ran in a set) empties every
+    store once: none can tell what it missed. A file that doesn't parse,
+    or is for another set, refuses startup.
+  - **Stores from before sets** (generation 0, no state file yet) keep
+    their entries only if one alone has any.
+- **Where a store's generation lives.** In the superblock's block, past
+  the superblock (which its CRC covers, and which is never rewritten):
+  two 512-byte slots, at 2048 and 3072, each with its own counter and
+  CRC, written in turn; the valid one with the higher counter wins, so a
+  write torn by a crash loses only the change it was making. A store
+  formatted before has both slots zero: generation 0.
+- **One store** (`.disk.path`) needs no state file; given one, it uses it
+  as a set does. A store that has run in a set of several refuses to
+  start without the set's state file: the others may have run without
+  it.
+- **Each store keeps its own** writer, queue (`queue_bytes` each),
+  checkpoints and recovery. Tombstones go to the key's store, and a
+  request waits for that store's.
+- **Stats.** `caches[].disk` is the sum over the stores; `disk_stores`
+  has each store's own, with its path and id.
 
 ## Steps
 

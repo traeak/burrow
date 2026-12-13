@@ -139,10 +139,21 @@ pub const Disk = struct {
     /// store's label (`-format-disk -cache NAME`); given, the label must
     /// be it.
     name: ?[]const u8 = null,
-    /// The store: a file made by `burrow -format-disk PATH SIZE`.
-    path: []const u8,
-    /// Objects waiting to be written, in bytes; past it, a new object is
-    /// not written (and the key's older copy on disk is dropped).
+    /// The store: a file made by `burrow -format-disk PATH SIZE`. Or
+    /// `paths`, not both.
+    path: []const u8 = "",
+    /// Several stores for the one cache, each key kept on one of them
+    /// (docs/disk.md, "Several stores"): formatted with the same set id
+    /// (`-format-disk -set`). A store that won't open is left out.
+    paths: []const []const u8 = &.{},
+    /// The set's state file: which generation the stores last ran with
+    /// (docs/disk.md, "Several stores"). Needed with `paths`, on a disk
+    /// that is not one of the stores': a store not at its generation
+    /// rejoins empty, and if the file is lost, every store does once.
+    state: []const u8 = "",
+    /// Objects waiting to be written, in bytes, for each store; past it, a
+    /// new object is not written (and the key's older copy on disk is
+    /// dropped).
     queue_bytes: u64 = 64 * mib,
     /// Seconds between checkpoints of the index (0: only at shutdown, and
     /// when the writer needs one). What was written since the last one

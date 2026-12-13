@@ -443,6 +443,25 @@ test "restart-only changes are named; reloadable ones are not" {
     try std.testing.expectEqual(@as(usize, 2), names.items.len);
     try std.testing.expectEqualStrings("port", names.items[0]);
     try std.testing.expectEqualStrings("disk", names.items[1]);
+    // A change to the list of disk stores alone, or to the state file.
+    const set1 = try config.parse(config.Config, a.allocator(),
+        \\.{ .disk = .{ .paths = .{ "/srv/1", "/srv/2" }, .state = "/var/lib/s" } }
+    , &d);
+    for ([_][]const u8{
+        \\.{ .disk = .{ .paths = .{ "/srv/1", "/srv/3" }, .state = "/var/lib/s" } }
+        ,
+        \\.{ .disk = .{ .paths = .{ "/srv/1", "/srv/2" }, .state = "/var/lib/t" } }
+        ,
+    }) |text| {
+        const set2 = try config.parse(config.Config, a.allocator(), text, &d);
+        names.clearRetainingCapacity();
+        restartOnlyChanges(&set1, &set2, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
+        try std.testing.expectEqual(@as(usize, 1), names.items.len);
+        try std.testing.expectEqualStrings("disk", names.items[0]);
+    }
+    names.clearRetainingCapacity();
+    restartOnlyChanges(&set1, &set1, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
+    try std.testing.expectEqual(@as(usize, 0), names.items.len);
     // Every reloadable key is a config key.
     inline for (reloadable) |n| try std.testing.expect(@hasField(config.Config, n));
 }

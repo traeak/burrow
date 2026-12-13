@@ -74,17 +74,40 @@ file with anything in its first MiB, or a store, unless `-force`, and a
 store a running burrow has open. `-cache` labels the store with the cache
 it serves (without it, the default cache); `-set` gives it another
 store's set id, printed when that one was formatted, for a cache on
-several disks later ([docs/disk.md](docs/disk.md#on-disk)):
+several disks ([docs/disk.md](docs/disk.md#on-disk)):
 
 ```zig
 .disk = .{ .path = "/var/cache/burrow/store" },
 ```
 
+Or several stores for the one cache, each key kept on one of them:
+
+```zig
+.disk = .{
+    .paths = .{ "/srv/disk1/burrow", "/srv/disk2/burrow", "/srv/disk3/burrow" },
+    .state = "/var/lib/burrow/disk.state",
+},
+```
+
+Keys are placed by consistent hashing (weighted rendezvous), in
+proportion to each store's size, so adding a store moves to it only its
+share of keys and removing one moves only its own; keys that move are
+fetched again. Format each store with the first one's set id (`-set`).
+Changes to the list take effect on restart. A store that won't open is
+left out (logged) and its keys go to the others. A store that comes back
+after the others ran without it rejoins empty, so it can't serve copies
+the others replaced or invalidated meanwhile: the state file (keep it on
+a disk that is not one of the stores') records which run each store was
+last part of, and if it is lost, every store starts empty once. See
+[docs/disk.md](docs/disk.md#several-stores).
+
 | Key | Description |
 | --- | --- |
 | `path` | The store. |
+| `paths` | Several stores, instead of `path`: one set (same set id and label). |
+| `state` | The set's state file; needed with `paths`. |
 | `name` | The `cache_name` remap rules use for this tier: `""` puts it behind the default memory cache; another name gets a memory cache of its own (`file_mem_bytes`). Not given, it is the store's label (`-format-disk -cache`); given, burrow refuses to start on a store labelled otherwise. |
-| `queue_bytes` | Objects waiting to be written (default 64 MiB); past it, a new object is not written. |
+| `queue_bytes` | Objects waiting to be written, for each store (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
 | `verify_bodies` | Check every body read from the store against its CRC before sending it (default true). Off, a disk hit costs less CPU (256 KiB disk hits went from about 35k to 43k requests/s), but a body damaged on disk, or overwritten by a write torn in a power cut, is served as it reads. Record headers, keys and metadata are checked either way. |
@@ -872,7 +895,10 @@ one:
                 "removed": 0, "rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
-                              "stop": "older_record", ... } } }
+                              "stop": "older_record", ... } },
+      "disk_stores": [
+        { "path": "/var/cache/burrow/store",
+          "store_id": "9f0c...", "stats": { "objects": 1, ... } } ] }
   ]
 }
 ```
@@ -920,7 +946,10 @@ requests are not counted.
   them, `updates` freshened objects written as new metadata over
   the stored body (`updates_whole` written whole instead, their body
   gone), `tombstones` invalidations written to last through a crash,
-  and `recovery` what opening the store found. `admitted` and `refused` count the new responses that
+  and `recovery` what opening the store found. With several stores,
+  `disk` adds them up (`checkpoint_longest_hold_us` the longest of
+  them, `recovery` the first store's), and `disk_stores` has each
+  store's own, with its path and store id. `admitted` and `refused` count the new responses that
   were and were not kept in memory; `used` is the slots holding a key. A
   high `refused` with a low hit rate means the threshold is too strict,
   or the table too small to remember keys between their misses.

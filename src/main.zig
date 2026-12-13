@@ -13,7 +13,7 @@ const usage =
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
-    \\made with -format-disk.
+    \\made with -format-disk (or several: .disk.paths, formatted with -set).
     \\
     \\-format-disk makes a store of SIZE bytes (K, M, G or T suffixes) in the
     \\file PATH, created if missing. It refuses a file with anything in its
@@ -132,32 +132,51 @@ pub fn main(init: std.process.Init) !void {
 
     // burrow's own disk tier, behind the memory cache of its name (made
     // here if it is not the default).
-    var disk_tier: ?*burrow.disk_tier.DiskTier = null;
+    var disk_tier: ?*burrow.disk_set.DiskSet = null;
     var disk_mem: ?*burrow.memcache.MemCache = null;
     defer if (disk_mem) |m| m.deinit();
     if (cfg.disk) |dc| {
-        // The cache it serves: the config's, or else the store's label.
+        if (dc.paths.len != 0 and dc.path.len != 0) fatal("disk: .path and .paths both given; use one", .{});
+        const paths: []const []const u8 = if (dc.paths.len != 0) dc.paths else if (dc.path.len != 0) &.{dc.path} else fatal("disk: no .path or .paths", .{});
+        if (paths.len > 1 and dc.state.len == 0) fatal("disk: .paths needs .state, the set's state file (on a disk that is not one of the stores')", .{});
+        // The cache it serves: the config's, or else the first readable
+        // store's label (the others must have it too).
         const name = dc.name orelse label: {
-            const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), dc.path) catch |err| fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) });
-            break :label try arena.dupe(u8, sb.label());
+            for (paths) |p| {
+                const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch continue;
+                break :label try arena.dupe(u8, sb.label());
+            }
+            break :label "";
         };
-        const t = burrow.disk_tier.DiskTier.open(gpa, io, dc.path, .{
+        var why: []const u8 = "";
+        const t = burrow.disk_set.DiskSet.open(gpa, io, arena, paths, if (dc.state.len != 0) dc.state else null, .{
             .queue_bytes = dc.queue_bytes,
             .checkpoint_interval_s = dc.checkpoint_interval_s,
             .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
             .verify_bodies = dc.verify_bodies,
             .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
             .cache_name = name,
-        }) catch |err| switch (err) {
-            error.WrongCache => {
-                const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), dc.path) catch |e| fatal("disk '{s}': {s}", .{ dc.path, @errorName(e) });
-                fatal("disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ dc.path, sb.label(), name });
-            },
-            else => fatal("disk '{s}': {s}", .{ dc.path, @errorName(err) }),
+            .cache_name_given = dc.name != null,
+        }, &why) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => fatal("{s}", .{why}),
         };
         disk_tier = t;
-        const rec = t.store.recovery;
-        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}\n", .{ dc.path, t.store.sb.label(), &t.store.sb.set_id, t.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+        const rep = t.report;
+        for (rep.members) |m| {
+            if (m.failed) |e| {
+                std.debug.print("burrow: disk '{s}': {s}; started without it\n", .{ m.path, e });
+                continue;
+            }
+            const d = t.tiers[m.tier.?];
+            const rec = d.store.recovery;
+            std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+            if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
+            if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
+            std.debug.print("\n", .{});
+        }
+        if (rep.state_lost) std.debug.print("burrow: disk set: the state file '{s}' is missing: every store emptied\n", .{dc.state});
+        if (rep.changed) std.debug.print("burrow: disk set: {d} store(s), generation {d} (changed)\n", .{ t.tiers.len, rep.gen });
         for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, name)) {
                 c.disk = t;

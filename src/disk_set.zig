@@ -1,0 +1,1031 @@
+//! One cache's disk tier kept on several stores (docs/disk.md, "Several
+//! stores"): a `DiskTier` per store, each key placed on one by consistent
+//! hashing, weighted rendezvous (highest random weight): the store whose
+//! hash of (key, store id), scaled by the store's size, scores highest.
+//! Each store's score is its own, whatever the others: a store added takes
+//! only keys that go to it, a store removed moves only its own, and each
+//! gets keys in proportion to its size. One store is a set of one.
+//!
+//! Opening a set settles which stores it has before anything is served:
+//! stores that won't open are left out; if the members are not the ones
+//! the set last ran with, the set's generation goes up, a store that ran
+//! with the last one keeps only the entries it owns under the new members,
+//! a store that missed it (or is new) is emptied, and each is checkpointed
+//! before its new generation is written. A copy a store kept from before a
+//! change of members, the key since invalidated or replaced in another
+//! store, so never comes back.
+
+const std = @import("std");
+const Io = std.Io;
+const disk = @import("disk/disk.zig");
+const Store = disk.Store;
+const format = disk.format;
+const KeyHash = disk.store.KeyHash;
+const CacheObj = @import("cacheobj.zig").CacheObj;
+const disk_tier = @import("disk_tier.zig");
+const DiskTier = disk_tier.DiskTier;
+
+pub const DiskSet = struct {
+    gpa: std.mem.Allocator,
+    tiers: []*DiskTier,
+    /// The stores' paths, in `tiers`' order.
+    paths: []const []const u8,
+    /// Each tier's place in the hashing, in `tiers`' order.
+    nodes: []const Node,
+    /// The set's generation.
+    gen: u64,
+    report: Report,
+
+    /// What opening the set did, for the log.
+    pub const Report = struct {
+        gen: u64 = 0,
+        /// The generation went up: the members changed.
+        changed: bool = false,
+        /// The state file was missing, with stores that had run in a set:
+        /// every store was emptied.
+        state_lost: bool = false,
+        members: []const Member = &.{},
+    };
+
+    pub const Member = struct {
+        path: []const u8,
+        /// Why the store was left out (an error's name), or null.
+        failed: ?[]const u8 = null,
+        /// Entries dropped as no longer the store's.
+        dropped: usize = 0,
+        /// The store was emptied: new, or it missed a generation.
+        emptied: bool = false,
+        /// The store's index in `tiers`, if it is in the set.
+        tier: ?u32 = null,
+    };
+
+    /// A tombstone to wait for: the store's and its number there (0:
+    /// none).
+    pub const Ticket = struct { tier: u32 = 0, n: u64 = 0 };
+
+    pub const Hit = DiskTier.Hit;
+
+    pub const OpenError = error{
+        OutOfMemory,
+        /// No store opened.
+        NoStore,
+        /// A store is for another cache (`why` says which).
+        WrongCache,
+        /// A store is of another set (`why` says which).
+        OtherSet,
+        /// The state file could not be read or written (`why`).
+        StateFile,
+        /// Tests: `Controls.crash_after`.
+        Crashed,
+    };
+
+    /// How a change of members treats each store.
+    const Decision = struct {
+        /// Nothing changed: the members are the set's, all at `base`.
+        same: bool,
+        /// The newest generation known; the new one is one more.
+        base: u64,
+        /// The generation the set last ran with, if known, and the digest
+        /// of its members: a store at both keeps what it owns. (Both: a
+        /// change of members that crashed may have left stores at a
+        /// generation a later change reached too, with other members; any
+        /// later change with the same members opened those stores, and so
+        /// went past their generation.) Null: stores from before sets
+        /// (generation 0) keep theirs by `legacy_keeps`.
+        last: ?u64,
+        last_members: u64 = 0,
+        /// No store keeps anything (the state file is lost).
+        none_keep: bool = false,
+
+        fn keeps(d: Decision, st: format.SetState, legacy_keeps: bool) bool {
+            if (d.none_keep) return false;
+            const last = d.last orelse return st.gen == 0 and legacy_keeps;
+            return st.gen == last and st.members == d.last_members;
+        }
+    };
+
+    /// Opens the stores at `paths` for the cache `opts.cache_name` and
+    /// settles the set (above). A store that can't be opened, or fails
+    /// while the set is settled, is left out; one labelled for another
+    /// cache, or of another set than the first opened, refuses the whole
+    /// set, as it would otherwise be emptied. `why` (in `arena`) says what
+    /// refused it.
+    pub fn open(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, why: *[]const u8) OpenError!*DiskSet {
+        return openWith(gpa, io, arena, paths, state_path, opts, .{}, why);
+    }
+
+    /// Negative controls, for the tests.
+    const Controls = struct {
+        /// A change of members leaves every store's entries as they are.
+        keep_all: bool = false,
+        /// A store of a set of several opened without the state file is
+        /// not refused (and decides from the stores opened alone).
+        no_state_ok: bool = false,
+        /// A crash in a change of members: after this many stores took
+        /// the new generation, the next is checkpointed but its generation
+        /// not written, and the open fails (`error.Crashed`).
+        crash_after: ?usize = null,
+    };
+
+    fn openWith(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, ctl: Controls, why: *[]const u8) OpenError!*DiskSet {
+        const members = try arena.alloc(Member, paths.len);
+        for (members, paths) |*m, p| m.* = .{ .path = p };
+        // The stores opened, by member (null: left out).
+        const stores = try arena.alloc(?Store, paths.len);
+        @memset(stores, null);
+        errdefer for (stores) |*s| if (s.*) |*st| st.close();
+
+        var set_id: ?format.StoreId = null;
+        for (paths, members, stores) |p, *m, *slot| {
+            const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
+                m.failed = @errorName(err);
+                continue;
+            };
+            if (!std.mem.eql(u8, sb.label(), opts.cache_name)) {
+                why.* = (if (opts.cache_name_given)
+                    std.fmt.allocPrint(arena, "disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ p, sb.label(), opts.cache_name })
+                else
+                    std.fmt.allocPrint(arena, "disk '{s}': the store is for cache '{s}', the set's first store for '{s}'", .{ p, sb.label(), opts.cache_name })) catch "disk: a store for another cache";
+                return error.WrongCache;
+            }
+            if (set_id) |id| if (!std.mem.eql(u8, &id, &sb.set_id)) {
+                why.* = std.fmt.allocPrint(arena, "disk '{s}': the store is of set {x}, the others of {x} (format it with -set {x})", .{ p, &sb.set_id, &id, &id }) catch "disk: a store of another set";
+                return error.OtherSet;
+            };
+            set_id = sb.set_id;
+            slot.* = DiskTier.openStore(gpa, io, p, opts) catch |err| {
+                m.failed = @errorName(err);
+                continue;
+            };
+        }
+
+        // The set's state file: which generation it last ran with.
+        var state_lost = false;
+        const state: ?StateFile = if (state_path) |sp| readStateFile(io, arena, sp) catch |err| switch (err) {
+            error.FileNotFound => null,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                why.* = std.fmt.allocPrint(arena, "disk: the set's state file '{s}': {s} (remove it to start with every store emptied)", .{ sp, @errorName(err) }) catch "disk: a bad state file";
+                return error.StateFile;
+            },
+        } else null;
+        if (state) |sf| if (set_id) |id| if (!std.mem.eql(u8, &id, &sf.set_id)) {
+            why.* = std.fmt.allocPrint(arena, "disk: the state file '{s}' is for set {x}, the stores are of {x}", .{ state_path.?, &sf.set_id, &id }) catch "disk: a state file of another set";
+            return error.OtherSet;
+        };
+
+        // Settled again whenever a store fails while it is.
+        var nodes: std.ArrayList(Node) = .empty;
+        var gen: u64 = 0;
+        var changed = false;
+        settle: while (true) {
+            nodes.clearRetainingCapacity();
+            for (members) |*m| {
+                m.tier = null;
+                m.dropped = 0;
+                m.emptied = false;
+            }
+            // The members, and their places in the hashing.
+            var ids: std.ArrayList(format.StoreId) = .empty;
+            for (stores, members) |s, *m| if (s) |st| {
+                m.tier = @intCast(ids.items.len);
+                try ids.append(arena, st.sb.store_id);
+                try nodes.append(arena, .of(st.sb));
+            };
+            if (ids.items.len == 0) {
+                var w: std.Io.Writer.Allocating = .init(arena);
+                w.writer.writeAll("disk: no store could be opened:") catch return error.OutOfMemory;
+                for (members) |m| w.writer.print(" '{s}' ({s})", .{ m.path, m.failed orelse "?" }) catch return error.OutOfMemory;
+                why.* = w.written();
+                return error.NoStore;
+            }
+            const digest = format.membersDigest(ids.items);
+
+            // The newest generation any of them ran with.
+            var newest: u64 = 0;
+            for (stores) |s| if (s) |st| {
+                newest = @max(newest, st.set.gen);
+            };
+            // Stores used before there were sets (generation 0) keep their
+            // entries only if one alone has any.
+            var with_entries: usize = 0;
+            if (newest == 0) for (stores) |*s| if (s.*) |*st| {
+                if (st.count() > 0) with_entries += 1;
+            };
+            const legacy_keeps = with_entries <= 1;
+
+            // Which generation the set last ran with, and whether these
+            // members, all at it, are the ones it ran with.
+            const decision: Decision = if (state_path == null) blk: {
+                // No state file: one store, which knows what it ran with.
+                // One that ran in a set of several needs the set's file:
+                // the others may have run without it.
+                if (!ctl.no_state_ok) for (stores) |s| if (s) |st| {
+                    if (st.set.gen > 0 and st.set.members != format.membersDigest(&.{st.sb.store_id})) {
+                        why.* = std.fmt.allocPrint(arena, "disk '{s}': the store ran in a set of several; give the set's .disk.state", .{st.sb.label()}) catch "disk: a store of a set needs .disk.state";
+                        for (members, stores) |m, s2| if (s2 != null and std.mem.eql(u8, &s2.?.sb.store_id, &st.sb.store_id)) {
+                            why.* = std.fmt.allocPrint(arena, "disk '{s}': the store ran in a set of several; give the set's .disk.state", .{m.path}) catch why.*;
+                        };
+                        return error.StateFile;
+                    }
+                };
+                var same = newest > 0;
+                for (stores) |s| if (s) |st| {
+                    if (st.set.gen != newest or st.set.members != digest) same = false;
+                };
+                break :blk .{ .same = same, .base = newest, .last = if (newest > 0) newest else null, .last_members = digest };
+            } else if (state) |sf| blk: {
+                const sf_digest = format.membersDigest(sf.members);
+                var same = sameMembers(ids.items, sf.members);
+                for (stores) |s| if (s) |st| {
+                    if (st.set.gen != sf.gen or st.set.members != sf_digest) same = false;
+                };
+                break :blk .{ .same = same, .base = @max(sf.gen, newest), .last = sf.gen, .last_members = sf_digest };
+            } else blk: {
+                // The state file is missing: unless no store ran in a set
+                // yet, none can tell whether it missed a run.
+                if (newest > 0) state_lost = true;
+                break :blk .{ .same = false, .base = newest, .last = null, .none_keep = newest > 0 };
+            };
+            if (decision.same) {
+                gen = decision.base;
+                break :settle;
+            }
+            gen = decision.base + 1;
+            changed = true;
+            var done: usize = 0;
+            for (stores, members) |*s, *m| if (s.*) |*st| {
+                const keeps = decision.keeps(st.set, legacy_keeps);
+                const owner: Owner = .{ .nodes = nodes.items, .me = m.tier.? };
+                const before = st.count();
+                const dropped = if (ctl.keep_all) 0 else st.retain(if (keeps) owner.owns() else null) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                m.emptied = !keeps and before > 0;
+                m.dropped = if (keeps) dropped else 0;
+                // The entries dropped stay dropped before the new
+                // generation says so.
+                const failed: ?[]const u8 = blk: {
+                    st.checkpoint() catch |err| break :blk @errorName(err);
+                    if (ctl.crash_after) |c| if (done == c) return error.Crashed;
+                    done += 1;
+                    st.writeSetState(gen, digest) catch |err| break :blk @errorName(err);
+                    break :blk null;
+                };
+                if (failed) |e| {
+                    m.failed = e;
+                    st.close();
+                    s.* = null;
+                    continue :settle;
+                }
+            };
+            if (ctl.crash_after) |c| if (done == c) return error.Crashed;
+            // Only now is the new generation the set's: a crash before
+            // leaves stores at it with members the state file doesn't
+            // have, which the next start empties.
+            if (state_path) |sp| {
+                writeStateFile(io, arena, sp, .{ .set_id = set_id.?, .gen = gen, .members = ids.items }) catch |err| {
+                    why.* = std.fmt.allocPrint(arena, "disk: writing the set's state file '{s}': {s}", .{ sp, @errorName(err) }) catch "disk: writing the set's state file";
+                    return error.StateFile;
+                };
+            }
+            break :settle;
+        }
+
+        // The tiers, in member order.
+        const n = blk: {
+            var k: usize = 0;
+            for (stores) |s| if (s != null) {
+                k += 1;
+            };
+            break :blk k;
+        };
+        const set = try gpa.create(DiskSet);
+        errdefer gpa.destroy(set);
+        const tiers = try gpa.alloc(*DiskTier, n);
+        errdefer gpa.free(tiers);
+        const tier_paths = try gpa.alloc([]const u8, n);
+        errdefer gpa.free(tier_paths);
+        const tier_nodes = try gpa.dupe(Node, nodes.items);
+        errdefer gpa.free(tier_nodes);
+        var started: usize = 0;
+        errdefer for (tiers[0..started]) |t| t.stop();
+        for (stores, members) |*s, m| if (s.*) |st| {
+            const i = m.tier.?;
+            s.* = null; // `start` owns it now, and closes it on failure.
+            tiers[i] = DiskTier.start(gpa, io, st, opts) catch return error.OutOfMemory;
+            tier_paths[i] = m.path;
+            started += 1;
+        };
+        set.* = .{
+            .gpa = gpa,
+            .tiers = tiers,
+            .paths = tier_paths,
+            .nodes = tier_nodes,
+            .gen = gen,
+            .report = .{ .gen = gen, .changed = changed, .members = members, .state_lost = state_lost },
+        };
+        return set;
+    }
+
+    /// Stops every store's tier (`DiskTier.stop`) and frees the set.
+    pub fn stop(set: *DiskSet) void {
+        for (set.tiers) |t| t.stop();
+        set.gpa.free(set.nodes);
+        set.gpa.free(set.tiers);
+        set.gpa.free(set.paths);
+        set.gpa.destroy(set);
+    }
+
+    /// The tier `key` belongs to.
+    pub fn tierOf(set: *const DiskSet, key: []const u8) u32 {
+        if (set.tiers.len == 1) return 0;
+        return nodeOf(set.nodes, disk.store.keyHash(key));
+    }
+
+    /// A store's place in the hashing: a seed from its id, and its weight,
+    /// the size of its log.
+    pub const Node = struct {
+        seed: u64,
+        weight: f64,
+
+        pub fn of(sb: format.Superblock) Node {
+            return .{
+                .seed = std.hash.Wyhash.hash(0x7374_6f72_6573, &sb.store_id),
+                .weight = @floatFromInt(sb.log_end - sb.log_start),
+            };
+        }
+
+        /// The node's score for a key whose hash's top 64 bits are `k`:
+        /// weight / -ln(u), u uniform in (0, 1) from (k, seed).
+        fn score(n: Node, k: u64) f64 {
+            const h = std.hash.Wyhash.hash(n.seed, std.mem.asBytes(&k));
+            const u = (@as(f64, @floatFromInt(h >> 11)) + 0.5) * 0x1p-53;
+            return n.weight / -@log(u);
+        }
+    };
+
+    /// The node a key hashing to `hash` belongs to: the highest score
+    /// (ties, which take a collision of 64-bit hashes, to the first).
+    pub fn nodeOf(nodes: []const Node, hash: KeyHash) u32 {
+        const k: u64 = @truncate(hash >> 64);
+        var best: u32 = 0;
+        var best_score: f64 = -1;
+        for (nodes, 0..) |n, i| {
+            const sc = n.score(k);
+            if (sc > best_score) {
+                best = @intCast(i);
+                best_score = sc;
+            }
+        }
+        return best;
+    }
+
+    /// Which entries a store owns: those whose key's node is its own.
+    const Owner = struct {
+        nodes: []const Node,
+        me: u32,
+
+        fn owns(o: *const Owner) Store.Owns {
+            return .{ .ctx = o, .f = f };
+        }
+
+        fn f(ctx: *const anyopaque, hash: KeyHash) bool {
+            const o: *const Owner = @ptrCast(@alignCast(ctx));
+            return nodeOf(o.nodes, hash) == o.me;
+        }
+    };
+
+    fn of(set: *const DiskSet, key: []const u8) *DiskTier {
+        return set.tiers[set.tierOf(key)];
+    }
+
+    pub fn keep(set: *DiskSet, key: []const u8, obj: *CacheObj) void {
+        set.of(key).keep(key, obj);
+    }
+
+    pub fn freshen(set: *DiskSet, key: []const u8, obj: *CacheObj) void {
+        set.of(key).freshen(key, obj);
+    }
+
+    pub fn drop(set: *DiskSet, key: []const u8) Ticket {
+        const i = set.tierOf(key);
+        return .{ .tier = i, .n = set.tiers[i].drop(key) };
+    }
+
+    pub fn awaitTombstone(set: *DiskSet, ticket: Ticket) void {
+        if (ticket.n == 0) return;
+        set.tiers[ticket.tier].awaitTombstone(ticket.n);
+    }
+
+    pub fn find(set: *DiskSet, key: []const u8) error{OutOfMemory}!?Hit {
+        return set.of(key).find(key);
+    }
+
+    pub fn promote(set: *DiskSet, key: []const u8, hit: Hit, mem: anytype) void {
+        set.of(key).promote(key, hit, mem);
+    }
+
+    pub fn lookup(set: *DiskSet, key: []const u8) !?*CacheObj {
+        return set.of(key).lookup(key);
+    }
+
+    /// The stores' stats added up; `recovery` is the first store's
+    /// (`storeStats` has each one's).
+    pub fn stats(set: *DiskSet) DiskTier.Stats {
+        var sum = set.tiers[0].stats();
+        for (set.tiers[1..]) |t| {
+            const s = t.stats();
+            inline for (@typeInfo(DiskTier.Stats).@"struct".field_names) |name| {
+                if (@FieldType(DiskTier.Stats, name) == u64) {
+                    if (comptime std.mem.eql(u8, name, "checkpoint_longest_hold_us"))
+                        @field(sum, name) = @max(@field(sum, name), @field(s, name))
+                    else
+                        @field(sum, name) += @field(s, name);
+                }
+            }
+        }
+        return sum;
+    }
+
+    pub const StoreStats = struct {
+        path: []const u8,
+        store_id: []const u8,
+        stats: DiskTier.Stats,
+    };
+
+    /// Each store's stats, in `arena`.
+    pub fn storeStats(set: *DiskSet, arena: std.mem.Allocator) error{OutOfMemory}![]const StoreStats {
+        const out = try arena.alloc(StoreStats, set.tiers.len);
+        for (set.tiers, set.paths, out) |t, p, *o| o.* = .{
+            .path = p,
+            .store_id = try std.fmt.allocPrint(arena, "{x}", .{&t.store.sb.store_id}),
+            .stats = t.stats(),
+        };
+        return out;
+    }
+};
+
+// ----------------------------------------------------------- state file
+
+/// The set's state file (`.disk.state`): which generation the set last
+/// ran with, and its members. Text:
+///
+///     burrow disk set 1
+///     set <32 hex digits>
+///     gen <decimal>
+///     member <32 hex digits>     (one line each)
+pub const StateFile = struct {
+    set_id: format.StoreId,
+    gen: u64,
+    members: []const format.StoreId,
+};
+
+const state_header = "burrow disk set 1";
+
+pub fn readStateFile(io: Io, arena: std.mem.Allocator, path: []const u8) (error{ BadStateFile, OutOfMemory } || Io.Dir.ReadFileAllocError)!StateFile {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024));
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    if (!std.mem.eql(u8, lines.next() orelse "", state_header)) return error.BadStateFile;
+    var out: StateFile = .{ .set_id = undefined, .gen = 0, .members = &.{} };
+    var have_set = false;
+    var have_gen = false;
+    var members: std.ArrayList(format.StoreId) = .empty;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.BadStateFile;
+        const word = line[0..sp];
+        const val = line[sp + 1 ..];
+        if (std.mem.eql(u8, word, "set")) {
+            out.set_id = parseId(val) orelse return error.BadStateFile;
+            have_set = true;
+        } else if (std.mem.eql(u8, word, "gen")) {
+            out.gen = std.fmt.parseInt(u64, val, 10) catch return error.BadStateFile;
+            have_gen = true;
+        } else if (std.mem.eql(u8, word, "member")) {
+            try members.append(arena, parseId(val) orelse return error.BadStateFile);
+        } else return error.BadStateFile;
+    }
+    if (!have_set or !have_gen or out.gen == 0 or members.items.len == 0) return error.BadStateFile;
+    out.members = members.items;
+    return out;
+}
+
+fn parseId(hex: []const u8) ?format.StoreId {
+    var id: format.StoreId = undefined;
+    if (hex.len != 32) return null;
+    _ = std.fmt.hexToBytes(&id, hex) catch return null;
+    return id;
+}
+
+/// Writes the state file whole, synced, in place of the old one (by a
+/// rename), and syncs its directory.
+pub fn writeStateFile(io: Io, arena: std.mem.Allocator, path: []const u8, sf: StateFile) !void {
+    var w: std.Io.Writer.Allocating = .init(arena);
+    try w.writer.print("{s}\nset {x}\ngen {d}\n", .{ state_header, &sf.set_id, sf.gen });
+    for (sf.members) |id| try w.writer.print("member {x}\n", .{&id});
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var af = try dir.createFileAtomic(io, std.fs.path.basename(path), .{ .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, w.written());
+    try af.file.sync(io);
+    try af.replace(io);
+    // The rename lasts once the directory is synced. (Lost to a power cut,
+    // the file falls back a generation, and the stores past it are
+    // emptied at the next start.)
+    syncDir(arena, dir_path);
+}
+
+/// fsync on a directory (best effort): `Io.Dir` handles are O_PATH.
+fn syncDir(arena: std.mem.Allocator, path: []const u8) void {
+    const linux = std.os.linux;
+    const z = arena.dupeSentinel(u8, path, 0) catch return;
+    const rc = linux.open(z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const fd: linux.fd_t = @intCast(rc);
+    _ = linux.fsync(fd);
+    _ = linux.close(fd);
+}
+
+/// Whether two lists of store ids hold the same ids.
+fn sameMembers(a: []const format.StoreId, b: []const format.StoreId) bool {
+    if (a.len != b.len) return false;
+    for (a) |x| {
+        for (b) |y| {
+            if (std.mem.eql(u8, &x, &y)) break;
+        } else return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+/// Stores in a temporary directory, all of one set.
+const TestStores = struct {
+    tmp: testing.TmpDir,
+    dir: [:0]u8,
+    set_id: ?format.StoreId = null,
+    arena: std.heap.ArenaAllocator,
+
+    fn init() !TestStores {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        return .{ .tmp = tmp, .dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator), .arena = .init(testing.allocator) };
+    }
+
+    fn deinit(ts: *TestStores) void {
+        ts.arena.deinit();
+        testing.allocator.free(ts.dir);
+        ts.tmp.cleanup();
+    }
+
+    /// Formats `name` (`mib` MiB) into the set; returns its path.
+    fn add(ts: *TestStores, name: []const u8, mib: u64) ![]const u8 {
+        const sb = try disk.store.formatStore(testing.io, ts.tmp.dir, name, mib << 20, .{ .avg_object_bytes = 4096, .set_id = ts.set_id });
+        ts.set_id = sb.set_id;
+        return ts.path(name);
+    }
+
+    fn path(ts: *TestStores, name: []const u8) ![]const u8 {
+        return std.fs.path.join(ts.arena.allocator(), &.{ ts.dir, name });
+    }
+
+    fn open(ts: *TestStores, paths: []const []const u8, ctl: DiskSet.Controls) !*DiskSet {
+        var why: []const u8 = "";
+        return DiskSet.openWith(testing.allocator, testing.io, ts.arena.allocator(), paths, try ts.path("set.state"), .{ .checkpoint_interval_s = 0 }, ctl, &why);
+    }
+};
+
+fn testObj(body: []const u8) !*CacheObj {
+    return CacheObj.create(testing.allocator, .{
+        .body = body,
+        .req_fields = &.{},
+        .resp_fields = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+        .code = 200,
+        .origin_code = 200,
+        .proxy = "",
+        .request_time = 100,
+        .response_time = 101,
+        .storable = true,
+    });
+}
+
+/// Keeps `body` under `key` and waits for its store to write it.
+fn keepWritten(set: *DiskSet, key: []const u8, body: []const u8) !void {
+    const t = set.tiers[set.tierOf(key)];
+    const before = t.counters.written.load(.acquire);
+    const o = try testObj(body);
+    defer o.release();
+    set.keep(key, o);
+    for (0..400) |_| {
+        if (t.counters.written.load(.acquire) > before) return;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NeverWritten;
+}
+
+/// The body stored for `key`, if any (`out` holds it).
+fn bodyOf(set: *DiskSet, key: []const u8, out: []u8) !?[]const u8 {
+    const obj = try set.lookup(key) orelse return null;
+    defer obj.release();
+    @memcpy(out[0..obj.body.len], obj.body);
+    return out[0..obj.body.len];
+}
+
+fn keyName(buf: []u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "GET:http://k/{d}", .{i}) catch unreachable;
+}
+
+test "keys are spread by size, and a store added or removed moves only its share" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    const c = try ts.add("c", 16);
+    const d = try ts.add("d", 8);
+    const n = 20_000;
+    var buf: [64]u8 = undefined;
+    // Each key's store, by path, under each set of members.
+    const owners = struct {
+        fn of(set: *DiskSet, out: [][]const u8) void {
+            var kb: [64]u8 = undefined;
+            for (out, 0..) |*o, i| o.* = set.paths[set.tierOf(keyName(&kb, i))];
+        }
+    };
+    const abc = try testing.allocator.alloc([]const u8, n);
+    defer testing.allocator.free(abc);
+    const abcd = try testing.allocator.alloc([]const u8, n);
+    defer testing.allocator.free(abcd);
+    const acd = try testing.allocator.alloc([]const u8, n);
+    defer testing.allocator.free(acd);
+    {
+        const set = try ts.open(&.{ a, b, c }, .{});
+        defer set.stop();
+        owners.of(set, abc);
+    }
+    var on_c: usize = 0;
+    var on_a: usize = 0;
+    for (abc) |p| {
+        if (std.mem.eql(u8, p, c)) on_c += 1;
+        if (std.mem.eql(u8, p, a)) on_a += 1;
+    }
+    // c is twice the size of a or b: about half the keys (within 5%).
+    try testing.expect(on_c > n * 45 / 100 and on_c < n * 55 / 100);
+    try testing.expect(on_a > n * 20 / 100 and on_a < n * 30 / 100);
+    {
+        const set = try ts.open(&.{ a, b, c, d }, .{});
+        defer set.stop();
+        owners.of(set, abcd);
+    }
+    // Adding d: only keys that go to d move, about its share (8 of 40).
+    var moved: usize = 0;
+    for (abc, abcd) |was, now| if (!std.mem.eql(u8, was, now)) {
+        try testing.expectEqualStrings(d, now);
+        moved += 1;
+    };
+    try testing.expect(moved > n * 15 / 100 and moved < n * 25 / 100);
+    {
+        const set = try ts.open(&.{ a, c, d }, .{});
+        defer set.stop();
+        owners.of(set, acd);
+    }
+    // Removing b: exactly b's keys move.
+    for (abcd, acd) |was, now| {
+        if (std.mem.eql(u8, was, b)) try testing.expect(!std.mem.eql(u8, now, b)) else try testing.expectEqualStrings(was, now);
+    }
+    _ = &buf;
+}
+
+test "a copy kept from before a change of members never comes back" {
+    for ([_]bool{ false, true }) |control| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const a = try ts.add("a", 8);
+        const b = try ts.add("b", 8);
+        // A key that is b's with both, and so a's alone.
+        var kb: [64]u8 = undefined;
+        var key: []const u8 = undefined;
+        {
+            const set = try ts.open(&.{ a, b }, .{});
+            defer set.stop();
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                key = keyName(&kb, i);
+                if (set.tierOf(key) == 1) break;
+            }
+        }
+        var out: [64]u8 = undefined;
+        {
+            // a alone: version 1 goes to a.
+            const set = try ts.open(&.{a}, .{ .keep_all = control });
+            defer set.stop();
+            try keepWritten(set, key, "version 1");
+        }
+        {
+            // With b, the key is b's: version 2 there, then invalidated.
+            const set = try ts.open(&.{ a, b }, .{ .keep_all = control });
+            defer set.stop();
+            try testing.expectEqual(null, try bodyOf(set, key, &out));
+            if (!control) try testing.expectEqual(1, set.report.members[0].dropped);
+            try keepWritten(set, key, "version 2");
+            try testing.expectEqualStrings("version 2", (try bodyOf(set, key, &out)).?);
+            set.awaitTombstone(set.drop(key));
+        }
+        // a alone again: the key is a's, and a must not have version 1.
+        const set = try ts.open(&.{a}, .{ .keep_all = control });
+        defer set.stop();
+        const got = try bodyOf(set, key, &out);
+        if (control) {
+            try testing.expectEqualStrings("version 1", got.?);
+        } else try testing.expectEqual(null, got);
+    }
+}
+
+test "a store left out is emptied when it comes back" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    var kb: [64]u8 = undefined;
+    var out: [64]u8 = undefined;
+    var b_key: []const u8 = undefined;
+    var b_buf: [64]u8 = undefined;
+    {
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try testing.expect(set.report.changed);
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const k = keyName(&kb, i);
+            if (set.tierOf(k) == 1) {
+                b_key = b_buf[0..k.len];
+                @memcpy(b_buf[0..k.len], k);
+                break;
+            }
+        }
+        try keepWritten(set, b_key, "on b");
+        try testing.expectEqualStrings("on b", (try bodyOf(set, b_key, &out)).?);
+    }
+    {
+        // Nothing changed: the same members, the same generation.
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try testing.expect(!set.report.changed);
+        try testing.expectEqualStrings("on b", (try bodyOf(set, b_key, &out)).?);
+    }
+    {
+        // b missing: started without it.
+        const set = try ts.open(&.{ a, try ts.path("missing") }, .{});
+        defer set.stop();
+        try testing.expectEqual(1, set.tiers.len);
+        try testing.expectEqualStrings("FileNotFound", set.report.members[1].failed.?);
+        try testing.expect(set.report.changed);
+    }
+    // b back, having missed a generation: emptied.
+    const set = try ts.open(&.{ a, b }, .{});
+    defer set.stop();
+    try testing.expect(set.report.members[1].emptied);
+    try testing.expectEqual(0, set.tiers[1].store.count());
+    try testing.expectEqual(null, try bodyOf(set, b_key, &out));
+}
+
+test "a store of another set or cache refuses the set; none opened refuses it" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    _ = try disk.store.formatStore(testing.io, ts.tmp.dir, "other", 8 << 20, .{ .avg_object_bytes = 4096 });
+    _ = try disk.store.formatStore(testing.io, ts.tmp.dir, "media", 8 << 20, .{ .avg_object_bytes = 4096, .label = "media", .set_id = ts.set_id });
+    var why: []const u8 = "";
+    const ar = ts.arena.allocator();
+    try testing.expectError(error.OtherSet, DiskSet.open(testing.allocator, testing.io, ar, &.{ a, try ts.path("other") }, null, .{}, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "format it with -set") != null);
+    try testing.expectError(error.WrongCache, DiskSet.open(testing.allocator, testing.io, ar, &.{ a, try ts.path("media") }, null, .{}, &why));
+    try testing.expectError(error.NoStore, DiskSet.open(testing.allocator, testing.io, ar, &.{ try ts.path("x"), try ts.path("y") }, null, .{}, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "(FileNotFound)") != null);
+}
+
+test "stores used before sets keep their entries only if one alone has any" {
+    for ([_]bool{ false, true }) |both| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const a = try ts.add("a", 8);
+        const b = try ts.add("b", 8);
+        // Each written as a tier of its own, as before sets: generation 0.
+        for ([_][]const u8{ a, b }, 0..) |p, i| {
+            if (i == 1 and !both) break;
+            const t = try DiskTier.open(testing.allocator, testing.io, p, .{ .checkpoint_interval_s = 0 });
+            defer t.stop();
+            const o = try testObj("old");
+            defer o.release();
+            t.keep("GET:http://k/old", o);
+        }
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try testing.expectEqual(1, set.gen);
+        try testing.expect(set.report.members[0].emptied == both);
+        if (both) try testing.expectEqual(0, set.tiers[0].store.count() + set.tiers[1].store.count());
+    }
+}
+
+/// Random changes of members, stores and drops, with crashes (closing
+/// without a checkpoint, and in the middle of a change of members), against
+/// a model of each key's newest version: a lookup finds that version or
+/// nothing, never another. Returns how many lookups found an older one.
+fn modelRun(seed: u64, ctl: DiskSet.Controls, with_state: bool) !usize {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const paths = [_][]const u8{ try ts.add("a", 8), try ts.add("b", 8), try ts.add("c", 16) };
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const keys = 24;
+    // Each key's newest version (0: dropped or never kept).
+    var newest: [keys]u32 = @splat(0);
+    var version: u32 = 0;
+    var stale: usize = 0;
+    var kb: [64]u8 = undefined;
+    var out: [64]u8 = undefined;
+    var vb: [32]u8 = undefined;
+    for (0..30) |_| {
+        // A random non-empty set of members, in a random order.
+        var chosen: std.ArrayList([]const u8) = .empty;
+        defer chosen.deinit(testing.allocator);
+        while (chosen.items.len == 0) {
+            for (paths) |p| if (r.boolean()) try chosen.append(testing.allocator, p);
+        }
+        r.shuffle([]const u8, chosen.items);
+        var c = ctl;
+        if (r.uintLessThan(u8, 6) == 0) c.crash_after = r.uintLessThan(usize, chosen.items.len + 1);
+        var why: []const u8 = "";
+        const crash = r.boolean();
+        const set = DiskSet.openWith(testing.allocator, testing.io, ts.arena.allocator(), chosen.items, if (with_state) try ts.path("set.state") else null, .{
+            .checkpoint_interval_s = 0,
+            .no_stop_checkpoint = crash,
+            .abandon_on_stop = crash,
+        }, c, &why) catch |err| switch (err) {
+            error.Crashed => continue,
+            else => return err,
+        };
+        defer set.stop();
+        for (0..20) |_| {
+            const k = r.uintLessThan(usize, keys);
+            const key = keyName(&kb, k);
+            switch (r.uintLessThan(u8, 3)) {
+                0 => {
+                    version += 1;
+                    try keepWritten(set, key, std.fmt.bufPrint(&vb, "v{d}", .{version}) catch unreachable);
+                    newest[k] = version;
+                },
+                1 => {
+                    set.awaitTombstone(set.drop(key));
+                    newest[k] = 0;
+                },
+                else => {},
+            }
+        }
+        for (0..keys) |k| {
+            const got = try bodyOf(set, keyName(&kb, k), &out) orelse continue;
+            const want = std.fmt.bufPrint(&vb, "v{d}", .{newest[k]}) catch unreachable;
+            if (newest[k] == 0 or !std.mem.eql(u8, got, want)) stale += 1;
+        }
+    }
+    return stale;
+}
+
+test "model: never an older or dropped version, whatever the members and crashes" {
+    for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| try testing.expectEqual(0, try modelRun(seed, .{}, true));
+    // Negative controls: without dropping what is no longer a store's, or
+    // without the state file, older versions come back.
+    for ([_]struct { DiskSet.Controls, bool }{ .{ .{ .keep_all = true }, true }, .{ .{ .no_state_ok = true }, false } }) |c| {
+        var stale: usize = 0;
+        for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| stale += try modelRun(seed, c[0], c[1]);
+        try testing.expect(stale > 0);
+    }
+}
+
+
+test "a lost state file empties every store; one of another set refuses" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    var out: [64]u8 = undefined;
+    {
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try keepWritten(set, "GET:http://k/1", "one");
+    }
+    const st = try readStateFile(testing.io, ts.arena.allocator(), try ts.path("set.state"));
+    try testing.expectEqual(1, st.gen);
+    try testing.expectEqual(2, st.members.len);
+    try ts.tmp.dir.deleteFile(testing.io, "set.state");
+    {
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try testing.expect(set.report.state_lost);
+        try testing.expectEqual(null, try bodyOf(set, "GET:http://k/1", &out));
+        try testing.expectEqual(2, set.gen);
+    }
+    // A state file of another set.
+    var other = st;
+    other.set_id = @splat(9);
+    other.gen = 2;
+    try writeStateFile(testing.io, ts.arena.allocator(), try ts.path("set.state"), other);
+    try testing.expectError(error.OtherSet, ts.open(&.{ a, b }, .{}));
+    // One that is not one.
+    try ts.tmp.dir.writeFile(testing.io, .{ .sub_path = "set.state", .data = "nonsense\n" });
+    try testing.expectError(error.StateFile, ts.open(&.{ a, b }, .{}));
+}
+
+/// A key that is the first store's under each of `sets` (placement needs
+/// no open: the nodes come from the superblocks), in `buf`.
+fn keyOfFirst(sets: []const []const []const u8, buf: []u8) ![]const u8 {
+    var i: usize = 0;
+    next: while (true) : (i += 1) {
+        const k = keyName(buf, i);
+        for (sets) |paths| {
+            var nodes: [8]DiskSet.Node = undefined;
+            for (paths, 0..) |p, j| nodes[j] = .of(try disk.store.readSuperblock(testing.io, Io.Dir.cwd(), p));
+            if (DiskSet.nodeOf(nodes[0..paths.len], disk.store.keyHash(k)) != 0) continue :next;
+        }
+        return k;
+    }
+}
+
+test "a crashed change and a later one that reach the same generation don't mix" {
+    // State G with {a, b}; a alone crashes after taking G+1; b alone
+    // commits G+1 and drops a key that is a's with both; then {a, b}.
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    var kb: [64]u8 = undefined;
+    const key = try keyOfFirst(&.{&.{ a, b }}, &kb);
+    var out: [64]u8 = undefined;
+    {
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try keepWritten(set, key, "old");
+    }
+    try testing.expectError(error.Crashed, ts.open(&.{a}, .{ .crash_after = 1 }));
+    {
+        const set = try ts.open(&.{b}, .{});
+        defer set.stop();
+        set.awaitTombstone(set.drop(key));
+    }
+    const set = try ts.open(&.{ a, b }, .{});
+    defer set.stop();
+    try testing.expectEqual(null, try bodyOf(set, key, &out));
+}
+
+test "a store two crashed changes left one past the state file is not kept" {
+    // A crashed change leaves a at G+1; another, a and c, crashes too and
+    // leaves a at G+2; b alone commits G+1 and drops a key a holds; then
+    // {a, b}: a is one past the state file.
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    const c = try ts.add("c", 8);
+    var kb: [64]u8 = undefined;
+    const key = try keyOfFirst(&.{ &.{ a, b }, &.{ a, c } }, &kb);
+    var out: [64]u8 = undefined;
+    {
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+        try keepWritten(set, key, "old");
+    }
+    try testing.expectError(error.Crashed, ts.open(&.{a}, .{ .crash_after = 1 }));
+    try testing.expectError(error.Crashed, ts.open(&.{ a, c }, .{ .crash_after = 1 }));
+    {
+        const set = try ts.open(&.{b}, .{});
+        defer set.stop();
+        set.awaitTombstone(set.drop(key));
+    }
+    const set = try ts.open(&.{ a, b }, .{});
+    defer set.stop();
+    try testing.expectEqual(null, try bodyOf(set, key, &out));
+}
+
+test "a store that ran in a set of several, opened without the state file, refuses" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    {
+        const set = try ts.open(&.{ a, b }, .{});
+        defer set.stop();
+    }
+    var why: []const u8 = "";
+    try testing.expectError(error.StateFile, DiskSet.open(testing.allocator, testing.io, ts.arena.allocator(), &.{a}, null, .{}, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "give the set's .disk.state") != null);
+    // A store that only ever ran alone needs none.
+    const c = try ts.add("c", 8);
+    for (0..2) |_| {
+        const set = try DiskSet.open(testing.allocator, testing.io, ts.arena.allocator(), &.{c}, null, .{ .checkpoint_interval_s = 0 }, &why);
+        set.stop();
+    }
+}

@@ -321,6 +321,8 @@ pub const Store = struct {
     /// The longest a checkpoint has held `lock` at once, in microseconds.
     ckpt_longest_hold_us: std.atomic.Value(u64) = .init(0),
     recovery: Recovery = .{},
+    /// What the store's set last ran with (`writeSetState`).
+    set: format.SetState = .{},
     hooks: Hooks = .{},
 
     pub const OpenError = error{
@@ -340,7 +342,7 @@ pub const Store = struct {
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
         if (try file.length(io) < sb.size) return error.Truncated;
-        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies };
+        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b) };
         errdefer s.freeMemory();
         try s.recover();
         return s;
@@ -425,6 +427,41 @@ pub const Store = struct {
     }
 
     /// Drops `hash`'s entry (under `lock`), noting it as `setEntry` does.
+    /// Drops every entry `owns` says is not the store's (all of them with
+    /// `owns` null): only in memory, until the next checkpoint. Returns
+    /// how many were dropped. For a set's change of members, before
+    /// anything is served (docs/disk.md, "Several stores").
+    pub fn retain(s: *Store, owns: ?Owns) error{OutOfMemory}!usize {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        var gone: std.ArrayList(KeyHash) = .empty;
+        defer gone.deinit(s.gpa);
+        var it = s.index.keyIterator();
+        while (it.next()) |h| {
+            const keep = if (owns) |o| o.f(o.ctx, h.*) else false;
+            if (!keep) try gone.append(s.gpa, h.*);
+        }
+        for (gone.items) |h| _ = s.removeEntry(h);
+        return gone.items.len;
+    }
+
+    pub const Owns = struct {
+        ctx: *const anyopaque,
+        f: *const fn (ctx: *const anyopaque, hash: KeyHash) bool,
+    };
+
+    /// Records what the set ran with: written to the slot the current
+    /// state is not in, and synced. Call after the checkpoint that makes
+    /// the entries kept for it last.
+    pub fn writeSetState(s: *Store, gen: u64, members: u64) (Io.File.WritePositionalError || Io.File.SyncError)!void {
+        const next: format.SetState = .{ .serial = s.set.serial + 1, .gen = gen, .members = members };
+        var b: [format.SetState.slot_len]u8 align(format.SetState.slot_len) = undefined;
+        next.encode(&b);
+        try s.file.writePositionalAll(s.io, &b, s.set.nextSlot());
+        try s.file.sync(s.io);
+        s.set = next;
+    }
+
     fn removeEntry(s: *Store, hash: KeyHash) ?Entry {
         const kv = s.index.fetchRemove(hash) orelse return null;
         s.noteOld(hash, kv.value);

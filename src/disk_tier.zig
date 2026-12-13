@@ -44,6 +44,9 @@ pub const Options = struct {
     verify_bodies: bool = true,
     /// The cache this tier serves: the store's label must be it.
     cache_name: []const u8 = "",
+    /// `cache_name` is the config's `.disk.name` (else the first store's
+    /// label): for the refusal's wording.
+    cache_name_given: bool = true,
     hooks: disk.store.Hooks = .{},
     /// A negative control: a store dropped for a full queue leaves the
     /// key's older entry in the store.
@@ -163,9 +166,27 @@ pub const DiskTier = struct {
     pub fn open(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !*DiskTier {
         const sb = try disk.store.readSuperblock(io, Io.Dir.cwd(), path);
         if (!std.mem.eql(u8, sb.label(), opts.cache_name)) return error.WrongCache;
-        const t = try gpa.create(DiskTier);
+        // `start` closes the store if it fails.
+        return start(gpa, io, try openStore(gpa, io, path, opts), opts);
+    }
+
+    /// Opens (and recovers) the store at `path` as a tier with `opts`
+    /// would, without starting one: for a set, which may change its index
+    /// before `start`.
+    pub fn openStore(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !Store {
+        return Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies });
+    }
+
+    /// Starts the writer and the checkpoints over `store` (opened), which
+    /// the tier then owns, closing it on failure too.
+    pub fn start(gpa: std.mem.Allocator, io: Io, store: Store, opts: Options) !*DiskTier {
+        const t = gpa.create(DiskTier) catch |err| {
+            var st = store;
+            st.close();
+            return err;
+        };
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .io = io, .opts = opts, .store = try Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies }) };
+        t.* = .{ .gpa = gpa, .io = io, .opts = opts, .store = store };
         errdefer t.store.close();
         t.writer = try io.concurrent(writeLoop, .{t});
         errdefer {
