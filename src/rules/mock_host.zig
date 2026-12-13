@@ -79,6 +79,9 @@ fail_at: ?usize = null,
 /// Results returned by successive call_plugin ops, by plugin index.
 plugin_results: []const interp.PluginResult = &.{},
 plugins_called: std.ArrayList(u16) = .empty,
+/// A field each called plugin adds to the client request, as a plugin
+/// that changes the request does.
+plugin_adds: ?struct { name: []const u8, value: []const u8 } = null,
 
 /// Copies of values URL setters stored, freed with the host.
 url_values: std.ArrayList([]u8) = .empty,
@@ -97,6 +100,8 @@ now_seconds: i64 = 0,
 now_calls: usize = 0,
 /// How many times fieldFind looked a field up.
 field_finds: usize = 0,
+/// How many times urlPath read the path.
+path_reads: usize = 0,
 /// What cacheStatus() returns.
 cache_status: []const u8 = "none",
 /// How many times increment() added to each counter, by index.
@@ -378,6 +383,7 @@ pub fn urlHost(self: *MockHost, hdr: Hdr, url: Url) Error![]const u8 {
 pub fn urlPath(self: *MockHost, hdr: Hdr, url: Url) Error![]const u8 {
     _ = url;
     try self.tick();
+    self.path_reads += 1;
     return self.messages[@backingInt(hdr.target)].path;
 }
 
@@ -625,6 +631,9 @@ pub fn setReason(self: *MockHost, hdr: Hdr, reason: []const u8) Error!void {
 pub fn callPlugin(self: *MockHost, index: u16) Error!interp.PluginResult {
     try self.tick();
     self.plugins_called.append(self.gpa, index) catch return error.HostFailure;
+    if (self.plugin_adds) |f| {
+        self.addField(.client_request, f.name, f.value) catch return error.HostFailure;
+    }
     if (index < self.plugin_results.len) {
         return self.plugin_results[index];
     }
