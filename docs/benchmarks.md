@@ -85,9 +85,40 @@ changes it, however many rules test it, which saves heavy's set tests the
 8 headers its equality tests read. That took 0.6 µs off zig_dsl's rules
 (10.3 µs in a run of 932e127, with header_rewrite at 12.0 µs), where each
 read is a call into ATS, and nothing measurable off burrow's (4.1 µs),
-where a read is a scan of the request's own header list. Before timing, the rules were checked against an echo origin: in
+where a read is a scan of the request's own header list (see [The read
+cache alone](#the-read-cache-alone)). Before timing, the rules were checked against an echo origin: in
 zig_dsl's benchmark, `heavy_ats.zig` sets the same headers as header_rewrite
 on three requests, and burrow's `heavy.zig` is the same rules.
+
+## The read cache alone
+
+`tools/bench-rules/reads.zig` runs rules on burrow's own rules host, with
+no serving: a fresh copy of a request, then remap and send_response, as on
+a hit. It times each case twice from one loaded plan, once as loaded and
+once with its cache flags emptied, so every read is a host call. It first
+checks that both leave the same request and response.
+
+```sh
+zig build bench-reads -Doptimize=ReleaseFast && taskset -c 2 zig-out/bin/bench-reads
+```
+
+On the machine above, pinned to one CPU, with the request's copy (about
+40 ns) taken out; each figure is the median of 5 runs of the binary, each
+the best of 7 timings:
+
+| Rules, request | With the cache | Without | Saved |
+|---|---|---|---|
+| 40-branch table on X-Tenant, 4 headers | 348 ns | 642 ns | 295 ns (46%) |
+| the same, 12 headers | 352 ns | 745 ns | 393 ns (53%) |
+| the same, 30 headers | 363 ns | 951 ns | 588 ns (62%) |
+| heavy-1k's rules, its 11-header request | 1,938 ns | 2,030 ns | 92 ns (5%) |
+| heavy-1k's rules, 30 headers | 2,114 ns | 2,239 ns | 125 ns (6%) |
+
+A read costs burrow 8-15 ns, a scan of the request's header list that
+grows with it, far less than a call into ATS; but a table that tests one
+header 40 times reads it 40 times without the cache. heavy-1k repeats 8
+reads, which saves about 0.1 µs, under what bench.sh's CPU per request
+resolves.
 
 ## Variation between runs
 
