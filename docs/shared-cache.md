@@ -13,6 +13,12 @@ This lives on the `shared-cache` branch. The in-process tier stays on
 main, so the two can be benchmarked against each other before either
 is chosen.
 
+A burrow run alone keeps the in-process tier either way: `.disk.path`
+(or `.disk.paths`) has it open the stores itself, as today, with no
+cache process; only a burrow given a cache process's socket uses one.
+Step 2's interface is what keeps both: the in-process set and the
+client of a cache process are two implementations of the same calls.
+
 It reverses one of docs/disk.md's decisions of 2026-12-09: "burrow
 writes it, in-process; no daemon, no shared page". Everything else
 there (the record format, the checkpoint and recovery, eviction,
@@ -232,7 +238,7 @@ measures. Two ways, the plainer first:
    every burrow that maps the page.
 
 Proposed: step 3 builds the first, and the second only if the first
-costs too much.
+costs too much (step 5 measures it).
 
 ## Two memory caches over one store
 
@@ -492,32 +498,49 @@ between tiers, is a goal.
 ## Open
 
 - **The data path:** through the socket, or burrows reading the files
-  (above); decided by step 3's numbers.
+  (above); decided by step 5's numbers.
 - **Naming:** `burrow migrate` and `burrow cache` for now; the existing
   command line's `-format-disk` style may be brought in line as it is
   built.
 
 ## Steps
 
-1. **What the transport needs.** Unix-socket listen, connect and
-   accept, and `sendmsg` with SCM_RIGHTS, under both backends (the
-   io_uring fork has Unix sockets and SENDMSG, but std's `net_send` is
-   a TODO there). The access log's socket output rests on the same.
-2. **The boundary in-process.** Put `DiskTier`'s operations behind an
-   interface burrow calls, still in-process, with no change in
-   behaviour. Benchmark it against main to show it costs nothing.
-3. **The cache process, first data path.** `burrow cache` and a client
-   speaking to it over a Unix socket. tools/check-disk.sh and the
-   disk tier's tests pass against it. Benchmark disk hits and misses
-   against the in-process tier, as "Comparing it with the in-process
-   tier" says.
-4. **Two burrows on one cache.** Tombstones passed on to every burrow;
-   a test that an invalidation through one is seen through the other.
-5. **Retiring and idle** on the management socket, with tests: retiring
+Decided 2026-12-12: the cache process first, shared by burrows that
+listen on ports of their own (no reuseport, no BPF), and measured
+against the in-process tier; the management side and migration after
+that. The cache process is a process of its own, run from the burrow
+binary (`burrow cache -cfg FILE`), not a separate executable.
+
+1. **What the transport needs.** Unix-socket listen, connect and accept
+   under both backends (std 0.17.1's io_uring stubs them; Io.Threaded
+   has them). `sendmsg` with SCM_RIGHTS waits for the second data path.
+2. **The boundary in-process.** Put the disk set's operations
+   (`DiskSet`: `keep`, `freshen`, `drop` and `awaitTombstone`, `find`
+   and `promote`, `lookup`, `stats`) behind an interface burrow calls,
+   still in-process, with no change in behaviour. Benchmark it against
+   main to show it costs nothing.
+3. **The cache process, first data path.** `burrow cache` owns the disk
+   set, `.disk.state` included, and a burrow given its socket (a
+   `.disk` key) uses a client speaking to it in place of the
+   in-process tier: framed messages with an id, whole bodies through
+   the socket. tools/check-disk.sh and the disk tier's tests pass
+   against it.
+4. **Two burrows on one cache,** on ports of their own. Tombstones
+   passed on to every burrow, with the bound; a test that an
+   invalidation through one is seen through the other.
+5. **Measure** against the in-process tier, as "Comparing it with the
+   in-process tier" says: disk hits (disk-256k), a fill (misses that
+   store), a memory hit as the control, and both burrows loaded at
+   once, to see whether the cache process becomes the bottleneck.
+6. **The second data path**, if step 5's numbers ask for it.
+
+Then the management side and migration:
+
+7. **Retiring and idle** on the management socket, with tests: retiring
    closes connections after their responses (HTTP/1.1 and HTTP/2),
    can be cleared, and idle is reported only once everything is done.
    Children retry what a retiring parent refused.
-6. **Steering.** The BPF program and `burrow migrate`, run for a
+8. **Steering.** The BPF program and `burrow migrate`, run for a
    migration only, with its TCP management port taken over from the
    serving burrow (dispatch to instances, config writes and reloads
    for all of them) and the instances' Unix sockets: have the new
@@ -529,7 +552,6 @@ between tiers, is a goal.
    burrow under load (h2load) and counts failed requests: none, and
    that the burrow left serving takes connections normally once
    `burrow migrate` has exited.
-7. **Upgrading the cache process:** following the log, the hand-over,
+9. **Upgrading the cache process:** following the log, the hand-over,
    the writer's lock. A check that upgrades it under load and counts
    disk misses that should have been hits: none.
-8. **The second data path**, if step 3's numbers ask for it.

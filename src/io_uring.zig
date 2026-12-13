@@ -836,8 +836,8 @@ pub fn io(ev: *Evented) Io {
             .netAccept = netAccept,
             .netBindIp = netBindIp,
             .netConnectIp = netConnectIp,
-            .netListenUnix = netListenUnixUnavailable,
-            .netConnectUnix = netConnectUnixUnavailable,
+            .netListenUnix = netListenUnix,
+            .netConnectUnix = netConnectUnix,
             .netSocketCreatePair = netSocketCreatePairUnavailable,
             .netWriteFile = netWriteFileUnavailable,
             .netClose = netClose,
@@ -5749,26 +5749,153 @@ const Lookup = struct {
     }
 };
 
-fn netListenUnixUnavailable(
+// burrow: Unix stream sockets (std 0.17.1 stubs these), for the cache
+// process and its clients: socket, bind, listen and connect as io_uring
+// operations, as for TCP above; errno mappings follow Io.Threaded's
+// netListenUnixPosix, posixBindUnix and posixConnectUnix. Accepting,
+// reading and writing are the TCP functions': they take any stream.
+
+/// `address` as a `sockaddr_un`: the path, NUL-terminated when it fits
+/// (a path of the full 108 bytes has none, as the kernel allows; an
+/// abstract one, starting with a NUL, is taken as it is).
+fn unixToPosix(address: *const net.UnixAddress, storage: *linux.sockaddr.un) linux.socklen_t {
+    storage.* = .{ .family = linux.AF.UNIX, .path = undefined };
+    const n = address.path.len;
+    @memcpy(storage.path[0..n], address.path);
+    var len = n;
+    if (n < storage.path.len and !address.isAbstract()) {
+        storage.path[n] = 0;
+        len += 1;
+    }
+    return @intCast(@offsetOf(linux.sockaddr.un, "path") + len);
+}
+
+fn unixSocket(ev: *Evented, cancel_region: *CancelRegion) error{
+    AddressFamilyUnsupported,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    SystemResources,
+    Unexpected,
+    Canceled,
+}!fd_t {
+    return ev.socket(cancel_region, linux.AF.UNIX, .{ .mode = .stream }) catch |err| switch (err) {
+        error.ProtocolUnsupportedBySystem,
+        error.ProtocolUnsupportedByAddressFamily,
+        error.SocketModeUnsupported,
+        => error.AddressFamilyUnsupported,
+        error.OptionUnsupported => error.Unexpected,
+        else => |e| e,
+    };
+}
+
+fn netListenUnix(
     userdata: ?*anyopaque,
     address: *const net.UnixAddress,
     options: net.UnixAddress.ListenOptions,
 ) net.UnixAddress.ListenError!net.Socket.Handle {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
-    _ = address;
-    _ = options;
-    return error.AddressFamilyUnsupported;
+    var cancel_region: CancelRegion = .init();
+    defer cancel_region.deinit();
+    const socket_fd = try ev.unixSocket(&cancel_region);
+    errdefer ev.closeAsync(socket_fd);
+    var storage: linux.sockaddr.un = undefined;
+    const addr_len = unixToPosix(address, &storage);
+    try ev.bindUnix(&cancel_region, socket_fd, @ptrCast(&storage), addr_len);
+    try ev.listen(&cancel_region, socket_fd, options.kernel_backlog);
+    return socket_fd;
 }
 
-fn netConnectUnixUnavailable(
+fn bindUnix(
+    ev: *Evented,
+    cancel_region: *CancelRegion,
+    socket_fd: fd_t,
+    addr: *const linux.sockaddr,
+    addr_len: linux.socklen_t,
+) !void {
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        thread.enqueue().* = .{
+            .opcode = .BIND,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = socket_fd,
+            .off = addr_len,
+            .addr = @intFromPtr(addr),
+            .len = 0,
+            .rw_flags = 0,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        ev.yield(null, .nothing);
+        switch (cancel_region.errno()) {
+            .SUCCESS => return,
+            .INTR, .CANCELED => {},
+            .ACCES => return error.AccessDenied,
+            .ADDRINUSE => return error.AddressInUse,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .ADDRNOTAVAIL => return error.AddressUnavailable,
+            .NOMEM => return error.SystemResources,
+            .LOOP => return error.SymLinkLoop,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .PERM => return error.PermissionDenied,
+            .BADF, .INVAL, .NOTSOCK, .FAULT, .NAMETOOLONG => |err| return errnoBug(err),
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+fn netConnectUnix(
     userdata: ?*anyopaque,
     address: *const net.UnixAddress,
 ) net.UnixAddress.ConnectError!net.Socket.Handle {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
-    _ = ev;
-    _ = address;
-    return error.AddressFamilyUnsupported;
+    var cancel_region: CancelRegion = .init();
+    defer cancel_region.deinit();
+    const socket_fd = try ev.unixSocket(&cancel_region);
+    errdefer ev.closeAsync(socket_fd);
+    var storage: linux.sockaddr.un = undefined;
+    const addr_len = unixToPosix(address, &storage);
+    while (true) {
+        const thread = try cancel_region.awaitIoUring();
+        thread.enqueue().* = .{
+            .opcode = .CONNECT,
+            .flags = 0,
+            .ioprio = 0,
+            .fd = socket_fd,
+            .off = addr_len,
+            .addr = @intFromPtr(&storage),
+            .len = 0,
+            .rw_flags = 0,
+            .user_data = @intFromPtr(cancel_region.fiber),
+            .buf_index = 0,
+            .personality = 0,
+            .splice_fd_in = 0,
+            .addr3 = 0,
+            .resv = 0,
+        };
+        ev.yield(null, .nothing);
+        switch (cancel_region.errno()) {
+            .SUCCESS => return socket_fd,
+            .INTR, .CANCELED => {},
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .AGAIN, .INPROGRESS => return error.WouldBlock,
+            .ACCES => return error.AccessDenied,
+            .LOOP => return error.SymLinkLoop,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .PERM => return error.PermissionDenied,
+            .CONNREFUSED => return error.ConnectionRefused,
+            .BADF, .CONNABORTED, .FAULT, .ISCONN, .NOTSOCK, .PROTOTYPE => |err| return errnoBug(err),
+            else => |err| return unexpectedErrno(err),
+        }
+    }
 }
 
 fn netSocketCreatePairUnavailable(
@@ -6905,6 +7032,63 @@ test "io_uring TCP: connect, accept, a write larger than the socket buffer, shut
     // Connecting to a closed port is refused.
     const closed: net.IpAddress = .{ .ip4 = .loopback(1) };
     try std.testing.expectError(error.ConnectionRefused, closed.connect(t_io, .{ .mode = .stream }));
+}
+
+/// Unix stream sockets through `t_io`: listen, connect, accept, both
+/// directions, a peer's close, and the errors for a path in use and one
+/// with nothing listening.
+fn testUnixStream(t_io: Io) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/s.sock", .{tmp.sub_path});
+    const addr = try net.UnixAddress.init(path);
+    var server = try addr.listen(t_io, .{});
+    defer server.deinit(t_io);
+    try std.testing.expectError(error.AddressInUse, addr.listen(t_io, .{}));
+
+    const client = try addr.connect(t_io);
+    defer client.close(t_io);
+    const accepted = try server.accept(t_io);
+
+    // 1 MiB one way, read on another fiber (more than the socket holds).
+    const big = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(big);
+    for (big, 0..) |*x, i| x.* = @truncate(i *% 2654435761 >> 7);
+    var reading = try t_io.concurrent(testReadAll, .{ accepted, t_io });
+    {
+        var w = client.writer(t_io, &.{});
+        try w.interface.writeAll(big);
+        try client.shutdown(t_io, .send);
+    }
+    const got = try reading.await(t_io);
+    try std.testing.expectEqual(big.len, got.len);
+    try std.testing.expectEqual(testSum(big), got.sum);
+
+    // And back, then the accepted end closes: the client reads to its end.
+    {
+        var w = accepted.writer(t_io, &.{});
+        try w.interface.writeAll("pong");
+    }
+    accepted.close(t_io);
+    const back = try testReadAll(client, t_io);
+    try std.testing.expectEqual(@as(usize, 4), back.len);
+    try std.testing.expectEqual(testSum("pong"), back.sum);
+
+    var gone_buf: [96]u8 = undefined;
+    const gone = try net.UnixAddress.init(try std.fmt.bufPrint(&gone_buf, ".zig-cache/tmp/{s}/none.sock", .{tmp.sub_path}));
+    try std.testing.expectError(error.FileNotFound, gone.connect(t_io));
+}
+
+test "Unix stream sockets on io_uring" {
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 2 });
+    defer ev.deinit();
+    try testUnixStream(ev.io());
+}
+
+test "Unix stream sockets on threads" {
+    try testUnixStream(std.testing.io);
 }
 
 fn testThreadIndex(ev: *Evented) usize {
