@@ -900,13 +900,58 @@ cpu-s per 10k requests of all burrows together, split burrow
   cache process spent 1.84 cpu-s/10k taking bodies over the socket, on
   the 4 CPUs it shares with burrow A; the new one spends 0.65.
 - With everything written, two burrows on the new binary use 23% more
-  CPU per request than one (3.75 against 3.04): both the burrows' share
-  and the cache process's grow. Not explained yet.
+  CPU per request than one (3.75 against 3.04). That comes from
+  the fill running on more CPUs, not from having two burrows (below).
 - At the default queue, two burrows fill faster than the queue drains,
   so fewer bodies are written (about 1950 of 8192, against 3200 for one).
 
+Why the CPU grows (2026-12-13, strix-agent, 2 GiB queue, means of
+3 rounds, cpu-s/10k):
+
+| layout | req/s | cpu-s/10k |
+|---|---|---|
+| 1 burrow, 4 CPUs (shared with the cache process) | 14.8k | 3.06 |
+| 2 burrows, 4 CPUs each | 24.3k | 3.93 |
+| 1 burrow, 8 CPUs | 23.7k | 4.11 |
+| 2 burrows sharing 4 CPUs | 14.1k | 3.17 |
+
+- The cost follows how many CPUs the fill spreads over, not the number
+  of burrows. It is all kernel time.
+- Most of it is in io_uring's `iou-wrk` workers, which run the buffered
+  writes into the store file:
+  - the cache process's worker does the same work everywhere (one
+    prefix write a body), yet its CPU doubles (0.26 to 0.54 cpu-s/10k,
+    about 54 µs a prefix write) once the burrows have CPUs of their own;
+  - the burrows' workers grow from 0.83–0.92 to 1.14–1.24.
+- **Cause:** ext4 lets one buffered write into a file run at a time,
+  and a waiter spins while the holder runs on another CPU. A 256 KiB
+  body copy holds that lock for about 31 µs.
+- **Shown in isolation** (a C program writing 256 KiB `pwrite`s into
+  one ext4 file, on both machines):
+  - two writers on different CPUs cost 63–66 µs of kernel time a write,
+    against 31 µs for one writer;
+  - two writers on the same CPU cost 32 µs;
+  - throughput was the same in all three, about 7.6–8.0 GB/s.
+- **Throughput is not hurt:** the store fills at about 2.2 GB/s in
+  every layout. The spinning burns CPUs that are otherwise idle, and
+  under CPU pressure it mostly turns into sleeping (the shared layout
+  costs 3.17).
+- **What did not help:**
+  - two stores: 3.89 against 3.91; the cache process's share fell, the
+    burrows' rose;
+  - one body write a store at a time per burrow (a scratch patch):
+    3.83, and one burrow's fill got slower.
+  Writes from different processes, and from each burrow's 4 rings,
+  still overlap in each file.
+- **The glibc malloc thresholds don't matter here** (3.80 tuned against
+  3.82); burrow already sets them.
+
 Open:
-- The CPU growth with two burrows writing everything (above).
+- Cutting the spinning: for example, pin every process's io_uring write
+  workers for a store to one small shared CPU set
+  (`IORING_REGISTER_IOWQ_AFF`), so that the writers into a file rarely
+  run at once; or aligned `O_DIRECT` body writes, which ext4 runs under
+  a shared lock (needs 4 KiB-aligned bodies, a format change). Untested.
 - A stopped burrow pins what it has reserved: open bytes count against
   `queue_bytes`, with no timeout, and a connection may take all of it,
   so other burrows' keeps are dropped meanwhile. A smaller share per
