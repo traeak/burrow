@@ -602,6 +602,57 @@ case, for step 5 to weigh. The
 cache process's fibers had to be spread over its io_uring threads (at
 first every find ran on one: 21k req/s, p99 14 ms).
 
+## Measured (step 5, 2026-12-12, strix-agent)
+
+The branch at 91bbad8, ReleaseFast, the store on ext4. Rounds taking
+turns between the in-process tier and the cache process; medians.
+
+**tools/bench.sh**, 3 rounds; the cache process shares burrow's 4 CPUs
+(2 cores), and its CPU is added to burrow's:
+
+| scenario | in-process | through the cache process |
+|---|---|---|
+| hit-1k (control) | 1.04M req/s, 0.029 cpu-s/10k | 1.05M, 0.029 |
+| miss-1k | 40.1k, p99 0.98 ms, 0.113 | 41.4k, 0.94 ms, 0.210 |
+| disk-256k | 67.6k, p99 0.93 ms, 0.50 | 31.8k, 3.06 ms, 1.11 |
+
+The control is unchanged. A miss that stores costs 86% more CPU (its
+body crosses the socket to be written) at the same rate.
+
+**A fill** (tools/bench-fill.sh, `CPS="0 1"`): 16384 objects of 256 KiB, each asked
+for once from a warmed fast origin, one store, 3 rounds:
+
+| | in-process | through the cache process |
+|---|---|---|
+| req/s | 33.2k | 16.6k |
+| p99 | 1.48 ms | 4.81 ms |
+| written / 16384 | 2052 | 6924 |
+| cpu-s/10k | 0.88 | 2.06 |
+
+Half the rate, but more than three times as much written: the store's
+writer no longer competes with serving inside one process, and the
+slower fill leaves the queue more time.
+
+**Two burrows at once** (tools/bench-two-burrows.sh): disk-256k's reads, each
+burrow on 4 CPUs with 32 connections of its own, the cache process on 4
+CPUs of its own, 4 rounds (no origin request in any of them):
+
+| | req/s (all) | p99 | cpu-s/10k: burrows + cache |
+|---|---|---|---|
+| one burrow, in-process | 47.0k | 1.54 ms | 0.65 |
+| one burrow, cache process | 41.6k | 1.69 ms | 0.70 + 0.64 |
+| two burrows, cache process | 45.1k | 9.7 ms | 0.67 + 0.84 |
+
+With CPUs of its own, the cache process costs one burrow 12%. Two
+burrows together get barely more than one: the cache process is the
+bottleneck (about 3.8 of its 4 CPUs busy, 0.84 cpu-s/10k at 45k req/s),
+and p99 goes to 9.7 ms. Its CPU per hit is the store's read and CRC
+check plus writing the body to the socket; the per-process split in
+the step 3 status puts most of the added cost in the kernel. So for disk
+hits the numbers ask for the second data path (step 6): burrows reading
+the store's records themselves, the cache process only placing and
+locating them.
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that
