@@ -5,6 +5,7 @@
 #   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
 #                  [--work DIR] [--quick] [--rev REV | --burrow BIN]
 #                  [--proxies ats,burrow] [--rounds N] [--stores N]
+#                  [--cache-process]
 #
 # --rev builds that commit of burrow (default HEAD); --burrow BIN uses a
 # binary already built instead (say, of uncommitted work: build it
@@ -12,6 +13,9 @@
 # burrow alone, --ats is not needed.
 # --stores N splits burrow's disk cache into a set of N stores
 # (.disk.paths), together the size of the one store it has otherwise.
+# --cache-process gives burrow its disk tier through a cache process
+# (`burrow cache`, docs/shared-cache.md) on the same CPUs: its CPU and
+# RSS are counted in burrow's.
 # --quick sends a tenth of the requests, to check the setup.
 # --rounds N runs the whole sweep N times (default 1), the proxies in
 # turn first, and reports each figure's median: anything else on the
@@ -59,6 +63,7 @@ burrow_bin=""
 proxies="ats burrow"
 rounds=1
 stores=1
+cache_process=0
 while [ $# -gt 0 ]; do
   case $1 in
     --ats) ats=$2; shift 2 ;;
@@ -71,6 +76,7 @@ while [ $# -gt 0 ]; do
     --proxies) proxies=${2//,/ }; shift 2 ;;
     --rounds) rounds=$2; shift 2 ;;
     --stores) stores=$2; shift 2 ;;
+    --cache-process) cache_process=1; shift ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -142,6 +148,7 @@ origin_count() { curl -s "http://127.0.0.1:$origin_port/count"; }
 # --- the proxies: start NAME RAM_BYTES; stop ---
 
 proxy_pid=""
+cache_pid=""
 start_burrow() { # RAM_BYTES
   local d=$work/burrow-run
   rm -rf "$d"; mkdir -p "$d"
@@ -163,6 +170,7 @@ start_burrow() { # RAM_BYTES
     done
     disk_cfg=".paths = .{ $paths}, .state = \"$d/disk.state\""
   fi
+  [ "$cache_process" = 0 ] || disk_cfg+=", .socket = \"$d/cache.sock\""
   cat > "$d/burrow.zon" <<EOF
 .{
     .port = $proxy_port,
@@ -187,6 +195,14 @@ EOF
     },
 }
 EOF
+  if [ "$cache_process" = 1 ]; then
+    taskset -c "$proxy_cpus" "$burrow" cache -cfg "$d/burrow.zon" > "$d/cache.log" 2>&1 &
+    cache_pid=$!
+    pids+=($cache_pid)
+    local i
+    for i in $(seq 100); do grep -q 'serving cache' "$d/cache.log" && break; sleep 0.1; done
+    grep -q 'serving cache' "$d/cache.log" || { echo "the cache process did not start:" >&2; tail -5 "$d/cache.log" >&2; exit 1; }
+  fi
   taskset -c "$proxy_cpus" "$burrow" -cfg "$d/burrow.zon" > "$d/burrow.log" 2>&1 &
   proxy_pid=$!
   pids+=($proxy_pid)
@@ -268,9 +284,15 @@ stop_proxy() {
   kill -TERM "$proxy_pid" 2>/dev/null || true
   wait "$proxy_pid" 2>/dev/null || true
   proxy_pid=""
+  if [ -n "$cache_pid" ]; then
+    kill -TERM "$cache_pid" 2>/dev/null || true
+    wait "$cache_pid" 2>/dev/null || true
+    cache_pid=""
+  fi
 }
 
-cpu_ticks() { awk '{ print $14 + $15 }' "/proc/$proxy_pid/stat"; }
+# The proxy's, and its cache process's if it has one.
+cpu_ticks() { awk '{ t += $14 + $15 } END { print t }' "/proc/$proxy_pid/stat" ${cache_pid:+"/proc/$cache_pid/stat"}; }
 # Ticks: what all CPUs spent running anything (user, nice, system), and
 # what kernel threads spent, part of which is the benchmark's network.
 busy_ticks() { awk '$1 == "cpu" { print $2 + $3 + $4; exit }' /proc/stat; }
@@ -287,7 +309,7 @@ kthread_ticks() {
   }' /proc/[0-9]*/stat
 }
 origin_ticks() { awk '{ print $14 + $15 }' "/proc/$origin_pid/stat"; }
-rss_mb() { awk '/^VmRSS/ { printf "%d", $2 / 1024 }' "/proc/$proxy_pid/status"; }
+rss_mb() { awk '/^VmRSS/ { t += $2 } END { printf "%d", t / 1024 }' "/proc/$proxy_pid/status" ${cache_pid:+"/proc/$cache_pid/status"}; }
 
 # --- scenarios: NAME RAM URLS_FILE CONNECTIONS REQUESTS ---
 
@@ -500,7 +522,7 @@ fi
 echo
 column -t -s $'\t' "$results"
 echo
-echo "burrow $rev ($stores disk store(s)); ATS $ats_version"
+echo "burrow $rev ($stores disk store(s)$([ "$cache_process" = 0 ] || echo ', through a cache process')); ATS $ats_version"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
 echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."

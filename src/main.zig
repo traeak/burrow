@@ -8,6 +8,7 @@ const burrow = @import("burrow");
 
 const usage =
     \\usage: burrow -cfg FILE
+    \\       burrow cache -cfg FILE
     \\       burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
     \\
@@ -24,6 +25,10 @@ const usage =
     \\puts it behind unless the config's .disk.name says otherwise (then it
     \\refuses to start). -set joins a set of stores (32 hex digits, as a
     \\format of the set printed); without it the store starts a new set.
+    \\
+    \\`burrow cache` is a cache process (docs/shared-cache.md): it opens the
+    \\stores of FILE's .disk and serves them on .disk.socket, to burrows whose
+    \\.disk.socket names it.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -97,6 +102,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "-format-disk")) return formatDisk(io, args[2..]);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "cache")) return cacheMain(gpa, io, arena, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
     var i: usize = 1;
@@ -130,63 +136,46 @@ pub fn main(init: std.process.Init) !void {
     defer default_mem.deinit();
     try caches.append(arena, .{ .name = "", .mem = default_mem });
 
-    // burrow's own disk tier, behind the memory cache of its name (made
-    // here if it is not the default).
-    var disk_tier: ?*burrow.disk_set.DiskSet = null;
+    // The disk tier, behind the memory cache of its name (made here if it
+    // is not the default): burrow's own stores, or a cache process's.
+    var disk_tier: ?burrow.disk_cache.DiskCache = null;
     var disk_mem: ?*burrow.memcache.MemCache = null;
     defer if (disk_mem) |m| m.deinit();
     if (cfg.disk) |dc| {
-        if (dc.paths.len != 0 and dc.path.len != 0) fatal("disk: .path and .paths both given; use one", .{});
-        const paths: []const []const u8 = if (dc.paths.len != 0) dc.paths else if (dc.path.len != 0) &.{dc.path} else fatal("disk: no .path or .paths", .{});
-        if (paths.len > 1 and dc.state.len == 0) fatal("disk: .paths needs .state, the set's state file (on a disk that is not one of the stores')", .{});
-        // The cache it serves: the config's, or else the first readable
-        // store's label (the others must have it too).
-        const name = dc.name orelse label: {
-            for (paths) |p| {
-                const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch continue;
-                break :label try arena.dupe(u8, sb.label());
-            }
-            break :label "";
-        };
-        var why: []const u8 = "";
-        const t = burrow.disk_set.DiskSet.open(gpa, io, arena, paths, if (dc.state.len != 0) dc.state else null, .{
-            .queue_bytes = dc.queue_bytes,
-            .checkpoint_interval_s = dc.checkpoint_interval_s,
-            .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
-            .verify_bodies = dc.verify_bodies,
-            .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
-            .cache_name = name,
-            .cache_name_given = dc.name != null,
-        }, &why) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => fatal("{s}", .{why}),
+        const t: burrow.disk_cache.DiskCache, const name = if (dc.socket.len != 0) remote: {
+            const cl = try burrow.cache_client.Client.start(gpa, io, .{
+                .path = dc.socket,
+                .name = dc.name,
+                .connections = dc.connections,
+                .queue_bytes = dc.queue_bytes,
+                .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
+            });
+            // The cache it serves: the config's, or else the stores' label,
+            // as the cache process says it.
+            const name = dc.name orelse cl.awaitLabel(2000) orelse unknown: {
+                std.debug.print("burrow: disk: no answer yet from the cache process at '{s}': behind the default cache (give .disk.name to choose)\n", .{dc.socket});
+                break :unknown "";
+            };
+            // The disk is behind this cache now: a cache process serving
+            // stores labeled otherwise is refused.
+            cl.pinLabel(name);
+            std.debug.print("burrow: disk: the cache process at '{s}' (cache '{s}'), {d} connection(s)\n", .{ dc.socket, name, dc.connections });
+            break :remote .{ .{ .remote = cl }, try arena.dupe(u8, name) };
+        } else local: {
+            const opened = try openDiskSet(gpa, io, arena, cfg, dc);
+            break :local .{ .{ .local = opened.set }, opened.name };
         };
         disk_tier = t;
-        const rep = t.report;
-        for (rep.members) |m| {
-            if (m.failed) |e| {
-                std.debug.print("burrow: disk '{s}': {s}; started without it\n", .{ m.path, e });
-                continue;
-            }
-            const d = t.tiers[m.tier.?];
-            const rec = d.store.recovery;
-            std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
-            if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
-            if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
-            std.debug.print("\n", .{});
-        }
-        if (rep.state_lost) std.debug.print("burrow: disk set: the state file '{s}' is missing: every store emptied\n", .{dc.state});
-        if (rep.changed) std.debug.print("burrow: disk set: {d} store(s), generation {d} (changed)\n", .{ t.tiers.len, rep.gen });
         for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, name)) {
-                c.disk = .{ .local = t };
+                c.disk = t;
                 break;
             }
         } else {
             const m = try arena.create(burrow.memcache.MemCache);
             m.* = .init(gpa, io, cfg.file_mem_bytes);
             disk_mem = m;
-            try caches.append(arena, .{ .name = name, .mem = m, .disk = .{ .local = t } });
+            try caches.append(arena, .{ .name = name, .mem = m, .disk = t });
         }
     }
     // Stopped after the handler's fills (which keep objects) are done:
@@ -343,6 +332,116 @@ pub fn main(init: std.process.Init) !void {
             }
         },
     }
+}
+
+/// `burrow cache -cfg FILE`: the cache process. Opens the stores of the
+/// config's `.disk` and serves them on `.disk.socket` until SIGTERM or
+/// SIGINT, then writes what is queued and checkpoints them.
+fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
+    var cfg_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-cfg") or std.mem.eql(u8, args[i], "--cfg")) {
+            i += 1;
+            if (i == args.len) fatal("-cfg needs a file", .{});
+            cfg_path = args[i];
+        } else fatal("unknown argument '{s}'\n\n{s}", .{ args[i], usage });
+    }
+    const path = cfg_path orelse fatal("cache: no -cfg given\n\n{s}", .{usage});
+    var cdiag: burrow.config.Diagnostic = .{};
+    const cfg = burrow.config.load(arena, io, path, &cdiag) catch |err| switch (err) {
+        error.InvalidConfig => if (cdiag.line != 0)
+            fatal("config {s}:{d}:{d}: {s}", .{ path, cdiag.line, cdiag.column, cdiag.message })
+        else
+            fatal("config '{s}': {s}", .{ path, cdiag.message }),
+        else => fatal("config '{s}': {s}", .{ path, @errorName(err) }),
+    };
+    const dc = cfg.disk orelse fatal("cache: the config has no .disk", .{});
+    if (dc.socket.len == 0) fatal("cache: the config's .disk has no .socket to serve on", .{});
+    const addr = Io.net.UnixAddress.init(dc.socket) catch fatal("cache: .disk.socket '{s}' is too long", .{dc.socket});
+
+    // A socket left by a cache process that is gone is replaced; one that
+    // answers is another cache process's. Anything else at the path is
+    // not touched.
+    if (addr.connect(io)) |s| {
+        s.close(io);
+        fatal("cache: a cache process already answers on '{s}'", .{dc.socket});
+    } else |_| if (Io.Dir.cwd().statFile(io, dc.socket, .{})) |st| {
+        if (st.kind != .unix_domain_socket) fatal("cache: '{s}' (.disk.socket) is there and is not a socket", .{dc.socket});
+        Io.Dir.cwd().deleteFile(io, dc.socket) catch {};
+    } else |_| {}
+
+    const opened = try openDiskSet(gpa, io, arena, cfg, dc);
+    var stopped = false;
+    defer if (!stopped) opened.set.stop();
+
+    burrow.signals.install();
+    const listener = addr.listen(io, .{}) catch |err| fatal("cache: listening on '{s}': {s}", .{ dc.socket, @errorName(err) });
+    var srv: burrow.cache_server.Server = .{
+        .gpa = gpa,
+        .io = io,
+        .set = opened.set,
+        .listener = listener,
+        .label = opened.name,
+        .limits = .{ .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes) },
+    };
+    srv.start() catch |err| fatal("cache: cannot start serving: {s}", .{@errorName(err)});
+    std.debug.print("burrow cache: serving cache '{s}' on '{s}'\n", .{ opened.name, dc.socket });
+
+    while (burrow.signals.stops() == 0) io.sleep(.fromMilliseconds(100), .awake) catch break;
+    std.debug.print("burrow cache: shutting down: {d} burrow(s) connected\n", .{srv.connections.load(.monotonic)});
+    srv.stop();
+    Io.Dir.cwd().deleteFile(io, dc.socket) catch {};
+    opened.set.stop();
+    stopped = true;
+    std.debug.print("burrow cache: stopped\n", .{});
+}
+
+/// Opens the stores of `dc` (`.path` or `.paths`) as a set, saying what
+/// each had; the cache name is the config's, or else the first readable
+/// store's label. Fatal if they cannot serve.
+fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burrow.config.Config, dc: burrow.config.Disk) !struct { set: *burrow.disk_set.DiskSet, name: []const u8 } {
+    if (dc.paths.len != 0 and dc.path.len != 0) fatal("disk: .path and .paths both given; use one", .{});
+    const paths: []const []const u8 = if (dc.paths.len != 0) dc.paths else if (dc.path.len != 0) &.{dc.path} else fatal("disk: no .path or .paths", .{});
+    if (paths.len > 1 and dc.state.len == 0) fatal("disk: .paths needs .state, the set's state file (on a disk that is not one of the stores')", .{});
+    // The cache it serves: the config's, or else the first readable
+    // store's label (the others must have it too).
+    const name = dc.name orelse label: {
+        for (paths) |p| {
+            const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch continue;
+            break :label try arena.dupe(u8, sb.label());
+        }
+        break :label "";
+    };
+    var why: []const u8 = "";
+    const t = burrow.disk_set.DiskSet.open(gpa, io, arena, paths, if (dc.state.len != 0) dc.state else null, .{
+        .queue_bytes = dc.queue_bytes,
+        .checkpoint_interval_s = dc.checkpoint_interval_s,
+        .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
+        .verify_bodies = dc.verify_bodies,
+        .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
+        .cache_name = name,
+        .cache_name_given = dc.name != null,
+    }, &why) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => fatal("{s}", .{why}),
+    };
+    const rep = t.report;
+    for (rep.members) |m| {
+        if (m.failed) |e| {
+            std.debug.print("burrow: disk '{s}': {s}; started without it\n", .{ m.path, e });
+            continue;
+        }
+        const d = t.tiers[m.tier.?];
+        const rec = d.store.recovery;
+        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+        if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
+        if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
+        std.debug.print("\n", .{});
+    }
+    if (rep.state_lost) std.debug.print("burrow: disk set: the state file '{s}' is missing: every store emptied\n", .{dc.state});
+    if (rep.changed) std.debug.print("burrow: disk set: {d} store(s), generation {d} (changed)\n", .{ t.tiers.len, rep.gen });
+    return .{ .set = t, .name = name };
 }
 
 /// `burrow -format-disk PATH SIZE [-avg-object BYTES] [-cache NAME]

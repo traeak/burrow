@@ -8,8 +8,16 @@
 # opened only for the cache its label names. Negative control:
 # restarted on an empty store, the same check fails.
 #
-# usage: tools/check-disk.sh   (after `zig build`; needs python3 and curl)
+# With --remote, the stores are a cache process's (`burrow cache`,
+# docs/shared-cache.md) that burrow reaches on a socket: the same checks,
+# a SIGKILL killing both, and two of its own: burrow killed alone finds
+# everything still there; the cache process killed alone, burrow answers
+# from the origin, waits on nothing, and is back on disk when it returns.
+#
+# usage: tools/check-disk.sh [--remote]   (after `zig build`; needs python3 and curl)
 set -eu
+remote=0
+[ "${1:-}" = --remote ] && remote=1
 
 here=$(cd "$(dirname "$0")" && pwd)
 burrow="$here/../zig-out/bin/burrow"
@@ -17,8 +25,10 @@ burrow="$here/../zig-out/bin/burrow"
 T=$(mktemp -d)
 origin_pid=
 burrow_pid=
+cache_pid=
 cleanup() {
     if [ -n "$burrow_pid" ]; then kill -9 "$burrow_pid" 2>/dev/null || true; fi
+    if [ -n "$cache_pid" ]; then kill -9 "$cache_pid" 2>/dev/null || true; fi
     if [ -n "$origin_pid" ]; then kill "$origin_pid" 2>/dev/null || true; fi
     rm -rf "${T:?}"
 }
@@ -50,6 +60,7 @@ ZON
 write_config() { # store [checkpoint interval] [disk name]
     name_field=
     if [ $# -ge 3 ]; then name_field=", .name = \"$3\""; fi
+    if [ $remote = 1 ]; then name_field="$name_field, .socket = \"$T/cache.sock\""; fi
     cat > "$T/burrow.zon" <<ZON
 .{
     .port = $bport,
@@ -64,7 +75,42 @@ write_config() { # store [checkpoint interval] [disk name]
 ZON
 }
 
+start_cache() {
+    "$burrow" cache -cfg "$T/burrow.zon" > "$T/cache.out" 2>&1 &
+    cache_pid=$!
+    i=0
+    until grep -q 'serving cache' "$T/cache.out"; do
+        i=$((i + 1))
+        if [ $i -gt 100 ] || ! kill -0 "$cache_pid" 2>/dev/null; then cat "$T/cache.out" >&2; echo "the cache process did not start" >&2; exit 1; fi
+        sleep 0.1
+    done
+}
+
+stop_cache() {
+    kill -TERM "$cache_pid"
+    wait "$cache_pid" 2>/dev/null || true
+    cache_pid=
+}
+
+# What burrow logs about the stores (the cache process's log, with --remote).
+disk_log() {
+    if [ $remote = 1 ]; then cat "$T/cache.out"; else cat "$T/burrow.out"; fi
+}
+
+# A crash: burrow, and the cache process, killed (SIGKILL).
+crash() {
+    kill -9 "$burrow_pid"
+    wait "$burrow_pid" 2>/dev/null || true
+    burrow_pid=
+    if [ $remote = 1 ]; then
+        kill -9 "$cache_pid"
+        wait "$cache_pid" 2>/dev/null || true
+        cache_pid=
+    fi
+}
+
 start() {
+    if [ $remote = 1 ] && [ -z "$cache_pid" ]; then start_cache; fi
     "$burrow" -cfg "$T/burrow.zon" > "$T/burrow.out" 2>&1 &
     burrow_pid=$!
     i=0
@@ -92,6 +138,7 @@ stop() {
     kill -TERM "$burrow_pid"
     wait "$burrow_pid" 2>/dev/null || true
     burrow_pid=
+    if [ $remote = 1 ]; then stop_cache; fi
 }
 
 wait_written() { # count
@@ -132,7 +179,9 @@ set_id=$(sed -n "s/.*cache 'media', set \([0-9a-f]*\).*/\1/p" "$T/fmt.out")
 "$burrow" -format-disk "$T/media2" 64M -avg-object 16K -cache media -set "$set_id" > "$T/fmt2.out" 2>&1
 grep -q "set $set_id" "$T/fmt2.out" || { echo "FAIL: -set not kept: $(cat "$T/fmt2.out")" >&2; exit 1; }
 write_config "$T/media" 1 ""
-if "$burrow" -cfg "$T/burrow.zon" > "$T/err" 2>&1; then
+if [ $remote = 1 ]; then refused_cmd="cache -cfg"; else refused_cmd="-cfg"; fi
+# shellcheck disable=SC2086
+if "$burrow" $refused_cmd "$T/burrow.zon" > "$T/err" 2>&1; then
     echo "FAIL: a store labelled for another cache was opened" >&2; exit 1
 fi
 grep -q "the store is for cache 'media', the config's .disk.name is ''" "$T/err" || { cat "$T/err" >&2; echo "FAIL: wrong refusal" >&2; exit 1; }
@@ -140,14 +189,14 @@ echo "ok: a store labelled for another cache is refused"
 # Without .disk.name, the label picks the cache.
 write_config "$T/media"
 start
-grep -q "disk '$T/media' (cache 'media', set $set_id)" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: the label did not pick the cache" >&2; exit 1; }
+disk_log | grep -q "disk '$T/media' (cache 'media', set $set_id)" || { disk_log >&2; echo "FAIL: the label did not pick the cache" >&2; exit 1; }
 curl -s "http://127.0.0.1:$bport/_stats" | python3 -c 'import json,sys; s=json.load(sys.stdin); assert [c for c in s["caches"] if c["name"] == "media"][0]["disk"] is not None' || { echo "FAIL: no disk behind cache media" >&2; exit 1; }
 stop
 echo "ok: without .disk.name, the store's label picks the cache"
 
 write_config "$T/store"
 start
-grep -q "(cache '', set [0-9a-f]\{32\})" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: label not reported" >&2; exit 1; }
+disk_log | grep -q "(cache '', set [0-9a-f]\{32\})" || { disk_log >&2; echo "FAIL: label not reported" >&2; exit 1; }
 fetch_all
 [ "$(origin_gets)" -eq $n ] || { echo "FAIL: expected $n origin fetches" >&2; exit 1; }
 i=0
@@ -161,11 +210,9 @@ fi
 grep -q 'in use' "$T/err"
 
 # Killed: what was written since the last checkpoint is replayed.
-kill -9 "$burrow_pid"
-wait "$burrow_pid" 2>/dev/null || true
-burrow_pid=
+crash
 start
-grep 'disk' "$T/burrow.out"
+disk_log | grep 'disk'
 fetch_all
 [ "$(origin_gets)" -eq $n ] || { echo "FAIL: after SIGKILL, the origin was asked again" >&2; exit 1; }
 [ "$(stat requests.disk_hit)" -eq $n ] || { echo "FAIL: expected $n disk hits" >&2; exit 1; }
@@ -189,9 +236,7 @@ until [ "$(stat tombstones)" -ge 1 ]; do
     i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: no tombstone written" >&2; exit 1; }
     sleep 0.1
 done
-kill -9 "$burrow_pid"
-wait "$burrow_pid" 2>/dev/null || true
-burrow_pid=
+crash
 write_config "$T/store"
 start
 before=$(origin_gets)
@@ -200,11 +245,9 @@ curl -sf -o /dev/null "http://127.0.0.1:$bport/o/6"
 echo "ok: an invalidation outlasts a SIGKILL"
 
 # A clean stop: checkpointed, nothing to replay.
-kill -TERM "$burrow_pid"
-wait "$burrow_pid" 2>/dev/null || true
-burrow_pid=
+stop
 start
-grep -q 'replayed, stopped' "$T/burrow.out"
+disk_log | grep -q 'replayed, stopped'
 before=$(origin_gets)
 fetch_all
 [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after a clean stop, the origin was asked again" >&2; exit 1; }
@@ -230,6 +273,100 @@ fetch_stale
 [ "$(grep -c '^GET /s/1$' "$T/origin.log")" -eq 1 ] || { echo "FAIL: /s/1 was fetched whole again" >&2; exit 1; }
 echo "ok: a stale object from disk is revalidated, and its freshened copy read back"
 stop
+
+if [ $remote = 1 ]; then
+    # A .disk.socket naming something that is not a socket: refused, and
+    # left as it was.
+    printf 'keep me' > "$T/cache.sock"
+    if "$burrow" cache -cfg "$T/burrow.zon" > "$T/err" 2>&1; then echo "FAIL: a file at .disk.socket was taken" >&2; exit 1; fi
+    grep -q 'is not a socket' "$T/err" || { cat "$T/err" >&2; echo "FAIL: wrong refusal" >&2; exit 1; }
+    [ "$(cat "$T/cache.sock")" = "keep me" ] || { echo "FAIL: the file at .disk.socket was changed" >&2; exit 1; }
+    rm "$T/cache.sock"
+    echo "ok: a file at .disk.socket is refused and left alone"
+
+    # burrow killed alone: the cache process has every object still.
+    start
+    fetch_all
+    crash_burrow_only=$burrow_pid
+    kill -9 "$crash_burrow_only"; wait "$crash_burrow_only" 2>/dev/null || true; burrow_pid=
+    start
+    before=$(origin_gets)
+    fetch_all
+    [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: burrow killed alone: the origin was asked again" >&2; exit 1; }
+    echo "ok: burrow killed alone: $n objects from the cache process"
+
+    # The cache process killed alone: burrow answers from the origin and
+    # waits on nothing. What it fetched meanwhile it kept in memory, so
+    # the copies on disk may be older: they are dropped when the cache
+    # process is back, as is /o/7, invalidated meanwhile. The rest are
+    # on disk again.
+    kill -9 "$cache_pid"; wait "$cache_pid" 2>/dev/null || true; cache_pid=
+    before=$(origin_gets)
+    t0=$(date +%s)
+    for k in 1 2 3; do curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$k"; done
+    [ $(( $(date +%s) - t0 )) -le 5 ] || { echo "FAIL: requests waited on the cache process that is gone" >&2; exit 1; }
+    [ "$(origin_gets)" -eq $((before + 3)) ] || { echo "FAIL: without the cache process, not from the origin" >&2; exit 1; }
+    curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/7"
+    start_cache
+    i=0
+    until [ "$(stat objects)" -gt 0 ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: burrow did not reconnect" >&2; exit 1; }
+        sleep 0.1
+    done
+    sleep 0.5
+    before=$(origin_gets)
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/8"
+    [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: back, /o/8 not from disk" >&2; exit 1; }
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/7"
+    [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: /o/7, invalidated while the cache process was gone, came back from disk" >&2; exit 1; }
+    # Fetched while it was gone, so dropped: burrow restarted alone (its
+    # memory emptied), /o/2 is not on disk.
+    kill -TERM "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+    start
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/2"
+    [ "$(origin_gets)" -eq $((before + 2)) ] || { echo "FAIL: /o/2, kept while the cache process was gone, still came from its older copy" >&2; exit 1; }
+    echo "ok: the cache process killed alone: burrow from the origin, then on disk again; an invalidation meanwhile kept"
+
+    # Stalled (SIGSTOP), not gone: each connection ends when a request on
+    # it is not answered in 2 s; nothing waits longer, and an invalidation
+    # meanwhile is kept for when it is back (SIGCONT).
+    kill -STOP "$cache_pid"
+    t0=$(date +%s)
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/10"
+    curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/11"
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/12"
+    [ $(( $(date +%s) - t0 )) -le 8 ] || { echo "FAIL: requests waited on a stalled cache process" >&2; exit 1; }
+    kill -CONT "$cache_pid"
+    sleep 1
+    i=0
+    until [ "$(stat objects)" -gt 0 ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: burrow did not reconnect after SIGCONT" >&2; exit 1; }
+        sleep 0.1
+    done
+    sleep 0.5
+    kill -TERM "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+    start
+    before=$(origin_gets)
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/11"
+    [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: /o/11, invalidated while the cache process was stalled, came back from disk" >&2; exit 1; }
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/20"
+    [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: after SIGCONT, /o/20 not from disk" >&2; exit 1; }
+    echo "ok: a stalled cache process: nothing waits; an invalidation meanwhile kept"
+
+    # SIGTERM to the cache process under load: it stops within seconds, and
+    # burrow's requests go on succeeding (from the origin).
+    ( while :; do k=1; while [ $k -le $n ]; do curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$k" || echo fail >> "$T/load.err"; k=$((k + 1)); done; done ) &
+    load_pid=$!
+    sleep 1
+    t0=$(date +%s)
+    stop_cache
+    [ $(( $(date +%s) - t0 )) -le 5 ] || { echo "FAIL: the cache process took more than 5 s to stop under load" >&2; exit 1; }
+    sleep 1
+    kill "$load_pid"; wait "$load_pid" 2>/dev/null || true
+    [ ! -s "$T/load.err" ] || { echo "FAIL: $(wc -l < "$T/load.err") request(s) failed while the cache process stopped" >&2; exit 1; }
+    echo "ok: the cache process stops under load; burrow's requests go on"
+    kill -TERM "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+fi
 
 # Negative control: on an empty store the origin is asked for every one.
 write_config "$T/empty"

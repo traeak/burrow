@@ -503,6 +503,65 @@ between tiers, is a goal.
   command line's `-format-disk` style may be brought in line as it is
   built.
 
+## Status (step 3, 2026-12-12)
+
+Built: `burrow cache`, the protocol (`src/cache_proto.zig`), its server
+(`src/cache_server.zig`) and burrow's client (`src/cache_client.zig`),
+behind `DiskCache` (`src/disk_cache.zig`). What the client keeps that
+the in-process tier gets from its lock:
+
+- **Order for each key:** a key always goes on the same connection, sent
+  from one queue in order; the cache process applies keeps, freshens and
+  drops in arrival order, only a find's read and a drop's wait for its
+  tombstone apart.
+- **Promote:** every keep, freshen and drop bumps a generation (by the
+  key's hash) as it takes its place in the connection's queue, under the
+  connection's lock; a find notes it as it takes its place, and promote
+  adds to memory only if it is unchanged, under that lock. A drop queued
+  after a find so always stops its promote; one queued before is seen by
+  the find.
+- **A full send queue** sends a drop of the key in the keep's place.
+- **A lost connection:** finds waiting miss and drops waiting return; a
+  request not answered in 2 s (a cache process stalled) ends its
+  connection the same way. The keys of keeps, freshens and drops not
+  confirmed, or asked for while it is down, are kept and sent as drops
+  when it is back, before anything else, round after round until none
+  is left. Past `dirty_max` (65536) keys, the disk tier is off until
+  burrow restarts. Interim: emptying the stores instead is open; and a
+  burrow that crashes while disconnected loses its list.
+- **The cache name:** without `.disk.name`, burrow takes the stores'
+  label from the first answer, or `""` if none comes in 2 s, and refuses
+  a cache process that later says another.
+
+Checked: the interface's tests over both kinds; the remote cases above
+with negative controls (promote unchecked; dirty list not replayed; the
+generation bumped apart from queueing, with a find forced into the gap:
+the dropped object comes back); a stalled server; the calls and a cache
+process stopped under load on io_uring; and tools/check-disk.sh --remote
+on both backends (SIGKILL of each process and of both, SIGSTOP, SIGTERM
+under load, a file at the socket's path left alone).
+
+Measured on strix-agent (tools/bench.sh --cache-process, the cache
+process on burrow's 4 CPUs, CPU counted together, 3-5 rounds):
+
+| scenario | in-process | cache process |
+| --- | --- | --- |
+| hit-1k | 1.06M req/s | 1.07M req/s |
+| miss-1k | 41.5k req/s, 0.113 cpu-s/10k | 41.0k, 0.20 |
+| disk-256k | 65-70k req/s, p99 0.9 ms, 0.50 cpu-s/10k | 29k, p99 5.4 ms, 1.14 |
+
+The CPU per disk hit doubles, and with the CPUs shared that caps it.
+Where it goes is not established yet: perf there samples user time only
+(mostly the same CRC in both, with more memcpy and allocation in
+burrow), and two processes run 8 io_uring threads on 4 CPUs. The body
+crossing the socket adds two copies in the kernel, a likely part. Before
+step 5 decides on the second data path: user and system CPU per process,
+then the cheap fixes (the body read straight into the object rather
+than through the reader's buffer, header and body written as one
+vector, socket buffers of at least a frame, fewer ring threads). The
+cache process's fibers had to be spread over its io_uring threads (at
+first every find ran on one: 21k req/s, p99 14 ms).
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that

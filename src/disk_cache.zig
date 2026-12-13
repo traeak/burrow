@@ -1,27 +1,38 @@
 //! The disk cache behind a memory cache, as the handler calls it.
 //!
-//! One kind so far: stores opened in this process (`DiskSet`, from
-//! `.disk.path` or `.disk.paths`). A cache process's, reached through a
-//! client, is to be the second (docs/shared-cache.md); a burrow run alone
-//! keeps the first. So the calls here say nothing of stores, tiers or
-//! locks: a `Hit` carries what `promote` needs to tell whether the key
-//! changed while it was read, and a `Ticket` what `awaitTombstone` waits
-//! for, whichever kind made them.
+//! Two kinds: stores opened in this process (`DiskSet`, from `.disk.path`
+//! or `.disk.paths`), and a cache process's, reached through a client
+//! (`.disk.socket`, docs/shared-cache.md). A burrow run alone keeps the
+//! first. So the calls here say nothing of stores, tiers or locks: a
+//! `Hit` carries what `promote` needs to tell whether the key changed
+//! while it was read, and a `Ticket` what `awaitTombstone` waits for,
+//! whichever kind made them.
 
 const std = @import("std");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const DiskTier = @import("disk_tier.zig").DiskTier;
+const cache_client = @import("cache_client.zig");
 
 pub const DiskCache = union(enum) {
     local: *DiskSet,
+    remote: *cache_client.Client,
 
     /// What `drop` returns, for `awaitTombstone`. The zero value waits
     /// for nothing.
-    pub const Ticket = DiskSet.Ticket;
+    pub const Ticket = struct {
+        local: DiskSet.Ticket = .{},
+        remote: ?*cache_client.Wait = null,
+    };
     /// An object `find` read, and how `promote` tells whether it is still
     /// the key's.
-    pub const Hit = DiskTier.Hit;
+    pub const Hit = struct {
+        obj: *CacheObj,
+        from: union(enum) {
+            local: @FieldType(DiskTier.Hit, "from"),
+            remote: u64,
+        },
+    };
     /// The counts in the stats, added up over the stores.
     pub const Stats = DiskTier.Stats;
     /// One store's counts, with its path and id.
@@ -32,6 +43,7 @@ pub const DiskCache = union(enum) {
     pub fn keep(d: DiskCache, key: []const u8, obj: *CacheObj) void {
         switch (d) {
             .local => |s| s.keep(key, obj),
+            .remote => |r| r.keep(key, obj),
         }
     }
 
@@ -39,6 +51,7 @@ pub const DiskCache = union(enum) {
     pub fn freshen(d: DiskCache, key: []const u8, obj: *CacheObj) void {
         switch (d) {
             .local => |s| s.freshen(key, obj),
+            .remote => |r| r.freshen(key, obj),
         }
     }
 
@@ -46,7 +59,8 @@ pub const DiskCache = union(enum) {
     /// now on. The ticket says when that is written (`awaitTombstone`).
     pub fn drop(d: DiskCache, key: []const u8) Ticket {
         return switch (d) {
-            .local => |s| s.drop(key),
+            .local => |s| .{ .local = s.drop(key) },
+            .remote => |r| .{ .remote = r.drop(key) },
         };
     }
 
@@ -54,7 +68,8 @@ pub const DiskCache = union(enum) {
     /// longer bring the key back.
     pub fn awaitTombstone(d: DiskCache, ticket: Ticket) void {
         switch (d) {
-            .local => |s| s.awaitTombstone(ticket),
+            .local => |s| s.awaitTombstone(ticket.local),
+            .remote => |r| r.awaitTombstone(ticket.remote),
         }
     }
 
@@ -62,7 +77,8 @@ pub const DiskCache = union(enum) {
     /// that cannot be read is a miss, not an error.
     pub fn find(d: DiskCache, key: []const u8) error{OutOfMemory}!?Hit {
         return switch (d) {
-            .local => |s| s.find(key),
+            .local => |s| if (try s.find(key)) |h| .{ .obj = h.obj, .from = .{ .local = h.from } } else null,
+            .remote => |r| if (try r.find(key)) |h| .{ .obj = h.obj, .from = .{ .remote = h.gen } } else null,
         };
     }
 
@@ -71,7 +87,8 @@ pub const DiskCache = union(enum) {
     /// replaced in memory by the older one read before it.
     pub fn promote(d: DiskCache, key: []const u8, hit: Hit, mem: anytype) void {
         switch (d) {
-            .local => |s| s.promote(key, hit, mem),
+            .local => |s| s.promote(key, .{ .obj = hit.obj, .from = hit.from.local }, mem),
+            .remote => |r| r.promote(key, .{ .obj = hit.obj, .gen = hit.from.remote }, mem),
         }
     }
 
@@ -79,13 +96,19 @@ pub const DiskCache = union(enum) {
     pub fn stats(d: DiskCache, arena: std.mem.Allocator) error{OutOfMemory}!struct { sum: Stats, stores: []const StoreStats } {
         return switch (d) {
             .local => |s| .{ .sum = s.stats(), .stores = try s.storeStats(arena) },
+            .remote => |r| blk: {
+                const got = try r.stats(arena);
+                break :blk .{ .sum = got.sum, .stores = got.stores };
+            },
         };
     }
 
-    /// Writes what is queued, takes a checkpoint and closes the stores.
+    /// Writes what is queued, takes a checkpoint and closes the stores;
+    /// or, a cache process's, sends what is queued and disconnects.
     pub fn stop(d: DiskCache) void {
         switch (d) {
             .local => |s| s.stop(),
+            .remote => |r| r.stop(),
         }
     }
 };
@@ -93,7 +116,13 @@ pub const DiskCache = union(enum) {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const Evented = @import("io_uring.zig");
+
+/// The Io the tests below run on: std's threads, or an io_uring test's.
+var tio: std.Io = testing.io;
 const disk = @import("disk/disk.zig");
+const cache_server = @import("cache_server.zig");
+const cache_proto = @import("cache_proto.zig");
 
 fn testObj(body: []const u8) !*CacheObj {
     return CacheObj.create(testing.allocator, .{
@@ -115,7 +144,7 @@ fn awaitWritten(d: DiskCache, n: u64) !void {
         var a: std.heap.ArenaAllocator = .init(testing.allocator);
         defer a.deinit();
         if ((try d.stats(a.allocator())).sum.written >= n) return;
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
+        try tio.sleep(.fromMilliseconds(5), .awake);
     }
     return error.NeverWritten;
 }
@@ -139,59 +168,399 @@ const OneObj = struct {
     }
 };
 
-test "the in-process stores through the interface: keep, find, promote, drop, stats" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const a = try disk.store.formatStore(testing.io, tmp.dir, "a", 8 << 20, .{ .avg_object_bytes = 4096 });
-    _ = try disk.store.formatStore(testing.io, tmp.dir, "b", 8 << 20, .{ .avg_object_bytes = 4096, .set_id = a.set_id });
-    const paths: []const []const u8 = &.{ try std.fs.path.join(arena, &.{ dir, "a" }), try std.fs.path.join(arena, &.{ dir, "b" }) };
-    var why: []const u8 = "";
-    const set = try DiskSet.open(testing.allocator, testing.io, arena, paths, try std.fs.path.join(arena, &.{ dir, "set.state" }), .{ .checkpoint_interval_s = 0 }, &why);
-    const d: DiskCache = .{ .local = set };
-    defer d.stop();
+/// Two stores of one set, in a temporary directory; with a cache
+/// process's server over them on a socket there, for `.remote`.
+const TestDisk = struct {
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    set: *DiskSet,
+    srv: ?*cache_server.Server = null,
+    client: ?*cache_client.Client = null,
 
-    const key = "GET:http://k/1";
-    const old = try testObj("old body");
-    defer old.release();
-    d.keep(key, old);
-    try awaitWritten(d, 1);
+    sock: []const u8 = "",
 
-    // Found, and promoted while the key is unchanged.
-    var mem: OneObj = .{};
-    defer mem.deinit();
-    {
-        const hit = (try d.find(key)).?;
-        defer hit.obj.release();
-        try testing.expectEqualStrings("old body", hit.obj.body);
-        d.promote(key, hit, &mem);
-        try testing.expect(mem.obj != null);
-        try testing.expectEqualStrings("old body", mem.obj.?.body);
+    fn init(kind: std.meta.Tag(DiskCache)) !*TestDisk {
+        return initWith(kind, .{ .path = "", .max_body = 1 << 20, .connections = 2 });
     }
 
-    // Kept again between find and promote: the older read is not promoted.
-    mem.deinit();
-    mem = .{};
-    {
+    /// With the client's options (`path` is filled in).
+    fn initWith(kind: std.meta.Tag(DiskCache), copts: cache_client.Options) !*TestDisk {
+        const t = try testing.allocator.create(TestDisk);
+        errdefer testing.allocator.destroy(t);
+        t.* = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .set = undefined };
+        errdefer t.arena.deinit();
+        errdefer t.tmp.cleanup();
+        const arena = t.arena.allocator();
+        const dir = try t.tmp.dir.realPathFileAlloc(tio, ".", arena);
+        const a = try disk.store.formatStore(tio, t.tmp.dir, "a", 8 << 20, .{ .avg_object_bytes = 4096 });
+        _ = try disk.store.formatStore(tio, t.tmp.dir, "b", 8 << 20, .{ .avg_object_bytes = 4096, .set_id = a.set_id });
+        const paths: []const []const u8 = &.{ try std.fs.path.join(arena, &.{ dir, "a" }), try std.fs.path.join(arena, &.{ dir, "b" }) };
+        var why: []const u8 = "";
+        t.set = try DiskSet.open(testing.allocator, tio, arena, paths, try std.fs.path.join(arena, &.{ dir, "set.state" }), .{ .checkpoint_interval_s = 0 }, &why);
+        if (kind == .remote) {
+            t.sock = try std.fs.path.join(arena, &.{ dir, "cache.sock" });
+            try t.startServer();
+            var o = copts;
+            o.path = t.sock;
+            const client = try cache_client.Client.start(testing.allocator, tio, o);
+            t.client = client;
+            if (client.awaitLabel(2000) == null) return error.NeverConnected;
+            try awaitUp(client);
+        }
+        return t;
+    }
+
+    fn startServer(t: *TestDisk) !void {
+        const addr = try std.Io.net.UnixAddress.init(t.sock);
+        const srv = try t.arena.allocator().create(cache_server.Server);
+        srv.* = .{ .gpa = testing.allocator, .io = tio, .set = t.set, .listener = try addr.listen(tio, .{}), .label = "", .limits = .{ .max_body = 1 << 20 } };
+        try srv.start();
+        t.srv = srv;
+    }
+
+    /// The cache process goes away (its stores stay open, for the next).
+    fn stopServer(t: *TestDisk) !void {
+        t.srv.?.stop();
+        t.srv = null;
+        try std.Io.Dir.cwd().deleteFile(tio, t.sock);
+    }
+
+    fn cache(t: *TestDisk) DiskCache {
+        return if (t.client) |c| .{ .remote = c } else .{ .local = t.set };
+    }
+
+    fn deinit(t: *TestDisk) void {
+        if (t.client) |c| c.stop();
+        if (t.srv) |s| s.stop();
+        t.set.stop();
+        t.arena.deinit();
+        t.tmp.cleanup();
+        testing.allocator.destroy(t);
+    }
+};
+
+test "both kinds through the interface: keep, find, promote, drop, stats" {
+    for ([_]std.meta.Tag(DiskCache){ .local, .remote }) |kind| {
+        const t = try TestDisk.init(kind);
+        defer t.deinit();
+        const d = t.cache();
+        const arena = t.arena.allocator();
+        const key = "GET:http://k/1";
+        const old = try testObj("old body");
+        defer old.release();
+        d.keep(key, old);
+        try awaitWritten(d, 1);
+
+        // Found, and promoted while the key is unchanged.
+        var mem: OneObj = .{};
+        defer mem.deinit();
+        {
+            const hit = (try d.find(key)).?;
+            defer hit.obj.release();
+            try testing.expectEqualStrings("old body", hit.obj.body);
+            d.promote(key, hit, &mem);
+            try testing.expect(mem.obj != null);
+            try testing.expectEqualStrings("old body", mem.obj.?.body);
+        }
+
+        // Kept again between find and promote: the older read is not promoted.
+        mem.deinit();
+        mem = .{};
+        {
+            const hit = (try d.find(key)).?;
+            defer hit.obj.release();
+            const new = try testObj("new body");
+            defer new.release();
+            d.keep(key, new);
+            d.promote(key, hit, &mem);
+            try testing.expect(mem.obj == null);
+        }
+        try awaitWritten(d, 2);
+
+        // Dropped: not found once its tombstone is written.
+        d.awaitTombstone(d.drop(key));
+        try testing.expect(try d.find(key) == null);
+
+        const st = try d.stats(arena);
+        try testing.expectEqual(@as(usize, 2), st.stores.len);
+        try testing.expectEqual(@as(u64, 2), st.sum.written);
+        try testing.expectEqual(st.stores[0].stats.written + st.stores[1].stats.written, st.sum.written);
+    }
+}
+
+/// Waits until every connection of the client is up again.
+fn awaitUp(c: *cache_client.Client) !void {
+    for (0..400) |_| {
+        var all = true;
+        for (c.conns) |*k| {
+            k.mutex.lockUncancelable(tio);
+            defer k.mutex.unlock(tio);
+            if (!k.up) all = false;
+        }
+        if (all) return;
+        try tio.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NeverUp;
+}
+
+/// Waits until every connection of the client is down.
+fn awaitDown(c: *cache_client.Client) !void {
+    for (0..400) |_| {
+        var any = false;
+        for (c.conns) |*k| {
+            k.mutex.lockUncancelable(tio);
+            defer k.mutex.unlock(tio);
+            if (k.up) any = true;
+        }
+        if (!any) return;
+        try tio.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NeverDown;
+}
+
+test "remote: a find right after a keep sees the keep" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    var kb: [32]u8 = undefined;
+    for (0..50) |i| {
+        const key = try std.fmt.bufPrint(&kb, "GET:http://k/{d}", .{i});
+        const o = try testObj(key);
+        defer o.release();
+        d.keep(key, o);
+        const hit = (try d.find(key)) orelse return error.KeepNotSeen;
+        defer hit.obj.release();
+        try testing.expectEqualStrings(key, hit.obj.body);
+    }
+}
+
+test "remote: a newer keep is not replaced by an older find's promote; control: unchecked, it is" {
+    for ([_]bool{ false, true }) |control| {
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .skip_promote_check = control });
+        defer t.deinit();
+        const d = t.cache();
+        const key = "GET:http://k/1";
+        const old = try testObj("old body");
+        defer old.release();
+        d.keep(key, old);
+        try awaitWritten(d, 1);
+        var mem: OneObj = .{};
+        defer mem.deinit();
         const hit = (try d.find(key)).?;
         defer hit.obj.release();
         const new = try testObj("new body");
         defer new.release();
         d.keep(key, new);
         d.promote(key, hit, &mem);
-        try testing.expect(mem.obj == null);
+        try testing.expectEqual(control, mem.obj != null);
     }
-    try awaitWritten(d, 2);
+}
 
-    // Dropped: not found once its tombstone is written.
-    d.awaitTombstone(d.drop(key));
+test "remote: a keep past the queue drops the key's older copy" {
+    const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .queue_bytes = 100 });
+    defer t.deinit();
+    const d = t.cache();
+    const key = "GET:http://k/1";
+    const old = try testObj("old body");
+    defer old.release();
+    d.keep(key, old);
+    try awaitWritten(d, 1);
+    const big: [200]u8 = @splat('x');
+    const new = try testObj(&big);
+    defer new.release();
+    d.keep(key, new);
     try testing.expect(try d.find(key) == null);
+}
 
-    const st = try d.stats(arena);
-    try testing.expectEqual(@as(usize, 2), st.stores.len);
-    try testing.expectEqual(@as(u64, 2), st.sum.written);
-    try testing.expectEqual(st.stores[0].stats.written + st.stores[1].stats.written, st.sum.written);
+test "remote: the cache process gone, nothing waits; back, what was dropped meanwhile stays dropped; control: not replayed, it comes back" {
+    for ([_]bool{ false, true }) |control| {
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 2, .skip_replay = control });
+        defer t.deinit();
+        const d = t.cache();
+        const key = "GET:http://k/1";
+        const o = try testObj("body");
+        defer o.release();
+        d.keep(key, o);
+        try awaitWritten(d, 1);
+
+        try t.stopServer();
+        try awaitDown(t.client.?);
+        // Down: a drop does not wait, a find misses.
+        d.awaitTombstone(d.drop(key));
+        try testing.expect(try d.find("GET:http://k/2") == null);
+
+        try t.startServer();
+        try awaitUp(t.client.?);
+        const hit = try d.find(key);
+        defer if (hit) |h| h.obj.release();
+        try testing.expectEqual(control, hit != null);
+    }
+}
+
+test "remote: more drops while down than the dirty list holds turn the disk tier off" {
+    const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 1, .dirty_max = 1 });
+    defer t.deinit();
+    const d = t.cache();
+    const o = try testObj("body");
+    defer o.release();
+    d.keep("GET:http://k/3", o);
+    try awaitWritten(d, 1);
+    try t.stopServer();
+    try awaitDown(t.client.?);
+    d.awaitTombstone(d.drop("GET:http://k/1"));
+    d.awaitTombstone(d.drop("GET:http://k/2"));
+    try t.startServer();
+    for (0..100) |_| {
+        if (t.client.?.off.load(.acquire)) break;
+        try tio.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(t.client.?.off.load(.acquire));
+    // Off: nothing found, even what the stores have.
+    try testing.expect(try d.find("GET:http://k/3") == null);
+}
+
+/// A find queued in the gap between a drop's bump and its queueing (only
+/// the `split_bump` control has one).
+const GapFind = struct {
+    client: *cache_client.Client,
+    key: []const u8,
+    hit: ?cache_client.Client.Hit = null,
+
+    fn run(ctx: *anyopaque) void {
+        const g: *GapFind = @ptrCast(@alignCast(ctx));
+        g.hit = g.client.find(g.key) catch null;
+    }
+};
+
+test "remote: a find queued before a drop is never promoted after it; control: bumped apart from queueing, it is" {
+    // The control: the find, queued in the drop's gap, reads the object
+    // and its generation after the bump, so promote lets it through.
+    {
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .split_bump = true });
+        defer t.deinit();
+        const d = t.cache();
+        const key = "GET:http://k/1";
+        const o = try testObj("body");
+        defer o.release();
+        d.keep(key, o);
+        try awaitWritten(d, 1);
+        var gap: GapFind = .{ .client = t.client.?, .key = key };
+        t.client.?.opts.gap_hook = .{ .ctx = &gap, .f = GapFind.run };
+        d.awaitTombstone(d.drop(key));
+        t.client.?.opts.gap_hook = null;
+        const hit = gap.hit orelse return error.ControlFoundNothing;
+        defer hit.obj.release();
+        var mem: OneObj = .{};
+        defer mem.deinit();
+        t.client.?.promote(key, hit, &mem);
+        try testing.expect(mem.obj != null); // the dropped object, back in memory
+    }
+    // Bumped as it is queued: finds racing drops, none promoted once its
+    // drop has returned.
+    {
+        const t = try TestDisk.init(.remote);
+        defer t.deinit();
+        const d = t.cache();
+        const key = "GET:http://k/1";
+        const o = try testObj("body");
+        defer o.release();
+        for (0..100) |_| {
+            d.keep(key, o);
+            var racer = try tio.concurrent(findOnce, .{ t.client.?, key });
+            d.awaitTombstone(d.drop(key));
+            const hit = racer.await(tio) orelse continue;
+            defer hit.obj.release();
+            var mem: OneObj = .{};
+            defer mem.deinit();
+            t.client.?.promote(key, hit, &mem);
+            try testing.expect(mem.obj == null);
+        }
+    }
+}
+
+fn findOnce(c: *cache_client.Client, key: []const u8) ?cache_client.Client.Hit {
+    return c.find(key) catch null;
+}
+
+test "remote: a stalled cache process ends the connection; nothing waits past the timeout" {
+    const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 1, .request_timeout_ms = 200 });
+    defer t.deinit();
+    const d = t.cache();
+    // A server that accepts and answers the hello, then nothing.
+    try t.stopServer();
+    try awaitDown(t.client.?);
+    const addr = try std.Io.net.UnixAddress.init(t.sock);
+    var mute = try addr.listen(tio, .{});
+    defer {
+        mute.deinit(tio);
+        std.Io.Dir.cwd().deleteFile(tio, t.sock) catch {};
+    }
+    const conn = try mute.accept(tio);
+    defer conn.close(tio);
+    var rbuf: [256]u8 = undefined;
+    var rr = conn.reader(tio, &rbuf);
+    const hh = try cache_proto.readHeader(&rr.interface, .{ .max_body = 1 << 20 });
+    const hello = try cache_proto.readHello(&rr.interface, testing.allocator, hh);
+    if (hello.name) |n| testing.allocator.free(n);
+    var wbuf: [256]u8 = undefined;
+    var ww = conn.writer(tio, &wbuf);
+    try cache_proto.writeHello(&ww.interface, .hello_ok, "");
+    try ww.interface.flush();
+    try awaitUp(t.client.?);
+    const t0 = std.Io.Clock.awake.now(tio);
+    try testing.expect(try d.find("GET:http://k/1") == null);
+    d.awaitTombstone(d.drop("GET:http://k/2"));
+    const took = t0.durationTo(std.Io.Clock.awake.now(tio)).toMilliseconds();
+    try testing.expect(took < 1500);
+}
+
+/// Finds `n` keys, missing or not.
+fn findMany(c: *cache_client.Client, n: usize) void {
+    var kb: [32]u8 = undefined;
+    for (0..n) |i| {
+        const key = std.fmt.bufPrint(&kb, "GET:http://k/{d}", .{i % 50}) catch unreachable;
+        if (c.find(key) catch null) |h| h.obj.release();
+    }
+}
+
+test "remote on io_uring: the calls, the cache process stopped under load and back, and stopping" {
+    var ev: Evented = undefined;
+    try ev.init(testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 4 });
+    defer ev.deinit();
+    tio = ev.io();
+    defer tio = testing.io;
+
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    var kb: [32]u8 = undefined;
+    for (0..50) |i| {
+        const key = try std.fmt.bufPrint(&kb, "GET:http://k/{d}", .{i});
+        const o = try testObj(key);
+        defer o.release();
+        d.keep(key, o);
+    }
+    try awaitWritten(d, 50);
+    {
+        const hit = (try d.find("GET:http://k/7")).?;
+        defer hit.obj.release();
+        try testing.expectEqualStrings("GET:http://k/7", hit.obj.body);
+        var mem: OneObj = .{};
+        defer mem.deinit();
+        d.promote("GET:http://k/7", hit, &mem);
+        try testing.expect(mem.obj != null);
+    }
+    d.awaitTombstone(d.drop("GET:http://k/8"));
+    try testing.expect(try d.find("GET:http://k/8") == null);
+
+    // Finds on four fibers while the cache process goes away: all return.
+    var load: std.Io.Group = .init;
+    for (0..4) |_| try load.concurrent(tio, findMany, .{ t.client.?, 400 });
+    try tio.sleep(.fromMilliseconds(5), .awake);
+    try t.stopServer();
+    try load.await(tio);
+    try t.startServer();
+    try awaitUp(t.client.?);
+    const hit = (try d.find("GET:http://k/9")) orelse return error.NotBack;
+    hit.obj.release();
 }

@@ -110,7 +110,20 @@ last part of, and if it is lost, every store starts empty once. See
 | `queue_bytes` | Objects waiting to be written, for each store (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
+| `socket` | A cache process's Unix socket (see below): `burrow cache` serves the stores on it; burrow, given it, uses the cache process as its disk tier and opens no store itself. |
+| `connections` | burrow's connections to the cache process (default 4); each key always goes on the same one. |
 | `verify_bodies` | Check every body read from the store against its CRC before sending it (default true). Off, a disk hit costs less CPU (256 KiB disk hits went from about 35k to 43k requests/s), but a body damaged on disk, or overwritten by a write torn in a power cut, is served as it reads. Record headers, keys and metadata are checked either way. |
+
+The stores can instead be a cache process's, which several burrows can
+share (docs/shared-cache.md, in development): `burrow cache -cfg FILE`
+opens FILE's `.disk` stores and serves them on `.disk.socket`, and a
+burrow whose `.disk.socket` names it uses it as its disk tier. Without
+the cache process, burrow answers from memory and its parents, and waits
+on nothing; an invalidation made meanwhile is sent when it is back,
+before anything else (more than 65536 of them, and burrow's disk tier is
+off until it restarts); one that stops answering (2 s) is treated as
+gone until it answers again. A disk hit through the cache process costs,
+as measured so far, about twice the CPU of one in-process.
 
 Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if

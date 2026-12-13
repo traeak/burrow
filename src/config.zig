@@ -168,6 +168,14 @@ pub const Disk = struct {
     /// bodies), but a body damaged on disk, or overwritten by a write torn
     /// in a power cut, is served as it reads.
     verify_bodies: bool = true,
+    /// A cache process's Unix socket (docs/shared-cache.md). `burrow
+    /// cache` listens on it and opens the stores (`path` or `paths`);
+    /// burrow connects to it and opens none, the cache process's being its
+    /// disk tier. "" (the default): burrow opens the stores itself.
+    socket: []const u8 = "",
+    /// burrow's connections to the cache process: each key always goes on
+    /// the same one.
+    connections: u32 = 4,
 };
 
 /// Loads the config file `path`, ZON or JSON by its name (`formatOf`).
