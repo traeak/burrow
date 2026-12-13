@@ -179,14 +179,14 @@ pub fn main(init: std.process.Init) !void {
         if (rep.changed) std.debug.print("burrow: disk set: {d} store(s), generation {d} (changed)\n", .{ t.tiers.len, rep.gen });
         for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, name)) {
-                c.disk = t;
+                c.disk = .{ .local = t };
                 break;
             }
         } else {
             const m = try arena.create(burrow.memcache.MemCache);
             m.* = .init(gpa, io, cfg.file_mem_bytes);
             disk_mem = m;
-            try caches.append(arena, .{ .name = name, .mem = m, .disk = t });
+            try caches.append(arena, .{ .name = name, .mem = m, .disk = .{ .local = t } });
         }
     }
     // Stopped after the handler's fills (which keep objects) are done:

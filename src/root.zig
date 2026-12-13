@@ -28,6 +28,7 @@ pub const counted = @import("counted.zig");
 pub const disk = @import("disk/disk.zig");
 pub const disk_tier = @import("disk_tier.zig");
 pub const disk_set = @import("disk_set.zig");
+pub const disk_cache = @import("disk_cache.zig");
 pub const doc = @import("doc.zig");
 pub const control = @import("control.zig");
 pub const management = @import("management.zig");
