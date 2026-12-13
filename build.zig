@@ -53,6 +53,23 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // The rules on burrow's own host, with the read cache and without
+    // (tools/bench-rules/reads.zig); built only by this step.
+    const bench_reads = b.addExecutable(.{
+        .name = "bench-reads",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench-rules/reads.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burrow", .module = mod },
+                .{ .name = "rules", .module = rules },
+            },
+            .link_libc = true,
+        }),
+    });
+    b.step("bench-reads", "Build the read cache microbenchmark").dependOn(&b.addInstallArtifact(bench_reads, .{}).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

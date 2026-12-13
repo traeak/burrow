@@ -3324,3 +3324,192 @@ test "setHttpCntl is checked when the rules load" {
         try expectRejected(c[0], c[1], c[2]);
     }
 }
+
+test "a run reads each header and URL part from core once while nothing changes it" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-Tenant").eql("a")) {
+        \\        req.setHeader("X-Pool", "pa");
+        \\    } else if (req.header("X-Tenant").eql("b")) {
+        \\        req.setHeader("X-Pool", "pb");
+        \\    } else if (req.header("X-Tenant").eql("c")) {
+        \\        req.setHeader("X-Pool", "pc");
+        \\    }
+        \\    if (req.header("X-Missing").exists() or req.header("X-Missing").eql("m")) {
+        \\        req.setHeader("X-Bad", "1");
+        \\    }
+        \\    if (req.path().startsWith("api/")) {
+        \\        req.setHeader("X-Api", "1");
+        \\    }
+        \\    if (req.path().matches("^api/(v[0-9])")) |m| {
+        \\        req.setHeader("X-Version", .{ m.group(1), "-", req.header("X-Tenant") });
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "api/v2/x";
+    try host.addField(.client_request, "X-Tenant", "c");
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.Outcome.completed, result.outcome);
+    try expectHeader(&host, .client_request, "X-Pool", &.{"pc"});
+    try expectHeader(&host, .client_request, "X-Bad", &.{});
+    try expectHeader(&host, .client_request, "X-Api", &.{"1"});
+    try expectHeader(&host, .client_request, "X-Version", &.{"v2-c"});
+
+    // One find each for X-Tenant and X-Missing, and one for each of the
+    // three setHeaders to look for a field to replace.
+    const reads_once = 5;
+    try testing.expectEqual(@as(usize, reads_once), host.field_finds);
+    try testing.expectEqual(@as(usize, 1), host.path_reads);
+}
+
+test "a value read before a change is read again after it" {
+    // Each value is read twice before the change and twice after it, so
+    // the loader marks those reads for the read cache: one served from the
+    // cache after the change would show the value from before it.
+    const source =
+        \\const burrow = @import("burrow");
+        \\const p = burrow.plugin("p.so", .{});
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-A-0", req.header("X-A"));
+        \\    req.setHeader("X-A-1", req.header("X-A"));
+        \\    req.setHeader("x-a", "2");
+        \\    req.setHeader("X-A-2", req.header("X-A"));
+        \\    req.setHeader("X-A-3", req.header("X-A"));
+        \\    req.setHeader("X-B-0", req.header("X-B"));
+        \\    req.setHeader("X-B-1", req.header("X-B"));
+        \\    req.rmHeader("X-B");
+        \\    if (req.header("X-B").exists()) {
+        \\        req.setHeader("X-B-Left", "1");
+        \\    }
+        \\    if (req.header("X-B").exists()) {
+        \\        req.setHeader("X-B-Left", "1");
+        \\    }
+        \\    req.setHeader("X-Cookie-0", req.header("Cookie"));
+        \\    req.setHeader("X-Cookie-1", req.header("Cookie"));
+        \\    req.setCookie("k", "v");
+        \\    req.setHeader("X-Cookie-2", req.header("Cookie"));
+        \\    req.setHeader("X-Cookie-3", req.header("Cookie"));
+        \\    req.setHeader("X-Path-0", req.path());
+        \\    req.setHeader("X-Path-1", req.path());
+        \\    req.setPath("new");
+        \\    req.setHeader("X-Path-2", req.path());
+        \\    req.setHeader("X-Path-3", req.path());
+        \\    if (req.header("X-From-Plugin").exists()) {
+        \\        req.setHeader("X-Early", "1");
+        \\    }
+        \\    if (req.header("X-From-Plugin").exists()) {
+        \\        req.setHeader("X-Early", "1");
+        \\    }
+        \\    p.run();
+        \\    req.setHeader("X-Plugin-2", req.header("X-From-Plugin"));
+        \\    req.setHeader("X-Plugin-3", req.header("X-From-Plugin"));
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expect(rules.planFor(.remap).?.cache_flags.len != 0);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "old";
+    host.plugin_adds = .{ .name = "X-From-Plugin", .value = "1" };
+    try host.addField(.client_request, "X-A", "1");
+    try host.addField(.client_request, "X-B", "b");
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.Outcome.completed, result.outcome);
+
+    const Case = struct { description: []const u8, name: []const u8, expected: []const []const u8 };
+    const cases = [_]Case{
+        .{ .description = "a header before setHeader", .name = "X-A-1", .expected = &.{"1"} },
+        .{ .description = "setHeader, under the name in another case", .name = "X-A-3", .expected = &.{"2"} },
+        .{ .description = "a header before rmHeader", .name = "X-B-1", .expected = &.{"b"} },
+        .{ .description = "rmHeader", .name = "X-B-Left", .expected = &.{} },
+        .{ .description = "Cookie before setCookie", .name = "X-Cookie-1", .expected = &.{""} },
+        .{ .description = "setCookie", .name = "X-Cookie-3", .expected = &.{"k=v"} },
+        .{ .description = "the path before setPath", .name = "X-Path-1", .expected = &.{"old"} },
+        .{ .description = "setPath", .name = "X-Path-3", .expected = &.{"new"} },
+        .{ .description = "a header before a plugin adds it", .name = "X-Early", .expected = &.{} },
+        .{ .description = "a plugin's change", .name = "X-Plugin-3", .expected = &.{"1"} },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        try expectHeader(&host, .client_request, c.name, c.expected);
+    }
+}
+
+test "a value read once, beside a repeated one, is read again after a change" {
+    // X-R repeats, so each op that reads it reads through the read cache,
+    // and caches the other value it reads too, though that one doesn't
+    // repeat before its change.
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Set-0", .{ req.header("X-R"), "|", req.header("X-Set") });
+        \\    req.setHeader("X-Set", "new");
+        \\    req.setHeader("X-Set-1", .{ req.header("X-R"), "|", req.header("X-Set") });
+        \\    req.setHeader("X-Add-0", .{ req.header("X-R"), "|", req.header("X-Add") });
+        \\    req.addHeader("X-Add", "added");
+        \\    req.setHeader("X-Add-1", .{ req.header("X-R"), "|", req.header("X-Add") });
+        \\    req.setHeader("X-Rm-0", .{ req.header("X-R"), "|", req.header("X-Rm") });
+        \\    req.rmHeader("X-Rm");
+        \\    req.setHeader("X-Rm-1", .{ req.header("X-R"), "|", req.header("X-Rm") });
+        \\    req.setHeader("X-Cookie-0", .{ req.header("X-R"), "|", req.header("Cookie") });
+        \\    req.setCookie("k", "v");
+        \\    req.setHeader("X-Cookie-1", .{ req.header("X-R"), "|", req.header("Cookie") });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expect(rules.planFor(.remap).?.cache_flags.len != 0);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try host.addField(.client_request, "X-R", "r");
+    try host.addField(.client_request, "X-Set", "old");
+    try host.addField(.client_request, "X-Rm", "gone");
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.Outcome.completed, result.outcome);
+
+    const Case = struct { description: []const u8, name: []const u8, expected: []const []const u8 };
+    const cases = [_]Case{
+        .{ .description = "a header before setHeader", .name = "X-Set-0", .expected = &.{"r|old"} },
+        .{ .description = "setHeader", .name = "X-Set-1", .expected = &.{"r|new"} },
+        .{ .description = "a missing header before addHeader", .name = "X-Add-0", .expected = &.{"r|"} },
+        .{ .description = "addHeader", .name = "X-Add-1", .expected = &.{"r|added"} },
+        .{ .description = "a header before rmHeader", .name = "X-Rm-0", .expected = &.{"r|gone"} },
+        .{ .description = "rmHeader", .name = "X-Rm-1", .expected = &.{"r|"} },
+        .{ .description = "Cookie before setCookie", .name = "X-Cookie-0", .expected = &.{"r|"} },
+        .{ .description = "setCookie", .name = "X-Cookie-1", .expected = &.{"r|k=v"} },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        try expectHeader(&host, .client_request, c.name, c.expected);
+    }
+}
+
+test "only reads that repeat before a change go through the read cache" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-A").eql("1")) {
+        \\        req.setHeader("X-Out-A", "1");
+        \\    }
+        \\    req.setHeader("X-B", "2");
+        \\    req.setHeader("X-Out-B", req.header("X-B"));
+        \\    req.setHeader("X-Out-Path", req.path());
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 0), rules.planFor(.remap).?.cache_flags.len);
+}
