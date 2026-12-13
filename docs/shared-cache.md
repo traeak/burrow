@@ -19,6 +19,10 @@ cache process; only a burrow given a cache process's socket uses one.
 Step 2's interface is what keeps both: the in-process set and the
 client of a cache process are two implementations of the same calls.
 
+A burrow with several disk tiers (`.disks`, docs/disk.md, "Several disk
+tiers") may have each in process or on a cache process; a cache process
+serves one tier (`burrow cache -socket PATH` picks it).
+
 It reverses one of docs/disk.md's decisions of 2026-12-09: "burrow
 writes it, in-process; no daemon, no shared page". Everything else
 there (the record format, the checkpoint and recovery, eviction,

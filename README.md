@@ -102,6 +102,26 @@ a disk that is not one of the stores') records which run each store was
 last part of, and if it is lost, every store starts empty once. See
 [docs/disk.md](docs/disk.md#several-stores).
 
+Or several disk tiers, each its own stores behind its own cache, which
+remap rules choose with `cache_name`: say, NVMe for most objects and a
+RAM disk for live ones:
+
+```zig
+.disks = .{
+    .{ .paths = .{ "/dev/nvme0n1", "/dev/nvme1n1" }, .state = "/var/lib/burrow/nvme.state" },
+    .{ .name = "live", .path = "/dev/ram0" },
+},
+```
+
+and in the remap rules, `.cache_name = "live"` on the rules for live
+objects. Each entry takes the keys below; `.disk` is shorthand for one
+entry, and both together are refused. Each named cache gets
+`file_mem_bytes` of memory in front of its tier (the default cache keeps
+`cache_size_bytes`). burrow refuses to start on two tiers for one cache
+(given by `name`, or by their stores' labels), and on a store, state file
+or socket named by two tiers. See
+[docs/disk.md](docs/disk.md#several-disk-tiers).
+
 | Key | Description |
 | --- | --- |
 | `path` | The store. |
@@ -118,7 +138,10 @@ last part of, and if it is lost, every store starts empty once. See
 The stores can instead be a cache process's, which several burrows can
 share (docs/shared-cache.md, in development): `burrow cache -cfg FILE`
 opens FILE's `.disk` stores and serves them on `.disk.socket`, and a
-burrow whose `.disk.socket` names it uses it as its disk tier. Without
+burrow whose `.disk.socket` names it uses it as its disk tier. With
+several disk tiers on cache processes, one cache process serves one tier:
+`burrow cache -cfg FILE -socket PATH` serves the tier whose `.socket` is
+PATH, and each such tier needs its `.name` in the config. Without
 the cache process, burrow answers from memory and its parents, and waits
 on nothing; an invalidation made meanwhile is sent when it is back,
 before anything else (more than 65536 of them, and burrow's disk tier is

@@ -386,6 +386,41 @@ removed between runs.
 - **Stats.** `caches[].disk` is the sum over the stores; `disk_stores`
   has each store's own, with its path and id.
 
+## Several disk tiers
+
+A burrow may have several disk tiers (`.disks`), each a set of stores of
+its own behind a cache of its own: say, NVMe stores behind the default
+cache and a RAM disk behind cache `live`. Remap rules choose the cache,
+and so the tier, with `cache_name`. Nothing is shared between tiers:
+each has its own queue, writer and checkpoints, its own set id and state
+file, and its own memory in front (`file_mem_bytes` for a named cache;
+the default cache keeps `cache_size_bytes`). A key is kept by the tier
+of the cache its rule names; a rule moved to another cache finds its
+objects there missing, and the other tier's copies age out.
+
+`.disk` is shorthand for one entry. Refused at start, before any store is
+opened: `.disk` and `.disks` together; two tiers with the same `.name`;
+a store, a state file or a socket named by two tiers; and, with more
+than one tier, a tier on a cache process without its `.name`. The label
+that cache process says may come too late, and the default cache would
+get the tier meanwhile. Two tiers whose stores' labels name the same
+cache are refused as the second opens; the first is stopped
+(checkpointed) first. Paths are compared as written: the same store
+under two spellings is caught by its lock instead (the second open is
+refused as in use).
+
+On cache processes, each tier is served by a cache process of its own:
+`burrow cache -cfg FILE -socket PATH` serves the tier whose `.socket` is
+PATH. Without `-socket`, a config with several such tiers is refused, and
+the sockets are listed. One process per tier keeps their failures and
+upgrades apart, and the protocol unchanged.
+
+Checked by `tools/check-disk-tiers.sh` (in process and `--remote`): each
+rule's objects are written to its own tier's store and none to the
+other's, and all come back from disk after a restart. Control: with both
+rules on one cache, its store takes them all and the other none. The
+refusals above are checked too.
+
 ## Steps
 
 1. ~~Format, superblock, record encoding, index, writer and reader~~

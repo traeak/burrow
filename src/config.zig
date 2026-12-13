@@ -114,7 +114,14 @@ pub const Config = struct {
     file_mem_bytes: u64 = 100 * mib,
 
     /// burrow's own disk cache, written through from memory (docs/disk.md).
+    /// Shorthand for `disks` with one entry; not both.
     disk: ?Disk = null,
+    /// Several disk tiers, each its own stores behind its own cache
+    /// (`Disk.name`, which remap rules choose with `cache_name`): say,
+    /// one set on NVMe for the default cache and one on a RAM disk for
+    /// another. Each named cache gets `file_mem_bytes` of memory in front
+    /// of its tier; the default cache keeps `cache_size_bytes`.
+    disks: []const Disk = &.{},
 
     /// Connections served at once; beyond that, accepting waits.
     max_connections: u32 = 1024,
@@ -132,6 +139,14 @@ pub const Config = struct {
     /// finish before burrow exits anyway (0: no limit).
     shutdown_timeout_ms: u32 = 60_000,
 };
+
+/// The disk tiers `cfg` asks for: `disks`, or `disk` alone; an error
+/// message if both are given.
+pub fn diskTiers(cfg: *const Config) error{BothDiskAndDisks}![]const Disk {
+    if (cfg.disk != null and cfg.disks.len != 0) return error.BothDiskAndDisks;
+    if (cfg.disk) |*d| return d[0..1];
+    return cfg.disks;
+}
 
 pub const Disk = struct {
     /// The cache name remap rules use for this tier (`cache_name`): ""
@@ -318,6 +333,34 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
     try std.testing.expectEqual(@as(u64, 1048576), cfg.disk.?.queue_bytes);
     try std.testing.expectEqual(@as(u32, 60), cfg.disk.?.checkpoint_interval_s);
+}
+
+test "several disk tiers: .disks, or .disk as one; not both" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const zon = try parse(Config, a.allocator(),
+        \\.{ .disks = .{
+        \\    .{ .paths = .{ "/dev/nvme0n1", "/dev/nvme1n1" }, .state = "/var/lib/burrow/nvme.state" },
+        \\    .{ .name = "live", .path = "/dev/ram0", .queue_bytes = 1048576 },
+        \\} }
+    , &diag);
+    const tiers = try diskTiers(&zon);
+    try std.testing.expectEqual(@as(usize, 2), tiers.len);
+    try std.testing.expectEqualStrings("/dev/nvme1n1", tiers[0].paths[1]);
+    try std.testing.expectEqualStrings("live", tiers[1].name.?);
+    try std.testing.expectEqual(@as(u64, 1048576), tiers[1].queue_bytes);
+    const json = try parseAs(Config, .json, a.allocator(),
+        \\{ "disks": [ { "paths": ["/dev/nvme0n1", "/dev/nvme1n1"], "state": "/var/lib/burrow/nvme.state" },
+        \\             { "name": "live", "path": "/dev/ram0", "queue_bytes": 1048576 } ] }
+    , &diag);
+    try std.testing.expectEqualStrings("live", (try diskTiers(&json))[1].name.?);
+    const one = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" } }", &diag);
+    try std.testing.expectEqualStrings("/x", (try diskTiers(&one))[0].path);
+    const none = try parse(Config, a.allocator(), ".{}", &diag);
+    try std.testing.expectEqual(@as(usize, 0), (try diskTiers(&none)).len);
+    const both = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" }, .disks = .{ .{ .path = \"/y\" } } }", &diag);
+    try std.testing.expectError(error.BothDiskAndDisks, diskTiers(&both));
 }
 
 test "a JSON config loads, with defaults, as ZON does" {
