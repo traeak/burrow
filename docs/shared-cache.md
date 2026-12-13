@@ -875,9 +875,38 @@ With the default queue, CPU per request fell 13%; with everything
 written it did not fall (2.98 to 3.12 cpu-s/10k): the gain there is in
 requests a second and the queue's drain.
 
+Two burrows filling at once (`CPS="0 1 2" tools/bench-fill.sh`,
+strix-agent, 8192 x 256 KiB, means of 3 rounds). In `1cp2` each burrow
+fills its own half with 16 of the 32 clients; burrow B has 4 CPUs of
+its own, while burrow A and the cache process share 4. CPU is in
+cpu-s per 10k requests of all burrows together, split burrow
+[+ burrow B] + cache process:
+
+| queue | mode | binary | req/s | p99 ms | cpu-s/10k | fill MB/s | written |
+|---|---|---|---|---|---|---|---|
+| default | 1 (in-process) | new | 27.8k | 1.7 | 1.06 | | 1327 |
+| default | 1cp | old | 16.0k | 5.2 | 2.12 (1.38+0.74) | | 3455 |
+| default | 1cp | new | 19.7k | 4.0 | 1.71 (1.51+0.20) | | 3214 |
+| default | 1cp2 | old | 22.7k | 3.3 | 2.13 (0.74+0.72+0.67) | | 1926 |
+| default | 1cp2 | new | 30.9k | 1.9 | 1.78 (0.80+0.78+0.20) | | 1958 |
+| 2 GiB | 1 (in-process) | new | 18.5k | 2.6 | 2.24 | 2080 | 8192 |
+| 2 GiB | 1cp | old | 12.8k | 7.6 | 2.99 (1.25+1.74) | 1770 | 8192 |
+| 2 GiB | 1cp | new | 15.0k | 4.8 | 3.04 (2.61+0.42) | 2270 | 8192 |
+| 2 GiB | 1cp2 | old | 15.2k | 8.1 | 3.21 (0.66+0.71+1.84) | 1930 | 8192 |
+| 2 GiB | 1cp2 | new | 24.7k | 2.5 | 3.75 (1.50+1.58+0.65) | 2440 | 8192 |
+
+- The writes help two burrows more than one: +36% req/s at the default
+  queue and +62% with everything written, and p99 is a third. The old
+  cache process spent 1.84 cpu-s/10k taking bodies over the socket, on
+  the 4 CPUs it shares with burrow A; the new one spends 0.65.
+- With everything written, two burrows on the new binary use 23% more
+  CPU per request than one (3.75 against 3.04): both the burrows' share
+  and the cache process's grow. Not explained yet.
+- At the default queue, two burrows fill faster than the queue drains,
+  so fewer bodies are written (about 1950 of 8192, against 3200 for one).
+
 Open:
-- Not measured yet: two burrows filling at once, and the CPU split
-  between burrow and cache process on a fill.
+- The CPU growth with two burrows writing everything (above).
 - A stopped burrow pins what it has reserved: open bytes count against
   `queue_bytes`, with no timeout, and a connection may take all of it,
   so other burrows' keeps are dropped meanwhile. A smaller share per
