@@ -580,6 +580,7 @@ const Lowerer = struct {
     regexes: std.ArrayList(plan.Regex) = .empty,
     captures: std.ArrayList(plan.Capture) = .empty,
     cidr_lists: std.ArrayList([]const plan.Cidr) = .empty,
+    string_sets: std.ArrayList([]const plan.StrId) = .empty,
     plans: [hook_count]?plan.Plan = @splat(null),
     hook_positions: [hook_count]Position = @splat(.{}),
     /// Source token of each op in plans, for validator errors.
@@ -667,6 +668,7 @@ const Lowerer = struct {
                 p.regexes = self.regexes.items;
                 p.captures = self.captures.items;
                 p.cidr_lists = self.cidr_lists.items;
+                p.string_sets = self.string_sets.items;
                 var vd: plan.Diagnostic = .{};
                 plan.validate(p.*, &vd) catch |err| {
                     const tokens = self.op_tokens[i];
@@ -1472,15 +1474,7 @@ const Lowerer = struct {
         };
         if (accessor == .cache_status and (std.mem.eql(u8, method, "eql") or std.mem.eql(u8, method, "eqlNoCase"))) {
             try self.expectArgs(method_token, args, 1);
-            const expected = try self.stringLiteral(args[0]);
-            const nocase = std.mem.eql(u8, method, "eqlNoCase");
-            for (plan.cache_statuses) |name| {
-                if (if (nocase) std.ascii.eqlIgnoreCase(name, expected) else std.mem.eql(u8, name, expected)) {
-                    break;
-                }
-            } else {
-                return self.failNode(args[0], "cacheStatus() is miss, hit-stale, hit-fresh, skipped or none, not \"{s}\"", .{expected});
-            }
+            try self.checkCacheStatus(args[0], std.mem.eql(u8, method, "eqlNoCase"));
         }
         if (decode and (std.mem.eql(u8, method, "exists") or std.mem.eql(u8, method, "inCidr"))) {
             return self.fail(method_token, "{s}() tests a value that decoded() doesn't change; drop decoded()", .{method});
@@ -1516,12 +1510,60 @@ const Lowerer = struct {
                 return .{ .cond = .{ .subject = subject, .match = .{ .kind = m[1], .value = try self.intern(args[0]), .nocase = m[2] } } };
             }
         }
+        if (std.mem.eql(u8, method, "oneOf") or std.mem.eql(u8, method, "oneOfNoCase")) {
+            try self.expectArgs(method_token, args, 1);
+            const nocase = method.len != "oneOf".len;
+            const id = try self.lowerStringSet(args[0], if (accessor == .cache_status) nocase else null);
+            return .{ .cond = .{ .subject = subject, .match = .{ .kind = .one_of, .value = id, .nocase = nocase } } };
+        }
         if (std.mem.eql(u8, method, "matches") or std.mem.eql(u8, method, "matchesNoCase")) {
             try self.expectArgs(method_token, args, 1);
             const id = try self.compilePattern(args[0], method.len != "matches".len);
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .regex, .value = id } } };
         }
-        return self.fail(method_token, "unknown test '{s}'; tests are exists, eql, startsWith, endsWith, contains and matches, each also NoCase, and inCidr", .{method});
+        return self.fail(method_token, "unknown test '{s}'; tests are exists, eql, oneOf, startsWith, endsWith, contains and matches, each also NoCase, and inCidr", .{method});
+    }
+
+    /// Fails unless node names a cache status cacheStatus() can take, so
+    /// that a typo isn't a test that is always false.
+    fn checkCacheStatus(self: *Lowerer, node: Node.Index, nocase: bool) Error!void {
+        const expected = try self.stringLiteral(node);
+        for (plan.cache_statuses) |name| {
+            if (if (nocase) std.ascii.eqlIgnoreCase(name, expected) else std.mem.eql(u8, name, expected)) {
+                return;
+            }
+        }
+        return self.failNode(node, "cacheStatus() is miss, hit-stale, hit-fresh, skipped or none, not \"{s}\"", .{expected});
+    }
+
+    /// Lowers oneOf's argument, a tuple of string literals such as
+    /// .{ "gold", "silver" }, to an index into Plan.string_sets.
+    /// cache_status_nocase is set for a test of cacheStatus(), whose
+    /// strings must each be a cache status.
+    fn lowerStringSet(self: *Lowerer, node: Node.Index, cache_status_nocase: ?bool) Error!plan.StrId {
+        if (self.tree.nodeTag(node) == .string_literal) {
+            return self.failNode(node, "oneOf takes a tuple of strings, such as .{{ \"a\", \"b\" }}; for one string use eql", .{});
+        }
+        const elements = try self.tupleElements(node);
+        if (elements.len == 0) {
+            return self.failNode(node, "oneOf needs at least one string", .{});
+        }
+        if (plan.max_set_strings < elements.len) {
+            return self.failNode(node, "oneOf takes at most {d} strings", .{plan.max_set_strings});
+        }
+        const ids = try self.a.alloc(plan.StrId, elements.len);
+        for (elements, ids) |element, *id| {
+            if (self.tree.nodeTag(element) != .string_literal) {
+                return self.failNode(element, "oneOf lists string literals", .{});
+            }
+            if (cache_status_nocase) |nocase| {
+                try self.checkCacheStatus(element, nocase);
+            }
+            id.* = try self.intern(element);
+        }
+        const id = std.math.cast(plan.StrId, self.string_sets.items.len) orelse return self.failNode(node, "too many oneOf tests", .{});
+        try self.string_sets.append(self.a, ids);
+        return id;
     }
 
     /// The field a burrow.now().<field>() call reads, or null when node is
@@ -2736,6 +2778,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidRedirectStatus => "in remap, redirect takes 301, 302, 307 or 308",
         error.RegexOutOfRange, error.InvalidCapture => "internal error: invalid pattern or capture",
         error.InvalidCidr => "internal error: invalid address range",
+        error.InvalidStringSet => "internal error: invalid oneOf strings",
         error.InvalidDecode => "internal error: decoding a value that can't be decoded",
         error.InvalidCookie => "invalid cookie name or value",
         error.InvalidQueryParam => "invalid query parameter name or value",

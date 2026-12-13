@@ -298,6 +298,7 @@ to right, stopping as soon as the result is known.
 | Test | True when the value |
 |----|----|
 | `.eql("v")`, `.eqlNoCase("v")` | equals `v` |
+| `.oneOf(.{ "a", "b" })`, `.oneOfNoCase(.{ "a", "b" })` | equals one of the strings. The value is read once for the whole list, where `x.eql("a") or x.eql("b")` looks a header up again for each test. |
 | `.startsWith("v")`, `.startsWithNoCase("v")` | starts with `v` |
 | `.endsWith("v")`, `.endsWithNoCase("v")` | ends with `v` |
 | `.contains("v")`, `.containsNoCase("v")` | contains `v` |

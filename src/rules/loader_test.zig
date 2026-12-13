@@ -1280,6 +1280,103 @@ test "clientIp and inCidr are checked when the rules load" {
     }
 }
 
+test "oneOf: the value equals one of the strings, read once" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-Tier").oneOf(.{ "gold", "silver", "bronze" })) {
+        \\        req.setHeader("X-Paid", "1");
+        \\    }
+        \\    if (req.header("X-Tier").oneOfNoCase(.{"GOLD"})) {
+        \\        req.setHeader("X-Gold", "1");
+        \\    }
+        \\    if (!req.method().oneOf(.{ "GET", "HEAD" })) {
+        \\        req.setHeader("X-Writes", "1");
+        \\    }
+        \\    if (req.path().decoded().oneOf(.{ "a b", "c" })) {
+        \\        req.setHeader("X-Path", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    const Case = struct {
+        description: []const u8,
+        tier: ?[]const u8,
+        method: []const u8,
+        path: []const u8,
+        is_paid: bool,
+        is_gold: bool,
+        writes: bool,
+        path_hit: bool,
+    };
+    const cases = [_]Case{
+        .{ .description = "the last string", .tier = "bronze", .method = "GET", .path = "x", .is_paid = true, .is_gold = false, .writes = false, .path_hit = false },
+        .{ .description = "the first string", .tier = "gold", .method = "HEAD", .path = "x", .is_paid = true, .is_gold = true, .writes = false, .path_hit = false },
+        .{ .description = "case matters without NoCase", .tier = "Gold", .method = "GET", .path = "x", .is_paid = false, .is_gold = true, .writes = false, .path_hit = false },
+        .{ .description = "a prefix of a string is not equal", .tier = "gol", .method = "GET", .path = "x", .is_paid = false, .is_gold = false, .writes = false, .path_hit = false },
+        .{ .description = "a missing header matches nothing", .tier = null, .method = "POST", .path = "x", .is_paid = false, .is_gold = false, .writes = true, .path_hit = false },
+        .{ .description = "a decoded path", .tier = null, .method = "GET", .path = "a%20b", .is_paid = false, .is_gold = false, .writes = false, .path_hit = true },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.method = c.method;
+        req.path = c.path;
+        if (c.tier) |tier| {
+            try host.addField(.client_request, "X-Tier", tier);
+        }
+        const result = runRemap(&rules, &host);
+        try testing.expectEqual(interp.Outcome.completed, result.outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.is_paid)), host.values(.client_request, "X-Paid", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.is_gold)), host.values(.client_request, "X-Gold", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.writes)), host.values(.client_request, "X-Writes", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.path_hit)), host.values(.client_request, "X-Path", &buf).len);
+    }
+}
+
+test "oneOf looks a header up once for the whole set" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.header("X-H").oneOf(.{ "a", "b", "v" })) {
+        \\        req.setHeader("X-Hit", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    try host.addField(.client_request, "X-H", "v");
+    try host.addField(.client_request, "X-Hit", "0");
+    _ = runRemap(&rules, &host);
+    try expectHeader(&host, .client_request, "X-Hit", &.{"1"});
+    // One lookup for the test and one for setHeader's own.
+    try testing.expectEqual(@as(usize, 2), host.field_finds);
+}
+
+test "oneOf and cacheStatus().oneOf are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cached = "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (req.path().oneOf(.{})) {}\n}", 3, "oneOf needs at least one string" },
+        .{ head ++ "if (req.path().oneOf(\"a\")) {}\n}", 3, "for one string use eql" },
+        .{ head ++ "if (req.path().oneOf(.{ \"a\", req.host() })) {}\n}", 3, "oneOf lists string literals" },
+        .{ head ++ "if (req.path().oneOf(.{\"a\"}, .{\"b\"})) {}\n}", 3, "takes 1 argument(s)" },
+        .{ cached ++ "if (burrow.cacheStatus().oneOf(.{ \"hit-fresh\", \"hit\" })) { resp.setHeader(\"X\", \"1\"); }\n}", 3, "not \"hit\"" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "decoded(): conditions and values see the value percent-decoded once" {
     const source =
         \\const burrow = @import("burrow");

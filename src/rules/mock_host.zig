@@ -95,6 +95,8 @@ effective_text: [64]u8 = undefined,
 /// What now() returns: seconds since 1970 UTC; now_calls counts the reads.
 now_seconds: i64 = 0,
 now_calls: usize = 0,
+/// How many times fieldFind looked a field up.
+field_finds: usize = 0,
 /// What cacheStatus() returns.
 cache_status: []const u8 = "none",
 /// How many times increment() added to each counter, by index.
@@ -298,6 +300,7 @@ pub fn hdrRelease(self: *MockHost, hdr: Hdr) void {
 
 pub fn fieldFind(self: *MockHost, hdr: Hdr, name: []const u8) Error!?Field {
     try self.tick();
+    self.field_finds += 1;
     return self.findFrom(hdr, name, 0);
 }
 

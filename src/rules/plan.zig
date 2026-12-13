@@ -74,6 +74,8 @@ pub const MatchKind = enum(u8) {
     regex,
     /// The client address is in one of the ranges Plan.cidr_lists[value].
     cidr,
+    /// The subject equals one of the strings Plan.string_sets[value].
+    one_of,
 };
 
 /// An address range: an IPv4 or IPv6 network and its prefix length.
@@ -124,10 +126,14 @@ pub const Cidr = struct {
 /// Upper bound on the ranges one inCidr test lists.
 pub const max_cidrs = 1024;
 
+/// Upper bound on the strings one oneOf test lists.
+pub const max_set_strings = 1024;
+
 /// How a condition compares its subject against a literal or a pattern.
 pub const Match = struct {
     kind: MatchKind,
-    /// Index into Plan.strings, or for regex into Plan.regexes.
+    /// Index into Plan.strings; for regex into Plan.regexes, for cidr into
+    /// Plan.cidr_lists and for one_of into Plan.string_sets.
     value: StrId = 0,
     nocase: bool = false,
 };
@@ -883,6 +889,8 @@ pub const Plan = struct {
     regexes: []const Regex = &.{},
     captures: []const Capture = &.{},
     cidr_lists: []const []const Cidr = &.{},
+    /// The strings each oneOf test compares against, as Plan.strings ids.
+    string_sets: []const []const StrId = &.{},
     on_error: ErrorPolicy = .fail_closed,
 };
 
@@ -932,6 +940,7 @@ pub const ValidationError = error{
     RegexOutOfRange,
     InvalidCapture,
     InvalidCidr,
+    InvalidStringSet,
     InvalidDecode,
     InvalidCookie,
     InvalidQueryParam,
@@ -1120,6 +1129,18 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                         if (@as(u8, if (range.v4) 32 else 128) < range.prefix) {
                             return error.InvalidCidr;
                         }
+                    }
+                },
+                .one_of => {
+                    if (plan.string_sets.len <= c.match.value) {
+                        return error.InvalidStringSet;
+                    }
+                    const set = plan.string_sets[c.match.value];
+                    if (set.len == 0 or max_set_strings < set.len) {
+                        return error.InvalidStringSet;
+                    }
+                    for (set) |id| {
+                        _ = try string(plan, id);
                     }
                 },
                 else => _ = try string(plan, c.match.value),
@@ -1597,17 +1618,23 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
 fn validateCacheStatusMatch(plan: Plan, match: Match) ValidationError!void {
     switch (match.kind) {
         .exists, .cidr => return error.InvalidCacheStatus,
-        .equals => {
-            const expected = try string(plan, match.value);
-            for (cache_statuses) |name| {
-                if (if (match.nocase) std.ascii.eqlIgnoreCase(name, expected) else std.mem.eql(u8, name, expected)) {
-                    return;
-                }
+        .equals => try validateCacheStatusName(match.nocase, try string(plan, match.value)),
+        .one_of => {
+            for (plan.string_sets[match.value]) |id| {
+                try validateCacheStatusName(match.nocase, try string(plan, id));
             }
-            return error.InvalidCacheStatus;
         },
         else => {},
     }
+}
+
+fn validateCacheStatusName(nocase: bool, expected: []const u8) ValidationError!void {
+    for (cache_statuses) |name| {
+        if (if (nocase) std.ascii.eqlIgnoreCase(name, expected) else std.mem.eql(u8, name, expected)) {
+            return;
+        }
+    }
+    return error.InvalidCacheStatus;
 }
 
 /// A cookie is read from or written to a request the hook can read.
@@ -1845,6 +1872,30 @@ test "validate rejects bad table references and header text" {
 
     const space_name = [_]Op{.{ .rm_header = .{ .target = .client_request, .name = 3 } }};
     try expectInvalid(error.InvalidHeaderName, .{ .hook = .remap, .ops = &space_name, .strings = &strings, .parts = &.{} }, 0);
+}
+
+test "validate bounds oneOf by its sets, and each set by the strings" {
+    const strings = [_][]const u8{ "X-T", "gold", "silver", "hit-fresh", "hit" };
+    var diag: Diagnostic = .{};
+    const sets = [_][]const StrId{ &.{ 1, 2 }, &.{}, &.{ 1, 9 }, &.{3}, &.{ 3, 4 } };
+    const header: Subject = .{ .header = .{ .target = .client_request, .name = 0 } };
+    const ok = [_]Op{.{ .cond = .{ .subject = header, .match = .{ .kind = .one_of, .value = 0 } } }};
+    try validate(.{ .hook = .remap, .ops = &ok, .strings = &strings, .parts = &.{}, .string_sets = &sets }, &diag);
+
+    const Case = struct { description: []const u8, subject: Subject, set: StrId, hook: Hook, expected: ValidationError };
+    const cases = [_]Case{
+        .{ .description = "no such set", .subject = header, .set = 5, .hook = .remap, .expected = error.InvalidStringSet },
+        .{ .description = "an empty set", .subject = header, .set = 1, .hook = .remap, .expected = error.InvalidStringSet },
+        .{ .description = "a string out of range", .subject = header, .set = 2, .hook = .remap, .expected = error.StringOutOfRange },
+        .{ .description = "a name cacheStatus never takes", .subject = .cache_status, .set = 4, .hook = .send_response, .expected = error.InvalidCacheStatus },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        const ops = [_]Op{.{ .cond = .{ .subject = c.subject, .match = .{ .kind = .one_of, .value = c.set } } }};
+        try expectInvalid(c.expected, .{ .hook = c.hook, .ops = &ops, .strings = &strings, .parts = &.{}, .string_sets = &sets }, 0);
+    }
+    const cache_ok = [_]Op{.{ .cond = .{ .subject = .cache_status, .match = .{ .kind = .one_of, .value = 3 } } }};
+    try validate(.{ .hook = .send_response, .ops = &cache_ok, .strings = &strings, .parts = &.{}, .string_sets = &sets }, &diag);
 }
 
 test "each hook reads the client request and its own message, and writes only its own message" {

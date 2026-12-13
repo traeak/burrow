@@ -557,6 +557,7 @@ fn Context(comptime Host: type) type {
                 },
                 .regex => return self.testSubject(match, capture, addr.text),
                 .exists => return true,
+                .one_of => return self.inSet(match, addr.text),
                 else => return matches(match, addr.text, try self.str(match.value)),
             }
         }
@@ -615,10 +616,29 @@ fn Context(comptime Host: type) type {
             if (match.kind == .regex) {
                 return self.testSubject(match, capture, subject);
             }
+            if (match.kind == .one_of) {
+                return self.inSet(match, subject);
+            }
             if (match.kind == .exists or match.kind == .cidr) {
                 return error.InvalidPlan;
             }
             return matches(match, subject, try self.str(match.value));
+        }
+
+        /// Whether subject equals one of the strings of a oneOf test. The
+        /// subject is read once for the whole set, where an or of eql
+        /// tests would look a header up again for each.
+        fn inSet(self: *Self, match: Match, subject: []const u8) Error!bool {
+            if (self.plan.string_sets.len <= match.value) {
+                return error.InvalidPlan;
+            }
+            for (self.plan.string_sets[match.value]) |id| {
+                const expected = try self.str(id);
+                if (if (match.nocase) std.ascii.eqlIgnoreCase(subject, expected) else std.mem.eql(u8, subject, expected)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// subject is valid only until the next host call, so a match's
@@ -1095,8 +1115,8 @@ fn matches(match: Match, subject: []const u8, expected: []const u8) bool {
         .prefix => if (match.nocase) std.ascii.startsWithIgnoreCase(subject, expected) else std.mem.startsWith(u8, subject, expected),
         .suffix => if (match.nocase) std.ascii.endsWithIgnoreCase(subject, expected) else std.mem.endsWith(u8, subject, expected),
         .contains => if (match.nocase) contains(subject, expected, true) else contains(subject, expected, false),
-        // testSubject matches patterns itself and never gets here.
-        .regex, .cidr => false,
+        // testSubject, evalClientIp and inSet handle these and never get here.
+        .regex, .cidr, .one_of => false,
     };
 }
 
