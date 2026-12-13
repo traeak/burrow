@@ -305,6 +305,9 @@ pub const Store = struct {
     /// Records with a lower seq may have been overwritten: the write limit,
     /// moved before the writer overwrites them.
     oldest_live: std.atomic.Value(u64) = .init(1),
+    /// A copy of `oldest_live` that burrows reading this store from
+    /// another process check (`View`): written with it, before it.
+    limit_mirror: ?*std.atomic.Value(u64) = null,
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
     /// Checkpoints the writer wrote before passing the last one's head.
@@ -678,7 +681,7 @@ pub const Store = struct {
             s.front = 0;
         }
         const oldest = if (s.front < s.order.items.len) s.order.items[s.front].seq else seq;
-        s.oldest_live.store(oldest, .release);
+        s.setOldestLive(oldest);
     }
 
     /// The end of the log: a `pad` record says the rest is skipped (none
@@ -904,7 +907,7 @@ pub const Store = struct {
         std.mem.sort(Live, s.order.items, {}, Live.bySeq);
         s.head = if (b.c.head == s.sb.log_end) s.sb.log_start else b.c.head;
         s.next_seq = b.c.next_seq;
-        s.oldest_live.store(if (s.order.items.len > 0) s.order.items[0].seq else s.next_seq, .release);
+        s.setOldestLive(if (s.order.items.len > 0) s.order.items[0].seq else s.next_seq);
         s.ckpt_gen = b.c.gen;
         s.recovery = .{ .gen = b.c.gen };
         try s.replay();
@@ -1019,6 +1022,27 @@ pub const Store = struct {
 
     // ------------------------------------------------------------ reading
 
+    fn setOldestLive(s: *Store, v: u64) void {
+        if (s.limit_mirror) |m| m.store(v, .release);
+        s.oldest_live.store(v, .release);
+    }
+
+    /// Mirrors `oldest_live` into `m` from now on (memory another process
+    /// maps: `View.oldest_live`).
+    pub fn mirrorLimit(s: *Store, m: *std.atomic.Value(u64)) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        m.store(s.oldest_live.load(.acquire), .release);
+        s.limit_mirror = m;
+    }
+
+    /// Stops mirroring `oldest_live` (before the memory goes).
+    pub fn unmirrorLimit(s: *Store) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.limit_mirror = null;
+    }
+
     /// Whether the record `seq` can still be trusted: the writer has not
     /// reached it. Checked after every read.
     pub fn stillValid(s: *const Store, seq: u64) bool {
@@ -1026,19 +1050,14 @@ pub const Store = struct {
         return seq >= s.oldest_live.load(.acquire);
     }
 
-    pub const Found = struct {
-        seq: u64,
-        /// The record holding the body (`seq`, or an update's body's).
-        body_seq: u64,
-        hash: KeyHash,
-        meta: Meta,
-        /// Where the body starts in the store, and its length and CRC.
-        body_off: u64,
-        body_len: u64,
-        body_crc: u32,
-    };
+    /// What reading the store needs, apart from its index.
+    pub fn view(s: *Store) View {
+        return .{ .io = s.io, .file = s.file, .store_id = s.sb.store_id, .verify_bodies = s.verify_bodies, .oldest_live = &s.oldest_live, .hooks = s.hooks };
+    }
 
-    pub const GetError = error{OutOfMemory} || Io.File.ReadPositionalError;
+    pub const Found = View.Found;
+
+    pub const GetError = View.GetError;
 
     /// `key`'s object, or null: not stored, overwritten, or found damaged
     /// (then dropped). Metadata strings are allocated with `arena`.
@@ -1049,62 +1068,17 @@ pub const Store = struct {
             defer s.lock.unlock(s.io);
             break :blk s.index.get(hash) orelse return null;
         };
-        // Header, key and metadata: usually within the first read.
-        var buf = try arena.alloc(u8, @intCast(@min(e.len, 16 * 1024)));
-        var got = try s.file.readPositionalAll(s.io, buf, e.off);
-        var h: Header = undefined;
-        var retried = false;
-        while (true) {
-            // The body's record is the older one (an update's): checking it
-            // checks both.
-            if (!s.stillValid(e.body_seq)) return null;
-            // Less than a header: the store ends early.
-            if (got < format.header_len) return s.damaged(hash, e.seq);
-            h = s.checkPrefix(buf[0..got]) catch |err| switch (err) {
-                error.Short => {
-                    // Read again, once, as long as the header says.
-                    const want = Header.decode(buf[0..format.header_len]) catch return s.damaged(hash, e.seq);
-                    if (retried or want.prefixLen() > e.len) return s.damaged(hash, e.seq);
-                    retried = true;
-                    buf = try arena.alloc(u8, @intCast(want.prefixLen()));
-                    got = try s.file.readPositionalAll(s.io, buf, e.off);
-                    continue;
-                },
-                else => return s.damaged(hash, e.seq),
-            };
-            break;
-        }
-        const k = buf[format.header_len..][0..h.key_len];
-        if (!s.hooks.skip_header_check) {
-            const kind_ok = switch (h.kind) {
-                .object => e.body_seq == e.seq,
-                .update => h.body_seq == e.body_seq and h.body_off == e.body_off,
-                else => false,
-            };
-            if (h.seq != e.seq or !kind_ok or !std.mem.eql(u8, k, key) or h.recordLen() != e.len) return s.damaged(hash, e.seq);
-        }
-        const meta_bytes = buf[format.header_len + h.key_len ..][0..h.meta_len];
-        const meta = Meta.decode(arena, meta_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return s.damaged(hash, e.seq),
-        };
-        return .{
-            .seq = e.seq,
-            .body_seq = e.body_seq,
-            .hash = hash,
-            .meta = meta,
-            .body_off = if (h.kind == .update) h.body_at else e.off + h.prefixLen(),
-            .body_len = h.body_len,
-            .body_crc = h.body_crc,
+        return s.view().readEntry(arena, key, e) catch |err| switch (err) {
+            error.Damaged => s.damaged(hash, e.seq),
+            else => |x| x,
         };
     }
 
-    fn checkPrefix(s: *const Store, b: []const u8) !Header {
-        if (!s.hooks.skip_header_check) return format.checkPrefix(b, s.sb.store_id);
-        if (b.len < format.header_len) return error.Short;
-        const h = try Header.decode(b[0..format.header_len]);
-        if (b.len < h.prefixLen()) return error.Short;
-        return h;
+    /// The entry for `key`, if any.
+    pub fn entryOf(s: *Store, key: []const u8) ?Entry {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return s.index.get(keyHash(key));
     }
 
     /// A record that failed its checks while still valid: dropped from the
@@ -1125,12 +1099,116 @@ pub const Store = struct {
 
     /// Reads a found object's body, in pieces as the caller sends it.
     pub fn bodyReader(s: *Store, f: Found) BodyReader {
-        return .{ .store = s, .seq = f.seq, .body_seq = f.body_seq, .hash = f.hash, .at = f.body_off, .end = f.body_off + f.body_len, .want_crc = f.body_crc };
+        var r = s.view().bodyReader(f);
+        r.store = s;
+        return r;
+    }
+};
+
+/// Reading records, given where they are: the store's file, its id, and
+/// its write limit. A burrow reading a cache process's store
+/// (docs/shared-cache.md) has one of its own: the file passed to it, and
+/// the limit in memory the cache process shares (`Store.mirrorLimit`).
+pub const View = struct {
+    io: Io,
+    file: Io.File,
+    store_id: format.StoreId,
+    verify_bodies: bool,
+    oldest_live: *const std.atomic.Value(u64),
+    /// Tests' (`skip_recheck`, `skip_header_check`).
+    hooks: Hooks = .{},
+
+    pub const Found = struct {
+        seq: u64,
+        /// The record holding the body (`seq`, or an update's body's).
+        body_seq: u64,
+        hash: KeyHash,
+        meta: Meta,
+        /// Where the body starts in the store, and its length and CRC.
+        body_off: u64,
+        body_len: u64,
+        body_crc: u32,
+    };
+
+    pub const GetError = error{OutOfMemory} || Io.File.ReadPositionalError;
+
+    pub fn stillValid(v: *const View, seq: u64) bool {
+        if (v.hooks.skip_recheck) return true;
+        return seq >= v.oldest_live.load(.acquire);
+    }
+
+    /// The record of `key`'s entry `e`: null if overwritten, Damaged if it
+    /// fails its checks while still valid. Metadata strings are allocated
+    /// with `arena`.
+    pub fn readEntry(v: *const View, arena: std.mem.Allocator, key: []const u8, e: Entry) (GetError || error{Damaged})!?Found {
+        const hash = keyHash(key);
+        // Header, key and metadata: usually within the first read.
+        var buf = try arena.alloc(u8, @intCast(@min(e.len, 16 * 1024)));
+        var got = try v.file.readPositionalAll(v.io, buf, e.off);
+        var h: Header = undefined;
+        var retried = false;
+        while (true) {
+            // The body's record is the older one (an update's): checking it
+            // checks both.
+            if (!v.stillValid(e.body_seq)) return null;
+            // Less than a header: the store ends early.
+            if (got < format.header_len) return error.Damaged;
+            h = v.checkPrefix(buf[0..got]) catch |err| switch (err) {
+                error.Short => {
+                    // Read again, once, as long as the header says.
+                    const want = Header.decode(buf[0..format.header_len]) catch return error.Damaged;
+                    if (retried or want.prefixLen() > e.len) return error.Damaged;
+                    retried = true;
+                    buf = try arena.alloc(u8, @intCast(want.prefixLen()));
+                    got = try v.file.readPositionalAll(v.io, buf, e.off);
+                    continue;
+                },
+                else => return error.Damaged,
+            };
+            break;
+        }
+        const k = buf[format.header_len..][0..h.key_len];
+        if (!v.hooks.skip_header_check) {
+            const kind_ok = switch (h.kind) {
+                .object => e.body_seq == e.seq,
+                .update => h.body_seq == e.body_seq and h.body_off == e.body_off,
+                else => false,
+            };
+            if (h.seq != e.seq or !kind_ok or !std.mem.eql(u8, k, key) or h.recordLen() != e.len) return error.Damaged;
+        }
+        const meta_bytes = buf[format.header_len + h.key_len ..][0..h.meta_len];
+        const meta = Meta.decode(arena, meta_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Damaged,
+        };
+        return .{
+            .seq = e.seq,
+            .body_seq = e.body_seq,
+            .hash = hash,
+            .meta = meta,
+            .body_off = if (h.kind == .update) h.body_at else e.off + h.prefixLen(),
+            .body_len = h.body_len,
+            .body_crc = h.body_crc,
+        };
+    }
+
+    fn checkPrefix(v: *const View, b: []const u8) !Header {
+        if (!v.hooks.skip_header_check) return format.checkPrefix(b, v.store_id);
+        if (b.len < format.header_len) return error.Short;
+        const h = try Header.decode(b[0..format.header_len]);
+        if (b.len < h.prefixLen()) return error.Short;
+        return h;
+    }
+
+    pub fn bodyReader(v: View, f: Found) BodyReader {
+        return .{ .view = v, .seq = f.seq, .body_seq = f.body_seq, .hash = f.hash, .at = f.body_off, .end = f.body_off + f.body_len, .want_crc = f.body_crc };
     }
 };
 
 pub const BodyReader = struct {
-    store: *Store,
+    view: View,
+    /// The store a damaged record is dropped from, when read in-process.
+    store: ?*Store = null,
     /// The entry's record, and the one holding the body.
     seq: u64,
     body_seq: u64,
@@ -1158,15 +1236,18 @@ pub const BodyReader = struct {
     pub fn read(r: *BodyReader, dest: []u8) Error!usize {
         if (r.at == r.end or dest.len == 0) return 0;
         const n: usize = @intCast(@min(dest.len, r.end - r.at));
-        const got = try r.store.file.readPositionalAll(r.store.io, dest[0..n], r.at);
-        if (!r.store.stillValid(r.body_seq)) return error.Overwritten;
+        const v = &r.view;
+        const got = try v.file.readPositionalAll(v.io, dest[0..n], r.at);
+        if (!v.stillValid(r.body_seq)) return error.Overwritten;
         if (got != n) return error.Truncated;
-        const verify = r.store.verify_bodies and !r.store.hooks.skip_header_check;
+        const verify = v.verify_bodies and !v.hooks.skip_header_check;
         if (verify) r.crc.update(dest[0..n]);
         r.at += n;
         if (verify and r.at == r.end and r.crc.final() != r.want_crc) {
-            r.store.dropIfSeq(r.hash, r.seq);
-            _ = r.store.corrupt.fetchAdd(1, .monotonic);
+            if (r.store) |s| {
+                s.dropIfSeq(r.hash, r.seq);
+                _ = s.corrupt.fetchAdd(1, .monotonic);
+            }
             return error.BodyCorrupt;
         }
         return n;
@@ -1208,6 +1289,35 @@ fn readAll(gpa: std.mem.Allocator, r: *BodyReader) ![]u8 {
         at += n;
     }
     return out;
+}
+
+test "the write limit's mirror follows it; a view over it sees an overwritten record as such; control: a mirror left behind" {
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    var mirror: std.atomic.Value(u64) = .init(0);
+    t.store.mirrorLimit(&mirror);
+    defer t.store.unmirrorLimit();
+    try testing.expectEqual(t.store.oldest_live.load(.acquire), mirror.load(.acquire));
+    var stale: std.atomic.Value(u64) = .init(mirror.load(.acquire));
+    const body = try testing.allocator.alloc(u8, 64 << 10);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    _ = try t.store.put("GET http://k/first", testMeta(200), body);
+    const e = t.store.entryOf("GET http://k/first").?;
+    // Around the log: the first record is overwritten.
+    var kb: [32]u8 = undefined;
+    for (0..100) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://f/{d}", .{i}), testMeta(200), body);
+    try testing.expectEqual(t.store.oldest_live.load(.acquire), mirror.load(.acquire));
+    try testing.expect(mirror.load(.acquire) > e.seq);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var v = t.store.view();
+    v.oldest_live = &mirror;
+    try testing.expect(try v.readEntry(arena_state.allocator(), "GET http://k/first", e) == null);
+    // The control: a limit that did not move takes the bytes there for
+    // the record, and only its checks catch it.
+    v.oldest_live = &stale;
+    try testing.expectError(error.Damaged, v.readEntry(arena_state.allocator(), "GET http://k/first", e));
 }
 
 test "format refuses what is there, and open refuses what is not a store" {
@@ -1398,7 +1508,7 @@ const MidWrite = struct {
         const r = m.reader orelse return;
         if (m.result != null) return;
         // Only once the write has reached the reader's place.
-        if (r.store.head > r.at or r.store.head + 300 * 1024 <= r.at) return;
+        if (r.store.?.head > r.at or r.store.?.head + 300 * 1024 <= r.at) return;
         m.result = r.read(&m.buf);
     }
 };

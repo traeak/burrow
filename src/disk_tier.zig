@@ -396,18 +396,24 @@ pub const DiskTier = struct {
     /// as a queue hit then, so `promote` takes it.
     fn rewriteIfOld(t: *DiskTier, key: []const u8, hash: KeyHash, hit: Hit) Hit {
         if (t.opts.rewrite_window_pct == 0) return hit;
-        const window = t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
-        const obj = hit.obj;
-        const bytes = obj.body.len + key.len;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
-        if (t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes / 2) return hit;
-        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.seq, window)) return hit;
-        const job = t.gpa.create(Job) catch return hit;
+        const job = t.queueRewrite(key, hash, hit.from.seq, hit.obj) orelse return hit;
+        if (t.opts.rewrite_hit_as_seq) return hit;
+        return .{ .obj = hit.obj, .from = .{ .job = job } };
+    }
+
+    /// Under `mutex`: queues `obj`, `key`'s record `seq`, to be written
+    /// again if it is about to be overwritten, the queue under half full
+    /// and the key unchanged.
+    fn queueRewrite(t: *DiskTier, key: []const u8, hash: KeyHash, seq: u64, obj: *CacheObj) ?*Job {
+        if (!t.wouldRewrite(key, hash, seq, obj.body.len)) return null;
+        const bytes = obj.body.len + key.len;
+        const job = t.gpa.create(Job) catch return null;
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
                 t.gpa.destroy(job);
-                return hit;
+                return null;
             },
             .hash = hash,
             .obj = obj.retain(),
@@ -417,14 +423,58 @@ pub const DiskTier = struct {
             obj.release();
             t.gpa.free(job.key);
             t.gpa.destroy(job);
-            return hit;
+            return null;
         };
         t.queue.append(&job.node);
         t.queued_bytes += bytes;
         _ = t.counters.rewrites.fetchAdd(1, .monotonic);
         t.cond.signal(t.io);
-        if (t.opts.rewrite_hit_as_seq) return hit;
-        return .{ .obj = obj, .from = .{ .job = job } };
+        return job;
+    }
+
+    /// Under `mutex`: whether `key`'s record `seq`, a body of `body_len`,
+    /// would be rewritten.
+    fn wouldRewrite(t: *DiskTier, key: []const u8, hash: KeyHash, seq: u64, body_len: usize) bool {
+        if (t.opts.rewrite_window_pct == 0) return false;
+        const window = t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
+        if (t.stopping.load(.acquire) or t.queued_bytes + body_len + key.len > t.opts.queue_bytes / 2) return false;
+        return t.pending.get(hash) == null and t.store.nearEviction(key, seq, window);
+    }
+
+    /// Where `key`'s object is, for a reader in another process
+    /// (docs/shared-cache.md): the object itself while it waits in the
+    /// queue, else its entry, and whether, once read, it should be
+    /// written again (`rewrite`). Counted as `find` counts, a hit when
+    /// located (a read that then fails is the reader's to count).
+    pub const Located = union(enum) {
+        queued: *CacheObj,
+        record: struct { entry: disk.store.Entry, rewrite: bool },
+    };
+
+    pub fn locate(t: *DiskTier, key: []const u8) ?Located {
+        const hash = disk.store.keyHash(key);
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.pending.get(hash)) |job| {
+            _ = t.counters.queued_hits.fetchAdd(1, .monotonic);
+            return .{ .queued = job.obj.?.retain() };
+        }
+        const e = t.store.entryOf(key) orelse {
+            _ = t.counters.misses.fetchAdd(1, .monotonic);
+            return null;
+        };
+        _ = t.counters.hits.fetchAdd(1, .monotonic);
+        // The body's length is not known here: the record's stands for it.
+        return .{ .record = .{ .entry = e, .rewrite = t.wouldRewrite(key, hash, e.seq, @intCast(e.len)) } };
+    }
+
+    /// A located record's object, read by another process: queued to be
+    /// written again if `seq` is still the key's and about to be
+    /// overwritten (`rewriteIfOld`).
+    pub fn rewrite(t: *DiskTier, key: []const u8, seq: u64, obj: *CacheObj) void {
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        _ = t.queueRewrite(key, disk.store.keyHash(key), seq, obj);
     }
 
     /// Keeps a hit in `mem` (`MemCache.add`), unless the key has changed
@@ -452,44 +502,11 @@ pub const DiskTier = struct {
             _ = t.counters.misses.fetchAdd(1, .monotonic);
             return null;
         };
-        if (f.body_len > t.opts.max_body) return t.readFailed();
-        const m = f.meta;
-        // The body is read into the object itself: no copy after.
-        const made = try CacheObj.createUnfilled(t.gpa, .{
-            .body = "",
-            .req_fields = m.req_fields,
-            .resp_fields = m.resp_fields,
-            .code = m.code,
-            .origin_code = m.origin_code,
-            .proxy = m.proxy,
-            .request_time = m.request_time,
-            .response_time = m.response_time,
-            .storable = m.storable,
-        }, @intCast(f.body_len));
-        const obj = made.obj;
-        errdefer obj.release();
-        const body = made.body;
-        var r = t.store.bodyReader(f);
-        var n: usize = 0;
-        while (n < body.len) {
-            const got = r.read(body[n..]) catch |err| switch (err) {
-                error.Overwritten, error.BodyCorrupt, error.Truncated => {
-                    obj.release();
-                    return t.readFailed();
-                },
-                else => |e| return e,
-            };
-            if (got == 0) {
-                obj.release();
-                return t.readFailed();
-            }
-            n += got;
-        }
-        // An empty body's CRC is checked by no read.
-        if (body.len == 0 and t.opts.verify_bodies and f.body_crc != disk.format.Crc.hash("")) {
-            obj.release();
-            return t.readFailed();
-        }
+        const obj = readObject(t.gpa, t.store.bodyReader(f), f, t.opts.max_body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => return t.readFailed(),
+            else => |e| return e,
+        };
         const seq = f.seq;
         _ = t.counters.hits.fetchAdd(1, .monotonic);
         return .{ .obj = obj, .from = .{ .seq = seq } };
@@ -676,6 +693,42 @@ pub const DiskTier = struct {
 /// (all a later request is matched on), and Authorization's presence
 /// (it decides whether the response may be stored, RFC 9111 §3.5), with
 /// its value only if Vary names it. Cookies and credentials stay off disk.
+/// The object of a found record, its body read into it through `r` (and
+/// checked, as `r` checks it). Unreadable: overwritten while read,
+/// damaged, short, or past `max_body`.
+pub fn readObject(gpa: std.mem.Allocator, r_in: disk.store.BodyReader, f: disk.store.View.Found, max_body: u64) (error{ OutOfMemory, Unreadable } || Io.File.ReadPositionalError)!*CacheObj {
+    if (f.body_len > max_body) return error.Unreadable;
+    var r = r_in;
+    const m = f.meta;
+    // The body is read into the object itself: no copy after.
+    const made = try CacheObj.createUnfilled(gpa, .{
+        .body = "",
+        .req_fields = m.req_fields,
+        .resp_fields = m.resp_fields,
+        .code = m.code,
+        .origin_code = m.origin_code,
+        .proxy = m.proxy,
+        .request_time = m.request_time,
+        .response_time = m.response_time,
+        .storable = m.storable,
+    }, @intCast(f.body_len));
+    const obj = made.obj;
+    errdefer obj.release();
+    const body = made.body;
+    var n: usize = 0;
+    while (n < body.len) {
+        const got = r.read(body[n..]) catch |err| switch (err) {
+            error.Overwritten, error.BodyCorrupt, error.Truncated => return error.Unreadable,
+            else => |e| return e,
+        };
+        if (got == 0) return error.Unreadable;
+        n += got;
+    }
+    // An empty body's CRC is checked by no read.
+    if (body.len == 0 and r.view.verify_bodies and f.body_crc != disk.format.Crc.hash("")) return error.Unreadable;
+    return obj;
+}
+
 pub fn diskRequestFields(arena: std.mem.Allocator, req: []const Field, resp: []const Field) ![]const Field {
     var out: std.ArrayList(Field) = .empty;
     var auth_named = false;

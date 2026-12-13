@@ -422,6 +422,16 @@ pub const DiskSet = struct {
         return set.of(key).find(key);
     }
 
+    /// Where `key`'s object is (`DiskTier.locate`), and in which store.
+    pub fn locate(set: *DiskSet, key: []const u8) struct { tier: u32, at: ?DiskTier.Located } {
+        const i = set.tierOf(key);
+        return .{ .tier = i, .at = set.tiers[i].locate(key) };
+    }
+
+    pub fn rewrite(set: *DiskSet, key: []const u8, seq: u64, obj: *CacheObj) void {
+        set.of(key).rewrite(key, seq, obj);
+    }
+
     pub fn promote(set: *DiskSet, key: []const u8, hit: Hit, mem: anytype) void {
         set.of(key).promote(key, hit, mem);
     }

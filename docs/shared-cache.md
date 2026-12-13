@@ -653,6 +653,45 @@ hits the numbers ask for the second data path (step 6): burrows reading
 the store's records themselves, the cache process only placing and
 locating them.
 
+## Status (step 6, reads, 2026-12-13)
+
+Disk hits are now read by the burrow: right after `hello_ok` the cache
+process passes, as SCM_RIGHTS, its stores' files and a memfd holding
+each store's write limit (`Store.mirrorLimit`: written with
+`oldest_live`, before the writer overwrites anything). A find is a
+`locate`: the cache process answers with the store and the key's entry
+(or the object itself while it waits in the queue, or a miss), and the
+burrow reads the record and checks it as the store's own readers do
+(`disk/store.zig`'s `View`: header, key, CRCs, and the limit after every
+read). A read that fails (overwritten meanwhile, damaged) is retried
+once through the socket, which also lets the cache process drop a
+damaged record. A record near eviction is sent back with `rewrite`,
+written again only if still the key's (no drop or newer keep since).
+Writes still go through the socket.
+
+Checked: hits counted as read here (control: through the socket); a
+hit near eviction sent back and rewritten; the limit's mirror follows
+it, and a view over it takes an overwritten record for one (control: a
+mirror left behind takes the bytes for the record, only its checks
+catching it); the earlier tests and tools/check-disk.sh --remote on both
+backends.
+
+Measured on strix-agent (same layout as step 5, rounds taking turns):
+
+| | in-process | cache process, step 5 | cache process, step 6 |
+|---|---|---|---|
+| disk-256k, shared CPUs | 65.6k req/s, p99 0.97 ms, 0.51 cpu-s/10k | 31.8k, 3.06 ms, 1.11 | 56.7k, 1.37 ms, 0.57 |
+| miss-1k (cpu-s/10k) | 0.113 | 0.210 | 0.183 |
+| hit-1k (control) | 1.04M | 1.05M | 1.05M |
+| one burrow, own CPUs | 48.7k | 41.6k | 48.6k, p99 1.10 ms |
+| two burrows, own CPUs | | 45.1k, p99 9.7 ms | 85.1k, p99 1.28 ms |
+
+Per 1000 disk hits (/proc/PID/stat): in-process burrow user 10.9 ms,
+system 34.7; through the cache process, burrow 12.7 and 43.4, the cache
+process 0.7 and 1.5. The cache process is no longer the bottleneck: two
+burrows get 1.75 times one. What is left, about a quarter more CPU per
+hit in the burrow on shared CPUs, is the locate's round trip.
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that

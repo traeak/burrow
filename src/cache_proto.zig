@@ -16,7 +16,16 @@
 //! tombstone is written, the cache process sends `evict` (the key) on one
 //! connection of each other burrow, and answers the drop `dropped` when
 //! each has answered `evicted` (the key gone from its memory) or has been
-//! disconnected for not answering in time. A version the other end does not
+//! disconnected for not answering in time.
+//!
+//! Disk hits are read by the burrow itself (docs/shared-cache.md, the
+//! second data path): right after `hello_ok` the cache process sends
+//! `stores`, a JSON payload and, as SCM_RIGHTS, a memfd holding each
+//! store's write limit (a u64 each, in order) then each store's file. A
+//! `locate` is answered `located` (the store, its entry, whether to send
+//! the object back with `rewrite` once read), `hit` (the object waits in
+//! the queue: sent whole) or `miss`. The burrow reads the record and
+//! checks it, the limit included, as the cache process's own readers do. A version the other end does not
 //! speak, or a name that is not the stores' label, ends the connection
 //! with an `err` frame saying why.
 //!
@@ -29,7 +38,7 @@ const std = @import("std");
 const Io = std.Io;
 const meta = @import("disk/meta.zig");
 
-pub const version: u16 = 2;
+pub const version: u16 = 3;
 
 /// Both ends' socket buffers (SO_SNDBUF, SO_RCVBUF), the kernel's limit
 /// permitting: a 256 KiB body crosses in one or two writes, not many
@@ -59,6 +68,12 @@ pub const Kind = enum(u8) {
     stats = 6,
     /// The answer to an `evict` (its id; no payload).
     evicted = 7,
+    /// Where the key's object is (a string): answered `located`, `hit` or
+    /// `miss`.
+    locate = 8,
+    /// A located object read and to be written again (key, the record's
+    /// seq as a u64, meta, body), if still the key's. Answered `ack`.
+    rewrite = 9,
 
     // The cache process's.
     hello_ok = 64,
@@ -72,6 +87,10 @@ pub const Kind = enum(u8) {
     /// Another burrow dropped the key (a string): out of memory with it,
     /// and answer `evicted`.
     evict = 71,
+    /// `Located`.
+    located = 72,
+    /// `Stores` (JSON), with the files (above).
+    stores = 73,
     _,
 };
 
@@ -191,10 +210,88 @@ pub fn readHello(r: *Io.Reader, gpa: std.mem.Allocator, h: Header) ReadError!Hel
     return .{ .version = v, .name = name, .instance = instance };
 }
 
+/// A `located` answer: which store, its entry for the key, and whether to
+/// `rewrite`.
+pub const Located = struct {
+    tier: u32,
+    rewrite: bool,
+    seq: u64,
+    off: u64,
+    len: u64,
+    body_seq: u64,
+    body_off: u64,
+
+    pub const len_bytes = 48;
+
+    pub fn encode(l: Located) [len_bytes]u8 {
+        var b: [len_bytes]u8 = @splat(0);
+        std.mem.writeInt(u32, b[0..4], l.tier, .little);
+        b[4] = @intFromBool(l.rewrite);
+        inline for (.{ "seq", "off", "len", "body_seq", "body_off" }, 0..) |f, i|
+            std.mem.writeInt(u64, b[8 + i * 8 ..][0..8], @field(l, f), .little);
+        return b;
+    }
+
+    pub fn decode(b: *const [len_bytes]u8) Located {
+        var l: Located = .{ .tier = std.mem.readInt(u32, b[0..4], .little), .rewrite = b[4] != 0, .seq = 0, .off = 0, .len = 0, .body_seq = 0, .body_off = 0 };
+        inline for (.{ "seq", "off", "len", "body_seq", "body_off" }, 0..) |f, i|
+            @field(l, f) = std.mem.readInt(u64, b[8 + i * 8 ..][0..8], .little);
+        return l;
+    }
+};
+
+/// A `stores` frame's JSON: each store's id (hex), in the files' order,
+/// and whether bodies are checked against their CRCs.
+pub const Stores = struct {
+    verify_bodies: bool,
+    store_ids: []const []const u8,
+};
+
+/// The most stores one `stores` frame passes.
+pub const max_stores = 64;
+
+/// SCM_RIGHTS control data passing `fds`, in `buf`.
+pub fn rightsControl(buf: []align(Io.net.cmsg_align) u8, fds: []const std.posix.fd_t) []const u8 {
+    const data_len = fds.len * @sizeOf(std.posix.fd_t);
+    const hdr: *align(Io.net.cmsg_align) std.os.linux.cmsghdr = @ptrCast(buf.ptr);
+    hdr.* = .{ .len = Io.net.cmsg.len(data_len), .level = std.os.linux.SOL.SOCKET, .type = std.os.linux.SCM.RIGHTS };
+    @memcpy(Io.net.cmsg.data(hdr)[0..data_len], std.mem.sliceAsBytes(fds));
+    return buf[0..Io.net.cmsg.space(data_len)];
+}
+
+pub const control_space = Io.net.cmsg.space((max_stores + 1) * @sizeOf(std.posix.fd_t));
+
+/// The fds an SCM_RIGHTS message in `control` passed, into `out`; any
+/// past `out.len` are closed.
+pub fn takeRights(control: []align(Io.net.cmsg_align) u8, out: []std.posix.fd_t) usize {
+    var it: Io.net.cmsg.Iterator = .{ .control = control };
+    var n: usize = 0;
+    while (it.next()) |m| {
+        if (m.header.level != std.os.linux.SOL.SOCKET or m.header.type != std.os.linux.SCM.RIGHTS) continue;
+        const fds = std.mem.bytesAsSlice(std.posix.fd_t, m.data[0 .. m.data.len - m.data.len % @sizeOf(std.posix.fd_t)]);
+        for (fds) |fd| {
+            if (n < out.len) {
+                out[n] = fd;
+                n += 1;
+            } else _ = std.os.linux.close(fd);
+        }
+    }
+    return n;
+}
+
 /// An object frame (`keep`, `freshen`): key, meta, body.
 pub fn writeObject(w: *Io.Writer, kind: Kind, id: u64, key: []const u8, m: []const u8, body: []const u8) Io.Writer.Error!void {
     try writeHeader(w, .{ .len = @intCast(4 + key.len + 4 + m.len + body.len), .kind = kind, .id = id });
     try writeString(w, key);
+    try writeString(w, m);
+    try w.writeAll(body);
+}
+
+/// A `rewrite` frame: key, seq, meta, body.
+pub fn writeRewrite(w: *Io.Writer, id: u64, key: []const u8, seq: u64, m: []const u8, body: []const u8) Io.Writer.Error!void {
+    try writeHeader(w, .{ .len = @intCast(4 + key.len + 8 + 4 + m.len + body.len), .kind = .rewrite, .id = id });
+    try writeString(w, key);
+    try w.writeInt(u64, seq, .little);
     try writeString(w, m);
     try w.writeAll(body);
 }

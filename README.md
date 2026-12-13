@@ -127,8 +127,10 @@ an invalidation through one also takes the object out of every other's
 memory before it is answered; a burrow that does not confirm in 100 ms
 is disconnected, and a burrow whose connection ends, or comes back,
 empties the memory cache in front of the disk (it may have missed one).
-A disk hit through the cache process costs, as measured so far, about
-twice the CPU of one in-process.
+A disk hit is read by the burrow itself, from the store's file the cache
+process passes it (the cache process only says where the record is):
+measured, about a quarter more CPU than in-process, and two burrows on
+one cache process get 1.75 times one. Writes go through the socket.
 
 Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if

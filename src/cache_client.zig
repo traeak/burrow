@@ -40,6 +40,8 @@ const server = @import("cache_server.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
+const disk_tier = @import("disk_tier.zig");
+const store = @import("disk/store.zig");
 
 pub const Options = struct {
     /// The cache process's socket.
@@ -64,6 +66,8 @@ pub const Options = struct {
     skip_replay: bool = false,
     split_bump: bool = false,
     gap_hook: ?Hook = null,
+    /// Tests: read through the socket even when the stores were passed.
+    skip_views: bool = false,
     /// For tests: called after an evict is applied, before it is
     /// answered (a burrow slow to answer).
     evict_hook: ?Hook = null,
@@ -97,6 +101,10 @@ pub const Client = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// Lost invalidations (a dirty list overflowed): off until restart.
     off: std.atomic.Value(bool) = .init(false),
+    /// Records read from the stores here, and reads of them that failed
+    /// (then read through the socket).
+    reads: std.atomic.Value(u64) = .init(0),
+    read_failures: std.atomic.Value(u64) = .init(0),
     /// Under the key's connection's `mutex`.
     gens: [gen_slots]u64 = @splat(0),
 
@@ -220,15 +228,45 @@ pub const Client = struct {
 
     pub const Hit = struct { obj: *CacheObj, gen: u64 };
 
+    /// Located by the cache process and read from its store here, when it
+    /// passed its stores; else (or if that read fails: overwritten
+    /// meanwhile, say) through the socket.
     pub fn find(c: *Client, key: []const u8) error{OutOfMemory}!?Hit {
         const h = hashOf(key);
         var gen: u64 = 0;
         const k = c.connOf(h);
-        const w = k.send(.find, key, null, .{ .gen = &gen }) orelse return null;
+        var views: ?*Views = null;
+        const w = k.send(.find, key, null, .{ .gen = &gen, .views = if (c.opts.skip_views) null else &views }) orelse return null;
+        defer if (views) |v| v.release();
         k.await(w);
         defer k.free(w);
-        const obj = w.hit orelse return null;
+        if (w.hit) |obj| return .{ .obj = obj, .gen = gen };
+        const l = w.loc orelse return null;
+        if (c.readLocated(views.?, key, l)) |obj| {
+            _ = c.reads.fetchAdd(1, .monotonic);
+            if (l.rewrite) _ = k.send(.rewrite, key, obj, .{ .seq = l.seq });
+            return .{ .obj = obj, .gen = gen };
+        }
+        _ = c.read_failures.fetchAdd(1, .monotonic);
+        // The generation noted before the locate stands: a change since
+        // then stops the promote.
+        const w2 = k.send(.find, key, null, .{}) orelse return null;
+        k.await(w2);
+        defer k.free(w2);
+        const obj = w2.hit orelse return null;
         return .{ .obj = obj, .gen = gen };
+    }
+
+    /// The located record's object, read from its store and checked; null
+    /// if it cannot be (then read through the socket).
+    fn readLocated(c: *Client, v: *Views, key: []const u8, l: proto.Located) ?*CacheObj {
+        if (l.tier >= v.views.len) return null;
+        const view = &v.views[l.tier];
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const e: store.Entry = .{ .seq = l.seq, .off = l.off, .len = l.len, .body_seq = l.body_seq, .body_off = l.body_off };
+        const f = (view.readEntry(arena.allocator(), key, e) catch return null) orelse return null;
+        return disk_tier.readObject(c.gpa, view.bodyReader(f), f, c.opts.max_body) catch null;
     }
 
     pub fn promote(c: *Client, key: []const u8, hit: Hit, mem: anytype) void {
@@ -300,13 +338,72 @@ pub const Wait = struct {
     /// No one waits: freed when answered (a keep, freshen, or a drop that
     /// took a full queue's keep's place).
     detached: bool,
-    /// A find's object.
+    /// A find's object (or a locate's, from the queue).
     hit: ?*CacheObj = null,
+    /// A locate's answer.
+    loc: ?proto.Located = null,
     /// A stats answer's JSON (owned).
     payload: ?[]u8 = null,
 };
 
-const Out = struct { kind: proto.Kind, id: u64, key: []const u8, obj: ?*CacheObj };
+const Out = struct { kind: proto.Kind, id: u64, key: []const u8, obj: ?*CacheObj, seq: u64 = 0 };
+
+/// A keep, freshen or drop: what changes the store (its key goes in the
+/// dirty list if not confirmed).
+fn changes(kind: proto.Kind) bool {
+    return kind == .keep or kind == .freshen or kind == .drop;
+}
+
+/// The stores a cache process passed (`stores`), for reading records
+/// ourselves: counted, as finds under way hold them past their
+/// connection's end.
+const Views = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    /// The limits' memfd, then each store's file.
+    fds: []std.posix.fd_t,
+    map: []align(std.heap.page_size_min) u8,
+    views: []store.View,
+
+    fn create(gpa: std.mem.Allocator, io: Io, fds: []const std.posix.fd_t, desc: proto.Stores) !*Views {
+        if (fds.len < 2 or desc.store_ids.len != fds.len - 1) return error.NoStores;
+        var ids: [proto.max_stores]@import("disk/format.zig").StoreId = undefined;
+        for (desc.store_ids, 0..) |hex, i| _ = std.fmt.hexToBytes(&ids[i], hex) catch return error.NoStores;
+        const map = try std.posix.mmap(null, std.heap.page_size_min, .{ .READ = true }, .{ .TYPE = .SHARED }, fds[0], 0);
+        errdefer std.posix.munmap(map);
+        if ((fds.len - 1) * 8 > map.len) return error.NoStores;
+        const v = try gpa.create(Views);
+        errdefer gpa.destroy(v);
+        const own = try gpa.dupe(std.posix.fd_t, fds);
+        errdefer gpa.free(own);
+        const views = try gpa.alloc(store.View, fds.len - 1);
+        const limits: [*]const std.atomic.Value(u64) = @ptrCast(map.ptr);
+        for (views, fds[1..], 0..) |*x, fd, i| x.* = .{
+            .io = io,
+            .file = .{ .handle = fd, .flags = .{ .nonblocking = false } },
+            .store_id = ids[i],
+            .verify_bodies = desc.verify_bodies,
+            .oldest_live = &limits[i],
+            .hooks = .{},
+        };
+        v.* = .{ .gpa = gpa, .fds = own, .map = map, .views = views };
+        return v;
+    }
+
+    fn retain(v: *Views) *Views {
+        _ = v.refs.fetchAdd(1, .monotonic);
+        return v;
+    }
+
+    fn release(v: *Views) void {
+        if (v.refs.fetchSub(1, .acq_rel) != 1) return;
+        for (v.fds) |fd| _ = std.os.linux.close(fd);
+        std.posix.munmap(v.map);
+        v.gpa.free(v.fds);
+        v.gpa.free(v.views);
+        v.gpa.destroy(v);
+    }
+};
 
 const Conn = struct {
     client: *Client,
@@ -327,6 +424,8 @@ const Conn = struct {
     overflow: bool = false,
     next_id: u64 = 1,
     stream: ?net.Stream = null,
+    /// This connection's `stores`, while it is up.
+    views: ?*Views = null,
 
     fn deinit(k: *Conn) void {
         const gpa = k.client.gpa;
@@ -368,7 +467,14 @@ const Conn = struct {
     /// Queues a request; null when there is nothing to wait for: the
     /// connection is down (a keep's, freshen's or drop's key goes in the
     /// dirty list; a find is a miss).
-    fn send(k: *Conn, kind_in: proto.Kind, key: []const u8, obj_in: ?*CacheObj, how: struct { bump: bool = false, gen: ?*u64 = null }) ?*Wait {
+    fn send(k: *Conn, kind_in: proto.Kind, key: []const u8, obj_in: ?*CacheObj, how: struct {
+        bump: bool = false,
+        gen: ?*u64 = null,
+        /// A find becomes a locate when the stores were passed: they are
+        /// retained into it.
+        views: ?*?*Views = null,
+        seq: u64 = 0,
+    }) ?*Wait {
         const c = k.client;
         const io = c.io;
         const gpa = c.gpa;
@@ -379,14 +485,20 @@ const Conn = struct {
         const slot = Client.hashOf(key) % gen_slots;
         if (how.bump) c.gens[slot] += 1;
         if (how.gen) |g| g.* = c.gens[slot];
+        if (how.views) |out| if (kind == .find) if (k.views) |v| if (k.up) {
+            kind = .locate;
+            out.* = v.retain();
+        };
         if (!k.up or c.off.load(.acquire)) {
-            if (kind != .find and kind != .stats) k.addDirty(key);
+            if (changes(kind)) k.addDirty(key);
             return null;
         }
         var bytes: u64 = key.len;
         if (obj) |o| {
             bytes += o.body.len;
             if (k.out_bytes + bytes > c.opts.queue_bytes) {
+                // A rewrite only keeps an object longer: not sent.
+                if (kind == .rewrite) return null;
                 // Not sent, but what the store has is out of date.
                 kind = .drop;
                 obj = null;
@@ -394,29 +506,29 @@ const Conn = struct {
             }
         }
         const w = gpa.create(Wait) catch {
-            if (kind != .find and kind != .stats) k.addDirty(key);
+            if (changes(kind)) k.addDirty(key);
             return null;
         };
         const own = gpa.dupe(u8, key) catch {
             gpa.destroy(w);
-            if (kind != .find and kind != .stats) k.addDirty(key);
+            if (changes(kind)) k.addDirty(key);
             return null;
         };
-        const detached = kind == .keep or kind == .freshen or (kind == .drop and kind_in != .drop);
+        const detached = kind == .keep or kind == .freshen or kind == .rewrite or (kind == .drop and kind_in != .drop);
         w.* = .{ .kind = kind, .hash = Client.hashOf(key), .key = own, .detached = detached };
         const id = k.next_id;
         k.next_id += 1;
         k.pending.put(gpa, id, w) catch {
             gpa.free(own);
             gpa.destroy(w);
-            if (kind != .find and kind != .stats) k.addDirty(key);
+            if (changes(kind)) k.addDirty(key);
             return null;
         };
-        k.out.append(gpa, .{ .kind = kind, .id = id, .key = own, .obj = if (obj) |o| o.retain() else null }) catch {
+        k.out.append(gpa, .{ .kind = kind, .id = id, .key = own, .obj = if (obj) |o| o.retain() else null, .seq = how.seq }) catch {
             _ = k.pending.remove(id);
             gpa.free(own);
             gpa.destroy(w);
-            if (kind != .find and kind != .stats) k.addDirty(key);
+            if (changes(kind)) k.addDirty(key);
             return null;
         };
         k.out_bytes += bytes;
@@ -453,6 +565,8 @@ const Conn = struct {
         k.mutex.lockUncancelable(io);
         defer k.mutex.unlock(io);
         k.up = false;
+        if (k.views) |v| v.release();
+        k.views = null;
         for (k.out.items) |o| if (o.obj) |obj| obj.release();
         k.out.clearRetainingCapacity();
         k.out_bytes = 0;
@@ -460,7 +574,7 @@ const Conn = struct {
         var it = k.pending.valueIterator();
         while (it.next()) |wp| {
             const w = wp.*;
-            if (w.kind != .find and w.kind != .stats) k.addDirty(w.key);
+            if (changes(w.kind)) k.addDirty(w.key);
             if (w.detached) k.free(w) else w.event.set(io);
         }
         k.pending.clearRetainingCapacity();
@@ -520,7 +634,8 @@ const Conn = struct {
         }
         proto.tuneSocket(stream.socket.handle);
         var rbuf: [64 * 1024]u8 = undefined;
-        var sr = stream.reader(io, &rbuf);
+        var cbuf: [proto.control_space]u8 align(net.cmsg_align) = undefined;
+        var sr = stream.readerWithControl(io, &rbuf, &cbuf);
         const r = &sr.interface;
         var wbuf: [64 * 1024]u8 = undefined;
         var sw = stream.writer(io, &wbuf);
@@ -547,6 +662,31 @@ const Conn = struct {
                 return error.Refused;
             },
             else => return error.BadFrame,
+        }
+        // The stores, to read records from ourselves (none: through the
+        // socket).
+        var views: ?*Views = null;
+        defer if (views) |v| v.release();
+        {
+            const sh = try proto.readHeader(r, c.limits);
+            if (sh.kind != .stores or sh.len > 64 * 1024) return error.BadFrame;
+            const json = try gpa.alloc(u8, sh.len);
+            defer gpa.free(json);
+            try r.readSliceAll(json);
+            var fds: [proto.max_stores + 1]std.posix.fd_t = undefined;
+            const n = proto.takeRights(sr.controlSlice(), &fds);
+            sr.clearControl();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const made: ?*Views = if (std.json.parseFromSliceLeaky(proto.Stores, arena.allocator(), json, .{})) |desc|
+                Views.create(gpa, io, fds[0..n], desc) catch null
+            else |_|
+                null;
+            if (made) |v| {
+                views = v;
+            } else for (fds[0..n]) |fd| {
+                _ = std.os.linux.close(fd);
+            }
         }
         // Evicts come from now on; what memory took meanwhile may have
         // missed one.
@@ -580,6 +720,8 @@ const Conn = struct {
                     if (c.stopping.load(.acquire)) return error.Canceled;
                     k.up = true;
                     k.broken = false;
+                    k.views = views;
+                    views = null;
                     break;
                 }
                 replay = k.dirty;
@@ -663,7 +805,13 @@ const Conn = struct {
                         defer gpa.free(m);
                         try proto.writeObject(w, o.kind, o.id, o.key, m, obj.body);
                     },
-                    .drop, .find => try proto.writeStringFrame(w, o.kind, o.id, o.key),
+                    .drop, .find, .locate => try proto.writeStringFrame(w, o.kind, o.id, o.key),
+                    .rewrite => {
+                        const obj = o.obj.?;
+                        const m = try proto.metaOf(obj).encode(gpa);
+                        defer gpa.free(m);
+                        try proto.writeRewrite(w, o.id, o.key, o.seq, m, obj.body);
+                    },
                     .stats => try proto.writeHeader(w, .{ .len = 0, .kind = .stats, .id = o.id }),
                     else => unreachable,
                 }
@@ -720,6 +868,18 @@ const Conn = struct {
                         k.giveBack(h.id, w);
                         return err;
                     };
+                },
+                .located => {
+                    if (h.len != proto.Located.len_bytes) {
+                        k.giveBack(h.id, w);
+                        return error.BadFrame;
+                    }
+                    var b: [proto.Located.len_bytes]u8 = undefined;
+                    r.readSliceAll(&b) catch |err| {
+                        k.giveBack(h.id, w);
+                        return err;
+                    };
+                    w.loc = proto.Located.decode(&b);
                 },
                 .stats_reply => {
                     const p = gpa.alloc(u8, h.len) catch |err| {

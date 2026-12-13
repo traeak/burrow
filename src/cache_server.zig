@@ -47,10 +47,42 @@ pub const Server = struct {
     reg_mutex: Io.Mutex = .init,
     registry: std.ArrayList(*Conn) = .empty,
     next_evict: std.atomic.Value(u64) = .init(1),
+    /// Each store's write limit, mirrored for burrows reading the stores
+    /// themselves: a memfd, mapped here.
+    limits_fd: std.posix.fd_t = -1,
+    limits_map: []align(std.heap.page_size_min) u8 = &.{},
+    /// Tests: burrows read through the socket (`find`), as before.
+    skip_stores: bool = false,
 
     /// Starts accepting on `listener` (a Unix socket), on a fiber.
     pub fn start(s: *Server) !void {
+        try s.shareLimits();
+        errdefer s.unshareLimits();
         try s.group.concurrent(s.io, acceptLoop, .{s});
+    }
+
+    fn shareLimits(s: *Server) !void {
+        const linux = std.os.linux;
+        const rc = linux.memfd_create("burrow-cache-limits", linux.MFD.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+        const fd: std.posix.fd_t = @intCast(rc);
+        errdefer _ = linux.close(fd);
+        const len = std.mem.alignForward(usize, @max(1, s.set.tiers.len) * 8, std.heap.page_size_min);
+        if (linux.errno(linux.ftruncate(fd, @intCast(len))) != .SUCCESS) return error.SystemResources;
+        const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        s.limits_fd = fd;
+        s.limits_map = map;
+        const limits: [*]std.atomic.Value(u64) = @ptrCast(map.ptr);
+        for (s.set.tiers, 0..) |t, i| t.store.mirrorLimit(&limits[i]);
+    }
+
+    fn unshareLimits(s: *Server) void {
+        if (s.limits_fd < 0) return;
+        for (s.set.tiers) |t| t.store.unmirrorLimit();
+        std.posix.munmap(s.limits_map);
+        _ = std.os.linux.close(s.limits_fd);
+        s.limits_fd = -1;
+        s.limits_map = &.{};
     }
 
     /// Stops accepting and ends every connection (their finds and drops
@@ -59,6 +91,7 @@ pub const Server = struct {
         s.group.cancel(s.io);
         s.listener.deinit(s.io);
         s.registry.deinit(s.gpa);
+        s.unshareLimits();
     }
 
     fn register(s: *Server, c: *Conn) !void {
@@ -300,6 +333,7 @@ const Conn = struct {
             try s.register(c);
             try proto.writeHello(&c.w.interface, .hello_ok, s.label, 0);
             try c.w.interface.flush();
+            try c.sendStores();
         }
 
         while (true) {
@@ -325,6 +359,35 @@ const Conn = struct {
                 .evicted => {
                     try proto.skip(r, left);
                     c.evicted(h.id);
+                },
+                .locate => {
+                    const key = try proto.readString(r, gpa, &left, s.limits.max_key);
+                    defer gpa.free(key);
+                    if (left != 0) return error.BadFrame;
+                    const at = s.set.locate(key);
+                    const loc = at.at orelse {
+                        try c.answer(.miss, h.id, "");
+                        continue;
+                    };
+                    switch (loc) {
+                        .record => |rec| {
+                            const l: proto.Located = .{ .tier = at.tier, .rewrite = rec.rewrite, .seq = rec.entry.seq, .off = rec.entry.off, .len = rec.entry.len, .body_seq = rec.entry.body_seq, .body_off = rec.entry.body_off };
+                            try c.answer(.located, h.id, &l.encode());
+                        },
+                        // Waiting in the queue: sent whole, as a find's.
+                        .queued => |obj| c.waits.concurrent(s.io, sendHit, .{ c, h.id, obj }) catch sendHit(c, h.id, obj),
+                    }
+                },
+                .rewrite => {
+                    const key = try proto.readString(r, gpa, &left, s.limits.max_key);
+                    defer gpa.free(key);
+                    if (left < 8) return error.BadFrame;
+                    const seq = try r.takeInt(u64, .little);
+                    left -= 8;
+                    const obj = try readObject(gpa, r, &left, s.limits);
+                    defer obj.release();
+                    s.set.rewrite(key, seq, obj);
+                    try c.answer(.ack, h.id, "");
                 },
                 .find => {
                     const key = try proto.readString(r, gpa, &left, s.limits.max_key);
@@ -375,6 +438,49 @@ const Conn = struct {
         s.set.awaitTombstone(ticket);
         if (!s.skip_fanout) s.fanOut(c.instance, key);
         c.answer(.dropped, id, "") catch {};
+    }
+
+    /// The `stores` frame: the stores' files and their limits' memfd; or
+    /// none (an empty list), and the burrow reads through `find`.
+    fn sendStores(c: *Conn) !void {
+        const s = c.srv;
+        if (s.skip_stores or s.set.tiers.len > proto.max_stores) {
+            const none = "{\"verify_bodies\":true,\"store_ids\":[]}";
+            try proto.writeHeader(&c.w.interface, .{ .len = none.len, .kind = .stores, .id = 0 });
+            try c.w.interface.writeAll(none);
+            return c.w.interface.flush();
+        }
+        var fds: [proto.max_stores + 1]std.posix.fd_t = undefined;
+        fds[0] = s.limits_fd;
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        const ids = try arena.allocator().alloc([]const u8, s.set.tiers.len);
+        for (s.set.tiers, 0..) |t, i| {
+            fds[i + 1] = t.store.file.handle;
+            ids[i] = try std.fmt.allocPrint(arena.allocator(), "{x}", .{&t.store.sb.store_id});
+        }
+        const json = try std.json.Stringify.valueAlloc(arena.allocator(), proto.Stores{ .verify_bodies = s.set.tiers[0].store.verify_bodies, .store_ids = ids }, .{});
+        var cbuf: [proto.control_space]u8 align(Io.net.cmsg_align) = undefined;
+        c.w.control = proto.rightsControl(&cbuf, fds[0 .. s.set.tiers.len + 1]);
+        try proto.writeHeader(&c.w.interface, .{ .len = @intCast(json.len), .kind = .stores, .id = 0 });
+        try c.w.interface.writeAll(json);
+        try c.w.interface.flush();
+    }
+
+    /// Takes `obj`'s reference.
+    fn sendHit(c: *Conn, id: u64, obj: *CacheObj) void {
+        const s = c.srv;
+        defer obj.release();
+        const m = proto.metaOf(obj).encode(s.gpa) catch {
+            c.answer(.miss, id, "") catch {};
+            return;
+        };
+        defer s.gpa.free(m);
+        const io = s.io;
+        c.wmutex.lock(io) catch return;
+        defer c.wmutex.unlock(io);
+        proto.writeHit(&c.w.interface, id, m, obj.body) catch return;
+        c.w.interface.flush() catch return;
     }
 
     fn find(c: *Conn, id: u64, key: []u8) void {

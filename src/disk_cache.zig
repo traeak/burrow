@@ -506,6 +506,9 @@ test "remote: a stalled cache process ends the connection; nothing waits past th
     var wbuf: [256]u8 = undefined;
     var ww = conn.writer(tio, &wbuf);
     try cache_proto.writeHello(&ww.interface, .hello_ok, "", 0);
+    const no_stores = "{\"verify_bodies\":true,\"store_ids\":[]}";
+    try cache_proto.writeHeader(&ww.interface, .{ .len = no_stores.len, .kind = .stores, .id = 0 });
+    try ww.interface.writeAll(no_stores);
     try ww.interface.flush();
     try awaitUp(t.client.?);
     const t0 = std.Io.Clock.awake.now(tio);
@@ -748,4 +751,52 @@ test "two burrows: one with a backlog of keeps answers an evict in time, not dis
     d.awaitTombstone(d.drop("GET:http://k/1"));
     // Not disconnected: its memory still holds what it loaded.
     try testing.expect(b.holds("GET:http://k/2"));
+}
+
+test "remote: hits are read from the stores here, the cache process only locating; control: through the socket" {
+    for ([_]bool{ false, true }) |through_socket| {
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 2, .skip_views = through_socket });
+        defer t.deinit();
+        const d = t.cache();
+        const keys = [_][]const u8{ "GET:http://k/1", "GET:http://k/2", "GET:http://k/3", "GET:http://k/4", "GET:http://k/5" };
+        try keepAll(d, &keys);
+        for (keys) |key| {
+            const hit = (try d.find(key)) orelse return error.NotFound;
+            defer hit.obj.release();
+            try testing.expectEqualStrings(key, hit.obj.body);
+            try testing.expectEqual(@as(u16, 200), hit.obj.code);
+        }
+        const c = t.client.?;
+        try testing.expectEqual(@as(u64, if (through_socket) 0 else keys.len), c.reads.load(.acquire));
+        try testing.expectEqual(@as(u64, 0), c.read_failures.load(.acquire));
+        // Dropped: located nowhere.
+        d.awaitTombstone(d.drop("GET:http://k/1"));
+        try testing.expect(try d.find("GET:http://k/1") == null);
+    }
+}
+
+test "remote: a hit about to be overwritten, read here, is sent back to be written again" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    try keepAll(d, &.{"GET:http://k/old"});
+    // Enough after it that the old one is near its store's head.
+    const body = try testing.allocator.alloc(u8, 32 << 10);
+    defer testing.allocator.free(body);
+    @memset(body, 'z');
+    const o = try testObj(body);
+    defer o.release();
+    var kb: [32]u8 = undefined;
+    for (0..380) |i| d.keep(try std.fmt.bufPrint(&kb, "GET:http://f/{d}", .{i}), o);
+    try awaitWritten(d, 381);
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const before = (try d.stats(a.allocator())).sum.rewrites;
+    const hit = (try d.find("GET:http://k/old")) orelse return error.Evicted;
+    hit.obj.release();
+    try testing.expectEqual(@as(u64, 1), t.client.?.reads.load(.acquire));
+    for (0..400) |_| {
+        if ((try d.stats(a.allocator())).sum.rewrites > before) break;
+        try tio.sleep(.fromMilliseconds(5), .awake);
+    } else return error.NotRewritten;
 }
