@@ -130,7 +130,11 @@ empties the memory cache in front of the disk (it may have missed one).
 A disk hit is read by the burrow itself, from the store's file the cache
 process passes it (the cache process only says where the record is):
 measured, about a quarter more CPU than in-process, and two burrows on
-one cache process get 1.75 times one. Writes go through the socket.
+one cache process get 1.75 times one. A body of 64 KiB or more is
+written by the burrow too, into space the cache process reserves for it
+(smaller ones go through the socket): a fill through the cache process
+gets about 15% more requests a second than before, with the queue
+drained sooner.
 
 Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if

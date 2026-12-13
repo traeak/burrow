@@ -168,6 +168,18 @@ const Live = struct {
     }
 };
 
+/// A record whose body another process writes (`Store.reserve`), not
+/// settled yet: the writer leaves its space alone.
+const Reservation = struct {
+    off: u64,
+    len: u64,
+    seq: u64,
+    hash: KeyHash,
+    /// The writer came round to it and wrote a skip record over its
+    /// header: it can no longer be filed.
+    lapped: bool = false,
+};
+
 /// Where a crash test stops the store, as a crash there would (the
 /// design's kills at fault points). The store must then be closed and
 /// opened again, as after a restart.
@@ -226,6 +238,11 @@ pub const Hooks = struct {
     replay_skip_tombstones: bool = false,
     /// Replay files an update whatever the key's entry is.
     replay_trust_updates: bool = false,
+    /// The writer writes over open reservations as over any record.
+    ignore_reservations: bool = false,
+    /// Replay stops at a `reserved` record whose body does not check, as
+    /// at an object's.
+    replay_stop_at_holes: bool = false,
 
     pub const Callback = struct {
         ctx: *anyopaque,
@@ -247,6 +264,8 @@ pub const Recovery = struct {
     /// a record torn where replay stopped may have reached them.
     dropped_from: u64 = 0,
     dropped_to: u64 = 0,
+    /// `reserved` records passed over, their bodies never written whole.
+    holes: u64 = 0,
 
     pub const Stop = enum {
         /// A lap after the checkpoint: the writer never goes further
@@ -312,6 +331,11 @@ pub const Store = struct {
     corrupt: std.atomic.Value(u64) = .init(0),
     /// Checkpoints the writer wrote before passing the last one's head.
     forced_checkpoints: std.atomic.Value(u64) = .init(0),
+    /// Records whose bodies another process writes, open (under `lock`).
+    reservations: std.AutoArrayHashMapUnmanaged(u64, Reservation) = .empty,
+    next_reservation: u64 = 1,
+    /// Times the writer came round to an open reservation and passed it.
+    lapped_reservations: std.atomic.Value(u64) = .init(0),
 
     /// The newest checkpoint written whole (under `ckpt_lock`), and `pos`
     /// when it was copied (under `lock`).
@@ -364,6 +388,7 @@ pub const Store = struct {
         s.walk = null;
         s.index.deinit(s.gpa);
         s.order.deinit(s.gpa);
+        s.reservations.deinit(s.gpa);
         if (s.ckpt_buf) |b| s.gpa.free(b);
         s.ckpt_buf = null;
     }
@@ -409,8 +434,7 @@ pub const Store = struct {
         const n = probe.recordLen();
         // Half a lap at most: a record must leave room for others.
         if (n > s.sb.logLen() / 2 or probe.prefixLen() > max_prefix) return error.TooLarge;
-        if (s.head + n > s.sb.log_end) try s.wrap();
-        try s.room(n);
+        try s.makeRoom(n);
 
         const seq = s.next_seq;
         var h = probe;
@@ -547,7 +571,7 @@ pub const Store = struct {
         if (!s.stillValid(e.body_seq)) return null;
         if (h.seq != e.seq or !std.mem.eql(u8, buf[format.header_len..][0..h.key_len], key)) return null;
         return switch (h.kind) {
-            .object => .{ .seq = e.seq, .off = e.off, .at = e.off + h.prefixLen(), .len = h.body_len, .crc = h.body_crc },
+            .object, .reserved => .{ .seq = e.seq, .off = e.off, .at = e.off + h.prefixLen(), .len = h.body_len, .crc = h.body_crc },
             .update => .{ .seq = h.body_seq, .off = h.body_off, .at = h.body_at, .len = h.body_len, .crc = h.body_crc },
             else => null,
         };
@@ -564,8 +588,7 @@ pub const Store = struct {
         const probe: Header = .{ .kind = .update, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = ref.len, .body_crc = ref.crc, .body_seq = ref.seq, .body_off = ref.off, .body_at = ref.at };
         const n = probe.recordLen();
         if (n > s.sb.logLen() / 2 or probe.prefixLen() > max_prefix) return error.TooLarge;
-        if (s.head + n > s.sb.log_end) try s.wrap();
-        try s.room(n);
+        try s.makeRoom(n);
         const seq = s.next_seq;
         var h = probe;
         h.seq = seq;
@@ -599,8 +622,7 @@ pub const Store = struct {
         const probe: Header = .{ .kind = .tombstone, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = 0, .body_len = 0 };
         const n = probe.recordLen();
         if (probe.prefixLen() > max_prefix) return error.TooLarge;
-        if (s.head + n > s.sb.log_end) try s.wrap();
-        try s.room(n);
+        try s.makeRoom(n);
         const seq = s.next_seq;
         var h = probe;
         h.seq = seq;
@@ -618,6 +640,144 @@ pub const Store = struct {
         _ = s.removeEntry(hash);
         s.head += n;
         s.pos += n;
+        s.next_seq = seq + 1;
+    }
+
+    pub const Reserved = struct {
+        id: u64,
+        seq: u64,
+        /// The record, and where in the store its body goes.
+        off: u64,
+        body_at: u64,
+    };
+
+    /// Starts `key`'s object whose body (`body_len` bytes, CRC
+    /// `body_crc`) another process writes, at `body_at`, through its own
+    /// handle on the store's file: the record's prefix is written and its
+    /// space taken, as `put` takes it. Then `commit` files it (its body
+    /// written), or `settle` gives it up; until either, the writer leaves
+    /// its space alone, passing it with a skip record each time it comes
+    /// round to it.
+    pub fn reserve(s: *Store, key: []const u8, meta: Meta, body_len: u64, body_crc: u32) PutError!Reserved {
+        const meta_bytes = try meta.encode(s.gpa);
+        defer s.gpa.free(meta_bytes);
+        s.write_lock.lockUncancelable(s.io);
+        defer s.write_lock.unlock(s.io);
+        const probe: Header = .{ .kind = .reserved, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = body_len, .body_crc = body_crc };
+        const n = probe.recordLen();
+        if (n > s.sb.logLen() / 2 or probe.prefixLen() > max_prefix) return error.TooLarge;
+        try s.makeRoom(n);
+        const seq = s.next_seq;
+        var h = probe;
+        h.seq = seq;
+        const prefix = try format.buildPrefix(s.gpa, h, key, meta_bytes);
+        defer s.gpa.free(prefix);
+        {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            try s.order.ensureUnusedCapacity(s.gpa, 1);
+            try s.reservations.ensureUnusedCapacity(s.gpa, 1);
+        }
+        const at = s.head;
+        s.limit(at, at + n, seq);
+        try s.file.writePositionalAll(s.io, prefix, at);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        const hash = keyHash(key);
+        s.order.appendAssumeCapacity(.{ .seq = seq, .off = at, .hash = hash });
+        const id = s.next_reservation;
+        s.next_reservation += 1;
+        s.reservations.putAssumeCapacity(id, .{ .off = at, .len = n, .seq = seq, .hash = hash });
+        s.head += n;
+        s.pos += n;
+        s.next_seq = seq + 1;
+        return .{ .id = id, .seq = seq, .off = at, .body_at = at + probe.prefixLen() };
+    }
+
+    /// Files reservation `id`, its body written, as its key's entry,
+    /// unless `cancel` is set (read under `lock`, as `putUnless` reads
+    /// it), the writer has come round to it, or the key has a newer
+    /// entry. Settles it either way. Whether it was filed.
+    pub fn commit(s: *Store, id: u64, cancel: ?*const std.atomic.Value(bool)) error{OutOfMemory}!bool {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        const r = (s.reservations.fetchSwapRemove(id) orelse return false).value;
+        if (r.lapped or r.seq < s.oldest_live.load(.acquire)) return false;
+        if (cancel) |c| if (c.load(.acquire)) return false;
+        if (s.index.get(r.hash)) |cur| if (cur.seq > r.seq) return false;
+        try s.setEntry(r.hash, .{ .seq = r.seq, .off = r.off, .len = r.len, .body_seq = r.seq, .body_off = r.off });
+        return true;
+    }
+
+    /// Gives up reservation `id`: its body will not be written (any
+    /// more). Its record stays a hole, which replay passes over.
+    pub fn settle(s: *Store, id: u64) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        _ = s.reservations.swapRemove(id);
+    }
+
+    /// Reservations not settled.
+    pub fn openReservations(s: *Store) usize {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return s.reservations.count();
+    }
+
+    /// Before `n` bytes are written at the head (under `write_lock`): the
+    /// end of the log (`wrap`), the last checkpoint's head (`room`), and
+    /// open reservations in the way (`passReservation`).
+    fn makeRoom(s: *Store, n: u64) !void {
+        while (true) {
+            if (s.head + n > s.sb.log_end) try s.wrap();
+            try s.room(n);
+            if (!try s.passReservation(n)) return;
+        }
+    }
+
+    /// If an open reservation starts within the `n` bytes at the head,
+    /// skip records over the space up to it and over it: its body may
+    /// still be written, and must land on nothing the store keeps.
+    /// Whether the head moved.
+    fn passReservation(s: *Store, n: u64) !bool {
+        if (s.hooks.ignore_reservations) return false;
+        const r = blk: {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            var first: ?*Reservation = null;
+            for (s.reservations.values()) |*r| {
+                if (r.off >= s.head and r.off < s.head + n and (first == null or r.off < first.?.off)) first = r;
+            }
+            const f = first orelse return false;
+            break :blk f.*;
+        };
+        if (r.off > s.head) try s.writeSkip(r.off - s.head);
+        try s.room(r.len);
+        try s.writeSkip(r.len);
+        _ = s.lapped_reservations.fetchAdd(1, .monotonic);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        for (s.reservations.values()) |*x| if (x.off == r.off) {
+            x.lapped = true;
+        };
+        return true;
+    }
+
+    /// A skip record of `len` bytes at the head: only its header is
+    /// written, so a body landing in it late changes nothing.
+    fn writeSkip(s: *Store, len: u64) !void {
+        const seq = s.next_seq;
+        s.limit(s.head, s.head + len, seq);
+        const b = format.skipHeader(s.sb.store_id, seq, len);
+        try s.file.writePositionalAll(s.io, &b, s.head);
+        s.fileSkip(seq, len);
+    }
+
+    fn fileSkip(s: *Store, seq: u64, len: u64) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.head += len;
+        s.pos += len;
         s.next_seq = seq + 1;
     }
 
@@ -969,6 +1129,27 @@ pub const Store = struct {
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
                 },
+                // A body another process wrote: an object if it is
+                // whole, else a hole, passed over.
+                .reserved => {
+                    const body = try s.gpa.alloc(u8, @intCast(hd.body_len));
+                    defer s.gpa.free(body);
+                    const whole = try s.file.readPositionalAll(s.io, body, h + prefix_len) == body.len and
+                        (s.hooks.replay_skip_crc or format.Crc.hash(body) == hd.body_crc);
+                    if (!whole and s.hooks.replay_stop_at_holes) break .{ .why = .bad_body, .reach = n };
+                    s.limit(h, h + n, hd.seq);
+                    const hole: std.atomic.Value(bool) = .init(!whole);
+                    _ = try s.fileRecord(keyHash(prefix[format.header_len..][0..hd.key_len]), hd.seq, n, &hole);
+                    if (!whole) s.recovery.holes += 1;
+                    done += n;
+                    if (s.head == s.sb.log_end) s.head = s.sb.log_start;
+                },
+                .skip => {
+                    s.limit(h, h + n, hd.seq);
+                    s.fileSkip(hd.seq, n);
+                    done += n;
+                    if (s.head == s.sb.log_end) s.head = s.sb.log_start;
+                },
                 // As the writer filed them: an update only if its body's
                 // record is still live once it is written.
                 .update => {
@@ -1170,7 +1351,7 @@ pub const View = struct {
         const k = buf[format.header_len..][0..h.key_len];
         if (!v.hooks.skip_header_check) {
             const kind_ok = switch (h.kind) {
-                .object => e.body_seq == e.seq,
+                .object, .reserved => e.body_seq == e.seq,
                 .update => h.body_seq == e.body_seq and h.body_off == e.body_off,
                 else => false,
             };
@@ -2364,5 +2545,289 @@ test "checkpoints while the writer writes: reopened, the index is the same" {
     while (wit.next()) |kv| {
         const got = t.store.index.get(kv.key_ptr.*) orelse return error.Missing;
         try testing.expectEqual(kv.value_ptr.*, got);
+    }
+}
+
+/// Another process's handle on a test store's file (a burrow's), as a
+/// reservation's body is written through.
+fn otherHandle(t: *T) !Io.File {
+    return t.tmp.dir.openFile(testing.io, "store", .{ .mode = .read_write });
+}
+
+fn readKey(gpa: std.mem.Allocator, s: *Store, key: []const u8) !?[]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const f = (try s.get(arena_state.allocator(), key)) orelse return null;
+    var r = s.bodyReader(f);
+    return try readAll(gpa, &r);
+}
+
+test "a reserved object, its body written through another handle, is served once committed; canceled or settled, never" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    const other = try otherHandle(&t);
+    defer other.close(io);
+    const body = "a body written by someone else";
+    const crc = format.Crc.hash(body);
+
+    const r = try t.store.reserve("GET http://w/1", testMeta(200), body.len, crc);
+    try testing.expectEqual(null, try readKey(gpa, &t.store, "GET http://w/1"));
+    try other.writePositionalAll(io, body, r.body_at);
+    try testing.expect(try t.store.commit(r.id, null));
+    const got = (try readKey(gpa, &t.store, "GET http://w/1")).?;
+    defer gpa.free(got);
+    try testing.expectEqualStrings(body, got);
+
+    // Canceled (a drop, a newer keep): not filed, and settled.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const c = try t.store.reserve("GET http://w/2", testMeta(200), body.len, crc);
+    try other.writePositionalAll(io, body, c.body_at);
+    try testing.expect(!try t.store.commit(c.id, &cancel));
+    try testing.expectEqual(null, try readKey(gpa, &t.store, "GET http://w/2"));
+    // Settled: a commit after it files nothing.
+    const g = try t.store.reserve("GET http://w/3", testMeta(200), body.len, crc);
+    t.store.settle(g.id);
+    try other.writePositionalAll(io, body, g.body_at);
+    try testing.expect(!try t.store.commit(g.id, null));
+    try testing.expectEqual(null, try readKey(gpa, &t.store, "GET http://w/3"));
+    try testing.expectEqual(0, t.store.openReservations());
+
+    // After a crash, a reserved record whose body is whole is filed, as
+    // any whole record is (a drop over it writes a tombstone after it).
+    t.store.close();
+    t.store = try Store.open(gpa, io, t.tmp.dir, "store", .{});
+    const back = (try readKey(gpa, &t.store, "GET http://w/3")).?;
+    defer gpa.free(back);
+    try testing.expectEqualStrings(body, back);
+    try testing.expectEqual(0, t.store.recovery.holes);
+}
+
+test "a reservation never written is a hole replay passes over: a drop acked after it outlasts a crash; control: stopping there" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        _ = try t.store.put("GET http://h/gone", testMeta(200), "invalidated");
+        _ = try t.store.put("GET http://h/kept", testMeta(200), "kept");
+        try t.store.checkpoint();
+        // A burrow reserves, and never writes its body (it was killed).
+        const r = try t.store.reserve("GET http://h/never", testMeta(200), 5000, 1234);
+        _ = r;
+        _ = try t.store.put("GET http://h/after", testMeta(200), "after");
+        _ = try t.store.putTombstone("GET http://h/gone");
+        // The cache process killed: closed without a checkpoint.
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .replay_stop_at_holes = control } });
+        const gone = try readKey(gpa, &t.store, "GET http://h/gone");
+        defer if (gone) |b| gpa.free(b);
+        const after = try readKey(gpa, &t.store, "GET http://h/after");
+        defer if (after) |b| gpa.free(b);
+        try testing.expectEqual(null, try readKey(gpa, &t.store, "GET http://h/never"));
+        if (control) {
+            // Negative control: replay stops at the hole, and the dropped
+            // key comes back from the checkpoint.
+            try testing.expect(gone != null);
+            try testing.expectEqual(null, after);
+        } else {
+            try testing.expectEqual(null, gone);
+            try testing.expectEqualStrings("after", after.?);
+            try testing.expectEqual(1, t.store.recovery.holes);
+        }
+        const kept = (try readKey(gpa, &t.store, "GET http://h/kept")).?;
+        gpa.free(kept);
+    }
+}
+
+fn lapBody(buf: []u8, i: usize) void {
+    @memset(buf, @intCast(32 + i % 90));
+}
+
+test "an open reservation the writer comes round to is skipped: its body landing late changes no other record; control: written over" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks.ignore_reservations = control;
+        // Bodies are served unchecked: only the store keeps them apart.
+        t.store.verify_bodies = false;
+        const other = try otherHandle(&t);
+        defer other.close(io);
+        const slow_len = 64 * 1024;
+        const r = try t.store.reserve("GET http://l/slow", testMeta(200), slow_len, 0);
+        const pos0 = t.store.pos;
+        var buf: [16000]u8 = undefined;
+        var i: usize = 0;
+        // A lap and a bit: the writer has come round to the reservation.
+        while (t.store.pos < pos0 + t.store.sb.logLen() + 64 * 1024) : (i += 1) {
+            lapBody(&buf, i);
+            var kb: [32]u8 = undefined;
+            _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://l/{d}", .{i}), testMeta(200), &buf);
+        }
+        // The stopped burrow goes on: its body lands where it was told.
+        const late: [slow_len]u8 = @splat('Z');
+        try other.writePositionalAll(io, &late, r.body_at);
+        try testing.expect(!try t.store.commit(r.id, null));
+        var damaged: usize = 0;
+        var k: usize = 0;
+        while (k < i) : (k += 1) {
+            var kb: [32]u8 = undefined;
+            const got = (try readKey(gpa, &t.store, try std.fmt.bufPrint(&kb, "GET http://l/{d}", .{k}))) orelse continue;
+            defer gpa.free(got);
+            lapBody(&buf, k);
+            if (!std.mem.eql(u8, got, &buf)) damaged += 1;
+        }
+        if (control) {
+            try testing.expect(damaged > 0);
+            continue;
+        }
+        try testing.expectEqual(0, damaged);
+        try testing.expect(t.store.lapped_reservations.load(.monotonic) >= 1);
+        // Replay passes over the skip records: what was written after the
+        // checkpoint the open forced comes back.
+        const count = t.store.count();
+        t.store.close();
+        t.store = try Store.open(gpa, io, t.tmp.dir, "store", .{ .verify_bodies = false });
+        try testing.expectEqual(count, t.store.count());
+        lapBody(&buf, i - 1);
+        var kb: [32]u8 = undefined;
+        const last = (try readKey(gpa, &t.store, try std.fmt.bufPrint(&kb, "GET http://l/{d}", .{i - 1}))).?;
+        defer gpa.free(last);
+        try testing.expectEqualSlices(u8, &buf, last);
+    }
+}
+
+test "a reservation open across a checkpoint, committed after it, then a crash: the old object or the new, whole" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    const other = try otherHandle(&t);
+    defer other.close(io);
+    _ = try t.store.put("GET http://c/k", testMeta(200), "old");
+    const new = "new body";
+    const r = try t.store.reserve("GET http://c/k", testMeta(200), new.len, format.Crc.hash(new));
+    _ = try t.store.put("GET http://c/other", testMeta(200), "other");
+    try t.store.checkpoint();
+    try other.writePositionalAll(io, new, r.body_at);
+    try testing.expect(try t.store.commit(r.id, null));
+    const now = (try readKey(gpa, &t.store, "GET http://c/k")).?;
+    gpa.free(now);
+    t.store.close();
+    t.store = try Store.open(gpa, io, t.tmp.dir, "store", .{});
+    const got = (try readKey(gpa, &t.store, "GET http://c/k")).?;
+    defer gpa.free(got);
+    try testing.expect(std.mem.eql(u8, got, "old") or std.mem.eql(u8, got, new));
+}
+
+test "random puts, reservations, late writes, tombstones and crashes: a hit is always a body the key had, the newest while nothing crashed" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for ([_]u64{ 0x7e5e, 0xbeef, 0x1234 }) |seed| {
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        t.store.verify_bodies = false;
+        const other = try otherHandle(&t);
+        defer other.close(io);
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rand = prng.random();
+        const keys = 24;
+        // The newest body (null: none), and whether it is known (not since
+        // a crash); every body each key may have on disk.
+        var latest: [keys]?[]u8 = @splat(null);
+        defer for (latest) |l| if (l) |b| gpa.free(b);
+        var known: [keys]bool = @splat(true);
+        var ever: [keys]std.ArrayList(u64) = @splat(.empty);
+        defer for (&ever) |*e| e.deinit(gpa);
+        const Open = struct { id: u64, k: usize, body: []u8, r: Store.Reserved, junk: bool = false };
+        var open: std.ArrayList(Open) = .empty;
+        defer {
+            for (open.items) |o| gpa.free(o.body);
+            open.deinit(gpa);
+        }
+        var hits: usize = 0;
+        var laps_before: u64 = 0;
+        for (0..2500) |step| {
+            const k = rand.uintLessThan(usize, keys);
+            var kb: [32]u8 = undefined;
+            const key = try std.fmt.bufPrint(&kb, "GET http://q/{d}", .{k});
+            const op = rand.uintLessThan(u32, 100);
+            if (op < 35) {
+                const b = try gpa.alloc(u8, rand.uintLessThan(usize, 48 * 1024));
+                rand.bytes(b);
+                _ = try t.store.put(key, testMeta(200), b);
+                try ever[k].append(gpa, std.hash.Wyhash.hash(0, b));
+                if (latest[k]) |o| gpa.free(o);
+                latest[k] = b;
+                known[k] = true;
+            } else if (op < 55 and open.items.len < 12) {
+                const b = try gpa.alloc(u8, rand.uintLessThan(usize, 48 * 1024));
+                rand.bytes(b);
+                const r = try t.store.reserve(key, testMeta(200), b.len, format.Crc.hash(b));
+                try open.append(gpa, .{ .id = r.id, .k = k, .body = b, .r = r });
+            } else if (op < 63 and open.items.len > 0) {
+                const o = open.swapRemove(rand.uintLessThan(usize, open.items.len));
+                var keep_body = false;
+                defer if (!keep_body) gpa.free(o.body);
+                if (o.junk or rand.uintLessThan(u32, 5) == 0) {
+                    t.store.settle(o.id);
+                } else {
+                    try other.writePositionalAll(io, o.body, o.r.body_at);
+                    // Written whole: replay may file it after a crash.
+                    try ever[o.k].append(gpa, std.hash.Wyhash.hash(0, o.body));
+                    if (rand.uintLessThan(u32, 6) == 0) {
+                        t.store.settle(o.id);
+                    } else if (try t.store.commit(o.id, null)) {
+                        if (latest[o.k]) |old| gpa.free(old);
+                        latest[o.k] = o.body;
+                        keep_body = true;
+                        known[o.k] = true;
+                    }
+                }
+            } else if (op < 68 and open.items.len > 0) {
+                // A stopped burrow's write landing late, over its space.
+                const o = &open.items[rand.uintLessThan(usize, open.items.len)];
+                const junk = try gpa.alloc(u8, o.body.len);
+                defer gpa.free(junk);
+                @memset(junk, 0xee);
+                try other.writePositionalAll(io, junk, o.r.body_at);
+                o.junk = true;
+            } else if (op < 75) {
+                _ = try t.store.putTombstone(key);
+                if (latest[k]) |old| gpa.free(old);
+                latest[k] = null;
+                known[k] = true;
+            } else if (op < 77) {
+                try t.store.checkpoint();
+            } else if (op < 78) {
+                // A crash: open reservations end with the process (a new
+                // one cannot open the store until their burrows are gone).
+                laps_before += t.store.lapped_reservations.load(.monotonic);
+                for (open.items) |o| gpa.free(o.body);
+                open.clearRetainingCapacity();
+                t.store.close();
+                t.store = try Store.open(gpa, io, t.tmp.dir, "store", .{ .verify_bodies = false });
+                known = @splat(false);
+            }
+            if (step % 25 != 0) continue;
+            for (0..keys) |kk| {
+                const kkey = try std.fmt.bufPrint(&kb, "GET http://q/{d}", .{kk});
+                const got = (try readKey(gpa, &t.store, kkey)) orelse continue;
+                defer gpa.free(got);
+                hits += 1;
+                if (known[kk]) {
+                    try testing.expect(latest[kk] != null);
+                    try testing.expectEqualSlices(u8, latest[kk].?, got);
+                } else {
+                    try testing.expect(std.mem.indexOfScalar(u64, ever[kk].items, std.hash.Wyhash.hash(0, got)) != null);
+                }
+            }
+        }
+        try testing.expect(hits > 500);
+        try testing.expect(laps_before + t.store.lapped_reservations.load(.monotonic) > 0);
+        try testing.expectEqual(0, t.store.corrupt.load(.monotonic));
+        try testing.expectEqual(2 << 20, try t.store.file.length(io));
     }
 }

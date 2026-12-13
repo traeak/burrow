@@ -556,6 +556,23 @@ test "remote on io_uring: the calls, the cache process stopped under load and ba
     }
     d.awaitTombstone(d.drop("GET:http://k/8"));
     try testing.expect(try d.find("GET:http://k/8") == null);
+    // Large bodies, written into the stores here.
+    for (0..4) |i| {
+        const body = try bigBody(i);
+        defer testing.allocator.free(body);
+        const o = try testObj(body);
+        defer o.release();
+        d.keep(try std.fmt.bufPrint(&kb, "GET:http://big/{d}", .{i}), o);
+    }
+    try awaitWritten(d, 54);
+    for (0..4) |i| {
+        const big = (try d.find(try std.fmt.bufPrint(&kb, "GET:http://big/{d}", .{i}))) orelse return error.NotFound;
+        defer big.obj.release();
+        const body = try bigBody(i);
+        defer testing.allocator.free(body);
+        try testing.expectEqualSlices(u8, body, big.obj.body);
+    }
+    try testing.expectEqual(@as(u64, 4), t.client.?.writes.load(.acquire));
 
     // Finds on four fibers while the cache process goes away: all return.
     var load: std.Io.Group = .init;
@@ -799,4 +816,203 @@ test "remote: a hit about to be overwritten, read here, is sent back to be writt
         if ((try d.stats(a.allocator())).sum.rewrites > before) break;
         try tio.sleep(.fromMilliseconds(5), .awake);
     } else return error.NotRewritten;
+}
+
+fn bigBody(i: usize) ![]u8 {
+    const b = try testing.allocator.alloc(u8, 100 << 10);
+    @memset(b, @intCast('a' + i % 26));
+    return b;
+}
+
+test "remote: large bodies are written into the stores here, the cache process only reserving; control: through the socket" {
+    for ([_]bool{ false, true }) |through_socket| {
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 2, .skip_puts = through_socket });
+        defer t.deinit();
+        const d = t.cache();
+        var kb: [32]u8 = undefined;
+        for (0..6) |i| {
+            const body = try bigBody(i);
+            defer testing.allocator.free(body);
+            const o = try testObj(body);
+            defer o.release();
+            d.keep(try std.fmt.bufPrint(&kb, "GET:http://big/{d}", .{i}), o);
+        }
+        try awaitWritten(d, 6);
+        for (0..6) |i| {
+            const hit = (try d.find(try std.fmt.bufPrint(&kb, "GET:http://big/{d}", .{i}))) orelse return error.NotFound;
+            defer hit.obj.release();
+            const body = try bigBody(i);
+            defer testing.allocator.free(body);
+            try testing.expectEqualSlices(u8, body, hit.obj.body);
+        }
+        const c = t.client.?;
+        try testing.expectEqual(@as(u64, if (through_socket) 0 else 6), c.writes.load(.acquire));
+        var a: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer a.deinit();
+        const st = (try d.stats(a.allocator())).sum;
+        try testing.expectEqual(@as(u64, if (through_socket) 0 else 6), st.reserved);
+        try testing.expectEqual(@as(u64, 0), st.open_bytes);
+        // A drop: gone, as after a keep.
+        d.awaitTombstone(d.drop("GET:http://big/0"));
+        try testing.expect(try d.find("GET:http://big/0") == null);
+    }
+}
+
+/// A write into a store that outlasts a request's timeout: notes, as it
+/// ends, how many reservations the stores still have open.
+const SlowWrite = struct {
+    set: *DiskSet,
+    open_at_end: std.atomic.Value(usize) = .init(99),
+    fn f(ctx: *anyopaque) void {
+        const s: *SlowWrite = @ptrCast(@alignCast(ctx));
+        tio.sleep(.fromMilliseconds(400), .awake) catch {};
+        var n: usize = 0;
+        for (s.set.tiers) |tier| n += tier.store.openReservations();
+        s.open_at_end.store(n, .release);
+    }
+};
+
+test "remote: a connection ending during a write into a store: the cache process keeps the space until the write is done; control: the socket shut at once" {
+    for ([_]bool{ false, true }) |control| {
+        var slow: SlowWrite = .{ .set = undefined };
+        const t = try TestDisk.initWith(.remote, .{
+            .path = "",
+            .max_body = 1 << 20,
+            .connections = 1,
+            .write_hook = .{ .ctx = &slow, .f = SlowWrite.f },
+            .skip_body_wait = control,
+        });
+        defer t.deinit();
+        slow.set = t.set;
+        const d = t.cache();
+        const body = try bigBody(0);
+        defer testing.allocator.free(body);
+        const o = try testObj(body);
+        defer o.release();
+        d.keep("GET:http://slow/w", o);
+        for (0..200) |_| {
+            if (t.set.tiers[0].store.openReservations() + t.set.tiers[1].store.openReservations() != 0) break;
+            try tio.sleep(.fromMilliseconds(2), .awake);
+        } else return error.NeverReserved;
+        try tio.sleep(.fromMilliseconds(50), .awake);
+        // The connection ends as a request's timeout ends it: its reader
+        // first, while the body is being written.
+        {
+            const k = &t.client.?.conns[0];
+            k.mutex.lockUncancelable(tio);
+            defer k.mutex.unlock(tio);
+            k.stream.?.shutdown(tio, .recv) catch {};
+        }
+        for (0..400) |_| {
+            if (slow.open_at_end.load(.acquire) != 99) break;
+            try tio.sleep(.fromMilliseconds(5), .awake);
+        } else return error.NeverWritten;
+        // Negative control: the cache process read the end of file while
+        // the write was still under way, and let the space go.
+        try testing.expectEqual(@as(usize, if (control) 0 else 1), slow.open_at_end.load(.acquire));
+        for (0..400) |_| {
+            if (t.set.tiers[0].store.openReservations() + t.set.tiers[1].store.openReservations() == 0) break;
+            try tio.sleep(.fromMilliseconds(5), .awake);
+        } else return error.NeverSettled;
+    }
+}
+
+test "two burrows: one writing a body slower than the evict bound still answers an evict in time" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    var slow: Sleep = .{ .ms = 400 };
+    const b = try OtherBurrow.start(t, .{ .path = "", .max_body = 1 << 20, .connections = 1, .write_hook = .{ .ctx = &slow, .f = Sleep.run } });
+    defer b.stop();
+    try keepAll(d, &.{ "GET:http://k/1", "GET:http://k/2" });
+    try b.load("GET:http://k/2");
+    const body = try bigBody(1);
+    defer testing.allocator.free(body);
+    const o = try testObj(body);
+    defer o.release();
+    b.client.keep("GET:http://k/big", o);
+    for (0..200) |_| {
+        if (t.set.tiers[0].store.openReservations() + t.set.tiers[1].store.openReservations() != 0) break;
+        try tio.sleep(.fromMilliseconds(2), .awake);
+    } else return error.NeverReserved;
+    d.awaitTombstone(d.drop("GET:http://k/1"));
+    try testing.expect(!b.holds("GET:http://k/1"));
+    // Not disconnected (a connection ended empties its memory, once the
+    // write is done): it still holds what it loaded.
+    try tio.sleep(.fromMilliseconds(700), .awake);
+    try testing.expect(b.holds("GET:http://k/2"));
+}
+
+test "remote: a put refused for the connection's bound drops the key's older copy; control: left, it is found" {
+    for ([_]bool{ false, true }) |control| {
+        const t = try TestDisk.init(.remote);
+        defer t.deinit();
+        const d = t.cache();
+        try keepAll(d, &.{"GET:http://k/r"});
+        t.srv.?.max_open_bytes = 1024;
+        t.srv.?.skip_refused_drop = control;
+        const body = try bigBody(2);
+        defer testing.allocator.free(body);
+        const o = try testObj(body);
+        defer o.release();
+        d.keep("GET:http://k/r", o);
+        // Answered once the put is: a find after it on the same connection.
+        const hit = try d.find("GET:http://k/r");
+        defer if (hit) |h| h.obj.release();
+        if (control) {
+            try testing.expectEqualStrings("GET:http://k/r", hit.?.obj.body);
+        } else try testing.expect(hit == null);
+    }
+}
+
+test "remote: the cache process stopping with a body still being written keeps its space reserved for the final writes; control: settled" {
+    for ([_]bool{ false, true }) |control| {
+        var slow: Sleep = .{ .ms = 300 };
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 1, .write_hook = .{ .ctx = &slow, .f = Sleep.run } });
+        defer t.deinit();
+        t.srv.?.settle_on_stop = control;
+        const d = t.cache();
+        const body = try bigBody(3);
+        defer testing.allocator.free(body);
+        const o = try testObj(body);
+        defer o.release();
+        d.keep("GET:http://stop/w", o);
+        const open = struct {
+            fn n(set: *DiskSet) usize {
+                var x: usize = 0;
+                for (set.tiers) |tier| x += tier.store.openReservations();
+                return x;
+            }
+        }.n;
+        for (0..200) |_| {
+            if (open(t.set) != 0) break;
+            try tio.sleep(.fromMilliseconds(2), .awake);
+        } else return error.NeverReserved;
+        try t.stopServer();
+        // The writer passes it still (Store.passReservation): the burrow
+        // may be writing.
+        try testing.expectEqual(@as(usize, if (control) 0 else 1), open(t.set));
+    }
+}
+
+test "remote: a burrow stopping right after its keeps has its bodies written, not given up" {
+    // Each write a little slow: the stop comes while bodies are with the
+    // body writer, out of the queue and of `pending`.
+    var slow: Sleep = .{ .ms = 30 };
+    const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 2, .write_hook = .{ .ctx = &slow, .f = Sleep.run } });
+    defer t.deinit();
+    const d = t.cache();
+    var kb: [32]u8 = undefined;
+    for (0..6) |i| {
+        const body = try bigBody(i);
+        defer testing.allocator.free(body);
+        const o = try testObj(body);
+        defer o.release();
+        d.keep(try std.fmt.bufPrint(&kb, "GET:http://bye/{d}", .{i}), o);
+    }
+    t.client.?.stop();
+    t.client = null;
+    const st = t.set.stats();
+    try testing.expectEqual(@as(u64, 6), st.written);
+    try testing.expectEqual(@as(u64, 0), st.reserved_unfiled);
 }

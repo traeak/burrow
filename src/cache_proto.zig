@@ -25,7 +25,19 @@
 //! `locate` is answered `located` (the store, its entry, whether to send
 //! the object back with `rewrite` once read), `hit` (the object waits in
 //! the queue: sent whole) or `miss`. The burrow reads the record and
-//! checks it, the limit included, as the cache process's own readers do. A version the other end does not
+//! checks it, the limit included, as the cache process's own readers do.
+//!
+//! A large body is written by the burrow itself, through the same files
+//! (docs/shared-cache.md, "Writes through the store's pages"): `put`
+//! carries the object without its body, and the body's length and CRC.
+//! When the store's writer comes to it, it is answered `write_at` (the
+//! store, where the body goes, the record's seq), or `ack` if there is
+//! nothing to write (a full queue, the key changed since). The burrow
+//! writes the body there and sends `written` (one byte: 1 written, 0 not)
+//! with the put's id, unanswered. A burrow closes its socket only once
+//! its writes are done: until then the space stays reserved.
+//!
+//! A version the other end does not
 //! speak, or a name that is not the stores' label, ends the connection
 //! with an `err` frame saying why.
 //!
@@ -38,7 +50,7 @@ const std = @import("std");
 const Io = std.Io;
 const meta = @import("disk/meta.zig");
 
-pub const version: u16 = 3;
+pub const version: u16 = 4;
 
 /// Both ends' socket buffers (SO_SNDBUF, SO_RCVBUF), the kernel's limit
 /// permitting: a 256 KiB body crosses in one or two writes, not many
@@ -74,6 +86,11 @@ pub const Kind = enum(u8) {
     /// A located object read and to be written again (key, the record's
     /// seq as a u64, meta, body), if still the key's. Answered `ack`.
     rewrite = 9,
+    /// An object whose body the burrow writes itself: key, meta, the
+    /// body's length (u64) and CRC (u32). Answered `write_at` or `ack`.
+    put = 10,
+    /// A `put`'s body written (1) or not (0), with its id. Unanswered.
+    written = 11,
 
     // The cache process's.
     hello_ok = 64,
@@ -91,6 +108,8 @@ pub const Kind = enum(u8) {
     located = 72,
     /// `Stores` (JSON), with the files (above).
     stores = 73,
+    /// `WriteAt`.
+    write_at = 74,
     _,
 };
 
@@ -239,6 +258,37 @@ pub const Located = struct {
         return l;
     }
 };
+
+/// A `write_at` answer: which store, where in it the body goes, and the
+/// record's seq.
+pub const WriteAt = struct {
+    tier: u32,
+    at: u64,
+    seq: u64,
+
+    pub const len_bytes = 24;
+
+    pub fn encode(x: WriteAt) [len_bytes]u8 {
+        var b: [len_bytes]u8 = @splat(0);
+        std.mem.writeInt(u32, b[0..4], x.tier, .little);
+        std.mem.writeInt(u64, b[8..16], x.at, .little);
+        std.mem.writeInt(u64, b[16..24], x.seq, .little);
+        return b;
+    }
+
+    pub fn decode(b: *const [len_bytes]u8) WriteAt {
+        return .{ .tier = std.mem.readInt(u32, b[0..4], .little), .at = std.mem.readInt(u64, b[8..16], .little), .seq = std.mem.readInt(u64, b[16..24], .little) };
+    }
+};
+
+/// A `put` frame: key, meta, the body's length and CRC.
+pub fn writePut(w: *Io.Writer, id: u64, key: []const u8, m: []const u8, body_len: u64, body_crc: u32) Io.Writer.Error!void {
+    try writeHeader(w, .{ .len = @intCast(4 + key.len + 4 + m.len + 12), .kind = .put, .id = id });
+    try writeString(w, key);
+    try writeString(w, m);
+    try w.writeInt(u64, body_len, .little);
+    try w.writeInt(u32, body_crc, .little);
+}
 
 /// A `stores` frame's JSON: each store's id (hex), in the files' order,
 /// and whether bodies are checked against their CRCs.

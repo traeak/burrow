@@ -68,6 +68,11 @@ pub const Options = struct {
     update_over_canceled: bool = false,
     /// A negative control: `drop` queues no tombstone.
     no_tombstones: bool = false,
+    /// A store another process holds (`error.InUse`) is waited for, not
+    /// left out: for the cache process, whose burrows hold its stores'
+    /// files (and their lock) until their sessions with the last cache
+    /// process end.
+    wait_in_use: bool = false,
     /// A negative control: tombstones wait behind the objects queued
     /// before them, and `awaitTombstone` does not wait.
     tombstones_last: bool = false,
@@ -104,6 +109,20 @@ pub const Counters = struct {
     /// or was not the object's.
     updates_whole: std.atomic.Value(u64) = .init(0),
     tombstones: std.atomic.Value(u64) = .init(0),
+    /// Objects whose bodies another process wrote (`reserve`): space
+    /// reserved, and of those, given up (never written, or not filed).
+    reserved: std.atomic.Value(u64) = .init(0),
+    reserved_unfiled: std.atomic.Value(u64) = .init(0),
+};
+
+/// Whom a reserved job (`DiskTier.reserve`) tells where its body goes.
+pub const Owner = struct {
+    ctx: *anyopaque,
+    /// Called once, from the writer, or from `stop` for a job abandoned
+    /// (or `reserve` never, when it refuses): `r` is where the body goes,
+    /// the job then `ctx`'s until it calls `settle`; null, the job is gone
+    /// and there is nothing to write. Must not call back into the tier.
+    f: *const fn (ctx: *anyopaque, job: *Job, r: ?disk.store.Store.Reserved) void,
 };
 
 /// A write waiting, or being written.
@@ -121,8 +140,14 @@ pub const Job = struct {
     bytes: u64,
     /// A tombstone's number, in the order queued (`awaitTombstone`).
     ticket: u64 = 0,
+    /// For `reserved`: the body another process holds, whom to tell where
+    /// it goes, and, once told, the store's reservation.
+    body_len: u64 = 0,
+    body_crc: u32 = 0,
+    owner: ?Owner = null,
+    reservation: ?disk.store.Store.Reserved = null,
 
-    pub const Kind = enum { object, update, tombstone };
+    pub const Kind = enum { object, update, tombstone, reserved };
 };
 
 /// What `cancelLocked` took away.
@@ -147,6 +172,9 @@ pub const DiskTier = struct {
     /// Tombstones, written before anything in `queue`.
     tombs: std.DoublyLinkedList = .{},
     queued_bytes: u64 = 0,
+    /// Bytes of reserved jobs whose bodies are being written (`settle`
+    /// not called yet): counted against `queue_bytes` with the queue's.
+    open_bytes: u64 = 0,
     /// Tombstones queued, and the newest of them written (or failed).
     tombs_queued: u64 = 0,
     tombs_done: u64 = 0,
@@ -174,7 +202,18 @@ pub const DiskTier = struct {
     /// would, without starting one: for a set, which may change its index
     /// before `start`.
     pub fn openStore(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !Store {
-        return Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies });
+        var waited_ms: u64 = 0;
+        while (true) {
+            return Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies }) catch |err| switch (err) {
+                error.InUse => if (opts.wait_in_use) {
+                    if (waited_ms % 5000 == 0) std.debug.print("burrow: disk '{s}': in use (by a burrow of the last cache process?); waiting for it\n", .{path});
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    waited_ms += 100;
+                    continue;
+                } else return err,
+                else => return err,
+            };
+        }
     }
 
     /// Starts the writer and the checkpoints over `store` (opened), which
@@ -231,18 +270,76 @@ pub const DiskTier = struct {
         t.queueObject(key, obj, true);
     }
 
+    /// As `keep`, for an object whose body (`body_len` bytes, CRC
+    /// `body_crc`) another process holds and writes into the store itself
+    /// (docs/shared-cache.md, "Writes through the store's pages"); `obj`
+    /// carries the rest. When the writer comes to it, `owner.f` is told
+    /// where the body goes, or that there is nothing to write. False if
+    /// it was not queued (a full queue), `owner.f` then never called.
+    pub fn reserve(t: *DiskTier, key: []const u8, obj: *CacheObj, body_len: u64, body_crc: u32, owner: Owner) bool {
+        return t.queueJob(key, obj, .{ .reserved = .{ .len = body_len, .crc = body_crc, .owner = owner } });
+    }
+
+    /// Ends `job`'s reservation (once `Owner.f` was given one): `written`,
+    /// its body is in the store, filed unless the key changed since;
+    /// else given up, a hole in the log. Frees the job.
+    pub fn settle(t: *DiskTier, job: *Job, written: bool) void {
+        const r = job.reservation.?;
+        const filed = if (written) t.store.commit(r.id, &job.cancel) catch false else blk: {
+            t.store.settle(r.id);
+            break :blk false;
+        };
+        _ = if (filed) t.counters.written.fetchAdd(1, .monotonic) else t.counters.reserved_unfiled.fetchAdd(1, .monotonic);
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+            t.open_bytes -= job.bytes;
+        }
+        t.freeJob(job);
+    }
+
+    /// Frees `job` (once `Owner.f` was given a reservation) without
+    /// settling the store's reservation: for a cache process stopping,
+    /// whose burrows may still write. The writer goes on passing its
+    /// space, its final writes included.
+    pub fn forget(t: *DiskTier, job: *Job) void {
+        _ = t.counters.reserved_unfiled.fetchAdd(1, .monotonic);
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+            t.open_bytes -= job.bytes;
+        }
+        t.freeJob(job);
+    }
+
     fn queueObject(t: *DiskTier, key: []const u8, obj: *CacheObj, freshened: bool) void {
+        _ = t.queueJob(key, obj, if (freshened) .freshen else .keep);
+    }
+
+    const How = union(enum) {
+        keep,
+        freshen,
+        reserved: struct { len: u64, crc: u32, owner: Owner },
+    };
+
+    fn queueJob(t: *DiskTier, key: []const u8, obj: *CacheObj, how: How) bool {
+        const freshened = how == .freshen;
         const hash = disk.store.keyHash(key);
-        const bytes = obj.body.len + key.len;
+        const bytes = key.len + switch (how) {
+            .reserved => |r| r.len,
+            else => obj.body.len,
+        };
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         // What the store has for the key is out of date, full queue or not.
-        const full = t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes;
+        const full = t.stopping.load(.acquire) or t.queued_bytes + t.open_bytes + bytes > t.opts.queue_bytes;
         const was: Canceled = if (!(full and t.opts.keep_old_on_full)) t.cancelLocked(hash, key) else .{};
         if (full) {
             _ = t.counters.dropped.fetchAdd(1, .monotonic);
             if (was.any()) _ = t.queueTombstone(hash, key);
-            return;
+            return false;
         }
         // An update needs the body in the store: the entry just taken. Not
         // if a write of the key was canceled: it may be on disk already,
@@ -256,11 +353,16 @@ pub const DiskTier = struct {
                 return t.dropOnOom(hash, key, was);
             },
             .hash = hash,
-            .kind = if (base != null) .update else .object,
+            .kind = if (how == .reserved) .reserved else if (base != null) .update else .object,
             .obj = obj.retain(),
             .base = base,
             .bytes = bytes,
         };
+        if (how == .reserved) {
+            job.body_len = how.reserved.len;
+            job.body_crc = how.reserved.crc;
+            job.owner = how.reserved.owner;
+        }
         t.pending.put(t.gpa, hash, job) catch {
             job.obj.?.release();
             t.gpa.free(job.key);
@@ -271,11 +373,13 @@ pub const DiskTier = struct {
         t.queued_bytes += bytes;
         _ = t.counters.queued.fetchAdd(1, .monotonic);
         t.cond.signal(t.io);
+        return true;
     }
 
-    fn dropOnOom(t: *DiskTier, hash: KeyHash, key: []const u8, was: Canceled) void {
+    fn dropOnOom(t: *DiskTier, hash: KeyHash, key: []const u8, was: Canceled) bool {
         _ = t.counters.dropped.fetchAdd(1, .monotonic);
         if (was.any()) _ = t.queueTombstone(hash, key);
+        return false;
     }
 
     /// `key` is no longer cached: dropped from the store, any write of it
@@ -373,6 +477,11 @@ pub const DiskTier = struct {
             t.mutex.lockUncancelable(t.io);
             defer t.mutex.unlock(t.io);
             if (t.pending.get(hash)) |job| {
+                // A body another process holds: nothing here to serve.
+                if (job.kind == .reserved) {
+                    _ = t.counters.misses.fetchAdd(1, .monotonic);
+                    return null;
+                }
                 _ = t.counters.queued_hits.fetchAdd(1, .monotonic);
                 return .{ .obj = job.obj.?.retain(), .from = .{ .job = job } };
             }
@@ -456,6 +565,10 @@ pub const DiskTier = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         if (t.pending.get(hash)) |job| {
+            if (job.kind == .reserved) {
+                _ = t.counters.misses.fetchAdd(1, .monotonic);
+                return null;
+            }
             _ = t.counters.queued_hits.fetchAdd(1, .monotonic);
             return .{ .queued = job.obj.?.retain() };
         }
@@ -534,15 +647,21 @@ pub const DiskTier = struct {
         updates: u64,
         updates_whole: u64,
         tombstones: u64,
+        reserved: u64,
+        reserved_unfiled: u64,
+        /// Bytes of reserved bodies being written, and times the writer
+        /// came round to one still open and passed it.
+        open_bytes: u64,
+        reservations_lapped: u64,
         /// What opening the store found.
         recovery: disk.store.Recovery,
     };
 
     pub fn stats(t: *DiskTier) Stats {
-        const queued_bytes = blk: {
+        const queued_bytes, const open_bytes = blk: {
             t.mutex.lockUncancelable(t.io);
             defer t.mutex.unlock(t.io);
-            break :blk t.queued_bytes;
+            break :blk .{ t.queued_bytes, t.open_bytes };
         };
         const c = &t.counters;
         return .{
@@ -565,6 +684,10 @@ pub const DiskTier = struct {
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),
             .tombstones = c.tombstones.load(.monotonic),
+            .reserved = c.reserved.load(.monotonic),
+            .reserved_unfiled = c.reserved_unfiled.load(.monotonic),
+            .open_bytes = open_bytes,
+            .reservations_lapped = t.store.lapped_reservations.load(.monotonic),
             .recovery = t.store.recovery,
         };
     }
@@ -587,7 +710,8 @@ pub const DiskTier = struct {
                 t.queued_bytes -= job.bytes;
                 break :blk job;
             };
-            if (!job.cancel.load(.acquire)) t.write(job);
+            // A reservation made is its owner's from here (`settle`).
+            if (!job.cancel.load(.acquire) and t.write(job)) continue;
             {
                 t.mutex.lockUncancelable(t.io);
                 defer t.mutex.unlock(t.io);
@@ -597,6 +721,7 @@ pub const DiskTier = struct {
                     t.tombs_cond.broadcast(t.io);
                 }
             }
+            if (job.owner) |o| o.f(o.ctx, job, null);
             t.freeJob(job);
         }
     }
@@ -614,28 +739,31 @@ pub const DiskTier = struct {
             const job: *Job = @alignCast(@fieldParentPtr("node", node));
             t.queued_bytes -= job.bytes;
             if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+            if (job.owner) |o| o.f(o.ctx, job, null);
             t.freeJob(job);
         };
         t.tombs_done = t.tombs_queued;
         t.tombs_cond.broadcast(t.io);
     }
 
-    fn write(t: *DiskTier, job: *Job) void {
+    /// Writes `job`. True only for a reservation made, which its owner
+    /// was told of and now has.
+    fn write(t: *DiskTier, job: *Job) bool {
         if (job.kind == .tombstone) {
             _ = t.store.putTombstone(job.key) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
                 std.debug.print("burrow: disk: writing a tombstone for {s}: {s}\n", .{ job.key, @errorName(err) });
-                return;
+                return false;
             };
             _ = t.counters.tombstones.fetchAdd(1, .monotonic);
-            return;
+            return false;
         }
         var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
         defer arena_state.deinit();
         const obj = job.obj.?;
         const req = diskRequestFields(arena_state.allocator(), obj.req_fields, obj.resp_fields) catch {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-            return;
+            return false;
         };
         const meta: disk.Meta = .{
             .code = obj.code,
@@ -647,6 +775,25 @@ pub const DiskTier = struct {
             .req_fields = req,
             .resp_fields = obj.resp_fields,
         };
+        if (job.kind == .reserved) {
+            // Not once stopping: no one would write the body.
+            if (t.stopping.load(.acquire)) return false;
+            const r = t.store.reserve(job.key, meta, job.body_len, job.body_crc) catch |err| {
+                _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+                std.debug.print("burrow: disk: reserving for {s}: {s}\n", .{ job.key, @errorName(err) });
+                return false;
+            };
+            job.reservation = r;
+            {
+                t.mutex.lockUncancelable(t.io);
+                defer t.mutex.unlock(t.io);
+                t.open_bytes += job.bytes;
+            }
+            _ = t.counters.reserved.fetchAdd(1, .monotonic);
+            const o = job.owner.?;
+            o.f(o.ctx, job, r);
+            return true;
+        }
         if (job.kind == .update) update: {
             // The body the update refers to must still be the key's, and
             // the object's (else written whole).
@@ -655,21 +802,22 @@ pub const DiskTier = struct {
             const filed = t.store.putUpdate(job.key, meta, ref, &job.cancel) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
                 std.debug.print("burrow: disk: updating {s}: {s}\n", .{ job.key, @errorName(err) });
-                return;
+                return false;
             };
             if (filed != null) {
                 _ = t.counters.written.fetchAdd(1, .monotonic);
                 _ = t.counters.updates.fetchAdd(1, .monotonic);
             }
-            return;
+            return false;
         }
         if (job.kind == .update) _ = t.counters.updates_whole.fetchAdd(1, .monotonic);
         const filed = t.store.putUnless(job.key, meta, obj.body, &job.cancel) catch |err| {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
             std.debug.print("burrow: disk: writing {s}: {s}\n", .{ job.key, @errorName(err) });
-            return;
+            return false;
         };
         if (filed != null) _ = t.counters.written.fetchAdd(1, .monotonic);
+        return false;
     }
 
     fn checkpointLoop(t: *DiskTier) void {
@@ -1292,4 +1440,73 @@ test "a freshen or a drop during a rewrite lasts through a crash" {
             }
         }
     }
+}
+
+const TestOwner = struct {
+    /// 0: not told yet; 1: a reservation; 2: nothing to write.
+    got: std.atomic.Value(u8) = .init(0),
+    job: ?*Job = null,
+    r: disk.store.Store.Reserved = undefined,
+
+    fn f(ctx: *anyopaque, job: *Job, r: ?disk.store.Store.Reserved) void {
+        const o: *TestOwner = @ptrCast(@alignCast(ctx));
+        if (r) |x| {
+            o.job = job;
+            o.r = x;
+            o.got.store(1, .release);
+        } else o.got.store(2, .release);
+    }
+
+    fn owner(o: *TestOwner) Owner {
+        return .{ .ctx = o, .f = f };
+    }
+
+    fn wait(o: *TestOwner) !u8 {
+        for (0..400) |_| {
+            const g = o.got.load(.acquire);
+            if (g != 0) return g;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.NeverTold;
+    }
+};
+
+test "reserved: a body written by another process is found once settled; dropped meanwhile, it is not filed and the tombstone is written" {
+    const io = testing.io;
+    var tt = try TestTier.init();
+    defer tt.deinit();
+    const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+    defer t.stop();
+    const other = try Io.Dir.cwd().openFile(io, tt.path, .{ .mode = .read_write });
+    defer other.close(io);
+    const body = "written by another process";
+    const crc = disk.format.Crc.hash(body);
+    const meta_only = try testObj("", 200);
+    defer meta_only.release();
+
+    var a: TestOwner = .{};
+    try testing.expect(t.reserve("GET http://r/a", meta_only, body.len, crc, a.owner()));
+    try testing.expectEqual(1, try a.wait());
+    // Its body is not here: a miss until it is settled.
+    try testing.expectEqual(null, try t.find("GET http://r/a"));
+    try other.writePositionalAll(io, body, a.r.body_at);
+    t.settle(a.job.?, true);
+    const hit = (try t.find("GET http://r/a")).?;
+    defer hit.obj.release();
+    try testing.expectEqualStrings(body, hit.obj.body);
+    try testing.expectEqual(203 - 3, hit.obj.code);
+
+    // Dropped while its body is written: never filed, and the drop's
+    // tombstone is written (replay would file the whole record).
+    var b: TestOwner = .{};
+    try testing.expect(t.reserve("GET http://r/b", meta_only, body.len, crc, b.owner()));
+    try testing.expectEqual(1, try b.wait());
+    const ticket = t.drop("GET http://r/b");
+    try testing.expect(ticket != 0);
+    try other.writePositionalAll(io, body, b.r.body_at);
+    t.settle(b.job.?, true);
+    try testing.expectEqual(null, try t.find("GET http://r/b"));
+    t.awaitTombstone(ticket);
+    try testing.expectEqual(1, t.counters.reserved_unfiled.load(.monotonic));
+    try testing.expectEqual(0, t.stats().open_bytes);
 }

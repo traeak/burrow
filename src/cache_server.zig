@@ -26,6 +26,7 @@ const proto = @import("cache_proto.zig");
 const meta = @import("disk/meta.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const DiskSet = @import("disk_set.zig").DiskSet;
+const disk_tier = @import("disk_tier.zig");
 const io_uring = @import("io_uring.zig");
 
 pub const Server = struct {
@@ -53,9 +54,26 @@ pub const Server = struct {
     limits_map: []align(std.heap.page_size_min) u8 = &.{},
     /// Tests: burrows read through the socket (`find`), as before.
     skip_stores: bool = false,
+    /// Bytes of bodies a connection's burrow may have reserved and not
+    /// yet settled (`put`); past it a put is refused (the key dropped,
+    /// counted as a full queue's). 0: the disk set's queues' bytes, which
+    /// bound them all anyway (a fill is not refused here first).
+    max_open_bytes: u64 = 0,
+    /// A negative control: a put refused for that bound leaves the key's
+    /// older copy.
+    skip_refused_drop: bool = false,
+    /// Set as `stop` starts: reservations open then, or made after, are
+    /// forgotten, not settled: their space stays passed by the writer
+    /// (its final writes included), a burrow perhaps still writing.
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// A negative control: stopping settles them.
+    settle_on_stop: bool = false,
 
     /// Starts accepting on `listener` (a Unix socket), on a fiber.
     pub fn start(s: *Server) !void {
+        if (s.max_open_bytes == 0) for (s.set.tiers) |t| {
+            s.max_open_bytes += t.opts.queue_bytes;
+        };
         try s.shareLimits();
         errdefer s.unshareLimits();
         try s.group.concurrent(s.io, acceptLoop, .{s});
@@ -88,10 +106,18 @@ pub const Server = struct {
     /// Stops accepting and ends every connection (their finds and drops
     /// in progress canceled). The disk set is the caller's to stop.
     pub fn stop(s: *Server) void {
+        s.stopping.store(true, .release);
         s.group.cancel(s.io);
         s.listener.deinit(s.io);
         s.registry.deinit(s.gpa);
         s.unshareLimits();
+    }
+
+    /// A put refused here: the key's older copy goes, as a full queue
+    /// drops it, and it is counted as one.
+    fn refuse(s: *Server, key: []const u8) void {
+        _ = s.set.drop(key);
+        _ = s.set.tiers[s.set.tierOf(key)].counters.dropped.fetchAdd(1, .monotonic);
     }
 
     fn register(s: *Server, c: *Conn) !void {
@@ -216,10 +242,22 @@ pub const Server = struct {
         proto.tuneSocket(stream.socket.handle);
         var rbuf: [64 * 1024]u8 = undefined;
         var sr = stream.reader(s.io, &rbuf);
-        c.run(&sr.interface) catch |err| switch (err) {
+        const ended: anyerror = if (c.run(&sr.interface)) error.EndOfStream else |err| err;
+        switch (ended) {
             error.EndOfStream, error.Canceled, error.ReadFailed, error.WriteFailed => {},
-            else => std.debug.print("burrow cache: a burrow's connection: {s}\n", .{@errorName(err)}),
-        };
+            else => std.debug.print("burrow cache: a burrow's connection: {s}\n", .{@errorName(ended)}),
+        }
+        // Reservations still open: the burrow may be writing their
+        // bodies. It closes its socket only once its writes are done, so
+        // they are settled at the end of file, read to it here (its frames
+        // ignored) if the connection ended otherwise. Not when stopping:
+        // a new cache process cannot open the stores while the burrow
+        // holds them.
+        if (ended != error.EndOfStream and ended != error.Canceled and c.openReservations() != 0 and !s.stopping.load(.acquire)) {
+            c.kill();
+            _ = sr.interface.discardRemaining() catch 0;
+        }
+        c.endReservations();
     }
 };
 
@@ -243,6 +281,15 @@ const Conn = struct {
     emutex: Io.Mutex = .init,
     evicts: std.AutoHashMapUnmanaged(u64, *Io.Event) = .empty,
     ended: bool = false,
+    /// Reservations whose bodies the burrow is writing, by its put's id,
+    /// and their bytes (under `rmutex`); `reads_ended` once the end of
+    /// file is read (or the server stops): none are added after.
+    rmutex: Io.Mutex = .init,
+    reservations: std.AutoHashMapUnmanaged(u64, Reserved) = .empty,
+    open_bytes: u64 = 0,
+    reads_ended: bool = false,
+
+    const Reserved = struct { tier: u32, job: *disk_tier.Job, bytes: u64 };
 
     fn retain(c: *Conn) void {
         _ = c.refs.fetchAdd(1, .monotonic);
@@ -255,12 +302,75 @@ const Conn = struct {
         const s = c.srv;
         c.stream.close(s.io);
         c.evicts.deinit(s.gpa);
+        c.reservations.deinit(s.gpa);
         s.gpa.destroy(c);
     }
 
+    /// Its side shut down: a write to it ends, the burrow reads the end
+    /// of file and closes its socket once its own writes are done, and
+    /// no evict is sent on it any more. Its reads go on to the end of file
+    /// (`serve`), which settles its reservations.
     fn kill(c: *Conn) void {
         c.dead.store(true, .release);
-        c.stream.shutdown(c.srv.io, .both) catch {};
+        c.stream.shutdown(c.srv.io, .send) catch {};
+    }
+
+    /// Takes `bytes` of this connection's bound for a put; false past it.
+    fn claim(c: *Conn, bytes: u64) bool {
+        const io = c.srv.io;
+        c.rmutex.lockUncancelable(io);
+        defer c.rmutex.unlock(io);
+        if (c.reads_ended or c.open_bytes + bytes > c.srv.max_open_bytes) return false;
+        c.open_bytes += bytes;
+        return true;
+    }
+
+    fn unclaim(c: *Conn, bytes: u64) void {
+        const io = c.srv.io;
+        c.rmutex.lockUncancelable(io);
+        defer c.rmutex.unlock(io);
+        c.open_bytes -= bytes;
+    }
+
+    fn openReservations(c: *Conn) usize {
+        const io = c.srv.io;
+        c.rmutex.lockUncancelable(io);
+        defer c.rmutex.unlock(io);
+        return c.reservations.count();
+    }
+
+    /// The burrow's `written` for put `id`.
+    fn settleOne(c: *Conn, id: u64, written: bool) void {
+        const io = c.srv.io;
+        const r = blk: {
+            c.rmutex.lockUncancelable(io);
+            defer c.rmutex.unlock(io);
+            const kv = c.reservations.fetchRemove(id) orelse return;
+            c.open_bytes -= kv.value.bytes;
+            break :blk kv.value;
+        };
+        c.srv.set.settle(r.tier, r.job, written);
+    }
+
+    /// The end of file read (or the server stopping): every reservation
+    /// open is given up, its body not written.
+    fn endReservations(c: *Conn) void {
+        const io = c.srv.io;
+        var taken: std.AutoHashMapUnmanaged(u64, Reserved) = .empty;
+        {
+            c.rmutex.lockUncancelable(io);
+            defer c.rmutex.unlock(io);
+            c.reads_ended = true;
+            std.mem.swap(std.AutoHashMapUnmanaged(u64, Reserved), &taken, &c.reservations);
+            // Puts still queued give their bytes back when told.
+            var it = taken.valueIterator();
+            while (it.next()) |r| c.open_bytes -= r.bytes;
+        }
+        defer taken.deinit(c.srv.gpa);
+        const s = c.srv;
+        const keep_open = s.stopping.load(.acquire) and !s.settle_on_stop;
+        var it = taken.valueIterator();
+        while (it.next()) |r| if (keep_open) s.set.forget(r.tier, r.job) else s.set.settle(r.tier, r.job, false);
     }
 
     /// Evict `id` to wait for, `event` set when it is answered; false if
@@ -389,6 +499,24 @@ const Conn = struct {
                     s.set.rewrite(key, seq, obj);
                     try c.answer(.ack, h.id, "");
                 },
+                .put => {
+                    const key = try proto.readString(r, gpa, &left, s.limits.max_key);
+                    defer gpa.free(key);
+                    const m_bytes = try proto.readString(r, gpa, &left, s.limits.max_meta);
+                    defer gpa.free(m_bytes);
+                    if (left != 12) return error.BadFrame;
+                    const body_len = try r.takeInt(u64, .little);
+                    const body_crc = try r.takeInt(u32, .little);
+                    if (body_len > s.limits.max_body) return error.BadFrame;
+                    const obj = try readBody(gpa, r, m_bytes, 0, s.limits);
+                    defer obj.release();
+                    if (!try c.put(h.id, key, obj, body_len, body_crc)) try c.answer(.ack, h.id, "");
+                },
+                .written => {
+                    if (left != 1) return error.BadFrame;
+                    const ok = try r.takeByte();
+                    c.settleOne(h.id, ok != 0);
+                },
                 .find => {
                     const key = try proto.readString(r, gpa, &left, s.limits.max_key);
                     if (left != 0) {
@@ -410,6 +538,89 @@ const Conn = struct {
                 else => return c.refuse("unknown frame"),
             }
         }
+    }
+
+    /// Queues a put on the key's store; false if not (nothing to write).
+    /// Refused here, the key's older copy is dropped as a full queue
+    /// drops it: what the store has is out of date.
+    fn put(c: *Conn, id: u64, key: []const u8, obj: *CacheObj, body_len: u64, body_crc: u32) !bool {
+        const s = c.srv;
+        if (!c.claim(body_len)) {
+            if (!s.skip_refused_drop) s.refuse(key);
+            return false;
+        }
+        const p = s.gpa.create(Put) catch {
+            c.unclaim(body_len);
+            s.refuse(key);
+            return false;
+        };
+        c.retain();
+        p.* = .{ .conn = c, .id = id, .tier = s.set.tierOf(key), .bytes = body_len };
+        if (s.set.tiers[p.tier].reserve(key, obj, body_len, body_crc, .{ .ctx = p, .f = Put.told })) return true;
+        c.unclaim(body_len);
+        p.free();
+        return false;
+    }
+
+    /// A put waiting for the store's writer (`disk_tier.Owner`): holds a
+    /// reference to its connection.
+    const Put = struct {
+        conn: *Conn,
+        id: u64,
+        tier: u32,
+        bytes: u64,
+
+        fn free(p: *Put) void {
+            const c = p.conn;
+            c.srv.gpa.destroy(p);
+            c.release();
+        }
+
+        /// From the store's writer: the answer is written on a fiber of
+        /// the server's, not the writer's to wait on a socket.
+        fn told(ctx: *anyopaque, job: *disk_tier.Job, r: ?@import("disk/store.zig").Store.Reserved) void {
+            const p: *Put = @ptrCast(@alignCast(ctx));
+            const c = p.conn;
+            const s = c.srv;
+            const io = s.io;
+            const res = r orelse {
+                c.unclaim(p.bytes);
+                if (!s.stopping.load(.acquire)) {
+                    c.retain();
+                    s.group.concurrent(io, Conn.answerOwned, .{ c, proto.Kind.ack, p.id, proto.WriteAt{ .tier = 0, .at = 0, .seq = 0 } }) catch c.release();
+                }
+                return p.free();
+            };
+            const kept = blk: {
+                c.rmutex.lockUncancelable(io);
+                defer c.rmutex.unlock(io);
+                if (c.reads_ended or s.stopping.load(.acquire)) break :blk false;
+                c.reservations.put(s.gpa, p.id, .{ .tier = p.tier, .job = job, .bytes = p.bytes }) catch break :blk false;
+                break :blk true;
+            };
+            if (!kept) {
+                c.unclaim(p.bytes);
+                if (s.stopping.load(.acquire) and !s.settle_on_stop) s.set.forget(p.tier, job) else s.set.settle(p.tier, job, false);
+                return p.free();
+            }
+            c.retain();
+            s.group.concurrent(io, Conn.answerOwned, .{ c, proto.Kind.write_at, p.id, proto.WriteAt{ .tier = p.tier, .at = res.body_at, .seq = res.seq } }) catch {
+                // Unanswered, the burrow's put times out and it ends the
+                // connection, which settles the reservation.
+                c.kill();
+                c.release();
+            };
+            p.free();
+        }
+    };
+
+    /// Takes a reference: `ack` (no payload) or `write_at` for put `id`.
+    fn answerOwned(c: *Conn, kind: proto.Kind, id: u64, wa: proto.WriteAt) void {
+        defer c.release();
+        if (c.dead.load(.acquire)) return;
+        if (kind == .write_at) {
+            c.answer(.write_at, id, &wa.encode()) catch c.kill();
+        } else c.answer(kind, id, "") catch c.kill();
     }
 
     /// A frame of `kind` with `payload` as it is (no length prefix).

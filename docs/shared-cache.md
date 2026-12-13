@@ -692,6 +692,202 @@ process 0.7 and 1.5. The cache process is no longer the bottleneck: two
 burrows get 1.75 times one. What is left, about a quarter more CPU per
 hit in the burrow on shared CPUs, is the locate's round trip.
 
+## Writes through the store's pages (step 6, design)
+
+A burrow writes a large body into the store itself, through the fd it
+was passed, and the cache process keeps the log's order and the index:
+
+1. The burrow sends `put`: the object without its body, plus the
+   body's length and CRC. It keeps the body until step 3. Bodies under a
+   threshold (64 KiB to begin with) still go whole through the socket:
+   `put` costs two round trips against one send, so it pays only for
+   large bodies.
+2. The cache process queues it as a job, as now. When the writer reaches
+   it, it does what `putUnless` does before a write (`wrap`, `room`,
+   `limit`), then writes the record's prefix itself (header with the
+   body's CRC, key, metadata), files the record in the write order (its
+   space is used), and moves the head and seq on: a reservation. It
+   answers `write_at` (store, offset, seq) and goes on to the next job
+   without waiting.
+3. The burrow pwrites the body there and answers `written` (or
+   `abandon`). The cache process files the entry only if the job was
+   not canceled since (a drop, a newer keep) and the seq is still at or
+   past `oldest_live`. A reservation is the key's pending job: a drop
+   cancels it and still writes a tombstone, since the body may land and
+   replay would file it, and no update is written over it.
+
+While a body is with its burrow, the cache process has no copy: a locate
+for the key is a miss, and other burrows go to the origin. A queued
+`put` is still the key's job for `cancelLocked`, and a rewrite of the
+key waits behind it as one would behind a keep.
+
+Both new kinds (`reserved`, `skip`) are additions to the store's format:
+a binary from before them stops replay at the first one, losing what
+was written after it since the last checkpoint, and does not misread it.
+
+### A hole at replay
+
+A reservation is a record whose body may never be written, followed by
+whole records. Replay stops at the first record that is not whole, so a
+cache process killed with a reservation open would lose everything
+written after it since the last checkpoint. That includes a tombstone
+already acked, whose key would come back from the checkpoint. Today
+only the last record can be torn by a process crash.
+
+Policy: a reservation is written as a record kind of its own,
+`reserved` (an object whose body another process writes), and the cache
+process writes its prefix before answering, so replay can always find
+its length. Replay takes a `reserved` record whose prefix checks but
+whose body does not as a hole (a plain object's bad body still stops
+it, as now): it
+evicts what the record covers, as the writer did, files nothing for it,
+and goes on to the next record. Every record it files is still whole
+and has the next seq. After a power cut, which can keep writes out of
+order, it stops where it stops now, at the first record that is not
+there.
+
+### A late write
+
+A burrow may pwrite after its reservation has stopped mattering. For
+example, it was stopped (SIGSTOP), the cache process ended the
+connection, and the writer has since lapped the space.
+`oldest_live` does not catch that, and with `verify_bodies` off a
+record overwritten that way would be served.
+
+- **Across a restart:** the passed fds share the cache process's open
+  file, and with it its `flock`. A new cache process cannot open the
+  store while any burrow still holds one: it is refused (`InUse`)
+  until they are closed. A burrow closes them when its session ends,
+  after its reads and writes on them.
+- **Within one cache process:** a reservation stays open until the
+  burrow answers, or until it cannot write any more. A burrow closes a
+  connection's socket only after that connection's writes are done, on
+  every path (its request timeout and `failAll` included), so an end of
+  file read from that connection settles its reservations. A hello on
+  another connection settles nothing: the burrow's connections come and
+  go one by one. When the cache process gives up on a connection that
+  has reservations open, it shuts down only its own side and keeps
+  reading until the end of file. Open reservations are bounded per
+  connection and in all, since `queue_bytes` no longer counts them.
+- **The writer laps an open reservation:** it rewrites the
+  reservation's header as a `skip` record (a new record kind: its
+  length, the next seq, no body) and goes on past it. A late body then
+  lands inside the skip record, which replay passes over. The
+  reservation is rewritten the same way at every lap until it is
+  settled. When the next record does not fit before an open
+  reservation, a skip record fills the space up to it.
+
+### Checks
+
+- A drop acked after an open reservation, then the cache process
+  killed: the key stays gone. Control: replay stopping at the hole
+  brings it back.
+- A reservation held open across a checkpoint, committed after it, then
+  a crash: the key is the old object or a miss, never a body that was
+  not written.
+- A stopped burrow's reservation lapped: a body written late corrupts
+  no other record. Control: without the skip record, a record read with
+  `verify_bodies` off comes back with the late bytes.
+- A canceled reservation is never filed. A drop over it still writes
+  its tombstone.
+- A burrow whose pwrite is slow (a hook) and whose request times out:
+  its socket closes only after the pwrite.
+- A burrow stopped (SIGSTOP), the cache process killed and started
+  again: the new one waits on the store (`InUse`) instead of skipping
+  it, and opens it with its contents once the burrow is gone.
+
+## Status (step 6, writes, 2026-12-13)
+
+Built as "Writes through the store's pages" says, with these
+particulars:
+- The cache process writes a `reserved` record's prefix before
+  answering. The writer passes an open reservation with `skip` records
+  (`Store.passReservation`), and replay takes a `reserved` record whose
+  body does not check as a hole.
+- The burrow's bodies are written by a body writer per connection, not
+  the reader, so an evict is still answered in its bound. The reader's
+  end waits for the body writer before the socket is shut down for
+  sending; every other shutdown on the burrow's side is of the reading
+  side only.
+- The cache process's `kill` shuts down only its sending side, and a
+  connection that ends with reservations open is read to its end of
+  file. A put refused for a connection's bound (by default the disk
+  set's queues' bytes) drops the key's older copy, counted as dropped.
+- The cache process waits for a store a burrow still holds
+  (`wait_in_use`): before this, a restart racing a burrow's sessions with
+  the last cache process could start without the store, which per
+  `.disk.state` would then rejoin empty.
+- A cache process stopping forgets its open reservations without
+  settling them, so its final writes still pass their space; a burrow
+  stopping waits (up to its usual second) for its body writes and their
+  `written`.
+- Protocol version 4 (`put`, `written`, `write_at`).
+
+Checked, each with a control that fails:
+- the store: a reservation committed, canceled, settled; a hole at
+  replay keeps a later drop (control: stopping there brings the key
+  back); a reservation lapped takes a late body harmlessly (control:
+  written over, a record is served with the late bytes); a reservation
+  across a checkpoint; random puts, reservations, late writes,
+  tombstones, checkpoints and crashes, a hit always a body the key had
+  (control: the writer ignoring reservations serves junk);
+- the tier: a reserved body found once settled, and a drop meanwhile
+  not filed but its tombstone written;
+- the client and the cache process: large bodies written here (control:
+  through the socket); a connection ending during a write keeps the
+  space until the write is done (control: the socket shut at once); a
+  burrow writing a body slower than the evict bound still answers in
+  time (control: the write on the reader, and it is disconnected); a
+  refused put drops the older copy (control: left, it is found); the
+  io_uring test with large bodies;
+- tools/check-disk.sh --remote on both backends: 29 of 40 bodies written
+  by burrow; the cache process and then burrow killed (SIGKILL) mid-fill,
+  every object read back whole, and again from disk after a restart
+  (a reservation open at the kill is rarely caught there: the unit
+  tests make the holes); the cache process restarted under a stopped
+  burrow waits for the store, goes on SIGTERM while waiting, and keeps
+  the store (control: without the wait it starts without it);
+- a cache process stopping with a body being written keeps its space
+  reserved (control: settled); a burrow stopping right after its keeps
+  has every body written (control: not waiting for its body writer, none
+  is).
+
+Measured on strix-agent, fill of 8192 objects of 256 KiB (one store,
+rounds taking turns, the cache process's CPU added in):
+
+| | in-process | cache process, step 6 reads | cache process, writes here |
+|---|---|---|---|
+| default queue: req/s | 29.2k | 16.2k | 18.6k |
+| default queue: p99, cpu-s/10k | 1.7 ms, 1.00 | 5.2 ms, 2.08 | 4.2 ms, 1.82 |
+| default queue: written of 8192 | 1250 | 3640 | 3620 |
+| 2 GiB queue: req/s | 18.3k | 12.8k | 14.6k |
+| 2 GiB queue: p99, cpu-s/10k | 2.4 ms, 2.16 | 7.6 ms, 2.98 | 5.0 ms, 3.12 |
+| 2 GiB queue: drain, fill MB/s | 1.0 s, 2140 | 1.18 s, 1820 | 0.99 s, 2170 |
+
+With everything written (2 GiB queue) the store fills as fast as
+in-process and the cache process no longer lags it. Requests are still
+slower than in-process: a miss is a locate, a put and a write here, two
+round trips more than in-process. The controls are unchanged from step
+6: miss-1k 0.187 cpu-s/10k (small bodies still go through the socket),
+disk-256k 57.1k req/s, two burrows on disk hits 83.2k.
+
+With the default queue, CPU per request fell 13%; with everything
+written it did not fall (2.98 to 3.12 cpu-s/10k): the gain there is in
+requests a second and the queue's drain.
+
+Open:
+- Not measured yet: two burrows filling at once, and the CPU split
+  between burrow and cache process on a fill.
+- A stopped burrow pins what it has reserved: open bytes count against
+  `queue_bytes`, with no timeout, and a connection may take all of it,
+  so other burrows' keeps are dropped meanwhile. A smaller share per
+  connection is open.
+- A request waiting as its connection ends now also waits for that
+  connection's body writes, so it can wait past `request_timeout_ms` by
+  as long as a write takes.
+- An older binary stops replay at a `reserved` or `skip` record, and
+  takes a filed `reserved` entry for a damaged one (a miss, dropped).
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that

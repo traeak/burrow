@@ -31,6 +31,14 @@
 //!   keys, and the disk tier is off until burrow restarts: what was
 //!   invalidated meanwhile is no longer known. (Interim: emptying the
 //!   stores instead is open.)
+//! - **A body written here lands only where the store allows it.** A
+//!   large body is written into the store through the passed file
+//!   (`put`, then `write_at`), by the connection's body writer, so the
+//!   reader goes on reading (an evict is answered in its bound whatever
+//!   the disk is doing). The socket's sending side is shut down only once
+//!   the reader has ended and the body writer has nothing left: the cache
+//!   process takes the end of file as the end of this connection's
+//!   writes.
 
 const std = @import("std");
 const Io = std.Io;
@@ -42,6 +50,7 @@ const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const disk_tier = @import("disk_tier.zig");
 const store = @import("disk/store.zig");
+const crc = @import("disk/crc.zig");
 
 pub const Options = struct {
     /// The cache process's socket.
@@ -71,6 +80,18 @@ pub const Options = struct {
     /// For tests: called after an evict is applied, before it is
     /// answered (a burrow slow to answer).
     evict_hook: ?Hook = null,
+    /// Bodies of at least this many bytes are written into the store here
+    /// (`put`) when the stores were passed; smaller ones go whole through
+    /// the socket, for which one send costs less than two round trips.
+    put_min_body: u64 = 64 * 1024,
+    /// Tests: every body through the socket.
+    skip_puts: bool = false,
+    /// Tests: called before a body is written into the store (a write
+    /// that is slow).
+    write_hook: ?Hook = null,
+    /// A negative control: the socket is shut down as the reader ends,
+    /// a write into a store under way or not.
+    skip_body_wait: bool = false,
 
     pub const Hook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
 };
@@ -105,6 +126,9 @@ pub const Client = struct {
     /// (then read through the socket).
     reads: std.atomic.Value(u64) = .init(0),
     read_failures: std.atomic.Value(u64) = .init(0),
+    /// Bodies written into the stores here, and writes that failed.
+    writes: std.atomic.Value(u64) = .init(0),
+    write_failures: std.atomic.Value(u64) = .init(0),
     /// Under the key's connection's `mutex`.
     gens: [gen_slots]u64 = @splat(0),
 
@@ -151,7 +175,10 @@ pub const Client = struct {
         for (c.conns) |*k| {
             while (Io.Clock.awake.now(io).compare(.lt, until)) {
                 k.mutex.lockUncancelable(io);
-                const idle = !k.up or (k.out.items.len == 0 and k.pending.count() == 0);
+                // Puts' bodies included: written, and `written` sent,
+                // or the cache process gives them up at the end of file.
+                const idle = !k.up or (k.out.items.len == 0 and k.pending.count() == 0 and
+                    k.bodies.items.len == 0 and !k.body_busy and k.answers.items.len == 0);
                 k.mutex.unlock(io);
                 if (idle) break;
                 io.sleep(.fromMilliseconds(5), .awake) catch break;
@@ -344,14 +371,24 @@ pub const Wait = struct {
     loc: ?proto.Located = null,
     /// A stats answer's JSON (owned).
     payload: ?[]u8 = null,
+    /// A put's object, whose body is written here, and the stores it is
+    /// written into (both retained until it is answered).
+    obj: ?*CacheObj = null,
+    views: ?*Views = null,
 };
 
 const Out = struct { kind: proto.Kind, id: u64, key: []const u8, obj: ?*CacheObj, seq: u64 = 0 };
 
+/// A put's body to write, where the cache process said.
+const Body = struct { w: *Wait, id: u64, at: proto.WriteAt };
+
+/// An `evicted`, or a put's `written` (`ok`).
+const Answer = struct { kind: proto.Kind, id: u64, ok: bool = false };
+
 /// A keep, freshen or drop: what changes the store (its key goes in the
 /// dirty list if not confirmed).
 fn changes(kind: proto.Kind) bool {
-    return kind == .keep or kind == .freshen or kind == .drop;
+    return kind == .keep or kind == .freshen or kind == .drop or kind == .put;
 }
 
 /// The stores a cache process passed (`stores`), for reading records
@@ -416,9 +453,12 @@ const Conn = struct {
     broken: bool = false,
     out: std.ArrayList(Out) = .empty,
     out_bytes: u64 = 0,
-    /// Evicts' answers, written ahead of `out` (between its objects): the
-    /// cache process disconnects a burrow slow to answer.
-    answers: std.ArrayList(u64) = .empty,
+    /// Bodies of puts waiting for their answers (bounded by
+    /// `queue_bytes`, as `out_bytes`).
+    put_bytes: u64 = 0,
+    /// Evicts' answers and puts' `written`, ahead of `out` (between its
+    /// objects): the cache process disconnects a burrow slow to answer.
+    answers: std.ArrayList(Answer) = .empty,
     pending: std.AutoHashMapUnmanaged(u64, *Wait) = .empty,
     dirty: std.StringHashMapUnmanaged(void) = .empty,
     overflow: bool = false,
@@ -426,12 +466,20 @@ const Conn = struct {
     stream: ?net.Stream = null,
     /// This connection's `stores`, while it is up.
     views: ?*Views = null,
+    /// Bodies to write into the stores (`bodyLoop`), whether one is being
+    /// written, and whether the reader has ended (the body writer then
+    /// ends once it has nothing left); `bcond` signals each.
+    bodies: std.ArrayList(Body) = .empty,
+    body_busy: bool = false,
+    reader_done: bool = false,
+    bcond: Io.Condition = .init,
 
     fn deinit(k: *Conn) void {
         const gpa = k.client.gpa;
         k.failAll();
         k.out.deinit(gpa);
         k.answers.deinit(gpa);
+        k.bodies.deinit(gpa);
         k.pending.deinit(gpa);
         var it = k.dirty.keyIterator();
         while (it.next()) |key| gpa.free(key.*);
@@ -443,7 +491,9 @@ const Conn = struct {
         k.mutex.lockUncancelable(io);
         defer k.mutex.unlock(io);
         k.cond.broadcast(io);
-        if (k.stream) |s| s.shutdown(io, .both) catch {};
+        // Only its reading side: the reader ends, and shuts the rest down
+        // once no write into a store is under way (`readLoop`).
+        if (k.stream) |s| s.shutdown(io, .recv) catch {};
     }
 
     /// Under `mutex`.
@@ -493,8 +543,17 @@ const Conn = struct {
             if (changes(kind)) k.addDirty(key);
             return null;
         }
+        var put_views: ?*Views = null;
+        if (kind == .keep and !c.opts.skip_puts) if (obj) |o| if (k.views) |v| {
+            if (o.body.len >= c.opts.put_min_body and k.put_bytes + o.body.len <= c.opts.queue_bytes) {
+                kind = .put;
+                put_views = v;
+            }
+        };
         var bytes: u64 = key.len;
-        if (obj) |o| {
+        if (kind == .put) {
+            // The body stays with the Wait, not the queue.
+        } else if (obj) |o| {
             bytes += o.body.len;
             if (k.out_bytes + bytes > c.opts.queue_bytes) {
                 // A rewrite only keeps an object longer: not sent.
@@ -514,7 +573,7 @@ const Conn = struct {
             if (changes(kind)) k.addDirty(key);
             return null;
         };
-        const detached = kind == .keep or kind == .freshen or kind == .rewrite or (kind == .drop and kind_in != .drop);
+        const detached = kind == .keep or kind == .freshen or kind == .rewrite or kind == .put or (kind == .drop and kind_in != .drop);
         w.* = .{ .kind = kind, .hash = Client.hashOf(key), .key = own, .detached = detached };
         const id = k.next_id;
         k.next_id += 1;
@@ -532,6 +591,11 @@ const Conn = struct {
             return null;
         };
         k.out_bytes += bytes;
+        if (put_views) |v| {
+            w.obj = obj.?.retain();
+            w.views = v.retain();
+            k.put_bytes += obj.?.body.len;
+        }
         k.cond.signal(io);
         return if (detached) null else w;
     }
@@ -543,18 +607,32 @@ const Conn = struct {
         const io = k.client.io;
         const t: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(k.client.opts.request_timeout_ms), .clock = .awake } };
         w.event.waitTimeout(io, t) catch {
-            // Stalled (or canceled): the connection ends, which answers it.
+            // Stalled (or canceled): the connection ends, which answers it
+            // (its reader first, as `wake` ends it).
             k.mutex.lockUncancelable(io);
-            if (k.stream) |s| s.shutdown(io, .both) catch {};
+            if (k.stream) |s| s.shutdown(io, .recv) catch {};
             k.mutex.unlock(io);
             w.event.waitUncancelable(io);
         };
         if (w.kind == .drop) k.free(w);
     }
 
+    /// Frees `w` (a put's under `mutex`: its bytes are counted there).
     fn free(k: *Conn, w: *Wait) void {
+        if (w.obj) |o| {
+            k.put_bytes -= o.body.len;
+            o.release();
+        }
+        if (w.views) |v| v.release();
         k.client.gpa.free(w.key);
         k.client.gpa.destroy(w);
+    }
+
+    fn freeLocked(k: *Conn, w: *Wait) void {
+        const io = k.client.io;
+        k.mutex.lockUncancelable(io);
+        defer k.mutex.unlock(io);
+        k.free(w);
     }
 
     /// Answers every request waiting as the connection's end does: finds
@@ -763,11 +841,22 @@ const Conn = struct {
         // forgets everything first.
         defer if (c.peer.load(.acquire)) |p| p.lost(p.ctx);
 
+        {
+            k.mutex.lockUncancelable(io);
+            defer k.mutex.unlock(io);
+            k.reader_done = false;
+        }
         var reading: Io.Group = .init;
-        try reading.concurrent(io, readLoop, .{ k, r });
+        try reading.concurrent(io, bodyLoop, .{k});
+        reading.concurrent(io, readLoop, .{ k, r }) catch |err| {
+            k.endReader();
+            return err;
+        };
         defer reading.cancel(io);
         k.writeLoop(w) catch {};
-        stream.shutdown(io, .both) catch {};
+        // The reader ends, and shuts the writing side down itself, after
+        // any write into a store it was doing.
+        stream.shutdown(io, .recv) catch {};
         reading.await(io) catch {};
     }
 
@@ -777,7 +866,7 @@ const Conn = struct {
         const gpa = c.gpa;
         var batch: std.ArrayList(Out) = .empty;
         defer batch.deinit(gpa);
-        var ids: std.ArrayList(u64) = .empty;
+        var ids: std.ArrayList(Answer) = .empty;
         defer ids.deinit(gpa);
         while (true) {
             try k.writeAnswers(w, &ids);
@@ -806,6 +895,12 @@ const Conn = struct {
                         try proto.writeObject(w, o.kind, o.id, o.key, m, obj.body);
                     },
                     .drop, .find, .locate => try proto.writeStringFrame(w, o.kind, o.id, o.key),
+                    .put => {
+                        const obj = o.obj.?;
+                        const m = try proto.metaOf(obj).encode(gpa);
+                        defer gpa.free(m);
+                        try proto.writePut(w, o.id, o.key, m, obj.body.len, crc.Crc.hash(obj.body));
+                    },
                     .rewrite => {
                         const obj = o.obj.?;
                         const m = try proto.metaOf(obj).encode(gpa);
@@ -822,11 +917,50 @@ const Conn = struct {
 
     fn readLoop(k: *Conn, r: *Io.Reader) void {
         k.readFrames(r) catch {};
+        k.endReader();
+    }
+
+    /// The reader has ended: once the body writer has nothing left, no
+    /// write into a store is under way, and the cache process may take
+    /// the end of file for their end. A writer stuck on a full socket is
+    /// let go then too.
+    fn endReader(k: *Conn) void {
         const io = k.client.io;
         k.mutex.lockUncancelable(io);
         defer k.mutex.unlock(io);
+        k.reader_done = true;
+        k.bcond.broadcast(io);
+        while (!k.client.opts.skip_body_wait and (k.bodies.items.len != 0 or k.body_busy)) k.bcond.waitUncancelable(io, &k.mutex);
         k.broken = true;
         k.cond.broadcast(io);
+        if (k.stream) |s| s.shutdown(io, .both) catch {};
+    }
+
+    /// Writes the bodies `write_at` asked for, in turn, until the reader
+    /// has ended and none is left.
+    fn bodyLoop(k: *Conn) void {
+        const io = k.client.io;
+        while (true) {
+            const b = blk: {
+                k.mutex.lockUncancelable(io);
+                defer k.mutex.unlock(io);
+                while (k.bodies.items.len == 0 and !k.reader_done) k.bcond.waitUncancelable(io, &k.mutex);
+                if (k.bodies.items.len == 0) return;
+                k.body_busy = true;
+                break :blk k.bodies.orderedRemove(0);
+            };
+            k.writeQueued(b);
+            k.mutex.lockUncancelable(io);
+            k.body_busy = false;
+            k.bcond.broadcast(io);
+            k.mutex.unlock(io);
+        }
+    }
+
+    fn writeQueued(k: *Conn, b: Body) void {
+        const ok = k.writeBody(b.w, b.at);
+        k.queueAnswer(.{ .kind = .written, .id = b.id, .ok = ok });
+        k.freeLocked(b.w);
     }
 
     fn readFrames(k: *Conn, r: *Io.Reader) !void {
@@ -849,13 +983,37 @@ const Conn = struct {
                 if (left != 0) return error.BadFrame;
                 c.evictKey(key);
                 if (c.opts.evict_hook) |g| g.f(g.ctx);
-                k.queueAnswer(h.id);
+                k.queueAnswer(.{ .kind = .evicted, .id = h.id });
                 continue;
             }
             const w = k.take(h.id) orelse {
                 try proto.skip(r, h.len);
                 continue;
             };
+            if (w.kind == .put) {
+                if (h.kind != .write_at or h.len != proto.WriteAt.len_bytes) {
+                    k.freeLocked(w);
+                    if (h.kind == .write_at) return error.BadFrame;
+                    try proto.skip(r, h.len);
+                    continue;
+                }
+                var b: [proto.WriteAt.len_bytes]u8 = undefined;
+                r.readSliceAll(&b) catch |err| {
+                    k.freeLocked(w);
+                    return err;
+                };
+                const body: Body = .{ .w = w, .id = h.id, .at = proto.WriteAt.decode(&b) };
+                // To the body writer: the reader reads on meanwhile.
+                const queued = blk: {
+                    k.mutex.lockUncancelable(io);
+                    defer k.mutex.unlock(io);
+                    k.bodies.append(gpa, body) catch break :blk false;
+                    k.bcond.signal(io);
+                    break :blk true;
+                };
+                if (!queued) k.writeQueued(body);
+                continue;
+            }
             switch (h.kind) {
                 .hit => {
                     var left: u64 = h.len;
@@ -899,27 +1057,48 @@ const Conn = struct {
         }
     }
 
-    /// An evict's answer, ahead of what is queued.
-    fn queueAnswer(k: *Conn, id: u64) void {
+    /// A put's body written into its store where the cache process said;
+    /// whether it was.
+    fn writeBody(k: *Conn, w: *Wait, at: proto.WriteAt) bool {
+        const c = k.client;
+        const v = w.views orelse return false;
+        const ok = blk: {
+            if (at.tier >= v.views.len) break :blk false;
+            if (c.opts.write_hook) |g| g.f(g.ctx);
+            v.views[at.tier].file.writePositionalAll(c.io, w.obj.?.body, at.at) catch break :blk false;
+            break :blk true;
+        };
+        _ = if (ok) c.writes.fetchAdd(1, .monotonic) else c.write_failures.fetchAdd(1, .monotonic);
+        return ok;
+    }
+
+    /// An evict's answer or a put's `written`, ahead of what is queued.
+    fn queueAnswer(k: *Conn, a: Answer) void {
         const io = k.client.io;
         k.mutex.lockUncancelable(io);
         defer k.mutex.unlock(io);
         if (!k.up) return;
-        k.answers.append(k.client.gpa, id) catch return;
+        k.answers.append(k.client.gpa, a) catch return;
         k.cond.signal(io);
     }
 
-    /// Writes the evicts' answers waiting, if any.
-    fn writeAnswers(k: *Conn, w: *Io.Writer, ids: *std.ArrayList(u64)) !void {
+    /// Writes the answers waiting, if any.
+    fn writeAnswers(k: *Conn, w: *Io.Writer, ids: *std.ArrayList(Answer)) !void {
         const io = k.client.io;
         {
             k.mutex.lockUncancelable(io);
             defer k.mutex.unlock(io);
             if (k.answers.items.len == 0) return;
-            std.mem.swap(std.ArrayList(u64), ids, &k.answers);
+            std.mem.swap(std.ArrayList(Answer), ids, &k.answers);
         }
         defer ids.clearRetainingCapacity();
-        for (ids.items) |id| try proto.writeHeader(w, .{ .len = 0, .kind = .evicted, .id = id });
+        for (ids.items) |a| switch (a.kind) {
+            .written => {
+                try proto.writeHeader(w, .{ .len = 1, .kind = .written, .id = a.id });
+                try w.writeByte(@intFromBool(a.ok));
+            },
+            else => try proto.writeHeader(w, .{ .len = 0, .kind = .evicted, .id = a.id }),
+        };
         try w.flush();
     }
 

@@ -162,7 +162,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("burrow: disk: the cache process at '{s}' (cache '{s}'), {d} connection(s)\n", .{ dc.socket, name, dc.connections });
             break :remote .{ .{ .remote = cl }, try arena.dupe(u8, name) };
         } else local: {
-            const opened = try openDiskSet(gpa, io, arena, cfg, dc);
+            const opened = try openDiskSet(gpa, io, arena, cfg, dc, false);
             break :local .{ .{ .local = opened.set }, opened.name };
         };
         disk_tier = t;
@@ -379,7 +379,7 @@ fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []c
         Io.Dir.cwd().deleteFile(io, dc.socket) catch {};
     } else |_| {}
 
-    const opened = try openDiskSet(gpa, io, arena, cfg, dc);
+    const opened = try openDiskSet(gpa, io, arena, cfg, dc, true);
     var stopped = false;
     defer if (!stopped) opened.set.stop();
 
@@ -408,7 +408,7 @@ fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []c
 /// Opens the stores of `dc` (`.path` or `.paths`) as a set, saying what
 /// each had; the cache name is the config's, or else the first readable
 /// store's label. Fatal if they cannot serve.
-fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burrow.config.Config, dc: burrow.config.Disk) !struct { set: *burrow.disk_set.DiskSet, name: []const u8 } {
+fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burrow.config.Config, dc: burrow.config.Disk, wait_in_use: bool) !struct { set: *burrow.disk_set.DiskSet, name: []const u8 } {
     if (dc.paths.len != 0 and dc.path.len != 0) fatal("disk: .path and .paths both given; use one", .{});
     const paths: []const []const u8 = if (dc.paths.len != 0) dc.paths else if (dc.path.len != 0) &.{dc.path} else fatal("disk: no .path or .paths", .{});
     if (paths.len > 1 and dc.state.len == 0) fatal("disk: .paths needs .state, the set's state file (on a disk that is not one of the stores')", .{});
@@ -430,6 +430,7 @@ fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: bu
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,
         .cache_name_given = dc.name != null,
+        .wait_in_use = wait_in_use,
     }, &why) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => fatal("{s}", .{why}),
@@ -442,7 +443,7 @@ fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: bu
         }
         const d = t.tiers[m.tier.?];
         const rec = d.store.recovery;
-        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed ({d} hole(s)), stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, rec.holes, @tagName(rec.stop) });
         if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
         if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
         std.debug.print("\n", .{});

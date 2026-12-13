@@ -323,6 +323,16 @@ pub const Kind = enum(u8) {
     tombstone = 3,
     /// The rest of the log, skipped: the next record is at `log_start`.
     pad = 4,
+    /// An object whose body another process writes (a burrow, through
+    /// the store's file it was passed): its prefix is written first, by
+    /// the store's writer. Replay files it as an object if its body
+    /// checks, and else passes over it (a hole) where an object's bad
+    /// body would stop it.
+    reserved = 5,
+    /// `body_len` bytes after the header, passed over: space the writer
+    /// left alone (a reservation still open as it came round, or the
+    /// space up to one).
+    skip = 6,
     _,
 };
 
@@ -429,6 +439,31 @@ pub fn buildRecord(gpa: std.mem.Allocator, h_in: Header, key: []const u8, meta: 
     at += meta.len;
     if (h.kind != .update) @memcpy(buf[at..][0..body.len], body);
     return buf;
+}
+
+/// A record's prefix (header with both CRCs set, key, metadata) for a
+/// body of `body_len` bytes whose CRC is `body_crc`, written later by
+/// someone else (a `reserved` record). Allocates `h.prefixLen()` bytes.
+pub fn buildPrefix(gpa: std.mem.Allocator, h_in: Header, key: []const u8, meta: []const u8) ![]u8 {
+    var h = h_in;
+    h.key_len = @intCast(key.len);
+    h.meta_len = @intCast(meta.len);
+    h.header_crc = headerCrc(h, key, meta);
+    const buf = try gpa.alloc(u8, @intCast(h.prefixLen()));
+    h.encode(buf[0..header_len]);
+    @memcpy(buf[header_len..][0..key.len], key);
+    @memcpy(buf[header_len + key.len ..][0..meta.len], meta);
+    return buf;
+}
+
+/// The header of a `skip` record of `len` bytes (a multiple of `block`,
+/// at least one), with its CRC set.
+pub fn skipHeader(store_id: StoreId, seq: u64, len: u64) [header_len]u8 {
+    var h: Header = .{ .kind = .skip, .store_id = store_id, .seq = seq, .key_len = 0, .meta_len = 0, .body_len = len - header_len };
+    h.header_crc = headerCrc(h, "", "");
+    var b: [header_len]u8 = undefined;
+    h.encode(&b);
+    return b;
 }
 
 /// What a record's first bytes say, checked: the header decodes, is of

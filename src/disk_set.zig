@@ -428,6 +428,21 @@ pub const DiskSet = struct {
         return .{ .tier = i, .at = set.tiers[i].locate(key) };
     }
 
+    /// `DiskTier.reserve` on the key's store; which one (an index into
+    /// `tiers`, as `locate` gives it), or null if not queued.
+    pub fn reserve(set: *DiskSet, key: []const u8, obj: *CacheObj, body_len: u64, body_crc: u32, owner: disk_tier.Owner) ?u32 {
+        const i = set.tierOf(key);
+        return if (set.tiers[i].reserve(key, obj, body_len, body_crc, owner)) i else null;
+    }
+
+    pub fn settle(set: *DiskSet, tier: u32, job: *disk_tier.Job, written: bool) void {
+        set.tiers[tier].settle(job, written);
+    }
+
+    pub fn forget(set: *DiskSet, tier: u32, job: *disk_tier.Job) void {
+        set.tiers[tier].forget(job);
+    }
+
     pub fn rewrite(set: *DiskSet, key: []const u8, seq: u64, obj: *CacheObj) void {
         set.of(key).rewrite(key, seq, obj);
     }

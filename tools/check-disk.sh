@@ -164,6 +164,24 @@ fetch_stale() {
     cmp -s "$T/got" "$T/want" || { echo "FAIL: /s/1 differs from the origin's" >&2; exit 1; }
 }
 
+# Objects FROM to TO through burrow, compared with the origin's bodies.
+fetch_range() {
+    k=$1
+    while [ $k -le $2 ]; do
+        curl -sf -o "$T/got" "http://127.0.0.1:$bport/o/$k"
+        python3 "$here/disk-origin.py" body $k > "$T/want"
+        cmp -s "$T/got" "$T/want" || { echo "FAIL: /o/$k differs from the origin's" >&2; exit 1; }
+        k=$((k + 1))
+    done
+}
+
+# Objects FROM to TO fetched on 4 connections at once, bodies discarded.
+fill_range() {
+    for j in 0 1 2 3; do
+        ( k=$(($1 + j)); while [ $k -le $2 ]; do curl -s -o /dev/null "http://127.0.0.1:$bport/o/$k" || true; k=$((k + 4)); done ) &
+    done
+}
+
 # Every object through burrow, compared with the origin's body.
 fetch_all() {
     k=1
@@ -213,6 +231,13 @@ until [ "$(stat written)" -ge $n ]; do
     i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: not all written" >&2; exit 1; }
     sleep 0.1
 done
+if [ $remote = 1 ]; then
+    # Most of the objects are past 64 KiB: their bodies were written into
+    # the store by burrow itself (`put`), none left half done.
+    [ "$(stat reserved)" -gt 0 ] || { echo "FAIL: no body was written into the store by burrow" >&2; exit 1; }
+    [ "$(stat open_bytes)" -eq 0 ] || { echo "FAIL: reservations left open" >&2; exit 1; }
+    echo "ok: $(stat reserved) of $n bodies written into the store by burrow"
+fi
 if "$burrow" -format-disk "$T/store" 64M -force 2> "$T/err"; then
     echo "FAIL: formatting a store in use was not refused" >&2; exit 1
 fi
@@ -256,7 +281,7 @@ echo "ok: an invalidation outlasts a SIGKILL"
 # A clean stop: checkpointed, nothing to replay.
 stop
 start
-disk_log | grep -q 'replayed, stopped'
+disk_log | grep -q 'replayed (0 hole(s)), stopped'
 before=$(origin_gets)
 fetch_all
 [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after a clean stop, the origin was asked again" >&2; exit 1; }
@@ -361,6 +386,82 @@ if [ $remote = 1 ]; then
     curl -sf -o /dev/null "http://127.0.0.1:$bport/o/20"
     [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: after SIGCONT, /o/20 not from disk" >&2; exit 1; }
     echo "ok: a stalled cache process: nothing waits; an invalidation meanwhile kept"
+
+    # The cache process killed while burrow is stopped (SIGSTOP), so its
+    # store files, and their lock, are still held: the new cache process
+    # waits for the store instead of starting without it (as a store
+    # failing to open would), and has its contents once burrow lets go.
+    kill -STOP "$burrow_pid"
+    kill -9 "$cache_pid"; wait "$cache_pid" 2>/dev/null || true; cache_pid=
+    "$burrow" cache -cfg "$T/burrow.zon" > "$T/cache.out" 2>&1 &
+    cache_pid=$!
+    sleep 1
+    grep -q 'in use' "$T/cache.out" || { cat "$T/cache.out" >&2; echo "FAIL: a store held by a stopped burrow was not waited for" >&2; exit 1; }
+    ! grep -q 'serving cache' "$T/cache.out" || { echo "FAIL: the cache process served without the store held" >&2; exit 1; }
+    # Stopped (SIGTERM) while it waits: it goes, and another waits again.
+    kill -TERM "$cache_pid"
+    i=0
+    while kill -0 "$cache_pid" 2>/dev/null; do
+        i=$((i + 1)); [ $i -lt 20 ] || { echo "FAIL: a cache process waiting for its store did not stop on SIGTERM" >&2; exit 1; }
+        sleep 0.1
+    done
+    wait "$cache_pid" 2>/dev/null || true
+    "$burrow" cache -cfg "$T/burrow.zon" > "$T/cache.out" 2>&1 &
+    cache_pid=$!
+    sleep 1
+    grep -q 'in use' "$T/cache.out" || { cat "$T/cache.out" >&2; echo "FAIL: the next cache process did not wait for the store" >&2; exit 1; }
+    kill -CONT "$burrow_pid"
+    i=0
+    until grep -q 'serving cache' "$T/cache.out"; do
+        i=$((i + 1)); [ $i -lt 100 ] || { cat "$T/cache.out" >&2; echo "FAIL: the cache process did not start once burrow let go" >&2; exit 1; }
+        sleep 0.1
+    done
+    ! grep -q 'started without it' "$T/cache.out" || { cat "$T/cache.out" >&2; echo "FAIL: the store was left out" >&2; exit 1; }
+    i=0
+    until [ "$(stat objects)" -gt 0 ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: burrow did not reconnect" >&2; exit 1; }
+        sleep 0.1
+    done
+    sleep 0.5
+    kill -TERM "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+    start
+    before=$(origin_gets)
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/20"
+    [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after waiting for the store, /o/20 not from disk" >&2; exit 1; }
+    echo "ok: the cache process restarted under a stopped burrow waits for the store, and keeps it"
+
+    # Killed (SIGKILL) mid-fill with reservations open (replay finds
+    # holes), and then burrow alone mid-fill: every object read back
+    # afterwards is the origin's, byte for byte, from memory, disk or the
+    # origin, and again from disk alone once burrow restarts.
+    # burrow stopped (SIGSTOP) mid-fill, the cache process going on with
+    # what it had queued, then both killed. A reservation open then is a
+    # hole at replay (rarely caught here: the unit tests make them).
+    wait_fill() { while [ -n "$(jobs -p)" ]; do wait || true; done; }
+    tries=1
+    fill_range 1000 1199
+    sleep 0.3
+    kill -STOP "$burrow_pid"
+    sleep 0.3
+    kill -9 "$cache_pid"; wait "$cache_pid" 2>/dev/null || true; cache_pid=
+    kill -9 "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+    wait_fill
+    start_cache
+    holes=$(sed -n 's/.*replayed (\([0-9]*\) hole(s)).*/\1/p' "$T/cache.out" | head -1)
+    holes=${holes:-0}
+    start
+    fill_range 300 499
+    sleep 0.3
+    kill -9 "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+    wait_fill
+    fetch_tried() { j=1; while [ $j -le $tries ]; do fetch_range $((1000 * j)) $((1000 * j + 199)); j=$((j + 1)); done; fetch_range 300 499; }
+    start
+    fetch_tried
+    kill -TERM "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=
+    start
+    fetch_tried
+    [ "$(stat open_bytes)" -eq 0 ] || { echo "FAIL: reservations left open" >&2; exit 1; }
+    echo "ok: the cache process ($holes hole(s) replayed) and burrow killed mid-fill: every object read back whole"
 
     # Two burrows on one cache process, the second on a port of its own.
     # Its requests carry the first's Host, as when both bind the same
