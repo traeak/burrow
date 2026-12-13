@@ -5,7 +5,9 @@ own, which several burrows use at once. The aim is upgrades nobody
 notices: a new burrow starts beside the old one, with the disk cache
 already warm. A BPF program moves new connections over a percentage at
 a time, the old burrow asks its clients to reconnect, and it stops once
-it is idle. A `burrow migrate` subcommand drives all of it.
+it is idle. A `burrow migrate` subcommand drives all of it, and runs
+only while a migration does: before and after one, a single burrow
+serves on its own, with no orchestrator and no BPF program.
 
 This lives on the `shared-cache` branch. The in-process tier stays on
 main, so the two can be benchmarked against each other before either
@@ -42,6 +44,8 @@ Decided 2026-12-12:
   writes: it writes the files once, then has every instance reload.
 - Management as proposed below: one TCP management port on `burrow
   migrate`, which dispatches to a Unix socket per instance.
+- `burrow migrate` may run only during a migration, not all the time.
+  What follows from that is in "Outside a migration" below (proposed).
 
 ## The pieces
 
@@ -53,26 +57,53 @@ Decided 2026-12-12:
   of a `DiskTier` they hold a client of the cache process, with the
   same operations: `keep`, `freshen`, `drop` and `awaitTombstone`,
   `find` and `promote`, `stats`.
-- **`burrow migrate`** loads and owns the BPF program, starts the new
-  burrow, moves the percentage, tells the old one to drain, watches for
-  it to be idle, and stops it. It can also move the percentage back. It
-  runs for as long as the instances do, and takes its commands on a
-  management port (below).
+- **`burrow migrate`** loads the BPF program, moves the percentage,
+  tells the old burrow to drain, watches for it to be idle, and has it
+  stopped. It can also move the percentage back. It runs for the
+  migration only, and takes its commands on a management port (below)
+  meanwhile.
+- **The service manager** (systemd units such as `burrow@blue` and
+  `burrow-cache`, or whatever runs burrow today) starts and supervises
+  the burrows and the cache process, and restarts a cache process that
+  dies. `burrow migrate` asks it to start the new instance and stop the
+  old one; it does not start them itself, since a process it started
+  would be left without a supervisor when it exits.
 
 An *instance* is a burrow and the cache process it uses. Two run side
 by side during an upgrade; nothing assumes there are only two.
+
+## Outside a migration
+
+Most of the time there is one instance and no `burrow migrate`. Then:
+
+- The burrow holds the TCP management port, as today, and writes its
+  own config files back, as today. It has its Unix socket as well.
+- Its listeners are in a reuseport group of one, with no BPF program
+  attached: the kernel sends every new connection to the only socket,
+  as for any listener.
+- If its cache process dies, it serves from memory and its parents
+  until the service manager has restarted the cache process, then
+  reconnects (and empties its memory cache first, as in "Two memory
+  caches over one store").
+- Nothing about a migration is kept running: `burrow migrate` starts
+  from the instances' sockets and the pinned BPF map (below) each time.
 
 ## Management ports
 
 Instances must not share a management port, and the operator should
 not have to know which port each one got. Agreed 2026-12-12:
 
-- **`burrow migrate` holds the one TCP management port** (9900 by
-  default, on 127.0.0.1, as today). It is the front door for people and
-  automation: its own commands (start an instance, move the
-  percentage, retire, roll back, list instances), and each instance's
-  endpoints passed through under `/instances/NAME/...`
-  (`GET /instances/blue/stats`, `PATCH /instances/blue/config`).
+- **During a migration, `burrow migrate` holds the one TCP management
+  port** (9900 by default, on 127.0.0.1, as today). It is the front door
+  for people and automation: its own commands (add an instance, move
+  the percentage, retire, roll back, list instances), and each
+  instance's endpoints passed through under `/instances/NAME/...`
+  (`GET /instances/blue/stats`, `PATCH /instances/blue/config`). When
+  it starts, it asks the serving burrow (on its Unix socket) to let go
+  of the TCP port and takes it; at the end it hands the port to the
+  burrow left serving. If that hand-over proves fussy, the fallback is
+  for the port to stay with a serving burrow throughout, and `burrow
+  migrate` to take commands on a socket of its own.
 - **Each instance listens on a Unix socket of its own**, named by the
   instance: `/run/burrow/NAME/manage.sock`, say. The same HTTP API as
   today, so nothing in the endpoints changes. No port to allocate, two
@@ -81,24 +112,28 @@ not have to know which port each one got. Agreed 2026-12-12:
   machine can reach). The cache process does the same for its own
   stats and commands.
 - **An instance's name** comes from its command line (`-instance blue`),
-  which `burrow migrate` sets when it starts one. It appears in the
-  socket's path, the stats, and the access log.
-- **Liveness without polling:** `burrow migrate` starts the instances,
-  so it holds a pidfd for each process and learns at once when one
-  dies (and the instance's socket stops answering).
+  which its service unit sets. It appears in the socket's path, the
+  stats, and the access log.
+- **Liveness without polling:** `burrow migrate` opens a pidfd for each
+  instance's processes (`pidfd_open`, the pid from the instance's
+  socket) and learns at once when one dies (and the instance's socket
+  stops answering).
 - **Remote management** goes to `burrow migrate`'s port, through a remap
   rule as today. A rule pointing at an instance's port would reach
   whichever instance BPF picked for the connection.
-- **A burrow run alone**, with no `burrow migrate`, keeps today's TCP
-  management port, so nothing changes for one that is not part of
-  this.
+- **A burrow run alone**, with no `burrow migrate` (which is most of
+  the time), keeps today's TCP management port, so nothing changes for
+  one that is not part of a migration.
 
 ### How the front door dispatches
 
-`burrow migrate` starts every instance, so it keeps the table of them:
-name, pid and pidfd, binary version, management socket, state
-(serving, retiring, idle), and share of new connections. The table is
-the truth, and the pidfd keeps it so when a process dies.
+`burrow migrate` builds the table of instances when it starts, from
+the sockets under `/run/burrow/` (each answers with its name, pid,
+version and state) and the pinned BPF map (each one's share), and adds
+an instance the service manager starts for it: name, pid and pidfd,
+binary version, management socket, state (serving, retiring, idle),
+and share of new connections. The table is the truth while it runs,
+and the pidfds keep it so when a process dies.
 
 A request for an instance, `PATCH /instances/blue/config` say:
 
@@ -121,7 +156,7 @@ What the front door answers itself:
 | Method and path | What |
 | --- | --- |
 | `GET /instances` | the table |
-| `POST /instances` | start an instance (binary, name) |
+| `POST /instances` | add an instance: have the service manager start it (by name), wait for its socket, put its listeners in the BPF map at 0% |
 | `PUT /steering` | each instance's share of new connections, `{"blue": 90, "green": 10}`, set in the BPF map |
 | `POST /instances/NAME/retire` | `POST /retire` to that instance, then watch it for idle |
 | `POST /rollback` | the shares back, retiring cleared |
@@ -148,16 +183,18 @@ Instances started from the same files share them, so a change through
 one would rewrite the other's files without reloading it: the other
 would take the change at some later reload, unasked.
 
-So the front door owns config writes:
+So during a migration the front door owns config writes (outside one,
+the single burrow writes its own, as today):
 
 - `PUT` and `PATCH` of `/config` and `/remap` (and the `/remap/rules/`
   endpoints) go to the front door, which checks the change as today,
   writes the file once, then sends `POST /reload` to every instance.
   Its answer lists each instance's result, and the keys only a restart
   takes (`restart_required`, as today).
-- An instance's own socket refuses config writes (409, saying to use
-  the front door) when it was started by `burrow migrate`. Reads still
-  work, so each instance's `GET /config/effective` shows what it runs.
+- While a migration runs, an instance's own socket refuses config
+  writes (409, saying to use the front door): `burrow migrate` turns
+  that on when it starts and off when it ends. Reads still work, so
+  each instance's `GET /config/effective` shows what it runs.
 - If an instance fails to reload (it refuses the new file), it keeps
   the config it had, as a SIGHUP's failed reload does now. The answer
   says which instance, and why. The file is already written, so the
@@ -229,8 +266,8 @@ each has its own memory cache in front of the same store:
 
 ## When a cache process dies
 
-The instance still alive gets all new connections. `burrow migrate`
-sees the death (pidfd), sets the percentage to send every new
+During a migration, the instance still alive gets all new
+connections. `burrow migrate` sees the death (pidfd), sets the percentage to send every new
 connection to the instances whose cache process lives, and retires the
 burrow that lost its cache. That burrow's open connections close after
 their next response, as in a migration.
@@ -240,6 +277,11 @@ its memory cache and parents, without a disk tier: it must not fail
 requests because its disk went away. After a restart, a cache process
 recovers its store from the checkpoint and the records after it, as the
 tier does today.
+
+Outside a migration there is only one instance, so there is nowhere to
+move connections: its burrow serves without the disk tier until the
+service manager has restarted the cache process ("Outside a
+migration").
 
 ## Upgrading the cache process without losing the disk tier
 
@@ -335,28 +377,61 @@ fails none, with a test.
 Both instances bind the same client ports, but other things are per
 instance: the management socket (by the instance's name, above), and the
 access log if it is a file both would append to (a socket sink, being
-built on main, avoids that). `burrow migrate` passes the instance's name
-on the command line of each instance it starts.
+built on main, avoids that). Each instance's service unit passes its
+name on the command line.
 
 ## Steering with BPF (to verify)
 
 The plan as understood. Each point is to verify before building on it.
 
 - Both burrows bind the client ports with SO_REUSEPORT, as one reuseport
-  group per port (same user). `src/listen.zig` binds exclusively on
-  purpose, so a second burrow can't split a port by accident. That
-  changes, but only when started for a migration.
+  group per port (same user). A socket can only join a group if it was
+  bound with SO_REUSEPORT itself, so a burrow that may ever be migrated
+  binds that way from the start: an instance (`-instance NAME`, or a
+  config key) binds with reuseport, a plain burrow keeps
+  `src/listen.zig`'s exclusive bind, which stops a second burrow
+  splitting a port by accident.
 - An `SK_REUSEPORT` program, attached to the group, picks the socket for
   each new connection from a `REUSEPORT_SOCKARRAY` map: the new
   instance's for a hash of the connection under the percentage, the old
   one's otherwise. `burrow migrate` sets the percentage in a map.
+- **Lifetime.** BPF runs only for a migration:
+  1. `burrow migrate` attaches the program while the old instance is
+     alone, with its sockets in the map at 100%, and pins the map in
+     bpffs (`/sys/fs/bpf/burrow/`, say). An attached program stays
+     attached after its loader exits, so a `burrow migrate` that
+     crashes leaves the split as it was, and a rerun finds it in the
+     pinned map and can go on or roll back.
+  2. The new instance starts, binds into the group, its sockets go in
+     the map at 0%, and the percentage moves.
+  3. At 0% for the old instance, it retires. Its listener's accept
+     queue is not lost when it closes: with `net.ipv4.tcp_migrate_req`
+     set (Linux 5.14+), the kernel moves connections still queued on a
+     closing listener to another in the group. Without it, the old
+     burrow goes on accepting until its share has been 0% long enough
+     for its queue to empty, then closes.
+  4. Once the old instance has closed its listeners and stopped,
+     `burrow migrate` detaches the program and unpins the map, then
+     exits. Not before: with two sockets in the group and no program,
+     the kernel hashes new connections over both, half of them to the
+     retiring burrow.
+
+  Detaching changes nothing for the burrow left serving: the program
+  only picks a listener for each new connection; without it the kernel
+  hashes over the group, which has one socket. Connections already
+  open are not touched. Its socket keeps SO_REUSEPORT, ready for the
+  next migration.
 - To verify:
   - how each burrow's listening sockets (HTTP and HTTPS) get into the
     map: passed to `burrow migrate` over a Unix socket (SCM_RIGHTS),
     or taken with `pidfd_getfd`;
   - what the kernel does when the program selects no socket, or the
-    one it selects has closed: falling back to hashing across the
-    group would leak connections to an instance that is retiring;
+    one it selects has closed: as understood, it falls back to hashing
+    across the group (unless the program drops the connection), which
+    would leak connections to an instance that is retiring, so the map
+    is kept current;
+  - that `tcp_migrate_req` moves an io_uring burrow's queued
+    connections as it does an epoll server's;
   - whether the program must be attached before the second burrow
     binds, so no connection is spread by the default hash meanwhile;
   - what loading and attaching need (CAP_BPF, CAP_NET_ADMIN), and so
@@ -442,13 +517,18 @@ between tiers, is a goal.
    closes connections after their responses (HTTP/1.1 and HTTP/2),
    can be cleared, and idle is reported only once everything is done.
    Children retry what a retiring parent refused.
-6. **Steering.** The BPF program and `burrow migrate`, with its TCP
-   management port (dispatch to instances, config writes and reloads
-   for all of them) and the instances' Unix sockets: start the new
-   instance, move the percentage, retire the old one, stop it at idle,
-   move back on a rollback, and move everything to the live instance
-   when a cache process dies. A check script that upgrades a burrow
-   under load (h2load) and counts failed requests: none.
+6. **Steering.** The BPF program and `burrow migrate`, run for a
+   migration only, with its TCP management port taken over from the
+   serving burrow (dispatch to instances, config writes and reloads
+   for all of them) and the instances' Unix sockets: have the new
+   instance started, move the percentage, retire the old one, have it
+   stopped at idle, move back on a rollback, move everything to the
+   live instance when a cache process dies, then detach the program
+   and hand the port back. A rerun after `burrow migrate` is killed
+   midway goes on from the pinned map. A check script that upgrades a
+   burrow under load (h2load) and counts failed requests: none, and
+   that the burrow left serving takes connections normally once
+   `burrow migrate` has exited.
 7. **Upgrading the cache process:** following the log, the hand-over,
    the writer's lock. A check that upgrades it under load and counts
    disk misses that should have been hits: none.
