@@ -10,9 +10,9 @@ everything shares one box, so they are not capacities.
 
 - AMD Ryzen AI Max+ 395 (16 cores, 32 threads), 128 GB, Void Linux 7.3;
   everything over loopback, the stores on tmpfs.
-- burrow b983c18, ReleaseFast. ATS 11.0.0 (master 2bae2ed8a with the
-  zig_dsl plugin, c8e929de0), a Release build, with header_rewrite and
-  zig_dsl.
+- burrow b856277 with `tools/bench-rules` as in this commit, ReleaseFast.
+  ATS 11.0.0 (master 2bae2ed8a with the zig_dsl plugin, 99b17b513), a
+  Release build, with header_rewrite and zig_dsl.
 - 4 CPUs (2 physical cores) for the proxy, 4 others for h2load (8 for
   hit-1m), 2 for the origin.
 - `tools/bench.sh --ats <prefix> --rounds 7`: each figure is the median of
@@ -20,7 +20,7 @@ everything shares one box, so they are not capacities.
 
 ## Results
 
-![burrow's CPU per request as a share of ATS's, by scenario: 0.42× for hit-1k, 0.63× hit-64k, 0.82× hit-1m, 0.54× hit-many-16k, 1.06× miss-1k, 1.05× disk-256k, 0.40× heavy-1k, 0.40× heavyz-1k](benchmarks-cpu.svg)
+![burrow's CPU per request as a share of ATS's, by scenario: 0.42× for hit-1k, 0.63× hit-64k, 0.85× hit-1m, 0.53× hit-many-16k, 1.06× miss-1k, 1.04× disk-256k, 0.37× heavy-1k, 0.41× heavyz-1k](benchmarks-cpu.svg)
 
 `tools/bench-chart.py` draws the chart from a run's `results.tsv`.
 
@@ -29,23 +29,23 @@ request time.
 
 | Scenario | req/s ATS | req/s burrow | CPU ATS | CPU burrow | p99 ATS | p99 burrow | RSS ATS | RSS burrow |
 |---|---|---|---|---|---|---|---|---|
-| hit-1k | 520k | 1086k | 6.7 µs | 2.8 µs | 0.27 ms | 0.10 ms | 62 MB | 13 MB |
-| hit-64k | 272k | 379k | 11.1 µs | 7.0 µs | 0.40 ms | 0.23 ms | 62 MB | 14 MB |
-| hit-1m | 26.5k | 29.8k | 129 µs | 106 µs | 1.36 ms | 1.20 ms | 64 MB | 15 MB |
-| hit-many-16k | 383k | 714k | 8.5 µs | 4.6 µs | 0.38 ms | 0.14 ms | 103 MB | 66 MB |
-| miss-1k | 24.7k | 41.5k | 10.7 µs | 11.3 µs | 0.12 ms | 0.97 ms | 103 MB | 67 MB |
-| disk-256k | 49.1k | 52.9k | 63 µs | 66 µs | 10.7 ms | 1.26 ms | 72 MB | 33 MB |
-| heavy-1k | 202k | 472k | 18.6 µs | 7.5 µs | 0.71 ms | 0.21 ms | 62 MB | 16 MB |
-| heavyz-1k | 205k | 481k | 18.5 µs | 7.4 µs | 0.57 ms | 0.20 ms | 63 MB | 17 MB |
+| hit-1k | 528k | 1105k | 6.6 µs | 2.8 µs | 0.27 ms | 0.09 ms | 62 MB | 13 MB |
+| hit-64k | 274k | 390k | 10.9 µs | 6.9 µs | 0.39 ms | 0.23 ms | 62 MB | 14 MB |
+| hit-1m | 27.3k | 30.8k | 125 µs | 106 µs | 1.37 ms | 1.22 ms | 65 MB | 15 MB |
+| hit-many-16k | 392k | 727k | 8.3 µs | 4.4 µs | 0.36 ms | 0.13 ms | 103 MB | 66 MB |
+| miss-1k | 25.5k | 41.2k | 10.7 µs | 11.3 µs | 0.11 ms | 0.97 ms | 103 MB | 67 MB |
+| disk-256k | 51.9k | 55.6k | 60 µs | 62 µs | 10.7 ms | 1.23 ms | 72 MB | 32 MB |
+| heavy-1k | 203k | 508k | 18.6 µs | 6.9 µs | 0.70 ms | 0.19 ms | 62 MB | 16 MB |
+| heavyz-1k | 223k | 514k | 16.9 µs | 6.9 µs | 0.52 ms | 0.19 ms | 63 MB | 17 MB |
 
 - **Hits:** burrow serves 1.13 to 2.1 times the requests per second, at
-  0.42 to 0.82 times the CPU per request, with a lower p99 and a fifth to
+  0.42 to 0.85 times the CPU per request, with a lower p99 and a fifth to
   two thirds of the memory.
-- **miss-1k:** burrow serves 1.7 times the requests per second at about
+- **miss-1k:** burrow serves 1.6 times the requests per second at about
   the same CPU per request (6% more). Its p99 is higher, 0.97 ms against
-  0.12 ms; ATS's max is 87 ms against burrow's 1.9 ms.
-- **disk-256k:** burrow uses about 5% more CPU per request (its rounds
-  63.9-66.8 µs, ATS's 62.3-65.1 µs), serves 8% more requests per second,
+  0.11 ms; ATS's max is 89 ms against burrow's 1.9 ms.
+- **disk-256k:** burrow uses about 4% more CPU per request (its rounds
+  60.8-65.7 µs, ATS's 57.8-61.6 µs), serves 7% more requests per second,
   and its p99 is an eighth of ATS's.
 - No round was flagged for other programs' CPU: `other-cpu` was at
   most 0.10 (see below).
@@ -54,7 +54,7 @@ request time.
 
 heavy-1k is hit-1k with 46 rules over three hooks (`tools/bench-rules`):
 header equalities, path prefixes, patterns with a capture, set memberships
-and headers built from the request. burrow runs them as burrow rules, and
+(`oneOf`) and headers built from the request. burrow runs them as burrow rules, and
 ATS as header_rewrite rules, the hrw4u output of the same source. On a hit
 `send_request` runs in neither, so 42 of them run.
 
@@ -67,14 +67,17 @@ What the rules cost is the scenario's CPU per request less hit-1k's:
 
 | Proxy | hit-1k | with the rules | The rules |
 |---|---|---|---|
-| ATS, header_rewrite (heavy-1k) | 6.7 µs | 18.6 µs | 11.9 µs |
-| ATS, zig_dsl (heavyz-1k) | 6.7 µs | 18.5 µs | 11.8 µs |
-| burrow (heavy-1k) | 2.8 µs | 7.5 µs | 4.7 µs |
+| ATS, header_rewrite (heavy-1k) | 6.6 µs | 18.6 µs | 12.0 µs |
+| ATS, zig_dsl (heavyz-1k) | 6.6 µs | 16.9 µs | 10.3 µs |
+| burrow (heavy-1k) | 2.8 µs | 6.9 µs | 4.1 µs |
 
-The same rules cost burrow 2.5 times less. zig_dsl runs them as burrow
-does, from the same kind of plan, yet costs ATS as much as header_rewrite:
-in ATS most of the rules' cost is its plugin API and header calls, not the
-engine. Before timing, the rules were checked against an echo origin: in
+The same rules cost burrow 2.9 times less than header_rewrite and 2.5
+times less than zig_dsl. zig_dsl runs them as burrow does, from the same
+kind of plan, and costs ATS 1.7 µs less than header_rewrite, yet still 2.5
+times burrow: in ATS most of the rules' cost is its plugin API and header
+calls, not the engine. With `oneOf`, each set membership reads its header
+once rather than once per string; that took 0.6 µs off burrow's rules
+(4.7 µs before, in a run of b983c18) and 1.5 µs off zig_dsl's (11.8 µs). Before timing, the rules were checked against an echo origin: in
 zig_dsl's benchmark, `heavy_ats.zig` sets the same headers as header_rewrite
 on three requests, and burrow's `heavy.zig` is the same rules.
 
