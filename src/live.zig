@@ -462,6 +462,22 @@ test "restart-only changes are named; reloadable ones are not" {
     names.clearRetainingCapacity();
     restartOnlyChanges(&set1, &set1, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
     try std.testing.expectEqual(@as(usize, 0), names.items.len);
+    // Several disk tiers: one tier's store changed, or its name.
+    const tiers1 = try config.parse(config.Config, a.allocator(),
+        \\.{ .disks = .{ .{ .path = "/dev/nvme0n1" }, .{ .name = "live", .path = "/dev/ram0" } } }
+    , &d);
+    for ([_][]const u8{
+        \\.{ .disks = .{ .{ .path = "/dev/nvme0n1" }, .{ .name = "live", .path = "/dev/ram1" } } }
+        ,
+        \\.{ .disks = .{ .{ .path = "/dev/nvme0n1" }, .{ .name = "vod", .path = "/dev/ram0" } } }
+        ,
+    }) |text| {
+        const tiers2 = try config.parse(config.Config, a.allocator(), text, &d);
+        names.clearRetainingCapacity();
+        restartOnlyChanges(&tiers1, &tiers2, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
+        try std.testing.expectEqual(@as(usize, 1), names.items.len);
+        try std.testing.expectEqualStrings("disks", names.items[0]);
+    }
     // Every reloadable key is a config key.
     inline for (reloadable) |n| try std.testing.expect(@hasField(config.Config, n));
 }
