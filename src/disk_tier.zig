@@ -657,6 +657,16 @@ pub const DiskTier = struct {
         recovery: disk.store.Recovery,
     };
 
+    /// Objects and tombstones queued or being written: 0 when everything
+    /// asked of the tier is on disk (a retiring burrow's idle).
+    pub fn unwritten(t: *DiskTier) u64 {
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        var n: u64 = t.pending.count();
+        if (n == 0 and (t.queue.first != null or t.tombs.first != null)) n = 1;
+        return n;
+    }
+
     pub fn stats(t: *DiskTier) Stats {
         const queued_bytes, const open_bytes = blk: {
             t.mutex.lockUncancelable(t.io);
@@ -1172,6 +1182,36 @@ const Gate = struct {
 fn dropAndWait(t: *DiskTier, key: []const u8, done: *std.atomic.Value(bool)) void {
     t.awaitTombstone(t.drop(key));
     done.store(true, .release);
+}
+
+test "unwritten: what is queued or being written, then 0" {
+    var tt = try TestTier.init();
+    defer tt.deinit();
+    const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+    defer t.stop();
+    try testing.expectEqual(0, t.unwritten());
+    var gate: Gate = .{};
+    t.store.hooks.after_write = .{ .ctx = &gate, .f = Gate.hook };
+    errdefer gate.open.store(true, .release);
+    const x = try testObj("x", 200);
+    defer x.release();
+    t.keep("GET:http://x0", x);
+    for (0..400) |_| {
+        if (gate.held.load(.acquire)) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(gate.held.load(.acquire));
+    // x0 written but its writer not done with it; x1 queued; a tombstone.
+    try testing.expect(t.unwritten() >= 1);
+    t.keep("GET:http://x1", x);
+    _ = t.drop("GET:http://x2");
+    try testing.expect(t.unwritten() >= 2);
+    gate.open.store(true, .release);
+    for (0..400) |_| {
+        if (t.unwritten() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(0, t.unwritten());
 }
 
 test "a drop, once answered, outlasts a crash that loses the queue" {

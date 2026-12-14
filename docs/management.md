@@ -63,6 +63,66 @@ curl -s --unix-socket /run/burrow/blue/manage.sock http://localhost/instance
 For now two burrows can't run from one config: they would share the
 client ports, which waits for reuseport and BPF steering.
 
+## Retiring and idle
+
+What `burrow migrate` will ask of the burrow it moves traffic away from
+(docs/shared-cache.md, "Draining without stopping"); it can be asked by
+hand too, on the socket or the port:
+
+```sh
+curl -s --unix-socket /run/burrow/blue/manage.sock -X POST \
+  -H 'Content-Type: application/json' -d '{"quiet_ms": 2000}' http://localhost/retire
+```
+
+```json
+{
+  "state": "retiring",
+  "retiring_ms": 0,
+  "client_connections": 812,
+  "background_fills": 3,
+  "disk_unwritten": 40,
+  "quiet_ms": 2000,
+  "closes_per_second": 1000
+}
+```
+
+Retiring, burrow keeps listening and serves what comes, but closes
+each connection gracefully:
+
+- HTTP/1.1: a response says `Connection: close` and closes it.
+- HTTP/2, as RFC 9113 §6.8 has it: at a stream, a GOAWAY (`NO_ERROR`)
+  naming 2^31-1, so the client opens no more streams here while those on
+  their way are still served, and a PING; at its answer, a round trip
+  later, a GOAWAY naming the last stream, and the connection ends once
+  its streams are done. Nothing is refused. A client that never answers
+  the PING gets the last GOAWAY a second after the first.
+- A connection waiting for its next request is closed once it has
+  waited `quiet_ms` (default 2000); an HTTP/2 one gets a GOAWAY first.
+  The quiet spell is so a close doesn't race a request the client is
+  just sending, which it could not safely retry unless idempotent (RFC
+  9112 §9.3.1).
+
+All three share one budget, `closes_per_second` (default 1000, at most a
+second's worth at once), so clients don't all reconnect at once: a
+connection over the budget stays open for now, and is closed at a later
+response or once idle. A connection that has not yet sent its first
+request is left alone, as new connections are served: it counts in
+`client_connections` until it asks, or until the header timeout
+(`client_header_timeout_ms`) closes it. The two values belong to the
+request that starts the retire, not the config.
+
+`DELETE /retire` stops the closes; a connection already told to close
+still closes. Asked again, `POST /retire` takes the new values.
+
+`state` is `serving`, `retiring`, `idle` or `stopping` (SIGTERM).
+`idle` is retiring with all three of `client_connections`,
+`background_fills` (bodies still read from parents, their clients gone)
+and `disk_unwritten` (objects and tombstones this burrow asked of its
+disk tier, or its cache process, not yet written or answered) at 0:
+then the burrow can be stopped without losing anything. It is a moment's
+state: a new connection makes it `retiring` again, so stop sending it
+connections first. SIGTERM while retiring drains as ever.
+
 ## Endpoints
 
 | Method and path | What |
@@ -80,7 +140,10 @@ client ports, which waits for reuseport and BPF steering.
 | `PUT /remap/rules/NAME` | replace it in place, or add it after the others |
 | `DELETE /remap/rules/NAME` | remove it |
 | `POST /reload` | read the files again, as `SIGHUP` does |
-| `GET /instance` | which burrow this is: name, pid, socket and port ([below](#an-instances-socket)) |
+| `GET /instance` | which burrow this is: name, pid, socket, port and state ([below](#an-instances-socket)) |
+| `POST /retire` | start retiring ([below](#retiring-and-idle)); the body `{}` or `{"quiet_ms": N, "closes_per_second": N}` |
+| `DELETE /retire` | stop retiring |
+| `GET /retire` | retiring or idle, and what idle waits for |
 
 `GET /config` and `GET /remap` return what `PUT` takes, so a whole
 file can be read, edited and put back. In a merge patch, a key set to

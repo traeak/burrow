@@ -167,6 +167,21 @@ pub const Client = struct {
         return c;
     }
 
+    /// This burrow's requests to the cache process not yet answered or
+    /// sent (puts and their bodies, drops, finds, answers to write): 0 when
+    /// it has nothing outstanding there (a retiring burrow's idle). The
+    /// cache process's own queue, shared with other burrows, is not
+    /// counted.
+    pub fn unwritten(c: *Client) u64 {
+        var n: u64 = 0;
+        for (c.conns) |*k| {
+            k.mutex.lockUncancelable(c.io);
+            defer k.mutex.unlock(c.io);
+            n += k.outstandingLocked();
+        }
+        return n;
+    }
+
     /// Sends what is queued (for up to a second), then closes every
     /// connection and frees the client.
     pub fn stop(c: *Client) void {
@@ -175,10 +190,7 @@ pub const Client = struct {
         for (c.conns) |*k| {
             while (Io.Clock.awake.now(io).compare(.lt, until)) {
                 k.mutex.lockUncancelable(io);
-                // Puts' bodies included: written, and `written` sent,
-                // or the cache process gives them up at the end of file.
-                const idle = !k.up or (k.out.items.len == 0 and k.pending.count() == 0 and
-                    k.bodies.items.len == 0 and !k.body_busy and k.answers.items.len == 0);
+                const idle = k.outstandingLocked() == 0;
                 k.mutex.unlock(io);
                 if (idle) break;
                 io.sleep(.fromMilliseconds(5), .awake) catch break;
@@ -473,6 +485,15 @@ const Conn = struct {
     body_busy: bool = false,
     reader_done: bool = false,
     bcond: Io.Condition = .init,
+
+    /// What is waiting on this connection, under `mutex`: 0 when nothing
+    /// (or the connection is down, which answered everything). Puts'
+    /// bodies included: written, and `written` sent, or the cache process
+    /// gives them up at the end of file.
+    fn outstandingLocked(k: *const Conn) u64 {
+        if (!k.up) return 0;
+        return k.out.items.len + k.pending.count() + k.bodies.items.len + @intFromBool(k.body_busy) + k.answers.items.len;
+    }
 
     fn deinit(k: *Conn) void {
         const gpa = k.client.gpa;

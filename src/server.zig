@@ -309,6 +309,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             .timeouts = t,
             .first_by = first_head_by,
             .max_concurrent_streams = max_streams,
+            .retiring = &h.retiring,
         }) catch return;
         defer c.deinit();
         c.run();

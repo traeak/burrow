@@ -41,6 +41,7 @@ tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
 tools/check-management.sh          # the management port, end to end
 tools/check-instances.sh           # -instance: the management socket, end to end
+tools/check-retire.sh              # retiring and idle, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
 tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd

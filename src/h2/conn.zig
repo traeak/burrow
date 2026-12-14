@@ -63,6 +63,16 @@ pub const Options = struct {
     /// When the preface and first SETTINGS must have come (awake clock,
     /// ms), if ever.
     first_by: ?i64 = null,
+    /// Retiring (`Handler.retiring`): the graceful shutdown of RFC 9113
+    /// §6.8. When a stream arrives or ends, a GOAWAY naming 2^31-1 (no new
+    /// streams, those on their way still served) and a PING; at its ACK, a
+    /// round trip later, the GOAWAY naming the last stream, and once the
+    /// streams are done the connection ends. The first takes one of the
+    /// retire's closes (`Watchdog.takeRetireClose`); without one it waits
+    /// for the next stream, or for the watchdog to end the connection when
+    /// idle by shutting its read side, after which only the last GOAWAY
+    /// goes.
+    retiring: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Each stream's receive window: SETTINGS_INITIAL_WINDOW_SIZE's initial
@@ -122,6 +132,9 @@ pub const Conn = struct {
     /// GOAWAY sent or received: no new streams.
     going_away: bool = false,
     goaway_sent: bool = false,
+    /// Retiring: the first GOAWAY (2^31-1) and its PING sent, and when.
+    notice_sent: bool = false,
+    notice_at: i64 = 0,
     /// A frame is being written: the connection's deadline is the write's.
     writing: bool = false,
     /// The deadline between writes.
@@ -179,6 +192,11 @@ pub const Conn = struct {
         c.readFrames() catch |err| switch (err) {
             error.Closed, error.ReadFailed, error.EndOfStream, error.OutOfMemory => {},
         };
+        // Retiring, the reading ended (the watchdog shut down an idle
+        // connection's read side, or the client left): the client is told
+        // which streams were served, so one it opened meanwhile is known
+        // unprocessed and sent elsewhere (§6.8).
+        if (c.isRetiring()) c.goAway(.no_error) catch {};
         c.mutex.lockUncancelable(c.io);
         c.closed = true;
         c.cond.broadcast(c.io);
@@ -257,7 +275,17 @@ pub const Conn = struct {
                 try c.applySettings(s);
                 try c.writeFrame(frame.writeSettingsAck, .{});
             },
-            .ping => |p| if (!p.ack) try c.writeFrame(frame.writePing, .{ p.data, true }),
+            .ping => |p| if (!p.ack) {
+                try c.writeFrame(frame.writePing, .{ p.data, true });
+            } else if (std.mem.eql(u8, &p.data, &retire_ping)) {
+                // A round trip since the first GOAWAY: what was on its way
+                // has arrived. The last stream is named; nothing after it
+                // is served.
+                try c.goAway(.no_error);
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                if (c.active == 0) c.endSoonLocked();
+            },
             .goaway => {
                 c.mutex.lockUncancelable(c.io);
                 defer c.mutex.unlock(c.io);
@@ -490,9 +518,12 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         c.last_stream = id;
         const refuse = c.going_away or c.draining.load(.acquire) or c.active >= c.options.max_concurrent_streams;
+        // Draining: it is refused, and the last. Retiring: it is served.
         const draining = c.draining.load(.acquire) and !c.goaway_sent;
+        const retiring = c.isRetiring();
         c.mutex.unlock(c.io);
         if (draining) try c.goAway(.no_error);
+        if (retiring) c.retireNotice();
         if (refuse) return c.resetStream(id, .refused_stream);
         if (r.too_large) {
             // RFC 6585 §5; a body still coming is not wanted (§8.1).
@@ -572,6 +603,50 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         return std.mem.indexOfScalar(u31, &c.reset_ids, id) != null;
+    }
+
+    fn isRetiring(c: *const Conn) bool {
+        const r = c.options.retiring orelse return false;
+        return r.load(.acquire);
+    }
+
+    /// The PING sent after a retire's first GOAWAY.
+    const retire_ping: [8]u8 = "retiring".*;
+    /// How long its ACK is waited for.
+    const notice_ack_ms = 1000;
+
+    /// Retiring: the first GOAWAY, if not sent and a close can be taken.
+    fn retireNotice(c: *Conn) void {
+        c.mutex.lockUncancelable(c.io);
+        const send = !c.notice_sent and !c.goaway_sent and !c.going_away;
+        if (send) {
+            if (c.wd) |w| if (!w.takeRetireClose()) {
+                c.mutex.unlock(c.io);
+                return;
+            };
+            c.notice_sent = true;
+            c.notice_at = watchdog.nowMs(c.io);
+        }
+        // A client that never answers the PING: the last GOAWAY a while
+        // after the first, at a stream, all the same.
+        const overdue = c.notice_sent and !c.goaway_sent and watchdog.nowMs(c.io) - c.notice_at >= notice_ack_ms;
+        c.mutex.unlock(c.io);
+        if (overdue) {
+            c.goAway(.no_error) catch {};
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            if (c.active == 0) c.endSoonLocked();
+            return;
+        }
+        if (!send) return;
+        c.writeFrame(frame.writeGoAway, .{ std.math.maxInt(u31), .no_error, "" }) catch return;
+        c.writeFrame(frame.writePing, .{ retire_ping, false }) catch {};
+    }
+
+    /// The last GOAWAY sent and no stream left: the connection ends at the
+    /// watchdog's next tick. Under `mutex`.
+    fn endSoonLocked(c: *Conn) void {
+        c.setRest(.idle, watchdog.nowMs(c.io));
     }
 
     fn idleAt(c: *const Conn) ?i64 {
@@ -767,10 +842,16 @@ pub const Stream = struct {
         const done = c.active == 0;
         if (done) c.setRest(.idle, c.idleAt());
         const draining = c.draining.load(.acquire) and !c.goaway_sent;
+        const retiring = c.isRetiring();
+        // The connection's own state, not the flag: a retire cleared after
+        // the last GOAWAY still ends it.
+        if (done and c.notice_sent and c.goaway_sent) c.endSoonLocked();
+        const noticed = c.notice_sent;
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         // A shutdown: once told, the client opens no more streams here.
         if (draining) c.goAway(.no_error) catch {};
+        if (retiring or noticed) c.retireNotice();
         s.destroy();
     }
 

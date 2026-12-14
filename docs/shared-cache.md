@@ -1025,6 +1025,87 @@ one name can each take the other's socket for stale and remove it (the
 cache process's socket has the same gap); a lock file in `DIR/NAME`
 would close it.
 
+## Status (step 7, retiring and idle, 2026-12-13)
+
+Built (`src/retire.zig`), on the management socket and port:
+`POST /retire`, `DELETE /retire` and `GET /retire`, and the state in
+`GET /instance`. docs/management.md has the API.
+
+- **Retiring is not draining.** `Handler.retiring` is its own flag. A
+  response closes its connection under either (`closesConnections`, as
+  each response starts, so clearing it never closes a connection that
+  was told to stay). New connections are served (draining closes them),
+  and HTTP/2 streams are answered (draining refuses them).
+- **HTTP/2:** RFC 9113 §6.8's graceful shutdown. When a stream arrives
+  or ends, a GOAWAY naming 2^31-1 and a PING; at the PING's ACK, the
+  GOAWAY naming the last stream; once no stream is left, the connection
+  ends at the watchdog's next tick (a retire cleared meanwhile included).
+  Streams on their way are served: none is refused. A client that never
+  answers the PING gets the last GOAWAY at a stream a second after the
+  first. (A first version named the stream just served as the
+  last at once; it served one stream a connection and refused the rest,
+  each costing a child one of its two retries.)
+- **Idle connections:** the watchdog closes one waiting in `idle` once a
+  scan has seen it waiting `quiet_ms` (default 2000) unchanged since
+  the retire started, by shutting its read side only. HTTP/1.1 then
+  closes, and HTTP/2 sends its last GOAWAY first (`h2.Conn.run`).
+  `first` is never closed while retiring.
+- **One budget for closes** (`Watchdog.takeRetireClose`), refilled each
+  tick at `closes_per_second` (default 1000), holding a second's worth:
+  an idle connection's close, an HTTP/1.1 response's `Connection:
+  close`, and an HTTP/2 connection's first GOAWAY each take one, so the
+  reconnects are spread as the doc above asks. Without one, the
+  connection stays open for now. An HTTP/1.1 response asks once, as it
+  is written, so a later look never closes what it said stays open.
+- **Idle:** client connections, background fills (`Handler.background`,
+  counted around `FillJob` and `Revalidation`), and the disk's unwritten
+  work (`DiskCache.unwritten`: an in-process tier's pending jobs, or a
+  cache process client's own queues and waits, not the cache process's
+  queue, which other burrows share) all 0.
+- **Children:** a child already sends again what a parent did not
+  process (refused, or past its GOAWAY: `src/parent.zig`, twice). The
+  check confirms it under load.
+
+`tools/check-retire.sh` (io_uring and std's threads; `--disk` and
+`--remote` add a disk tier, in-process or on a cache process):
+
+- HTTP/1.1: kept alive, then closed after its next answer; a new
+  connection served and closed; an idle connection closed after the
+  quiet spell; one not yet asking left alone, and answered.
+- HTTP/2: GOAWAY on an idle connection; around a stream, GOAWAY
+  2^31-1, then, after the PING, one naming it, and the end; five
+  streams at once on a new connection all answered, none refused.
+- Idle: withheld while a request waits on its parent, and while a body
+  is read in the background. With a disk tier, a burst of 300 objects:
+  the unwritten count seen rising during it (up to ~200 in-process, ~60
+  on a cache process; client connections were open meanwhile, so the
+  disk was not what held idle off), and idle reached once all were
+  written, the cache process's client keeping no standing wait.
+- The budget: at two closes a second, 20 kept-alive clients asking every
+  50 ms: 7 closed in about 4 s, every one told `Connection: close` first.
+- An HTTP/2 client that never answers the PING: the second GOAWAY about
+  a second after the first, and the connection ends.
+- `DELETE /retire` keeps alive again; the refusals; SIGTERM while
+  retiring stops cleanly.
+- A child over HTTP/2 under h2load (128 clients) while its parent
+  retires: none failed, none errored, the child opening new connections
+  to the parent meanwhile. Requests in 4 s, retiring against a control
+  run with no retire: 5708 and 5580 on io_uring; 1236 and 1912 on std's
+  threads (why fewer while retiring there is not measured). With the
+  two-step GOAWAY nothing is refused, so this does not exercise the
+  child's retry of refused streams.
+
+Unit tests: the watchdog's quiet spell (restarted by activity and by a
+new retire), its one close a scan at the budget's rate, `first` left
+alone, and the read side shut with the write side open; a disk tier's
+unwritten count.
+
+Not yet: the child's retry of refused streams is not exercised by a
+retire (nothing is refused now); a connection that never asks holds
+idle off until the header timeout; the instance's name in
+the stats and the access log; the TCP port's hand-over and `burrow
+migrate` (step 8).
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that

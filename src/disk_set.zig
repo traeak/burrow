@@ -455,6 +455,13 @@ pub const DiskSet = struct {
         return set.of(key).lookup(key);
     }
 
+    /// What the stores have still to write (`DiskTier.unwritten`).
+    pub fn unwritten(set: *DiskSet) u64 {
+        var n: u64 = 0;
+        for (set.tiers) |t| n += t.unwritten();
+        return n;
+    }
+
     /// The stores' stats added up; `recovery` is the first store's
     /// (`storeStats` has each one's).
     pub fn stats(set: *DiskSet) DiskTier.Stats {

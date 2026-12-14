@@ -80,6 +80,9 @@ pub const Deadline = struct {
     /// the client had acknowledged then.
     seen_state: u64 = 0,
     acked: u64 = 0,
+    /// Retiring: the idle wait first seen, and when (the watchdog's).
+    idle_seen_state: u64 = 0,
+    idle_seen_ms: u64 = 0,
     node: std.DoublyLinkedList.Node = .{},
 
     pub const Target = union(enum) {
@@ -174,6 +177,53 @@ pub const Watchdog = struct {
     /// §9.5: a connection may be closed at any time; a request racing the
     /// close is the client's to retry).
     draining: std.atomic.Value(bool) = .init(false),
+    /// Retiring (`retire.zig`): a connection waiting for its next request
+    /// (`idle`) that has waited `retire_quiet_ms` is closed. Only its read
+    /// side is shut down: HTTP/2 then sends GOAWAY (`h2.Conn.run`). The
+    /// quiet spell keeps the close from racing a request the client is
+    /// sending (RFC 9112 §9.3.1). A connection still waiting for its first
+    /// request (`first`) is left alone: new ones are served while retiring.
+    retiring: std.atomic.Value(bool) = .init(false),
+    retire_quiet_ms: std.atomic.Value(u32) = .init(2000),
+    /// Every close a retire makes takes one of these (`takeRetireClose`):
+    /// an idle connection's here, an HTTP/1.1 response's `Connection:
+    /// close`, an HTTP/2 connection's first GOAWAY. Refilled each tick, at
+    /// `retire_closes_per_second`, holding at most a second's worth, so
+    /// clients don't all reconnect at once. Without one, a connection
+    /// stays open for now.
+    retire_closes_per_second: std.atomic.Value(u32) = .init(1000),
+    /// In thousandths of a close, so a rate below one a tick still adds up.
+    retire_closes: std.atomic.Value(u64) = .init(0),
+    /// When retiring last started: a quiet spell seen before it doesn't
+    /// count.
+    retire_since_ms: std.atomic.Value(u64) = .init(0),
+
+    /// Takes one close from the retire's budget, if there is one.
+    pub fn takeRetireClose(w: *Watchdog) bool {
+        var n = w.retire_closes.load(.acquire);
+        while (n >= 1000) n = w.retire_closes.cmpxchgWeak(n, n - 1000, .acq_rel, .acquire) orelse return true;
+        return false;
+    }
+
+    /// Starts retiring: the budget a tick's worth, the quiet spells from now.
+    pub fn startRetiring(w: *Watchdog, quiet_ms: u32, closes_per_second: u32) void {
+        w.retire_quiet_ms.store(quiet_ms, .release);
+        w.retire_closes_per_second.store(@max(1, closes_per_second), .release);
+        if (w.retiring.load(.acquire)) return;
+        w.retire_since_ms.store(@intCast(nowMs(w.io)), .release);
+        w.retire_closes.store(w.retireRefill(), .release);
+        w.retiring.store(true, .release);
+    }
+
+    pub fn stopRetiring(w: *Watchdog) void {
+        w.retiring.store(false, .release);
+        w.retire_closes.store(0, .release);
+    }
+
+    /// A tick's worth, in thousandths.
+    fn retireRefill(w: *const Watchdog) u64 {
+        return @as(u64, w.retire_closes_per_second.load(.acquire)) * w.tick_ms;
+    }
 
     pub fn register(w: *Watchdog, d: *Deadline) void {
         w.mutex.lockUncancelable(w.io);
@@ -213,6 +263,14 @@ pub const Watchdog = struct {
     fn scan(w: *Watchdog) void {
         const now: u64 = @intCast(nowMs(w.io));
         const draining = w.draining.load(.acquire);
+        const retiring = w.retiring.load(.acquire) and !draining;
+        const quiet: u64 = w.retire_quiet_ms.load(.acquire);
+        const since = w.retire_since_ms.load(.acquire);
+        if (retiring) {
+            const cap = @as(u64, w.retire_closes_per_second.load(.acquire)) * 1000;
+            var n = w.retire_closes.load(.acquire);
+            while (true) n = w.retire_closes.cmpxchgWeak(n, @min(@max(cap, 1000), n + w.retireRefill()), .acq_rel, .acquire) orelse break;
+        }
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
         var it = w.list.first;
@@ -230,6 +288,20 @@ pub const Watchdog = struct {
                 // now is the mark progress is measured from.
                 d.seen_state = s;
                 d.acked = bytesAcked(sock) orelse 0;
+            };
+            if (retiring and waiting == .idle and now < s >> 3) if (socket) |sock| {
+                if (s != d.idle_seen_state or d.idle_seen_ms < since) {
+                    d.idle_seen_state = s;
+                    d.idle_seen_ms = now;
+                } else if (now - d.idle_seen_ms >= quiet and w.takeRetireClose()) {
+                    if (d.state.cmpxchgStrong(s, 0, .acq_rel, .acquire) != null) {
+                        _ = w.retire_closes.fetchAdd(1000, .acq_rel); // not used
+                    } else {
+                        d.fired_phase.store(@backingInt(Phase.idle), .release);
+                        sock.shutdown(w.io, .recv) catch {};
+                    }
+                }
+                continue;
             };
             const close_idle = draining and (waiting == .idle or waiting == .first);
             if (now < s >> 3 and !close_idle) continue;
@@ -309,6 +381,86 @@ test "draining closes a connection waiting for a request, even with no idle limi
     var r = conn.reader(io, &buf);
     try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
     try std.testing.expectEqual(Phase.idle, d.fired().?);
+}
+
+test "retiring closes idle connections after the quiet spell, a few a tick, never one not yet asking" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var clients: [4]net.Stream = undefined;
+    var conns: [4]net.Stream = undefined;
+    var ds: [4]Deadline = undefined;
+    // One close a scan: a tick of 1 s at one a second, a second's worth
+    // held at most.
+    var w: Watchdog = .{ .io = io, .tick_ms = 1000 };
+    for (&clients, &conns, &ds) |*c, *k, *d| {
+        c.* = try listener.socket.address.connect(io, .{ .mode = .stream });
+        k.* = try listener.accept(io);
+        d.* = .init(io, k.*);
+        w.register(d);
+    }
+    defer for (&clients, &conns, &ds) |c, k, *d| {
+        w.unregister(d);
+        k.close(io);
+        c.close(io);
+    };
+    // Three waiting for their next request, one for its first.
+    for (ds[0..3]) |*d| d.arm(.idle, 0);
+    ds[3].arm(.first, 0);
+    w.startRetiring(100, 1);
+
+    // Scanned by hand, for the count each time.
+    const fired = struct {
+        fn count(list: []Deadline) usize {
+            var n: usize = 0;
+            for (list) |*d| n += @intFromBool(d.fired() != null);
+            return n;
+        }
+    }.count;
+    w.scan(); // seen: the quiet spell starts
+    try std.testing.expectEqual(0, fired(&ds));
+    // Retiring cleared and started again: a spell seen before doesn't
+    // count, though the wait (no idle limit) is the same.
+    w.stopRetiring();
+    try io.sleep(.fromMilliseconds(120), .awake);
+    w.startRetiring(100, 1);
+    w.scan();
+    try std.testing.expectEqual(0, fired(&ds));
+    try io.sleep(.fromMilliseconds(50), .awake);
+    w.scan(); // not yet quiet long enough
+    try std.testing.expectEqual(0, fired(&ds));
+    // Activity on one: its quiet spell starts again.
+    ds[2].arm(.idle, 60_000);
+    try io.sleep(.fromMilliseconds(70), .awake);
+    w.scan();
+    try std.testing.expectEqual(1, fired(&ds));
+    w.scan();
+    try std.testing.expectEqual(2, fired(&ds));
+    // The third's spell restarted when a scan first saw its new wait,
+    // three scans ago.
+    w.scan();
+    try std.testing.expectEqual(2, fired(&ds));
+    try io.sleep(.fromMilliseconds(110), .awake);
+    w.scan();
+    try std.testing.expectEqual(3, fired(&ds));
+    try io.sleep(.fromMilliseconds(150), .awake);
+    w.scan();
+    try std.testing.expect(ds[3].fired() == null);
+    for (ds[0..3]) |*d| try std.testing.expectEqual(Phase.idle, d.fired().?);
+
+    // The read side was shut down; the write side is still open, for an
+    // HTTP/2 GOAWAY.
+    var buf: [64]u8 = undefined;
+    var r = conns[0].reader(io, &buf);
+    try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
+    var wbuf: [64]u8 = undefined;
+    var wr = conns[0].writer(io, &wbuf);
+    try wr.interface.writeAll("goaway");
+    try wr.interface.flush();
+    var cbuf: [64]u8 = undefined;
+    var cr = clients[0].reader(io, &cbuf);
+    try std.testing.expectEqualStrings("goaway", try cr.interface.peek(6));
 }
 
 test "a deadline with a wake calls it, not a shutdown; a write's is not extended" {

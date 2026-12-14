@@ -20,7 +20,11 @@
 //!   PUT    /remap/rules/NAME    replace it, or add it after the others
 //!   DELETE /remap/rules/NAME    remove it
 //!   POST   /reload              read the files again (as SIGHUP)
-//!   GET    /instance            which burrow this is: name, pid, sockets
+//!   GET    /instance            which burrow this is: name, pid, sockets, state
+//!   POST   /retire              start retiring (`retire.zig`); a JSON body,
+//!                               `{}` or {"quiet_ms": N, "closes_per_second": N}
+//!   DELETE /retire              stop retiring
+//!   GET    /retire              retiring and idle, and what idle waits for
 //!
 //! A burrow started with `-instance NAME` answers the same API on a Unix
 //! socket of its own as well (docs/shared-cache.md, "Management ports"),
@@ -45,6 +49,7 @@ const doc = @import("doc.zig");
 const live = @import("live.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
+const retire = @import("retire.zig");
 
 const max_connections = 16;
 const max_body = 16 << 20;
@@ -70,6 +75,8 @@ pub const Management = struct {
     listener: net.Server,
     watchdog: *watchdog.Watchdog,
     identity: *const Identity,
+    /// Retiring and idle; null where there is none (tests).
+    retire: ?*retire.Retire = null,
     active: std.atomic.Value(u32) = .init(0),
     conns: Io.Group = .init,
     accept_future: ?Io.Future(void) = null,
@@ -211,7 +218,43 @@ pub const Management = struct {
                 .management_socket = id.socket,
                 .management_port = if (id.port == 0) null else @as(?u16, id.port),
                 .cache_protocol = @import("cache_proto.zig").version,
+                .state = if (m.retire) |r| @tagName(r.report().state) else "serving",
             }, .{ .whitespace = .indent_2 }, &out.writer);
+            try out.writer.writeByte('\n');
+            return .{ .body = out.written() };
+        }
+        if (std.mem.eql(u8, path, "/retire")) {
+            const r = m.retire orelse return errorAnswer(arena, .not_found, "no retiring here");
+            switch (method) {
+                .GET, .HEAD => {},
+                .POST => {
+                    const v = switch (try readJson(arena, request, body_buf, false)) {
+                        .ok => |v| v,
+                        .failed => |a| return a,
+                    };
+                    var opts: retire.Options = .{};
+                    if (v == .object) {
+                        var it = v.object.iterator();
+                        while (it.next()) |e| {
+                            const field: *u32 = if (std.mem.eql(u8, e.key_ptr.*, "quiet_ms"))
+                                &opts.quiet_ms
+                            else if (std.mem.eql(u8, e.key_ptr.*, "closes_per_second"))
+                                &opts.closes_per_second
+                            else
+                                return errorAnswer(arena, .bad_request, try std.fmt.allocPrint(arena, "unknown key '{s}': quiet_ms or closes_per_second", .{e.key_ptr.*}));
+                            field.* = switch (e.value_ptr.*) {
+                                .integer => |n| std.math.cast(u32, n) orelse return errorAnswer(arena, .bad_request, "a value out of range"),
+                                else => return errorAnswer(arena, .bad_request, "values are whole numbers"),
+                            };
+                        }
+                    } else if (v != .null) return errorAnswer(arena, .bad_request, "the body is an object: {} or {\"quiet_ms\": N, \"closes_per_second\": N}");
+                    r.start(opts);
+                },
+                .DELETE => r.clear(),
+                else => return notAllowed(arena, "GET, HEAD, POST, DELETE"),
+            }
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try std.json.Stringify.value(r.report(), .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
@@ -287,7 +330,8 @@ pub const Management = struct {
         \\    "GET /remap", "PUT /remap", "PATCH /remap",
         \\    "GET /remap/rules/NAME", "PUT /remap/rules/NAME", "DELETE /remap/rules/NAME",
         \\    "POST /reload",
-        \\    "GET /instance"
+        \\    "GET /instance",
+        \\    "POST /retire", "DELETE /retire", "GET /retire"
         \\  ]
         \\}
         \\

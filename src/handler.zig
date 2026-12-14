@@ -200,11 +200,18 @@ pub const Handler = struct {
     pool: *parent.Pool,
     /// Shutting down: every response closes its connection.
     draining: std.atomic.Value(bool) = .init(false),
+    /// Retiring (docs/shared-cache.md, "Draining without stopping"):
+    /// every response closes its connection, as draining, but new
+    /// connections and HTTP/2 streams are still served, and it can be
+    /// cleared (`retire.zig`).
+    retiring: std.atomic.Value(bool) = .init(false),
     /// Bounds reads of parent bodies passed on as they arrive.
     watchdog: ?*watchdog.Watchdog = null,
     /// Bodies being read into memory on their own (`Request.FillJob`):
     /// canceled at shutdown.
     fills: Io.Group = .init,
+    /// Of those, running: for a retiring burrow's idle.
+    background: std.atomic.Value(u32) = .init(0),
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
     counters: *stats.Counters,
@@ -270,6 +277,16 @@ pub const Handler = struct {
 
     pub fn isDraining(h: *const Handler) bool {
         return h.draining.load(.acquire);
+    }
+
+    /// Retiring: whether this response closes its HTTP/1.1 connection,
+    /// taking one of the retire's closes (`Watchdog.takeRetireClose`).
+    /// Without one it stays open for now: its next response, or the
+    /// watchdog once it is idle, closes it.
+    fn retireCloses(h: *Handler) bool {
+        if (!h.retiring.load(.acquire)) return false;
+        const w = h.watchdog orelse return true;
+        return w.takeRetireClose();
     }
 
     pub fn cacheFor(h: *const Handler, name: []const u8) ?*const NamedCache {
@@ -487,6 +504,10 @@ const Request = struct {
     log_attempts: u32 = 0,
     log_range: ?stats.RangeResult = null,
     keep_alive: bool,
+    /// Whether a retire's close was asked for this response: asked once,
+    /// so a later `keepAlive` never closes what the response said stays
+    /// open.
+    retire_asked: bool = false,
     responded: bool = false,
     /// Set by a rules file's `setDebug`: the access log line goes to
     /// stderr as well.
@@ -506,11 +527,18 @@ const Request = struct {
     result: Result = .none,
 
     /// Whether the connection stays open after the response being sent:
-    /// decided as it starts, so a response sent once a shutdown has begun
-    /// closes its connection (RFC 9112 §9.6), even for a request that came
-    /// in before.
+    /// decided as it starts, so a response sent once a shutdown or a
+    /// retire has begun closes its connection (RFC 9112 §9.6), even for a
+    /// request that came in before.
     fn keepAlive(r: *Request) bool {
         if (r.h.isDraining()) r.keep_alive = false;
+        // Asked once a response, at the first call (as it is written):
+        // later calls give the same answer. HTTP/2's connection is told by
+        // GOAWAY (`h2.Conn`), not here.
+        if (!r.retire_asked) {
+            r.retire_asked = true;
+            if (r.keep_alive and r.ex.* == .h1 and r.h.retireCloses()) r.keep_alive = false;
+        }
         return r.keep_alive;
     }
 
@@ -760,6 +788,7 @@ const Request = struct {
             obj.revalidating.store(false, .release);
             return;
         };
+        _ = h.background.fetchAdd(1, .acq_rel); // until `destroy`
         h.fills.concurrent(h.io, Revalidation.run, .{job}) catch job.destroy();
     }
 
@@ -852,6 +881,8 @@ const Request = struct {
 
         fn destroy(j: *Revalidation) void {
             const gpa = j.req.h.gpa;
+            const background = &j.req.h.background;
+            defer _ = background.fetchSub(1, .acq_rel);
             j.obj.revalidating.store(false, .release);
             j.obj.release();
             j.req.g.release();
@@ -1281,6 +1312,7 @@ const Request = struct {
         // here, and the client gets it once it has all come; a windowed
         // one is not read at all (no client could read it as it came),
         // and each client asks the parent for it with Range instead.
+        _ = h.background.fetchAdd(1, .acq_rel); // until `run` returns
         h.fills.concurrent(h.io, FillJob.run, .{job}) catch {
             if (obj.fill.?.windowed()) obj.fill.?.stop();
             job.run();
@@ -1308,6 +1340,8 @@ const Request = struct {
         hold: ?thread.Getter.Hold,
 
         fn run(j: *FillJob) void {
+            const background = &j.h.background;
+            defer _ = background.fetchSub(1, .acq_rel);
             const io = j.h.io;
             const f = j.obj.fill.?;
             const b = j.body;

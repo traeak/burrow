@@ -92,6 +92,15 @@ pub const DiskCache = union(enum) {
         }
     }
 
+    /// What this burrow has asked of the disk that is not yet done: 0 when
+    /// nothing (`DiskSet.unwritten`, `cache_client.Client.unwritten`).
+    pub fn unwritten(d: DiskCache) u64 {
+        return switch (d) {
+            .local => |s| s.unwritten(),
+            .remote => |r| r.unwritten(),
+        };
+    }
+
     /// The counts added up, and each store's, in `arena`.
     pub fn stats(d: DiskCache, arena: std.mem.Allocator) error{OutOfMemory}!struct { sum: Stats, stores: []const StoreStats } {
         return switch (d) {

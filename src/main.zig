@@ -339,17 +339,23 @@ pub fn main(init: std.process.Init) !void {
     };
     // The management port, and with -instance the Unix socket answering
     // the same API (bound above). A burrow may have either, both, or neither.
+    var retiring: burrow.retire.Retire = .{
+        .io = io,
+        .handler = &handler,
+        .watchdog = &server.watchdog,
+        .connections = &server.active,
+    };
     var management: ?burrow.management.Management = null;
     if (mport != 0) {
         const ml = burrow.management.Management.listen(io, mport) catch |err|
             fatal("listening on 127.0.0.1:{d} (management_port): {s}", .{ mport, @errorName(err) });
-        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity };
+        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring };
         management.?.start(io) catch |err| fatal("cannot start the management port: {s}", .{@errorName(err)});
         std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{mport});
     }
     var management_unix: ?burrow.management.Management = null;
     if (unix_listener) |ml| {
-        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity };
+        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring };
         management_unix.?.start(io) catch |err| fatal("cannot start the management socket: {s}", .{@errorName(err)});
         std.debug.print("burrow: instance '{s}', management on '{s}'\n", .{ instance.?, identity.socket.? });
     }
