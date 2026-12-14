@@ -357,21 +357,22 @@ Ways to cut it, none built:
 Since step 6 only small frames cross the socket for a disk hit: a
 `locate` and its answer; the burrow reads the record from the store
 itself. `tools/bench-cache-rtt.sh` measures what that round trip costs.
-strix-agent, the branch at 7f6a7ca, ReleaseFast, the store in tmpfs, 3
-rounds, medians (the rounds agree to a few percent, but for the first
-round of misses, slower while the box warmed up).
+strix-agent, the branch at 7f6a7ca, ReleaseFast, the stores on ext4
+(NVMe, the records in the page cache), 3 rounds, medians (the rounds
+agree to a few percent, but for the first round of misses, slower while
+the box warmed up). Not on tmpfs: see the end of this section.
 
 **Part A, the round trip alone** (`burrow cache-rtt`: the burrow's own
 client, no memory cache in front, the cache process on 4 CPUs and the
 client on 4 others). A miss is the round trip and nothing else; a hit
 adds the record's read and check in the client. 1 KiB objects (16 KiB
-differ only in the hit's read: p50 14.3 µs one at a time):
+differ only in the hit's read: p50 10.3 µs one at a time):
 
 | finds in flight | miss p50 / p99 | misses/s | hit p50 / p99 | hits/s | client CPU, switches per miss | per hit | cache process per find |
 |---|---|---|---|---|---|---|---|
-| 1 | 6.2 / 15.2 µs | 158k | 12.6 / 19.6 µs | 79k | 5.2 µs, 2.5 | 11.5 µs, 6.5 | 2.0 µs, 1.0 |
-| 8 | 8.8 / 15.1 µs | 878k | 26.3 / 51.8 µs | 287k | 3.6 µs, 0.5 | 11.1 µs, 3.5 | 1.8 to 1.9 µs, 0.6 to 0.8 |
-| 64 | 32.6 / 63.8 µs | 1.86M | 118 / 191 µs | 528k | 2.1 µs, 0.01 | 7.5 µs, 2.0 | 1.2 µs, 0.2 to 0.3 |
+| 1 | 6.0 / 8.3 µs | 169k | 9.2 / 11.8 µs | 111k | 4.7 µs, 2.5 | 7.8 µs, 2.5 | 1.9 to 2.1 µs, 1.0 |
+| 8 | 8.8 / 15.3 µs | 876k | 15.0 / 23.0 µs | 519k | 3.6 µs, 0.5 | 6.9 µs, 0.4 | 1.8 to 1.9 µs, 0.6 to 0.7 |
+| 64 | 32.8 / 63.5 µs | 1.84M | 80.0 / 110.5 µs | 782k | 2.2 µs, 0.01 | 5.1 µs, 0.00 | 1.2 to 1.3 µs, 0.2 to 0.3 |
 
 **Part B, in a burrow** (tools/bench-two-burrows.sh with `OBJ`, `COUNT`
 20000 and `MODES="local1 cp1"`: every request a disk hit, 32
@@ -379,41 +380,49 @@ connections, the burrow on 4 CPUs, the cache process on 4 of its own):
 
 | | in-process | through the cache process |
 |---|---|---|
-| 1 KiB: req/s, p50, p99 | 368.0k, 50 µs, 592 µs | 264.6k, 71 µs, 548 µs |
-| 1 KiB: CPU per request | 7.1 µs | 10.0 µs, and 0.5 µs in the cache process |
-| 16 KiB: req/s, p50, p99 | 223.7k, 112 µs, 824 µs | 238.6k, 125 µs, 500 µs |
-| 16 KiB: CPU per request | 12.5 µs | 11.1 µs, and 0.5 µs in the cache process |
-
-The workstation (16 CPUs, busier) gave the same shape for 1 KiB, slower
-(155.8k against 111.0k, 10.9 against 15.7 µs a request), and for 16 KiB
-the in-process tier ahead (122.3k against 100.2k).
+| 1 KiB: req/s, p50, p99 | 413.6k, 47 µs, 413 µs | 302.5k, 62 µs, 394 µs |
+| 1 KiB: CPU per request | 6.5 µs | 9.1 µs, and 0.5 µs in the cache process |
+| 16 KiB: req/s, p50, p99 | 328.0k, 85 µs, 285 µs | 281.5k, 126 µs, 245 µs |
+| 16 KiB: CPU per request | 8.8 µs | 10.2 µs, and 0.5 µs in the cache process |
 
 What it says:
 
-- For 1 KiB disk hits the cache process costs 28% of the rate: about
-  3 µs of the burrow's CPU a request more (7.1 to 10.0), the cache
-  process's own share 0.5 µs (busy, its frames come in batches).
-- For 16 KiB on strix-agent the cache process came out ahead (7% more
-  requests, less of the burrow's CPU, a lower p99). Not explained yet:
-  the in-process tier's own work (its lock, its index and eviction,
-  done on the burrow's threads) moving to the cache process is the first
-  guess, which a profile of both would settle.
+- Through the cache process a burrow serves 73% of the in-process tier's
+  1 KiB disk hits and 86% of its 16 KiB ones: 2.6 and 1.4 µs of the
+  burrow's CPU a request more, the cache process's own share 0.5 µs
+  (busy, its frames come in batches). Its p99 is lower at both sizes.
 - The round trip's time is not the wire: the cache process spends about
-  2 µs a locate, the client 2 to 5 µs, most of it waking fibers (2.5
-  context switches a miss one at a time). With many in flight the
-  client's cost falls to 2.1 µs and the switches to almost none: the
+  2 µs a locate, the client about 5 µs one at a time, most of it waking
+  fibers (2.5 context switches a find). With many in flight the
+  client's cost falls to 2.2 µs and the switches to almost none: the
   connections' readers and writers batch already.
-- The hit's own read in the client (`pread` and the check, about 6 µs
-  and 4 switches more than a miss one at a time) is the in-process
-  tier's cost too, and is not part of the difference.
+- The burrow's profile (perf, user space only) changes little between
+  the two: the body's CRC is about a third of its user CPU either way.
+  What moves to the cache process is the index (`DiskSet.find`, the
+  key's SHA-256, `wouldRewrite`, about 0.7 µs a request); what comes in
+  is the client's waits (`cache_client` hash map, `Conn.send`, futex
+  waits).
 
 So of the ways to a faster path ("The data path", and the shared-index
 option discussed 2026-12-14), the one that pays is taking the locate off
 the socket: an index the cache process publishes in shared memory, read
 by the burrows under a seqlock, would remove the round trip from a hit,
-about 3 µs of a burrow's CPU each, which is what small objects lose.
-More batching on the socket would gain little: under load it is batched
-already. Not built.
+which is what the burrow pays more. More batching on the socket would
+gain little: under load it is batched already. Not built.
+
+**Not on tmpfs.** A first run with the stores in tmpfs had the cache
+process ahead at 16 KiB (7% more requests). Profiled, that was tmpfs
+and io_uring, not the tier: io_uring handed the reads of tmpfs to its
+`iou-wrk` kernel threads (on ext4 it handed off none), and the
+in-process tier paid about twice as much for that (3.0 to 3.6 µs of
+system CPU a request, 0.85 switches, against 1.8 to 2.0 µs and 0.5).
+Why twice is not settled (one guess: the in-process tier reads the
+store through one open file from all four ring threads, the client
+through one per connection). On tmpfs with std's threads the in-process
+tier is ahead (222k against 211k); on ext4 no read is handed off at all
+and it is ahead by 16%. Every rate is lower on tmpfs (16 KiB in-process:
+223.7k against 328.0k), so tmpfs measures io_uring's hand-off more than
+burrow.
 
 ### A burrow taking its stores back (design, not built)
 

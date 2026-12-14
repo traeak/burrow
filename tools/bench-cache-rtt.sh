@@ -17,8 +17,8 @@
 # adds.
 #
 # usage: tools/bench-cache-rtt.sh [WORK [ROUNDS]]
-#   (WORK defaults to a temporary directory: put it on the disk to
-#   measure. SIZES="1024 16384", N=50000 finds a run, OBJECTS=20000.
+#   (WORK defaults to a temporary directory, often tmpfs: give one on
+#   ext4 to measure, as tmpfs reads cost io_uring a hand-off. SIZES="1024 16384", N=50000 finds a run, OBJECTS=20000.
 #   PART=A or PART=B for one part. Needs h2load for part B. BURROW=path
 #   picks another binary: build with -Doptimize=ReleaseFast.)
 set -euo pipefail
@@ -29,6 +29,12 @@ ROUNDS=${2:-3}
 own=
 if [ -z "$W" ]; then W=$(mktemp -d); own=1; fi
 mkdir -p "$W"
+# On tmpfs io_uring hands every buffered read to its iou-wrk threads,
+# which costs the two modes differently (docs/shared-cache.md, "What a
+# round trip costs"): measure on a disk's file system.
+if [ "$(stat -f -c %T "$W")" = tmpfs ]; then
+  echo "warning: '$W' is on tmpfs: the disk hits will measure io_uring's hand-off of tmpfs reads; give a WORK directory on ext4 or another disk file system" >&2
+fi
 SIZES=${SIZES:-1024 16384}
 N=${N:-50000}
 OBJECTS=${OBJECTS:-20000}
