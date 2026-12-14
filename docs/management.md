@@ -56,7 +56,9 @@ curl -s --unix-socket /run/burrow/blue/manage.sock http://localhost/instance
   sends `localhost`.
 - `GET /instance` answers on the port too: `name` is null for a burrow
   run without `-instance`, and `management_port` null for one without a
-  port. `cache_protocol` is the version of the protocol it speaks to a
+  port (it changes as the port is handed to `burrow migrate` and back:
+  `heir_port` is the port this instance is to take if `burrow migrate`
+  dies holding it). `cache_protocol` is the version of the protocol it speaks to a
   cache process (docs/shared-cache.md). `GET /config/effective` shows
   the port the burrow holds, `-management-port` included.
 
@@ -100,11 +102,33 @@ socket (`INSTANCE_DIR/migrate.sock` by default), in JSON:
 | `PUT`, `PATCH /config`; `PUT`, `PATCH /remap`; `PUT`, `DELETE /remap/rules/NAME` | the change checked by the oldest instance (`?check`), written to the file once, then `POST /reload` to every instance: the answer has `written`, `restart_required`, `rules`, each instance's `status` and `message` (`status` null: no answer within 5 s, it may have reloaded), and `reload_failed`. 409 if the instances run from different config files |
 | `GET /move` | `phase` (moving, retiring, stopping, done, rolled_back, failed), `share`, `message` |
 | `POST /rollback` | stops the move: all to `from`, its retire cleared |
+| `GET /management-port` | the TCP management port it holds (null for none), the instance it was `taken_from`, and its `heir` |
+
+It holds the TCP management port while it runs. At start it takes the
+port from the instance holding it (`DELETE /management-port` on that
+instance's socket) and listens there itself; every endpoint above is
+answered on the port as on the socket. At SIGTERM it closes the port and
+hands it to the heir (`PUT /management-port`): the instance it came from
+while that one serves, else the oldest serving instance (after a move,
+the one moved to), else the next serving one. The heir is told so all
+along (`PUT /migration {"pid": N, "port": P}`, never a retiring
+instance), and if `burrow migrate` is killed holding the port, the heir
+takes it back itself within about 100 ms (its pidfd, looked at every
+50 ms). If no instance holds a port when it starts, or the port cannot
+be had, it takes commands on its socket only, and says so.
+
+On the port and the socket alike, as on the instances' port: the Host
+must be localhost, `127.0.0.1` or `[::1]` (421 otherwise), and a POST,
+PUT or PATCH must say `Content-Type: application/json` (or
+`application/merge-patch+json`), even with no body (415 otherwise):
+`POST /rollback` and a passed-through `POST /instances/NAME/reload`
+included. A web page can send a form or `text/plain` to 127.0.0.1
+without the browser asking first; JSON it cannot.
 
 While it runs, `burrow migrate` is every instance's front door: it sets
 `PUT /migration` on each (looking every 250 ms, so an instance started
 later gets it too), and each instance then refuses config writes of its
-own (409, on its socket and its port; reads, `?check` and `POST /reload`
+own (409, on its socket and its port, if it still has one; reads, `?check` and `POST /reload`
 still work). At SIGTERM it clears them; if it is killed, each instance
 sees it gone through its pidfd and takes writes again at the next one.
 
@@ -234,8 +258,11 @@ connections first. SIGTERM while retiring drains as ever.
 | `PUT /steering` | `{"shares": [P0, P1, ...]}`: each socket of its client ports' groups, by the order they listened, that percent of new connections |
 | `DELETE /steering` | no program: the kernel hashes new connections over the group |
 | `GET /migration` | the front door set here (`burrow migrate`'s pid), or null |
-| `PUT /migration` | `{"pid": N}`, on an instance's socket only: config writes refused here, on the socket and the port (409), while that process runs (watched through a pidfd); `burrow migrate` sets it on every instance |
-| `DELETE /migration` | config writes taken here again |
+| `PUT /migration` | `{"pid": N}`, on an instance's socket only: config writes refused here, on the socket and the port (409), while that process runs (watched through a pidfd); `burrow migrate` sets it on every instance. With `"port": P` this instance is the TCP management port's heir: it listens on P itself if that process dies without handing the port back |
+| `DELETE /migration` | config writes taken here again; no longer the heir |
+| `GET /management-port` | the TCP management port this burrow holds, or null |
+| `DELETE /management-port` | on an instance's socket only, with a front door set: closes the TCP port and answers `{"port": P}`, for the front door to listen on; this instance P's heir until told otherwise. 409 if it holds none |
+| `PUT /management-port` | `{"port": P}`, on an instance's socket only: listen on 127.0.0.1:P (409 if another process holds it, or this burrow holds another) |
 
 A write to the config or the remap rules with `?check` (`PATCH
 /config?check`) is checked exactly as it would be made (loaded in full,

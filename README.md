@@ -45,6 +45,7 @@ tools/check-retire.sh              # retiring and idle, end to end
 tools/check-steering.sh            # two instances on one port, steered by BPF
 tools/check-migrate.sh             # burrow migrate: a move under load, rollback, a death
 tools/check-front-door.sh          # burrow migrate's front door: passthrough to instances
+tools/check-port-handover.sh       # the TCP management port handed to burrow migrate and back
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
 tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd

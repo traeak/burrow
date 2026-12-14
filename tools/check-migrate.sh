@@ -77,7 +77,9 @@ mg() { # METHOD PATH [JSON]: burrow migrate's socket
   if [ $# -ge 3 ]; then
     curl -s --unix-socket "$msock" -X "$1" -H 'Content-Type: application/json' -d "$3" "http://localhost$2"
   else
-    curl -s --unix-socket "$msock" -X "$1" "http://localhost$2"
+    # A POST says JSON even with no body (the front door refuses one
+    # that does not: a web page could send it).
+    curl -s --unix-socket "$msock" -X "$1" -H 'Content-Type: application/json' "http://localhost$2"
   fi
 }
 start() { # NAME: the pid in $last

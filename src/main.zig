@@ -165,7 +165,6 @@ pub fn main(init: std.process.Init) !void {
     var identity: burrow.management.Identity = .{
         .name = instance,
         .pid = std.os.linux.getpid(),
-        .port = mport,
         .socket = if (instance) |name| try instanceSocket(arena, cfg.instance_dir, name) else null,
         .config_file = Io.Dir.cwd().realPathFileAlloc(io, cfg_path.?, arena) catch null,
     };
@@ -366,26 +365,59 @@ pub fn main(init: std.process.Init) !void {
     // Config writes refused on both while `burrow migrate` is the front door.
     var front_door: burrow.management.FrontDoor = .{};
     defer front_door.clear(io);
-    var management: ?burrow.management.Management = null;
+    // The TCP port: this burrow's from the start, or handed to it later,
+    // and handed to `burrow migrate` for a migration (PortControl).
+    var tcp_port: burrow.management.TcpPort = .{
+        .template = .{ .control = &ctl, .listener = undefined, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .front_door = &front_door },
+        .port = &identity.port,
+    };
+    var port_control: burrow.management.PortControl = .{};
     if (mport != 0) {
-        const ml = burrow.management.Management.listen(io, mport) catch |err|
+        tcp_port.open(io, mport) catch |err|
             fatal("listening on 127.0.0.1:{d} (management_port): {s}", .{ mport, @errorName(err) });
-        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .front_door = &front_door };
-        management.?.start(io) catch |err| fatal("cannot start the management port: {s}", .{@errorName(err)});
         std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{mport});
     }
     var management_unix: ?burrow.management.Management = null;
     if (unix_listener) |ml| {
-        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .steer = &steer, .front_door = &front_door, .on_socket = true };
+        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .steer = &steer, .front_door = &front_door, .on_socket = true, .port_control = &port_control };
         management_unix.?.start(io) catch |err| fatal("cannot start the management socket: {s}", .{@errorName(err)});
         std.debug.print("burrow: instance '{s}', management on '{s}'\n", .{ instance.?, identity.socket.? });
     }
 
+    // A port to take back: `burrow migrate` died holding it, and this
+    // instance is its heir. Tried for a second, as the port is free once
+    // that process has exited.
+    var reclaim_port: u16 = 0;
+    var reclaim_until: i64 = 0;
     while (burrow.signals.stops() == 0) {
-        io.sleep(.fromMilliseconds(100), .awake) catch break;
+        port_control.wait(io, 50) catch break;
         if (burrow.signals.takeReload()) reload(&ctl);
+        if (port_control.next(io)) |a| {
+            const r = tcp_port.serveAsk(io, a);
+            switch (r) {
+                .ok => |p| if (a.kind == .release)
+                    std.debug.print("burrow: management port 127.0.0.1:{d} handed to the front door\n", .{p})
+                else
+                    std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{p}),
+                .failed => {},
+            }
+            port_control.finish(io, a.seq, r);
+        }
+        if (front_door.takeOrphan(io)) |p| if (tcp_port.held() == 0) {
+            reclaim_port = p;
+            reclaim_until = burrow.watchdog.nowMs(io) + 1000;
+        };
+        if (reclaim_port != 0) {
+            if (tcp_port.open(io, reclaim_port)) |_| {
+                std.debug.print("burrow: the front door is gone; management on 127.0.0.1:{d} again\n", .{reclaim_port});
+                reclaim_port = 0;
+            } else |err| if (err != error.AddressInUse or burrow.watchdog.nowMs(io) >= reclaim_until) {
+                std.debug.print("burrow: the front door is gone; cannot take 127.0.0.1:{d} back: {s}\n", .{ reclaim_port, @errorName(err) });
+                reclaim_port = 0;
+            }
+        }
     }
-    if (management) |*m| m.stop(io);
+    tcp_port.close(io);
     if (management_unix) |*m| {
         m.stop(io);
         Io.Dir.cwd().deleteFile(io, identity.socket.?) catch {};
@@ -458,7 +490,10 @@ fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: [
     var m: burrow.migrate.Migrate = .{ .gpa = gpa, .io = io, .dir = cfg.instance_dir };
     burrow.signals.install();
     var serving = try io.concurrent(burrow.migrate.Migrate.serve, .{ &m, &listener, &stopsAsked });
-    // The front door of every instance, while it runs.
+    // The front door of every instance, and the TCP management port
+    // taken from the one holding it, while it runs.
+    var tcp = m.takePort();
+    var serving_tcp: ?Io.Future(void) = if (tcp) |*l| try io.concurrent(burrow.migrate.Migrate.serve, .{ &m, l, &stopsAsked }) else null;
     var registering = try io.concurrent(burrow.migrate.Migrate.register, .{&m});
     std.debug.print("burrow migrate: on '{s}', instances under '{s}'\n", .{ sock, cfg.instance_dir });
     while (burrow.signals.stops() == 0) io.sleep(.fromMilliseconds(100), .awake) catch break;
@@ -472,6 +507,15 @@ fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: [
     if (m.task) |*t| t.await(io);
     m.stopping.store(true, .release);
     registering.cancel(io);
+    // The port closed last, right before it is handed on: the heir can
+    // bind it then, and nothing listens only for that moment.
+    if (tcp) |*l| {
+        const ts: Io.net.Stream = .{ .socket = l.socket };
+        ts.shutdown(io, .both) catch {};
+        serving_tcp.?.cancel(io);
+        l.deinit(io);
+    }
+    m.handBack();
     m.unregister();
     std.debug.print("burrow migrate: stopped\n", .{});
 }

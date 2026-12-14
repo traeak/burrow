@@ -16,6 +16,18 @@
 //!   GET  /move        how the move is going
 //!   POST /rollback    stop the move: all to `from` again, its retire
 //!                     cleared
+//!   GET  /management-port  the TCP management port it holds, and which
+//!                     instance is its heir
+//!
+//! It holds the TCP management port while it runs: taken from the
+//! instance holding it (`DELETE /management-port` on its socket) at start,
+//! and handed at stop to the heir, the instance it came from if that one
+//! still serves, else the oldest serving (`PUT /management-port`). The
+//! heir is told so all along (`PUT /migration {"pid", "port"}`), and takes
+//! the port back itself if this process dies holding it. On the port, as
+//! on the instances', the Host must be localhost, and a request that can
+//! change anything (POST, PUT, PATCH) must say its body is JSON, which a
+//! web page cannot send to another site without the browser asking.
 //!
 //! Steering is classic BPF (`steering.zig`): sockets are named by their
 //! order in the group, so at most two instances, `from` the one that
@@ -31,6 +43,7 @@ const Io = std.Io;
 const net = Io.net;
 const linux = std.os.linux;
 const control = @import("control.zig");
+const management = @import("management.zig");
 
 /// An instance's name, as it appears in a path: no '/', no "." or "..",
 /// nothing a shell or a unit file would need to quote.
@@ -66,6 +79,10 @@ pub const Instance = struct {
     front_door_pid: ?i32 = null,
     /// Its config file, as an absolute path.
     config_file: ?[]const u8 = null,
+    /// The TCP management port it holds, if any.
+    management_port: ?u16 = null,
+    /// The port it is to take if the front door dies holding it.
+    heir_port: ?u16 = null,
 };
 
 /// Every instance socket under `dir`, answering or not: (name, path).
@@ -115,6 +132,8 @@ pub fn discover(arena: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Insta
             .state = if (state != null and state.? == .string) state.?.string else "?",
             .front_door_pid = if (o.get("front_door_pid")) |f| (if (f == .integer) std.math.cast(i32, f.integer) else null) else null,
             .config_file = if (o.get("config_file")) |f| (if (f == .string) f.string else null) else null,
+            .management_port = portOf(o.get("management_port")),
+            .heir_port = portOf(o.get("heir_port")),
         });
     }
     std.mem.sort(Instance, list.items, {}, struct {
@@ -123,6 +142,11 @@ pub fn discover(arena: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Insta
         }
     }.lt);
     return list.items;
+}
+
+fn portOf(v: ?std.json.Value) ?u16 {
+    const x = v orelse return null;
+    return if (x == .integer) std.math.cast(u16, x.integer) else null;
 }
 
 pub const Reply = struct {
@@ -242,6 +266,11 @@ pub const Migrate = struct {
     /// writer).
     writes: Io.Mutex = .init,
     stopping: std.atomic.Value(bool) = .init(false),
+    /// The TCP management port taken at start (0: none), and the name of
+    /// the instance it was taken from. Set before serving; read after.
+    port: u16 = 0,
+    port_from: [64]u8 = undefined,
+    port_from_len: usize = 0,
 
     const max_connections = 64;
 
@@ -453,20 +482,116 @@ pub const Migrate = struct {
     /// Keeps itself the front door of every instance under `dir`, those
     /// started after it included (`PUT /migration`), until `stopping`.
     pub fn register(m: *Migrate) void {
-        const me = linux.getpid();
-        var body_buf: [32]u8 = undefined;
-        const body = std.fmt.bufPrint(&body_buf, "{{\"pid\": {d}}}", .{me}) catch unreachable;
         var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
         defer arena_state.deinit();
         while (!m.stopping.load(.acquire)) {
             _ = arena_state.reset(.retain_capacity);
-            const a = arena_state.allocator();
-            const list = discover(a, m.io, m.dir) catch &.{};
-            for (list) |inst| if (inst.front_door_pid != me) {
-                _ = call(a, m.io, inst.socket, "PUT", "/migration", body) catch {};
-            };
+            m.registerOnce(arena_state.allocator());
             m.io.sleep(.fromMilliseconds(250), .awake) catch return;
         }
+    }
+
+    /// Itself the front door of each instance, and the heir named: the
+    /// one told the port, the others told none. Only what differs is
+    /// said again.
+    pub fn registerOnce(m: *Migrate, a: std.mem.Allocator) void {
+        const me = linux.getpid();
+        const list = discover(a, m.io, m.dir) catch return;
+        const heir = m.heirOf(list);
+        for (list) |inst| {
+            const want: u16 = if (heir != null and std.mem.eql(u8, heir.?.name, inst.name)) m.port else 0;
+            if (inst.front_door_pid == me and (inst.heir_port orelse 0) == want) continue;
+            const body = std.fmt.allocPrint(a, "{{\"pid\": {d}, \"port\": {d}}}", .{ me, want }) catch return;
+            _ = call(a, m.io, inst.socket, "PUT", "/migration", body) catch {};
+        }
+    }
+
+    /// The instance to have the TCP port after this process: the one it
+    /// came from while that one serves, else the oldest serving. Never a
+    /// retiring one, which is about to stop.
+    fn heirOf(m: *Migrate, list: []const Instance) ?Instance {
+        if (m.port == 0) return null;
+        const from = m.port_from[0..m.port_from_len];
+        for (list) |inst| if (std.mem.eql(u8, inst.state, "serving") and std.mem.eql(u8, inst.name, from)) return inst;
+        for (list) |inst| if (std.mem.eql(u8, inst.state, "serving")) return inst;
+        return null;
+    }
+
+    /// Takes the TCP management port from the oldest instance holding one
+    /// (itself its front door first), and listens on it. Null if none
+    /// holds one or the port cannot be had; the socket serves either way.
+    pub fn takePort(m: *Migrate) ?net.Server {
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        m.registerOnce(a);
+        const list = discover(a, m.io, m.dir) catch return null;
+        var holder: ?Instance = null;
+        for (list) |inst| if (inst.management_port != null) {
+            if (holder) |h| {
+                std.debug.print("burrow migrate: instance '{s}' holds 127.0.0.1:{d} too, and keeps it: only '{s}''s port is taken\n", .{ inst.name, inst.management_port.?, h.name });
+            } else holder = inst;
+        };
+        const h = holder orelse {
+            std.debug.print("burrow migrate: no instance holds a TCP management port: commands on the socket only\n", .{});
+            return null;
+        };
+        const port = h.management_port.?;
+        const r = call(a, m.io, h.socket, "DELETE", "/management-port", null) catch |err| {
+            std.debug.print("burrow migrate: instance '{s}' did not hand over 127.0.0.1:{d} ({s}): commands on the socket only\n", .{ h.name, port, @errorName(err) });
+            return null;
+        };
+        if (r.status != 200) {
+            std.debug.print("burrow migrate: instance '{s}' did not hand over 127.0.0.1:{d} ({d} {s}): commands on the socket only\n", .{ h.name, port, r.status, std.mem.trim(u8, r.body, " \n") });
+            return null;
+        }
+        // Closed by the time it answers; a moment more, all the same.
+        var tries: u32 = 0;
+        const listener = while (true) : (tries += 1) {
+            if (@import("listen.zig").exclusive(.{ .ip4 = .loopback(port) }, 128)) |l| break l else |err| {
+                if (err != error.AddressInUse or tries == 40) {
+                    std.debug.print("burrow migrate: cannot listen on 127.0.0.1:{d} ({s}): handed back to '{s}'; commands on the socket only\n", .{ port, @errorName(err), h.name });
+                    const body = std.fmt.allocPrint(a, "{{\"port\": {d}}}", .{port}) catch return null;
+                    _ = call(a, m.io, h.socket, "PUT", "/management-port", body) catch {};
+                    return null;
+                }
+                m.io.sleep(.fromMilliseconds(25), .awake) catch return null;
+            }
+        };
+        m.port = port;
+        const n = @min(h.name.len, m.port_from.len);
+        @memcpy(m.port_from[0..n], h.name[0..n]);
+        m.port_from_len = n;
+        m.registerOnce(a);
+        std.debug.print("burrow migrate: management on 127.0.0.1:{d}, taken from '{s}'\n", .{ port, h.name });
+        return listener;
+    }
+
+    /// The TCP port to the heir (`heirOf`), once this process has closed
+    /// it; the next serving instance if the heir cannot take it.
+    pub fn handBack(m: *Migrate) void {
+        if (m.port == 0) return;
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const list = discover(a, m.io, m.dir) catch &.{};
+        const body = std.fmt.allocPrint(a, "{{\"port\": {d}}}", .{m.port}) catch return;
+        var order: std.ArrayList(Instance) = .empty;
+        if (m.heirOf(list)) |h| order.append(a, h) catch return;
+        for (list) |inst| if (std.mem.eql(u8, inst.state, "serving") and (order.items.len == 0 or !std.mem.eql(u8, inst.name, order.items[0].name)))
+            order.append(a, inst) catch return;
+        for (order.items) |inst| {
+            const r = call(a, m.io, inst.socket, "PUT", "/management-port", body) catch |err| {
+                std.debug.print("burrow migrate: instance '{s}' did not take 127.0.0.1:{d} ({s})\n", .{ inst.name, m.port, @errorName(err) });
+                continue;
+            };
+            if (r.status == 200) {
+                std.debug.print("burrow migrate: 127.0.0.1:{d} handed to '{s}'\n", .{ m.port, inst.name });
+                return;
+            }
+            std.debug.print("burrow migrate: instance '{s}' did not take 127.0.0.1:{d} ({d} {s})\n", .{ inst.name, m.port, r.status, std.mem.trim(u8, r.body, " \n") });
+        }
+        std.debug.print("burrow migrate: no instance took 127.0.0.1:{d}: no one holds it now\n", .{m.port});
     }
 
     /// Writes taken by each instance again (`DELETE /migration`): at stop.
@@ -513,6 +638,11 @@ pub const Migrate = struct {
                 else => return,
             };
             if (m.active.load(.acquire) >= max_connections) {
+                // Busy: answered at once, not queued.
+                var wb: [256]u8 = undefined;
+                var w = stream.writer(m.io, &wb);
+                w.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") catch {};
+                w.interface.flush() catch {};
                 stream.close(m.io);
                 continue;
             }
@@ -522,9 +652,15 @@ pub const Migrate = struct {
         }
     }
 
+    /// One request a connection; the whole of it within `serve_timeout_ms`
+    /// (a passthrough's call has 5 s of it).
+    const serve_timeout_ms = 30_000;
+
     fn serveOne(m: *Migrate, stream: net.Stream) void {
         defer _ = m.active.fetchSub(1, .acq_rel);
         defer stream.close(m.io);
+        var deadline = m.io.concurrent(shutAfter, .{ m.io, stream, serve_timeout_ms }) catch return;
+        defer deadline.cancel(m.io);
         var rbuf: [16 * 1024]u8 = undefined;
         var wbuf: [16 * 1024]u8 = undefined;
         var in = stream.reader(m.io, &rbuf);
@@ -727,6 +863,27 @@ pub const Migrate = struct {
         const target = request.head.target;
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
         const method = request.head.method;
+        // As the instances': no name pointed at 127.0.0.1 (DNS rebinding).
+        if (!management.localHost(request)) return errorAnswer(arena, .misdirected_request, "the Host must be localhost, 127.0.0.1 or [::1]");
+        // A web page can POST a form or text/plain to 127.0.0.1 without
+        // asking; JSON it cannot. Bodiless commands (POST /rollback, a
+        // passed-through POST /reload) too.
+        if (method == .POST or method == .PUT or method == .PATCH) {
+            const ct = request.head.content_type orelse "";
+            const media = std.mem.trim(u8, ct[0 .. std.mem.indexOfScalar(u8, ct, ';') orelse ct.len], " ");
+            if (!std.ascii.eqlIgnoreCase(media, "application/json") and !std.ascii.eqlIgnoreCase(media, "application/merge-patch+json"))
+                return errorAnswer(arena, .unsupported_media_type, "a POST, PUT or PATCH here says Content-Type: application/json (or application/merge-patch+json), with or without a body");
+        }
+        if (std.mem.eql(u8, path, "/management-port")) {
+            if (method != .GET) return errorAnswer(arena, .method_not_allowed, "GET");
+            const list = try discover(arena, m.io, m.dir);
+            const heir = m.heirOf(list);
+            return jsonAnswer(arena, .{
+                .port = if (m.port == 0) null else @as(?u16, m.port),
+                .taken_from = if (m.port == 0) null else @as(?[]const u8, m.port_from[0..m.port_from_len]),
+                .heir = if (heir) |h| @as(?[]const u8, h.name) else null,
+            });
+        }
         if (std.mem.startsWith(u8, target, "/instances/"))
             return m.passThrough(arena, request, buf, target["/instances/".len..]);
         if (std.mem.eql(u8, path, "/config") or std.mem.eql(u8, path, "/remap") or std.mem.startsWith(u8, path, "/remap/rules/"))
@@ -814,7 +971,7 @@ pub const Migrate = struct {
             });
             return jsonAnswer(arena, try m.status(arena));
         }
-        if (std.mem.eql(u8, path, "/")) return .{ .body = "{\"endpoints\": [\"GET /instances\", \"ANY /instances/NAME/ENDPOINT\", \"GET, PUT, PATCH /config\", \"GET, PUT, PATCH /remap\", \"GET, PUT, DELETE /remap/rules/NAME\", \"PUT /steering\", \"POST /move\", \"GET /move\", \"POST /rollback\"]}\n" };
+        if (std.mem.eql(u8, path, "/")) return .{ .body = "{\"endpoints\": [\"GET /instances\", \"ANY /instances/NAME/ENDPOINT\", \"GET, PUT, PATCH /config\", \"GET, PUT, PATCH /remap\", \"GET, PUT, DELETE /remap/rules/NAME\", \"PUT /steering\", \"POST /move\", \"GET /move\", \"POST /rollback\", \"GET /management-port\"]}\n" };
         return errorAnswer(arena, .not_found, "no such endpoint; GET / lists them");
     }
 };

@@ -81,8 +81,9 @@ pub const Identity = struct {
     pid: i32,
     /// The management socket's path, if it has one.
     socket: ?[]const u8 = null,
-    /// The TCP management port it holds; 0 for none.
-    port: u16 = 0,
+    /// The TCP management port it holds now; 0 for none. It changes as
+    /// the port is handed to `burrow migrate` and back (`TcpPort`).
+    port: std.atomic.Value(u16) = .init(0),
     /// The config file, as an absolute path: `burrow migrate` writes to
     /// it for every instance, so they must share it.
     config_file: ?[]const u8 = null,
@@ -98,15 +99,55 @@ pub const FrontDoor = struct {
     mutex: Io.Mutex = .init,
     pid: i32 = 0,
     pidfd: linux.fd_t = -1,
+    /// The TCP management port this instance is to take if the front door
+    /// dies without handing it back (kill -9); 0 if it is not the heir.
+    /// `burrow migrate` names one heir, never a retiring instance.
+    heir_port: u16 = 0,
+    /// `heir_port`, once the front door was found gone: for the main
+    /// loop to take (`takeOrphan`).
+    orphan_port: u16 = 0,
 
-    pub fn set(f: *FrontDoor, io: Io, pid: i32) error{NoSuchProcess}!void {
-        const rc = linux.pidfd_open(pid, 0);
-        if (linux.errno(rc) != .SUCCESS) return error.NoSuchProcess;
+    /// Sets `pid` as the front door, and whether this instance is the
+    /// port's heir. The same pid again only updates the heir: `burrow
+    /// migrate` says it every 250 ms.
+    pub fn set(f: *FrontDoor, io: Io, pid: i32, heir_port: u16) error{NoSuchProcess}!void {
         f.mutex.lockUncancelable(io);
         defer f.mutex.unlock(io);
+        if (f.pidfd >= 0 and f.pid == pid) {
+            f.heir_port = heir_port;
+            return;
+        }
+        const rc = linux.pidfd_open(pid, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.NoSuchProcess;
         f.clearLocked();
         f.pid = pid;
         f.pidfd = @intCast(rc);
+        f.heir_port = heir_port;
+    }
+
+    /// This instance the heir of `port` (it has just handed it over).
+    pub fn setHeir(f: *FrontDoor, io: Io, port: u16) void {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        if (f.pidfd >= 0) f.heir_port = port;
+    }
+
+    pub fn heir(f: *FrontDoor, io: Io) u16 {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        return f.heir_port;
+    }
+
+    /// The port to take back, once: the front door died while this
+    /// instance was its heir. Polls the pidfd, so the main loop calls it
+    /// on its tick: nothing else may come to look.
+    pub fn takeOrphan(f: *FrontDoor, io: Io) ?u16 {
+        _ = f.holder(io);
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        if (f.orphan_port == 0) return null;
+        defer f.orphan_port = 0;
+        return f.orphan_port;
     }
 
     pub fn clear(f: *FrontDoor, io: Io) void {
@@ -119,6 +160,7 @@ pub const FrontDoor = struct {
         if (f.pidfd >= 0) _ = linux.close(f.pidfd);
         f.pidfd = -1;
         f.pid = 0;
+        f.heir_port = 0;
     }
 
     /// The front door's pid, if one is set and still running.
@@ -129,10 +171,156 @@ pub const FrontDoor = struct {
         var fds = [_]linux.pollfd{.{ .fd = f.pidfd, .events = linux.POLL.IN, .revents = 0 }};
         const rc = linux.poll(&fds, 1, 0);
         if (linux.errno(rc) == .SUCCESS and rc == 1) {
+            f.orphan_port = f.heir_port;
             f.clearLocked();
             return null;
         }
         return f.pid;
+    }
+};
+
+/// The TCP management port's hand-over (docs/shared-cache.md,
+/// "Management ports"), asked on the instance's socket and done by the
+/// main loop, which owns the port (`TcpPort`): a handler stopping the
+/// port's `Management` would race the burrow's own stop.
+pub const PortControl = struct {
+    /// One ask at a time.
+    asking: Io.Mutex = .init,
+    mutex: Io.Mutex = .init,
+    kind: Kind = .none,
+    port: u16 = 0,
+    seq: u64 = 0,
+    done_seq: u64 = 0,
+    result: Result = .{ .ok = 0 },
+    /// Bumped by an ask, so the main loop wakes for it (`wait`) and not
+    /// at its next tick.
+    wakes: std.atomic.Value(u32) = .init(0),
+    /// Bumped by `finish`, which wakes the ask waiting on it.
+    dones: std.atomic.Value(u32) = .init(0),
+
+    pub const Kind = enum { none, release, take };
+    /// The port released or taken, or why not.
+    pub const Result = union(enum) { ok: u16, failed: []const u8 };
+    pub const Ask = struct { kind: Kind, port: u16, seq: u64 };
+
+    /// Asks the main loop, and waits for it (at most 5 s).
+    pub fn ask(p: *PortControl, io: Io, kind: Kind, port: u16) Result {
+        p.asking.lockUncancelable(io);
+        defer p.asking.unlock(io);
+        p.mutex.lockUncancelable(io);
+        p.seq += 1;
+        const mine = p.seq;
+        var seen = p.dones.load(.acquire);
+        p.kind = kind;
+        p.port = port;
+        p.mutex.unlock(io);
+        _ = p.wakes.fetchAdd(1, .release);
+        io.futexWake(u32, &p.wakes.raw, 1);
+        const until = Io.Clock.awake.now(io).addDuration(.fromMilliseconds(5000));
+        while (true) {
+            {
+                p.mutex.lockUncancelable(io);
+                defer p.mutex.unlock(io);
+                if (p.done_seq >= mine) return p.result;
+            }
+            io.futexWaitTimeout(u32, &p.dones.raw, seen, .{ .deadline = .{ .raw = until, .clock = .awake } }) catch break;
+            if (Io.Clock.awake.now(io).nanoseconds >= until.nanoseconds) {
+                p.mutex.lockUncancelable(io);
+                defer p.mutex.unlock(io);
+                if (p.done_seq >= mine) return p.result;
+                break;
+            }
+            seen = p.dones.load(.acquire);
+        }
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        if (p.seq == mine) p.kind = .none;
+        return .{ .failed = "the burrow did not get to it in time" };
+    }
+
+    /// For the main loop, in place of its sleep: up to `ms`, less if an
+    /// ask comes.
+    pub fn wait(p: *PortControl, io: Io, ms: i64) Io.Cancelable!void {
+        const seen = p.wakes.load(.acquire);
+        p.mutex.lockUncancelable(io);
+        const pending = p.kind != .none;
+        p.mutex.unlock(io);
+        if (pending) return;
+        try io.futexWaitTimeout(u32, &p.wakes.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } });
+    }
+
+    /// For the main loop: what is asked, if anything.
+    pub fn next(p: *PortControl, io: Io) ?Ask {
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        if (p.kind == .none) return null;
+        defer p.kind = .none;
+        return .{ .kind = p.kind, .port = p.port, .seq = p.seq };
+    }
+
+    pub fn finish(p: *PortControl, io: Io, seq: u64, r: Result) void {
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        p.done_seq = seq;
+        p.result = r;
+        _ = p.dones.fetchAdd(1, .release);
+        io.futexWake(u32, &p.dones.raw, 1);
+    }
+};
+
+/// The TCP management port, while this burrow holds it: opened at start,
+/// and closed and opened again as it is handed over.
+pub const TcpPort = struct {
+    /// The port's `Management`, but for its listener.
+    template: Management,
+    /// Where `GET /instance` reads the port from.
+    port: *std.atomic.Value(u16),
+    live: ?Management = null,
+
+    pub fn held(t: *const TcpPort) u16 {
+        return if (t.live != null) t.port.load(.acquire) else 0;
+    }
+
+    pub fn open(t: *TcpPort, io: Io, port: u16) !void {
+        if (t.live != null) return error.AlreadyHeld;
+        var m = t.template;
+        m.listener = try Management.listen(io, port);
+        t.live = m;
+        t.live.?.start(io) catch |err| {
+            t.live.?.listener.deinit(io);
+            t.live = null;
+            return err;
+        };
+        t.port.store(port, .release);
+    }
+
+    pub fn close(t: *TcpPort, io: Io) void {
+        if (t.live) |*m| m.stop(io);
+        t.live = null;
+        t.port.store(0, .release);
+    }
+
+    /// Does what the socket asked (`PortControl`): the main loop's.
+    pub fn serveAsk(t: *TcpPort, io: Io, a: PortControl.Ask) PortControl.Result {
+        switch (a.kind) {
+            .none => return .{ .ok = 0 },
+            .release => {
+                const p = t.held();
+                if (p == 0) return .{ .failed = "this burrow holds no TCP management port" };
+                t.close(io);
+                return .{ .ok = p };
+            },
+            .take => {
+                if (t.held() == a.port) return .{ .ok = a.port };
+                if (t.held() != 0) return .{ .failed = "this burrow holds another TCP management port" };
+                t.open(io, a.port) catch |err| return .{ .failed = switch (err) {
+                    error.AddressInUse => "the port is held by another process",
+                    error.AccessDenied => "not allowed to listen on the port",
+                    else => "listening on the port failed",
+                } };
+                return .{ .ok = a.port };
+            },
+        }
     }
 };
 
@@ -151,6 +339,8 @@ pub const Management = struct {
     /// The instance's Unix socket (not the TCP port): only it may set
     /// the front door, as only it may steer.
     on_socket: bool = false,
+    /// The TCP port's hand-over, on the socket only.
+    port_control: ?*PortControl = null,
     active: std.atomic.Value(u32) = .init(0),
     conns: Io.Group = .init,
     accept_future: ?Io.Future(void) = null,
@@ -290,7 +480,8 @@ pub const Management = struct {
                 .name = id.name,
                 .pid = id.pid,
                 .management_socket = id.socket,
-                .management_port = if (id.port == 0) null else @as(?u16, id.port),
+                .management_port = if (id.port.load(.acquire) == 0) null else @as(?u16, id.port.load(.acquire)),
+                .heir_port = if (m.front_door) |f| (if (f.heir(c.io) == 0) null else @as(?u16, f.heir(c.io))) else null,
                 .cache_protocol = @import("cache_proto.zig").version,
                 .state = if (m.retire) |r| @tagName(r.report().state) else "serving",
                 .listened_ms = if (m.steer) |l| @as(?i64, l.listened_ms) else null,
@@ -392,18 +583,76 @@ pub const Management = struct {
                             .ok => |v| v,
                             .failed => |a| return a,
                         };
-                        const pid_v = if (v == .object and v.object.count() == 1) v.object.get("pid") else null;
-                        const pid = if (pid_v != null and pid_v.? == .integer) std.math.cast(i32, pid_v.?.integer) else null;
-                        f.set(c.io, pid orelse return errorAnswer(arena, .bad_request, "the body is {\"pid\": N}, burrow migrate's pid")) catch
+                        const usage = "the body is {\"pid\": N}, burrow migrate's pid, and \"port\": P to make this instance the TCP management port's heir";
+                        if (v != .object) return errorAnswer(arena, .bad_request, usage);
+                        var pid: ?i32 = null;
+                        var heir: u16 = 0;
+                        var it = v.object.iterator();
+                        while (it.next()) |e| {
+                            const n = switch (e.value_ptr.*) {
+                                .integer => |n| n,
+                                else => return errorAnswer(arena, .bad_request, usage),
+                            };
+                            if (std.mem.eql(u8, e.key_ptr.*, "pid")) {
+                                pid = std.math.cast(i32, n) orelse return errorAnswer(arena, .bad_request, usage);
+                            } else if (std.mem.eql(u8, e.key_ptr.*, "port")) {
+                                heir = std.math.cast(u16, n) orelse return errorAnswer(arena, .bad_request, usage);
+                            } else return errorAnswer(arena, .bad_request, usage);
+                        }
+                        f.set(c.io, pid orelse return errorAnswer(arena, .bad_request, usage), heir) catch
                             return errorAnswer(arena, .bad_request, "no such process");
                     }
                 },
                 else => return notAllowed(arena, "GET, HEAD, PUT, DELETE"),
             }
             var out: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(.{ .front_door_pid = f.holder(c.io) }, .{ .whitespace = .indent_2 }, &out.writer);
+            try std.json.Stringify.value(.{ .front_door_pid = f.holder(c.io), .heir_port = if (f.heir(c.io) == 0) null else @as(?u16, f.heir(c.io)) }, .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
+        }
+        if (std.mem.eql(u8, path, "/management-port")) {
+            // Handed to `burrow migrate` (DELETE) and back (PUT), on the
+            // socket only.
+            const pc = m.port_control orelse return errorAnswer(arena, .conflict, "the TCP management port is handed over on an instance's management socket (-instance)");
+            var port: u16 = 0;
+            switch (method) {
+                .GET, .HEAD => {
+                    const p = m.identity.port.load(.acquire);
+                    var out: std.Io.Writer.Allocating = .init(arena);
+                    try std.json.Stringify.value(.{ .port = if (p == 0) null else @as(?u16, p) }, .{ .whitespace = .indent_2 }, &out.writer);
+                    try out.writer.writeByte('\n');
+                    return .{ .body = out.written() };
+                },
+                .DELETE => {
+                    // Only to a front door, which is watched: if it dies
+                    // with the port, this instance takes it back.
+                    const f = m.front_door orelse return errorAnswer(arena, .conflict, "no front door here");
+                    if (f.holder(c.io) == null) return errorAnswer(arena, .conflict, "the port is handed only to a front door: PUT /migration first");
+                },
+                .PUT => {
+                    const v = switch (try readJson(arena, request, body_buf, false)) {
+                        .ok => |v| v,
+                        .failed => |a| return a,
+                    };
+                    const pv = if (v == .object and v.object.count() == 1) v.object.get("port") else null;
+                    port = if (pv != null and pv.? == .integer) (std.math.cast(u16, pv.?.integer) orelse 0) else 0;
+                    if (port == 0) return errorAnswer(arena, .bad_request, "the body is {\"port\": P}, 1 to 65535");
+                },
+                else => return notAllowed(arena, "GET, HEAD, PUT, DELETE"),
+            }
+            const r = pc.ask(c.io, if (method == .DELETE) .release else .take, port);
+            switch (r) {
+                .failed => |why| return errorAnswer(arena, .conflict, why),
+                .ok => |p| {
+                    // The one that handed it over is its heir until told
+                    // otherwise.
+                    if (method == .DELETE) if (m.front_door) |f| f.setHeir(c.io, p);
+                    var out: std.Io.Writer.Allocating = .init(arena);
+                    try std.json.Stringify.value(.{ .port = p, .held = method == .PUT }, .{ .whitespace = .indent_2 }, &out.writer);
+                    try out.writer.writeByte('\n');
+                    return .{ .body = out.written() };
+                },
+            }
         }
         if (std.mem.eql(u8, path, "/reload")) {
             if (method != .POST) return notAllowed(arena, "POST");
@@ -416,7 +665,7 @@ pub const Management = struct {
             var out: std.Io.Writer.Allocating = .init(arena);
             var eff = live.inEffect(c.running, &l.cfg);
             // The port it holds: -management-port overrides the file's.
-            eff.management_port = m.identity.port;
+            eff.management_port = m.identity.port.load(.acquire);
             try std.json.Stringify.value(eff, .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
@@ -488,7 +737,8 @@ pub const Management = struct {
         \\    "GET /instance",
         \\    "POST /retire", "DELETE /retire", "GET /retire",
         \\    "GET /steering", "PUT /steering", "DELETE /steering",
-        \\    "GET /migration", "PUT /migration", "DELETE /migration"
+        \\    "GET /migration", "PUT /migration", "DELETE /migration",
+        \\    "GET /management-port", "PUT /management-port", "DELETE /management-port"
         \\  ]
         \\}
         \\
@@ -523,7 +773,7 @@ fn readJson(arena: std.mem.Allocator, request: *std.http.Server.Request, body_bu
 
 /// Whether the request's Host is this machine by address or as
 /// localhost (any port, or none).
-fn localHost(request: *const std.http.Server.Request) bool {
+pub fn localHost(request: *const std.http.Server.Request) bool {
     var it = request.iterateHeaders();
     while (it.next()) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "host")) continue;

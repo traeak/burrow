@@ -1475,11 +1475,76 @@ Gaps, as built:
 - How long a reload takes against the 5 s a call has is not measured
   (a large rules file, many certificates).
 
-Not yet: the TCP management port's hand-over (step 8's last piece; the
-front door must check the Host as the instances do before it listens on
-TCP, as it passes requests on with `Host: localhost`); an instance
+Not yet: the TCP management port's hand-over (done since: below); an instance
 refusing a reload is not exercised (it needs a config one version
 accepts and another refuses); strix-agent.
+
+## Status (step 8, the TCP management port's hand-over, 2026-12-14)
+
+`burrow migrate` holds the TCP management port while it runs, as
+"Management ports" has it, by close and bind again (not passing the
+listener):
+
+- At start it makes itself every instance's front door, then asks the
+  oldest instance holding a port to let go of it (`DELETE
+  /management-port` on its socket, refused without a front door set).
+  The instance's main loop closes the port's listener (a handler does
+  not: it would race the burrow's own stop; the ask wakes the loop, which
+  otherwise looks every 50 ms) and answers once it is closed; `burrow migrate` binds it (tried for about a second) and
+  serves the same commands there as on its socket. If it cannot bind,
+  it hands the port back and serves the socket only; if no instance
+  holds a port, likewise, and it says so. Another instance holding a
+  port of its own keeps it.
+- One heir, named every 250 ms (`PUT /migration {"pid", "port"}`, said
+  again only when it changes): the instance the port came from while it
+  is serving, else the oldest serving, never a retiring one. After a
+  move that is the instance moved to.
+- At SIGTERM it closes the port, then hands it to the heir (`PUT
+  /management-port`; the next serving instance if the heir cannot take
+  it), then clears the front doors.
+- Killed by -9, it hands nothing: the heir's main loop looks at the
+  front door's pidfd every 50 ms and, finding it gone, binds the port
+  (tried for a second). In the check, blue answered the port again 87
+  ms after the kill.
+- On its port and socket, `burrow migrate` checks what the instances
+  check: the Host is localhost (421), and a POST, PUT or PATCH says it is
+  JSON, with a body or without (415): `POST /rollback` and a
+  passed-through `POST /instances/NAME/reload` could otherwise be sent
+  by any web page as a form. Each connection has 30 s, and one past 64
+  at once is answered 503.
+
+`tools/check-port-handover.sh` (io_uring and std's threads): the port
+answered by the instance, then the front door (its own endpoints and the
+passthrough), then the instance again after a SIGTERM; the heir told,
+and told once (the port let go once over a second of registers); after
+a kill -9 the heir binds it again; after a move the instance moved to is
+the heir and gets the port at stop, and after a move and a kill -9 it
+takes it itself; no port held at start (the socket only); a port held
+by another process refused (409) and taken once free; no hand-over
+without a front door; the Host and media type refusals.
+
+Gaps, as built:
+
+- Between the instance closing the port and `burrow migrate` binding it,
+  and the other way at the end, nothing listens: a connection then is
+  refused, and connections queued on the closed listener are reset.
+  Measured with a loop connecting as fast as it can (about 55 µs apart),
+  five starts and stops of `burrow migrate` on io_uring: refused for
+  0.7 to 1.3 ms each way, and in some rounds not at all (on std's
+  threads about 0.1 ms). Before the ask
+  woke the main loop, handing the port back took 47 ms (the loop's
+  tick) and taking it 2 to 5 ms (the ask's poll).
+- Requests in flight on the instance's port when it lets go are cut
+  (its connections are ended with the listener).
+- Taken back after a kill -9, the port is held by the heir only: a
+  third process binding it first (in the 50 ms) keeps it, and the heir
+  says it could not take it back.
+- Passing the listener itself (SCM_RIGHTS, as the stores' files are)
+  would close the window and keep the queue; not built.
+
+An instance's own `POST /reload` on its port takes no body and no media
+type, so a web page could ask for a reload (it only reads the files
+again); unchanged here.
 
 ## Steps
 

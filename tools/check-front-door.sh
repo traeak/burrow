@@ -124,7 +124,9 @@ eff() { curl -s --unix-socket "$(sock "$1")" http://localhost/config/effective |
 expect "an instance's socket refuses a write (409)" "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$(sock blue)" -X PATCH -H 'Content-Type: application/merge-patch+json' -d '{"stats_path": "/_x"}' http://localhost/config)" 409
 case $(curl -s --unix-socket "$(sock blue)" -X PATCH -H 'Content-Type: application/merge-patch+json' -d '{}' http://localhost/config | json "d['error']") in
   *"front door"*) ok "  saying to use the front door" ;; *) problem "  the 409 does not say why" ;; esac
-expect "  and its TCP port too" "$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H 'Content-Type: application/merge-patch+json' -d '{"stats_path": "/_x"}' http://127.0.0.1:$mport/config)" 409
+# blue's TCP port is the front door's now (check-port-handover.sh has
+# the hand-over itself).
+expect "  blue's TCP port taken by the front door" "$(curl -s http://127.0.0.1:$mport/management-port | json "d['taken_from']")" blue
 for w in "PUT /remap" "PUT /remap/rules/x" "DELETE /remap/rules/x"; do
   expect "  $w refused too (409)" "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$(sock blue)" -X "${w% *}" -H 'Content-Type: application/json' -d '{}' "http://localhost${w#* }")" 409
 done
@@ -173,7 +175,7 @@ expect "green stopped (SIGSTOP): written, blue reloaded" "$(printf "%s" "$r" | j
 expect "  green in reload_failed" "$(printf "%s" "$r" | json "d['reload_failed']")" "['green']"
 expect "  blue runs it" "$(eff blue client_idle_timeout_ms)" 62500
 kill -CONT "$green"
-expect "  green, going again, reloaded through the front door" "$(fd -X POST http://localhost/instances/green/reload | json "d['message']")" reloaded
+expect "  green, going again, reloaded through the front door" "$(fd -X POST -H 'Content-Type: application/json' http://localhost/instances/green/reload | json "d['message']")" reloaded
 expect "  green runs it" "$(eff green client_idle_timeout_ms)" 62500
 
 # An instance from another config file: the front door will not write.
