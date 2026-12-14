@@ -1226,6 +1226,32 @@ are served one at a time; eBPF (more than
 two instances, a readable map). Not checked yet: HTTPS listeners in a
 move, and strix-agent.
 
+## Status (step 8, the front door, passthrough, 2026-12-13)
+
+The front door's first slice, on `burrow migrate`'s socket: any
+`/instances/NAME/ENDPOINT` is passed to `INSTANCE_DIR/NAME/manage.sock`
+as "How the front door dispatches" says (the method, the endpoint and
+its query, the body and its media type; the answer's status, media type
+and body back as they are), over a connection of its own, whole bodies
+up to the management API's 16 MiB. NAME is checked as `-instance`
+checks it before it touches a path (`..` is a 400); a name with no
+directory is a 404, an instance that does not answer within 5 s a 503
+saying so. Each connection to the front door is served on its own, so a
+slow instance holds up no other command.
+
+`tools/check-front-door.sh` (io_uring and std's threads): answers equal
+to the instance socket's own, media type included; a merge patch through
+to one instance, applied there; a 415 and a 404 passed back as the
+instance gave them; a query kept apart from the endpoint; a bad name
+(`..`, a space) 400, an unknown one 404, a killed instance 503; a socket
+that takes connections and says nothing 503 after ~5 s, `GET /move`
+answering meanwhile in a few ms.
+
+Next: config writes through the front door (checked and written once,
+`POST /reload` to every instance, instances refusing writes of their
+own meanwhile); then the TCP management port's hand-over. Not planned:
+`POST /instances` (starting an instance stays the service manager's).
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that

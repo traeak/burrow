@@ -31,6 +31,29 @@ const Io = std.Io;
 const net = Io.net;
 const linux = std.os.linux;
 
+/// An instance's name, as it appears in a path: no '/', no "." or "..",
+/// nothing a shell or a unit file would need to quote.
+pub fn instanceNameOk(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |ch| switch (ch) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
+        else => return false,
+    };
+    return true;
+}
+
+test instanceNameOk {
+    try std.testing.expect(instanceNameOk("blue"));
+    try std.testing.expect(instanceNameOk("v1.2_b-3"));
+    try std.testing.expect(!instanceNameOk(""));
+    try std.testing.expect(!instanceNameOk(".."));
+    try std.testing.expect(!instanceNameOk("a/b"));
+    try std.testing.expect(!instanceNameOk("a b"));
+    const long: [65]u8 = @splat('x');
+    try std.testing.expect(!instanceNameOk(&long));
+}
+
 /// One instance, as its management socket says.
 pub const Instance = struct {
     name: []const u8,
@@ -75,7 +98,14 @@ pub fn discover(arena: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Insta
     return list.items;
 }
 
-pub const Reply = struct { status: u16, body: []const u8 };
+pub const Reply = struct {
+    status: u16,
+    body: []const u8,
+    content_type: ?[]const u8 = null,
+};
+
+/// The largest body passed either way: as the management API's.
+pub const max_body = 16 << 20;
 
 /// How long an instance has to answer one call: its socket is bound
 /// before it serves, so one still opening its stores, or stuck, takes the
@@ -90,6 +120,11 @@ fn shutAfter(io: Io, stream: net.Stream, ms: u32) void {
 /// One request to a management socket, over a connection of its own,
 /// given `call_timeout_ms`.
 pub fn call(arena: std.mem.Allocator, io: Io, socket: []const u8, method: []const u8, path: []const u8, body: ?[]const u8) !Reply {
+    return send(arena, io, socket, method, path, if (body != null) "application/json" else null, body);
+}
+
+/// `call`, with the body's own media type.
+pub fn send(arena: std.mem.Allocator, io: Io, socket: []const u8, method: []const u8, path: []const u8, content_type: ?[]const u8, body: ?[]const u8) !Reply {
     const addr = try net.UnixAddress.init(socket);
     const stream = try addr.connect(io);
     defer stream.close(io);
@@ -98,16 +133,27 @@ pub fn call(arena: std.mem.Allocator, io: Io, socket: []const u8, method: []cons
     var wbuf: [1024]u8 = undefined;
     var w = stream.writer(io, &wbuf);
     try w.interface.print("{s} {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n", .{ method, path });
-    if (body) |b| try w.interface.print("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ b.len, b }) else try w.interface.writeAll("\r\n");
+    if (content_type) |ct| try w.interface.print("Content-Type: {s}\r\n", .{ct});
+    if (body) |b| {
+        try w.interface.print("Content-Length: {d}\r\n\r\n", .{b.len});
+        try w.interface.writeAll(b);
+    } else try w.interface.writeAll("\r\n");
     try w.interface.flush();
     var rbuf: [4096]u8 = undefined;
     var r = stream.reader(io, &rbuf);
-    const all = try r.interface.allocRemaining(arena, .limited(1 << 20));
+    const all = try r.interface.allocRemaining(arena, .limited(max_body + 64 * 1024));
     // "HTTP/1.1 200 OK\r\n...\r\n\r\nbody"
     if (all.len < 12 or !std.mem.startsWith(u8, all, "HTTP/1.1 ")) return error.BadReply;
     const status = std.fmt.parseInt(u16, all[9..12], 10) catch return error.BadReply;
     const head_end = std.mem.indexOf(u8, all, "\r\n\r\n") orelse return error.BadReply;
-    return .{ .status = status, .body = all[head_end + 4 ..] };
+    var reply_type: ?[]const u8 = null;
+    var lines = std.mem.splitSequence(u8, all[0..head_end], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "content-type")) reply_type = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return .{ .status = status, .body = all[head_end + 4 ..], .content_type = reply_type };
 }
 
 /// A pidfd for `pid`, or -1.
@@ -161,6 +207,12 @@ pub const Migrate = struct {
     message_len: usize = 0,
     cancel: std.atomic.Value(bool) = .init(false),
     task: ?Io.Future(void) = null,
+    /// The connections being served, each on its own: a slow instance
+    /// behind a passthrough holds up no one else.
+    conns: Io.Group = .init,
+    active: std.atomic.Value(u32) = .init(0),
+
+    const max_connections = 64;
 
     fn setPhase(m: *Migrate, phase: Phase, comptime fmt: []const u8, args: anytype) void {
         m.mutex.lockUncancelable(m.io);
@@ -391,17 +443,26 @@ pub const Migrate = struct {
 
     /// Serves commands on `listener` until `stop()` says to stop.
     pub fn serve(m: *Migrate, listener: *net.Server, stop: *const fn () bool) void {
+        defer m.conns.cancel(m.io);
         while (!stop()) {
             const stream = listener.accept(m.io) catch |err| switch (err) {
                 error.Canceled => return,
-                else => continue,
+                error.ConnectionAborted => continue,
+                else => return,
             };
-            defer stream.close(m.io);
+            if (m.active.load(.acquire) >= max_connections) {
+                stream.close(m.io);
+                continue;
+            }
+            _ = m.active.fetchAdd(1, .acq_rel);
+            if (m.conns.concurrent(m.io, serveOne, .{ m, stream })) continue else |_| {}
             m.serveOne(stream);
         }
     }
 
     fn serveOne(m: *Migrate, stream: net.Stream) void {
+        defer _ = m.active.fetchSub(1, .acq_rel);
+        defer stream.close(m.io);
         var rbuf: [16 * 1024]u8 = undefined;
         var wbuf: [16 * 1024]u8 = undefined;
         var in = stream.reader(m.io, &rbuf);
@@ -411,16 +472,20 @@ pub const Migrate = struct {
         var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var body_buf: [4096]u8 = undefined;
+        var body_buf: [16 * 1024]u8 = undefined;
         const ans = m.answer(arena, &request, &body_buf) catch |err| Answer{ .status = .internal_server_error, .body = std.fmt.allocPrint(arena, "{{\"error\": \"{s}\"}}\n", .{@errorName(err)}) catch "{}\n" };
         request.respond(ans.body, .{
             .status = ans.status,
             .keep_alive = false,
-            .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Cache-Control", .value = "no-store" } },
+            .extra_headers = &.{ .{ .name = "Content-Type", .value = ans.content_type }, .{ .name = "Cache-Control", .value = "no-store" } },
         }) catch {};
     }
 
-    const Answer = struct { status: std.http.Status = .ok, body: []const u8 };
+    const Answer = struct {
+        status: std.http.Status = .ok,
+        body: []const u8,
+        content_type: []const u8 = "application/json",
+    };
 
     fn errorAnswer(arena: std.mem.Allocator, code: std.http.Status, message: []const u8) !Answer {
         var out: std.Io.Writer.Allocating = .init(arena);
@@ -444,10 +509,46 @@ pub const Migrate = struct {
         return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch error.BadJson;
     }
 
+    /// `/instances/NAME/ENDPOINT`: the request passed to NAME's socket
+    /// as it is (method, the endpoint with its query, the body and its
+    /// media type), and its answer passed back as it is.
+    fn passThrough(m: *Migrate, arena: std.mem.Allocator, request: *std.http.Server.Request, buf: []u8, rest_in_head: []const u8) !Answer {
+        // The head's strings live in the read buffer, which reading the
+        // body reuses: copied first.
+        const rest = try arena.dupe(u8, rest_in_head);
+        const content_type: ?[]const u8 = if (request.head.content_type) |ct| try arena.dupe(u8, ct) else null;
+        const method = request.head.method;
+        const end = std.mem.indexOfAny(u8, rest, "/?") orelse rest.len;
+        const name = rest[0..end];
+        if (!instanceNameOk(name)) return errorAnswer(arena, .bad_request, "an instance's name is 1 to 64 letters, digits, '-', '_' or '.', and not '.' or '..'");
+        const endpoint = if (end == rest.len) "/" else if (rest[end] == '?') try std.fmt.allocPrint(arena, "/{s}", .{rest[end..]}) else rest[end..];
+        const dir = try std.fs.path.join(arena, &.{ m.dir, name });
+        Io.Dir.cwd().access(m.io, dir, .{}) catch
+            return errorAnswer(arena, .not_found, try std.fmt.allocPrint(arena, "no instance '{s}'", .{name}));
+        const sock = try std.fs.path.join(arena, &.{ dir, "manage.sock" });
+        var body: ?[]const u8 = null;
+        if (method.requestHasBody()) {
+            const reader = request.readerExpectContinue(buf) catch return error.ReadFailed;
+            body = reader.allocRemaining(arena, .limited(max_body)) catch |err| switch (err) {
+                error.StreamTooLong => return errorAnswer(arena, .payload_too_large, "the body is too large"),
+                else => return err,
+            };
+        }
+        const r = send(arena, m.io, sock, @tagName(method), endpoint, content_type, body) catch |err|
+            return errorAnswer(arena, .service_unavailable, try std.fmt.allocPrint(arena, "instance '{s}' does not answer ({s})", .{ name, @errorName(err) }));
+        return .{
+            .status = @enumFromInt(r.status),
+            .body = r.body,
+            .content_type = r.content_type orelse "application/octet-stream",
+        };
+    }
+
     fn answer(m: *Migrate, arena: std.mem.Allocator, request: *std.http.Server.Request, buf: []u8) !Answer {
         const target = request.head.target;
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
         const method = request.head.method;
+        if (std.mem.startsWith(u8, target, "/instances/"))
+            return m.passThrough(arena, request, buf, target["/instances/".len..]);
         if (std.mem.eql(u8, path, "/instances")) {
             if (method != .GET) return errorAnswer(arena, .method_not_allowed, "GET");
             return jsonAnswer(arena, try discover(arena, m.io, m.dir));
@@ -531,7 +632,7 @@ pub const Migrate = struct {
             });
             return jsonAnswer(arena, try m.status(arena));
         }
-        if (std.mem.eql(u8, path, "/")) return .{ .body = "{\"endpoints\": [\"GET /instances\", \"PUT /steering\", \"POST /move\", \"GET /move\", \"POST /rollback\"]}\n" };
+        if (std.mem.eql(u8, path, "/")) return .{ .body = "{\"endpoints\": [\"GET /instances\", \"ANY /instances/NAME/ENDPOINT\", \"PUT /steering\", \"POST /move\", \"GET /move\", \"POST /rollback\"]}\n" };
         return errorAnswer(arena, .not_found, "no such endpoint; GET / lists them");
     }
 };

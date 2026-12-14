@@ -93,6 +93,7 @@ socket (`INSTANCE_DIR/migrate.sock` by default), in JSON:
 | | |
 |---|---|
 | `GET /instances` | the instances, in group order |
+| any `/instances/NAME/ENDPOINT` | passed to NAME's socket as it is (method, `ENDPOINT` with its query, the body and its `Content-Type`), and its answer passed back as it is: `GET /instances/blue/stats`, `PATCH /instances/green/config`. A bad name is 400, no such instance 404, one that does not answer within 5 s 503 |
 | `PUT /steering` | `{"blue": 90, "green": 10}`: shares by name, an instance not named getting 0; 409 with more than two instances (classic BPF) |
 | `POST /move` | `{"from": "blue", "to": "green"}`, and optionally `steps` (default `[10, 25, 50, 100]`, the last 100), `step_ms` (5000), `quiet_ms` (2000) and `closes_per_second` (1000) for the retire, `idle_timeout_ms` (600000). 202, the move running |
 | `GET /move` | `phase` (moving, retiring, stopping, done, rolled_back, failed), `share`, `message` |

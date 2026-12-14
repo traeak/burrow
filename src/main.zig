@@ -137,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "-instance")) {
             i += 1;
             if (i == args.len) fatal("-instance needs a name", .{});
-            if (!instanceNameOk(args[i])) fatal("-instance '{s}': a name is 1 to 64 letters, digits, '-', '_' or '.', and not '.' or '..'", .{args[i]});
+            if (!burrow.migrate.instanceNameOk(args[i])) fatal("-instance '{s}': a name is 1 to 64 letters, digits, '-', '_' or '.', and not '.' or '..'", .{args[i]});
             instance = args[i];
         } else if (std.mem.eql(u8, a, "-management-port")) {
             i += 1;
@@ -469,29 +469,6 @@ fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: [
 
 fn stopsAsked() bool {
     return burrow.signals.stops() != 0;
-}
-
-/// An instance's name, as it appears in a path: no '/', no "." or "..",
-/// nothing a shell or a unit file would need to quote.
-fn instanceNameOk(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    for (name) |ch| switch (ch) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
-        else => return false,
-    };
-    return true;
-}
-
-test instanceNameOk {
-    try std.testing.expect(instanceNameOk("blue"));
-    try std.testing.expect(instanceNameOk("v1.2_b-3"));
-    try std.testing.expect(!instanceNameOk(""));
-    try std.testing.expect(!instanceNameOk(".."));
-    try std.testing.expect(!instanceNameOk("a/b"));
-    try std.testing.expect(!instanceNameOk("a b"));
-    const long: [65]u8 = @splat('x');
-    try std.testing.expect(!instanceNameOk(&long));
 }
 
 /// DIR/NAME/manage.sock, making DIR/NAME (mode 0750) if it is missing;
