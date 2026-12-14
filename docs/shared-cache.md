@@ -91,10 +91,10 @@ Most of the time there is one instance and no `burrow migrate`. Then:
 - Its listeners are in a reuseport group of one, with no BPF program
   attached: the kernel sends every new connection to the only socket,
   as for any listener.
-- If its cache process dies, it serves from memory and its parents
-  until the service manager has restarted the cache process, then
-  reconnects (and empties its memory cache first, as in "Two memory
-  caches over one store").
+- If its cache process dies, it serves from its parents (its memory
+  cache emptied: "What a stop costs") until the service manager has
+  restarted the cache process, then reconnects. Taking the stores itself
+  meanwhile is designed, not built ("A burrow taking its stores back").
 - Nothing about a migration is kept running: `burrow migrate` starts
   from the instances' sockets and the pinned BPF map (below) each time.
 
@@ -292,6 +292,179 @@ Outside a migration there is only one instance, so there is nowhere to
 move connections: its burrow serves without the disk tier until the
 service manager has restarted the cache process ("Outside a
 migration").
+
+### What a stop costs (measured 2026-12-13)
+
+What a burrow does when its cache process goes away, as built:
+
+- Nothing it serves fails. A find waiting on the cache process is a
+  miss as the connection ends (or after `request_timeout_ms`, 2 s, if
+  the process is stalled, not gone), so the request goes to the parent;
+  a drop waiting returns. While it is down, every disk hit is a miss.
+- Each connection (4 by default) tries again 100 ms after it ended,
+  then doubling, up to every 5 s, until one answers.
+- A keep, freshen or drop not confirmed, or asked for while down,
+  leaves its key in the connection's dirty list, sent as drops before
+  anything else once it is back. Past `dirty_max` (65,536 keys) the
+  disk tier is off until burrow restarts.
+- **The memory cache is emptied** as each connection ends and again as
+  each comes back (`Peer.lost`, `src/cache_client.zig`): another burrow's
+  drop may have been missed meanwhile. So after a stop, memory hits are
+  gone too, not only disk hits, until memory fills again from the
+  parents.
+
+What the cache process takes, measured with `tools/bench-cache-stop.sh`
+on this machine (a 4 GiB file store on tmpfs, 100,000 objects of 16 KiB,
+one burrow through the cache process; a disk will be slower; not yet
+measured on strix-agent):
+
+| | |
+| --- | --- |
+| SIGTERM, the queue empty, to exit | 133 ms: the checkpoint written at stop |
+| SIGTERM with 56 MiB queued | 502 ms: the queue written first, then the checkpoint |
+| start after a clean stop, to serving | 132 ms: the store opened, the checkpoint read |
+| start after `kill -9`, 100,000 records since the checkpoint | 5.0 s: each record replayed (about 20,000 a second, 320 MB/s of records; not profiled) |
+| the burrow's first disk hit, after a restart within a second | 137 ms after the cache process serves |
+| the same, down 5 s (a `kill -9` and its replay) | 1.3 s after: the backoff had reached 1.6 s |
+| the same, down 10 s | 5.0 s after: the backoff at its 5 s cap |
+
+So a planned restart (SIGTERM, then start) costs the disk tier for well
+under a second plus up to the burrow's backoff (5 s at most), and the
+memory cache in every case. A crash costs the replay of what was written
+since the last checkpoint: `checkpoint_interval_s` (60 s by default)
+bounds it, at this fill rate (about 5,000 objects a second) some 300,000
+records, some 15 s here. Requests are not delayed by any of this beyond
+going to the parent: during the outage a request costs a parent fetch
+(about 1 ms from a local origin in the bench) in place of a disk read.
+
+Ways to cut it, none built:
+
+- **The backoff:** the cache process could say it is back (a burrow
+  watching the socket's directory with inotify, say) so a burrow does
+  not wait up to 5 s.
+- **The memory cache:** a burrow alone on its cache process has no other
+  burrow whose drops it could miss. The cache process could say, at
+  reconnect, whether any other burrow wrote to the store while this one
+  was away (or whether it restarted, with nothing written while down),
+  and memory kept when not.
+- **Replay:** a shorter `checkpoint_interval_s`, or a replay that checks
+  only each record's header (the bodies' CRCs are checked as they are
+  read anyway, `verify_bodies`), if profiling shows the CRCs are the
+  cost.
+
+### A burrow taking its stores back (design, not built)
+
+Asked 2026-12-13: when the cache process is stopped, can a burrow go
+back to writing its stores itself? Today it cannot: it serves without a
+disk tier until the cache process is back. It could, and what makes it
+safe is already there: a store is opened exclusively (a file with an
+exclusive lock; a block device with O_EXCL and the lock udev also takes,
+`src/disk/store.zig`), so whoever has the store open is its only writer,
+and the kernel says so. A burrow trying to take a store the cache process
+still has is refused; a cache process starting while a burrow has them
+is refused.
+
+What it would take:
+
+1. **The stores in the burrow's config.** A burrow on a cache process
+   may give only `.disk.socket`; it would need the same `.disk` (`path`
+   or `paths` and `state`) as the cache process, which is the config
+   both are usually started from anyway.
+2. **Taking over.** Once its connections have been down for a while
+   (longer than a planned restart takes: a few seconds), the burrow
+   closes every store file the cache process passed it (the store's
+   lock lives as long as any of them is open), and opens the stores
+   in-process, as `DiskSet` does at start. If the open is refused, the
+   cache process (or another burrow) has them: it goes on waiting. If
+   it succeeds, it replays what was written since the last checkpoint
+   (the table above: well under a second after a clean stop, seconds
+   after a crash), applies its dirty list as drops, and then has its
+   disk tier again, with no backoff.
+3. **Handing back.** A cache process started while a burrow has the
+   stores cannot open them. Something must tell the burrow to write its
+   queue, checkpoint, close the stores and connect: a management
+   endpoint, say `POST /disk/release` on the instance's socket, called by
+   the service manager before it starts the cache process, or by the
+   cache process itself (it knows the instance sockets under
+   `instance_dir`). The cache process waits for the stores rather than
+   fail at once.
+4. **One burrow only.** A burrow writing the stores itself sends no
+   evicts: another burrow's memory cache would keep what it dropped. So
+   take-over only when the burrow is alone: outside a migration. During
+   one, the plan stands ("When a cache process dies"): the other
+   instance gets the new connections and the burrow that lost its cache
+   is retired; neither takes the stores.
+
+The delay a take-over imposes is the store's open and replay (as the
+cache process's own start), but none of the backoff, and the memory
+cache can be kept (alone, nothing was missed). Against restarting the
+cache process, it is worth it outside a migration when the cache process
+stays down: a crash loop, a bad binary, a store it refuses. For a
+planned restart, the restart itself is shorter.
+
+### A running burrow made shareable (design, not built)
+
+Asked 2026-12-13: can a burrow started alone (its ports exclusive, its
+stores in-process) be turned into one a migration can use, without a
+restart? Yes, both halves, neither yet built.
+
+**Its ports.** Verified on this kernel (Linux 7.3, as an ordinary user,
+with Python probes): a socket bound and listening *without*
+SO_REUSEPORT may set it while it listens, and a socket with SO_REUSEPORT
+can then join the port. It is a reuseport group like any other: with no
+program the kernel hashes new connections over both (17 and 23 of 40);
+the classic program attaches through either socket and the running one
+is index 0 ("ret 0" sent all 40 to it, "ret 1" all 40 to the joiner); a
+socket without SO_REUSEPORT is still kept out; and when the joiner
+closes, every new connection goes to the old socket again. Nothing is
+closed or bound again, so no connection is refused or reset.
+
+So a running burrow could become an instance:
+
+1. An endpoint on its TCP management port (the only one it has),
+   `POST /instance {"name": "blue"}` say, binds its instance socket
+   (`INSTANCE_DIR/blue/manage.sock`, as `-instance` does) and sets
+   SO_REUSEPORT on its HTTP and HTTPS listeners.
+2. It is then an instance as any other: its `listened_ms` is when it
+   started, so `burrow migrate` gives it index 0, and a new instance (the
+   same user, as reuseport requires) joins after it.
+3. Exclusive stays the default, so a port is never shared by accident:
+   sharing is a step someone takes. What changes in the code: today
+   `listen.exclusive` or `listen.reusePort` and the instance socket are
+   chosen once at start (`src/main.zig`); the listeners and the steering
+   state would have to be reachable from the management side while it
+   runs.
+
+With this, a burrow need not be started with `-instance` to be migrated
+later.
+
+**Its stores.** The reverse of "A burrow taking its stores back", with
+the same pieces (let go of the stores, open them, switch the disk tier),
+so one mechanism serves both ways:
+
+1. `POST /disk/share` on the running burrow: it writes its queue, writes
+   a checkpoint, closes its stores (`DiskTier.stop` does all three), and
+   puts a cache process's client in the tier's place, connecting (and
+   trying again, as the client does today) to the `.disk.socket` the
+   request or the config names.
+2. The service manager starts `burrow cache`, which opens the stores now
+   the burrow has let them go (~130 ms after a clean stop, "What a stop
+   costs"). So the order does not matter, a cache process should wait
+   for a store's lock rather than fail at once.
+3. The burrow connects and has its disk tier again.
+
+The cost: about 0.3 s of disk misses (the stop, the open, the connect),
+plus the client's backoff if the burrow lets go well before the cache
+process is up. Its memory cache can stay: it was the stores' only writer,
+so there was no other burrow's drop to miss. Keeps and drops during the
+gap go on the dirty list, sent as drops once connected, as when a
+connection is down today. The harder part is in burrow: `.disk` is
+restart-only, so the handler's disk tier would have to change from the
+in-process one to the client while requests use it.
+
+Together the two make a burrow that was started alone migratable as it
+runs: shareable ports, then its stores handed to a cache process, then
+`burrow migrate` and a second instance as for any other.
 
 ## Upgrading the cache process without losing the disk tier
 
