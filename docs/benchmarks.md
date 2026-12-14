@@ -10,8 +10,8 @@ everything shares one box, so they are not capacities.
 
 - AMD Ryzen AI Max+ 395 (16 cores, 32 threads), 128 GB, Void Linux 7.3;
   everything over loopback, the stores on tmpfs.
-- burrow 7263976 with `tools/bench-rules` as in this commit, ReleaseFast.
-  ATS 11.0.0 (master 2bae2ed8a with the zig_dsl plugin, 678138bfe), a
+- burrow 4a09dea with `tools/bench-rules` as in this commit, ReleaseFast.
+  ATS 11.0.0 (master 2bae2ed8a with the zig_dsl plugin, a94fc1d0a), a
   Release build, with header_rewrite and zig_dsl.
 - 4 CPUs (2 physical cores) for the proxy, 4 others for h2load (8 for
   hit-1m), 2 for the origin.
@@ -20,7 +20,7 @@ everything shares one box, so they are not capacities.
 
 ## Results
 
-![burrow's CPU per request as a share of ATS's, by scenario: 0.43× for hit-1k, 0.63× hit-64k, 0.83× hit-1m, 0.55× hit-many-16k, 1.06× miss-1k, 1.04× disk-256k, 0.38× heavy-1k, 0.42× heavyz-1k](benchmarks-cpu.svg)
+![burrow's CPU per request as a share of ATS's, by scenario: 0.42× for hit-1k, 0.65× hit-64k, 0.90× hit-1m, 0.53× hit-many-16k, 1.06× miss-1k, 1.03× disk-256k, 0.37× heavy-1k, 0.42× heavyz-1k](benchmarks-cpu.svg)
 
 `tools/bench-chart.py` draws the chart from a run's `results.tsv`.
 
@@ -29,28 +29,26 @@ request time.
 
 | Scenario | req/s ATS | req/s burrow | CPU ATS | CPU burrow | p99 ATS | p99 burrow | RSS ATS | RSS burrow |
 |---|---|---|---|---|---|---|---|---|
-| hit-1k | 514k | 1064k | 6.8 µs | 2.9 µs | 0.27 ms | 0.10 ms | 62 MB | 13 MB |
-| hit-64k | 273k | 391k | 10.9 µs | 6.9 µs | 0.39 ms | 0.23 ms | 63 MB | 14 MB |
-| hit-1m | 27.0k | 30.4k | 126 µs | 105 µs | 1.36 ms | 1.19 ms | 65 MB | 16 MB |
-| hit-many-16k | 397k | 701k | 8.4 µs | 4.6 µs | 0.36 ms | 0.14 ms | 103 MB | 66 MB |
-| miss-1k | 25.0k | 41.2k | 10.7 µs | 11.3 µs | 0.12 ms | 0.98 ms | 103 MB | 67 MB |
-| disk-256k | 50.9k | 55.0k | 61 µs | 63 µs | 10.7 ms | 1.23 ms | 72 MB | 33 MB |
-| heavy-1k | 202k | 495k | 18.7 µs | 7.1 µs | 0.70 ms | 0.20 ms | 62 MB | 16 MB |
-| heavyz-1k | 228k | 505k | 16.5 µs | 7.0 µs | 0.51 ms | 0.19 ms | 63 MB | 17 MB |
+| hit-1k | 518k | 1068k | 6.7 µs | 2.8 µs | 0.27 ms | 0.10 ms | 62 MB | 14 MB |
+| hit-64k | 273k | 379k | 10.9 µs | 7.1 µs | 0.39 ms | 0.23 ms | 62 MB | 14 MB |
+| hit-1m | 27.8k | 29.5k | 122 µs | 109 µs | 1.26 ms | 1.21 ms | 65 MB | 16 MB |
+| hit-many-16k | 388k | 713k | 8.5 µs | 4.5 µs | 0.38 ms | 0.14 ms | 103 MB | 67 MB |
+| miss-1k | 24.6k | 40.9k | 10.7 µs | 11.3 µs | 0.11 ms | 0.97 ms | 103 MB | 68 MB |
+| disk-256k | 51.8k | 55.6k | 59 µs | 61 µs | 10.7 ms | 1.26 ms | 72 MB | 33 MB |
+| heavy-1k | 202k | 502k | 18.7 µs | 7.0 µs | 0.71 ms | 0.19 ms | 62 MB | 16 MB |
+| heavyz-1k | 228k | 508k | 16.5 µs | 6.9 µs | 0.51 ms | 0.19 ms | 63 MB | 17 MB |
 
-- **Hits:** burrow serves 1.12 to 2.1 times the requests per second, at
-  0.43 to 0.83 times the CPU per request, with a lower p99 and a fifth to
+- **Hits:** burrow serves 1.06 to 2.1 times the requests per second, at
+  0.42 to 0.90 times the CPU per request, with a lower p99 and a fifth to
   two thirds of the memory.
 - **miss-1k:** burrow serves 1.6 times the requests per second at about
-  the same CPU per request (6% more). Its p99 is higher, 0.98 ms against
-  0.12 ms; ATS's max is 90 ms against burrow's 1.8 ms.
-- **disk-256k:** burrow uses about 4% more CPU per request (its rounds
-  60.6-66.2 µs, ATS's 58.3-62.1 µs), serves 8% more requests per second,
+  the same CPU per request (6% more). Its p99 is higher, 0.97 ms against
+  0.11 ms; ATS's max is 88 ms against burrow's 1.9 ms.
+- **disk-256k:** burrow uses about 3% more CPU per request (its rounds
+  57.9-63.2 µs, ATS's 58.2-60.7 µs), serves 7% more requests per second,
   and its p99 is an eighth of ATS's.
-- One round was flagged for other programs' CPU: burrow's round 5 of
-  hit-64k, at 2.58 CPUs. That can raise its p99 and lower its requests
-  per second, not its CPU per request; every other round's `other-cpu`
-  was at most 0.17 (see below).
+- No round was flagged for other programs' CPU: every round's
+  `other-cpu` was at most 0.11 (see below).
 
 ## Rules: heavy-1k
 
@@ -69,11 +67,11 @@ What the rules cost is the scenario's CPU per request less hit-1k's:
 
 | Proxy | hit-1k | with the rules | The rules |
 |---|---|---|---|
-| ATS, header_rewrite (heavy-1k) | 6.8 µs | 18.7 µs | 11.9 µs |
-| ATS, zig_dsl (heavyz-1k) | 6.8 µs | 16.5 µs | 9.7 µs |
-| burrow (heavy-1k) | 2.9 µs | 7.1 µs | 4.2 µs |
+| ATS, header_rewrite (heavy-1k) | 6.7 µs | 18.7 µs | 12.0 µs |
+| ATS, zig_dsl (heavyz-1k) | 6.7 µs | 16.5 µs | 9.8 µs |
+| burrow (heavy-1k) | 2.8 µs | 7.0 µs | 4.2 µs |
 
-The same rules cost burrow 2.8 times less than header_rewrite and 2.3
+The same rules cost burrow 2.9 times less than header_rewrite and 2.3
 times less than zig_dsl. zig_dsl runs them as burrow does, from the same
 kind of plan, and costs ATS 2.2 µs less than header_rewrite, yet still 2.3
 times burrow: in ATS most of the rules' cost is its plugin API and header
@@ -108,11 +106,11 @@ the best of 7 timings:
 
 | Rules, request | With the cache | Without | Saved |
 |---|---|---|---|
-| 40-branch table on X-Tenant, 4 headers | 348 ns | 642 ns | 295 ns (46%) |
-| the same, 12 headers | 352 ns | 745 ns | 393 ns (53%) |
-| the same, 30 headers | 363 ns | 951 ns | 588 ns (62%) |
-| heavy-1k's rules, its 11-header request | 1,938 ns | 2,030 ns | 92 ns (5%) |
-| heavy-1k's rules, 30 headers | 2,114 ns | 2,239 ns | 125 ns (6%) |
+| 40-branch table on X-Tenant, 4 headers | 341 ns | 643 ns | 302 ns (47%) |
+| the same, 12 headers | 354 ns | 752 ns | 397 ns (53%) |
+| the same, 30 headers | 361 ns | 956 ns | 596 ns (62%) |
+| heavy-1k's rules, its 11-header request | 1,918 ns | 2,014 ns | 100 ns (5%) |
+| heavy-1k's rules, 30 headers | 2,103 ns | 2,229 ns | 130 ns (6%) |
 
 A read costs burrow 8-15 ns, a scan of the request's header list that
 grows with it, far less than a call into ATS; but a table that tests one
@@ -171,7 +169,7 @@ tell which CPUs that work ran on, so a flagged round's p99 may be fine.
 Each scenario measures the faster proxy for about 2 s. In a window a
 tenth as long, one stall of a few tens of milliseconds set p99: on a
 quiet machine, burrow's hit-64k p99 was 0.6-1.2 ms in about one round in
-five to ten. Here it was 0.36-0.38 ms in all 7 rounds.
+five to ten. Here it was 0.23-0.24 ms in all 7 rounds.
 
 ## HTTP/1.1 against HTTP/2 between burrows
 
