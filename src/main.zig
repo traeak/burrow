@@ -167,6 +167,7 @@ pub fn main(init: std.process.Init) !void {
         .pid = std.os.linux.getpid(),
         .port = mport,
         .socket = if (instance) |name| try instanceSocket(arena, cfg.instance_dir, name) else null,
+        .config_file = Io.Dir.cwd().realPathFileAlloc(io, cfg_path.?, arena) catch null,
     };
     const unix_listener: ?Io.net.Server = if (identity.socket) |path| burrow.listen.unix(io, path, 0o660) catch |err| switch (err) {
         error.SocketInUse => fatal("instance '{s}': another burrow answers on '{s}'", .{ instance.?, path }),
@@ -362,17 +363,20 @@ pub fn main(init: std.process.Init) !void {
         .watchdog = &server.watchdog,
         .connections = &server.active,
     };
+    // Config writes refused on both while `burrow migrate` is the front door.
+    var front_door: burrow.management.FrontDoor = .{};
+    defer front_door.clear(io);
     var management: ?burrow.management.Management = null;
     if (mport != 0) {
         const ml = burrow.management.Management.listen(io, mport) catch |err|
             fatal("listening on 127.0.0.1:{d} (management_port): {s}", .{ mport, @errorName(err) });
-        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring };
+        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .front_door = &front_door };
         management.?.start(io) catch |err| fatal("cannot start the management port: {s}", .{@errorName(err)});
         std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{mport});
     }
     var management_unix: ?burrow.management.Management = null;
     if (unix_listener) |ml| {
-        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .steer = &steer };
+        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .steer = &steer, .front_door = &front_door, .on_socket = true };
         management_unix.?.start(io) catch |err| fatal("cannot start the management socket: {s}", .{@errorName(err)});
         std.debug.print("burrow: instance '{s}', management on '{s}'\n", .{ instance.?, identity.socket.? });
     }
@@ -454,6 +458,8 @@ fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: [
     var m: burrow.migrate.Migrate = .{ .gpa = gpa, .io = io, .dir = cfg.instance_dir };
     burrow.signals.install();
     var serving = try io.concurrent(burrow.migrate.Migrate.serve, .{ &m, &listener, &stopsAsked });
+    // The front door of every instance, while it runs.
+    var registering = try io.concurrent(burrow.migrate.Migrate.register, .{&m});
     std.debug.print("burrow migrate: on '{s}', instances under '{s}'\n", .{ sock, cfg.instance_dir });
     while (burrow.signals.stops() == 0) io.sleep(.fromMilliseconds(100), .awake) catch break;
     // Wakes the accept.
@@ -464,6 +470,9 @@ fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: [
     Io.Dir.cwd().deleteFile(io, sock) catch {};
     m.cancel.store(true, .release);
     if (m.task) |*t| t.await(io);
+    m.stopping.store(true, .release);
+    registering.cancel(io);
+    m.unregister();
     std.debug.print("burrow migrate: stopped\n", .{});
 }
 

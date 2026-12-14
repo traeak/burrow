@@ -96,8 +96,26 @@ socket (`INSTANCE_DIR/migrate.sock` by default), in JSON:
 | any `/instances/NAME/ENDPOINT` | passed to NAME's socket as it is (method, `ENDPOINT` with its query, the body and its `Content-Type`), and its answer passed back as it is: `GET /instances/blue/stats`, `PATCH /instances/green/config`. A bad name is 400, no such instance 404, one that does not answer within 5 s 503 |
 | `PUT /steering` | `{"blue": 90, "green": 10}`: shares by name, an instance not named getting 0; 409 with more than two instances (classic BPF) |
 | `POST /move` | `{"from": "blue", "to": "green"}`, and optionally `steps` (default `[10, 25, 50, 100]`, the last 100), `step_ms` (5000), `quiet_ms` (2000) and `closes_per_second` (1000) for the retire, `idle_timeout_ms` (600000). 202, the move running |
+| `GET /config`, `GET /remap`, `GET /remap/rules/NAME` | the oldest instance's answer |
+| `PUT`, `PATCH /config`; `PUT`, `PATCH /remap`; `PUT`, `DELETE /remap/rules/NAME` | the change checked by the oldest instance (`?check`), written to the file once, then `POST /reload` to every instance: the answer has `written`, `restart_required`, `rules`, each instance's `status` and `message` (`status` null: no answer within 5 s, it may have reloaded), and `reload_failed`. 409 if the instances run from different config files |
 | `GET /move` | `phase` (moving, retiring, stopping, done, rolled_back, failed), `share`, `message` |
 | `POST /rollback` | stops the move: all to `from`, its retire cleared |
+
+While it runs, `burrow migrate` is every instance's front door: it sets
+`PUT /migration` on each (looking every 250 ms, so an instance started
+later gets it too), and each instance then refuses config writes of its
+own (409, on its socket and its port; reads, `?check` and `POST /reload`
+still work). At SIGTERM it clears them; if it is killed, each instance
+sees it gone through its pidfd and takes writes again at the next one.
+
+A config write through the front door that is written answers 200 even
+if some instance did not reload it: the write was made, and RFC 9110 has
+no status for "partly". `reload_failed` names those that did not (and
+each one's `status` and `message` say why), so read it, not only the
+status. The reload goes to every instance socket under `instance_dir`:
+one no one listens on (an instance gone, its socket left) is skipped;
+one that takes the connection and does not answer in 5 s is reported,
+`status` null.
 
 A move sets each step's shares and holds it `step_ms`; then retires
 `from` (`POST /retire`), waits for `GET /retire` to say idle, sends it
@@ -215,6 +233,16 @@ connections first. SIGTERM while retiring drains as ever.
 | `GET /steering` | an instance's steering: the shares it last set, and when it listened |
 | `PUT /steering` | `{"shares": [P0, P1, ...]}`: each socket of its client ports' groups, by the order they listened, that percent of new connections |
 | `DELETE /steering` | no program: the kernel hashes new connections over the group |
+| `GET /migration` | the front door set here (`burrow migrate`'s pid), or null |
+| `PUT /migration` | `{"pid": N}`, on an instance's socket only: config writes refused here, on the socket and the port (409), while that process runs (watched through a pidfd); `burrow migrate` sets it on every instance |
+| `DELETE /migration` | config writes taken here again |
+
+A write to the config or the remap rules with `?check` (`PATCH
+/config?check`) is checked exactly as it would be made (loaded in full,
+the caches and HTTPS this burrow serves included) and answered with the
+file's absolute `path` and the `bytes` that would be written; nothing is
+written and nothing changes. It is taken while a migration runs: it is
+how the front door checks a change.
 
 `GET /config` and `GET /remap` return what `PUT` takes, so a whole
 file can be read, edited and put back. In a merge patch, a key set to

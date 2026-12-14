@@ -30,6 +30,14 @@
 //!                               connections to each socket of the ports'
 //!                               reuseport groups, by the order they listened
 //!   DELETE /steering            no program: the kernel hashes over them
+//!   GET    /migration           the front door (`burrow migrate`) set here
+//!   PUT    /migration           {"pid": N}: config writes refused here (409)
+//!                               while that process runs; on the socket only
+//!   DELETE /migration           writes taken here again
+//!
+//! A write with `?check` is checked as it would be made and answered with
+//! the file's absolute path and the bytes that would be written; nothing
+//! is written and nothing changes (the front door's check).
 //!
 //! A burrow started with `-instance NAME` answers the same API on a Unix
 //! socket of its own as well (docs/shared-cache.md, "Management ports"),
@@ -45,6 +53,7 @@
 //! localhost, refusing a name pointed at 127.0.0.1 (DNS rebinding).
 
 const std = @import("std");
+const linux = std.os.linux;
 const Io = std.Io;
 const net = Io.net;
 const control = @import("control.zig");
@@ -74,6 +83,57 @@ pub const Identity = struct {
     socket: ?[]const u8 = null,
     /// The TCP management port it holds; 0 for none.
     port: u16 = 0,
+    /// The config file, as an absolute path: `burrow migrate` writes to
+    /// it for every instance, so they must share it.
+    config_file: ?[]const u8 = null,
+};
+
+/// `burrow migrate` running as the front door for this burrow
+/// (docs/shared-cache.md, "Config writes"): while it is, a change to the
+/// config or the remap rules is refused here (409) and made through the
+/// front door, which writes the file once and has every instance reload
+/// it. Watched through a pidfd: once that process is gone, writes are
+/// taken here again.
+pub const FrontDoor = struct {
+    mutex: Io.Mutex = .init,
+    pid: i32 = 0,
+    pidfd: linux.fd_t = -1,
+
+    pub fn set(f: *FrontDoor, io: Io, pid: i32) error{NoSuchProcess}!void {
+        const rc = linux.pidfd_open(pid, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.NoSuchProcess;
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        f.clearLocked();
+        f.pid = pid;
+        f.pidfd = @intCast(rc);
+    }
+
+    pub fn clear(f: *FrontDoor, io: Io) void {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        f.clearLocked();
+    }
+
+    fn clearLocked(f: *FrontDoor) void {
+        if (f.pidfd >= 0) _ = linux.close(f.pidfd);
+        f.pidfd = -1;
+        f.pid = 0;
+    }
+
+    /// The front door's pid, if one is set and still running.
+    pub fn holder(f: *FrontDoor, io: Io) ?i32 {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        if (f.pidfd < 0) return null;
+        var fds = [_]linux.pollfd{.{ .fd = f.pidfd, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&fds, 1, 0);
+        if (linux.errno(rc) == .SUCCESS and rc == 1) {
+            f.clearLocked();
+            return null;
+        }
+        return f.pid;
+    }
 };
 
 pub const Management = struct {
@@ -86,6 +146,11 @@ pub const Management = struct {
     /// An instance's listeners, for `/steering`; null for a burrow run
     /// alone (its ports are its own) and on the TCP port.
     steer: ?*steering.Listeners = null,
+    /// Shared by the port and the socket; null in tests.
+    front_door: ?*FrontDoor = null,
+    /// The instance's Unix socket (not the TCP port): only it may set
+    /// the front door, as only it may steer.
+    on_socket: bool = false,
     active: std.atomic.Value(u32) = .init(0),
     conns: Io.Group = .init,
     accept_future: ?Io.Future(void) = null,
@@ -229,6 +294,8 @@ pub const Management = struct {
                 .cache_protocol = @import("cache_proto.zig").version,
                 .state = if (m.retire) |r| @tagName(r.report().state) else "serving",
                 .listened_ms = if (m.steer) |l| @as(?i64, l.listened_ms) else null,
+                .config_file = id.config_file,
+                .front_door_pid = if (m.front_door) |f| f.holder(c.io) else null,
             }, .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
@@ -314,6 +381,30 @@ pub const Management = struct {
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
+        if (std.mem.eql(u8, path, "/migration")) {
+            const f = m.front_door orelse return errorAnswer(arena, .not_found, "no front door here");
+            switch (method) {
+                .GET, .HEAD => {},
+                .PUT, .DELETE => {
+                    if (!m.on_socket) return errorAnswer(arena, .conflict, "the front door is set on an instance's management socket (-instance)");
+                    if (method == .DELETE) f.clear(c.io) else {
+                        const v = switch (try readJson(arena, request, body_buf, false)) {
+                            .ok => |v| v,
+                            .failed => |a| return a,
+                        };
+                        const pid_v = if (v == .object and v.object.count() == 1) v.object.get("pid") else null;
+                        const pid = if (pid_v != null and pid_v.? == .integer) std.math.cast(i32, pid_v.?.integer) else null;
+                        f.set(c.io, pid orelse return errorAnswer(arena, .bad_request, "the body is {\"pid\": N}, burrow migrate's pid")) catch
+                            return errorAnswer(arena, .bad_request, "no such process");
+                    }
+                },
+                else => return notAllowed(arena, "GET, HEAD, PUT, DELETE"),
+            }
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try std.json.Stringify.value(.{ .front_door_pid = f.holder(c.io) }, .{ .whitespace = .indent_2 }, &out.writer);
+            try out.writer.writeByte('\n');
+            return .{ .body = out.written() };
+        }
         if (std.mem.eql(u8, path, "/reload")) {
             if (method != .POST) return notAllowed(arena, "POST");
             return outcomeAnswer(arena, c.reloadFiles(arena));
@@ -330,6 +421,14 @@ pub const Management = struct {
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
+        // `?check`: a change checked as it would be made, its file's bytes
+        // answered, nothing written (`burrow migrate`'s front door writes).
+        const mode: Control.Mode = if (queryHas(target, "check")) .check else .apply;
+        const writing = mode == .apply and (method == .PUT or method == .PATCH or method == .DELETE);
+        const is_file = std.mem.eql(u8, path, "/config") or std.mem.eql(u8, path, "/remap") or std.mem.startsWith(u8, path, "/remap/rules/");
+        if (writing and is_file) if (m.front_door) |f| if (f.holder(c.io)) |pid| {
+            return errorAnswer(arena, .conflict, try std.fmt.allocPrint(arena, "a migration is running: change the config through burrow migrate's front door (pid {d}), which writes it once for every instance", .{pid}));
+        };
         const target_file: ?Control.Target = if (std.mem.eql(u8, path, "/config"))
             .config
         else if (std.mem.eql(u8, path, "/remap"))
@@ -346,7 +445,7 @@ pub const Management = struct {
                     .ok => |v| v,
                     .failed => |a| return a,
                 };
-                return outcomeAnswer(arena, c.edit(arena, t, if (method == .PUT) .{ .replace = v } else .{ .merge = v }));
+                return outcomeAnswer(arena, c.editMode(arena, t, if (method == .PUT) .{ .replace = v } else .{ .merge = v }, mode));
             },
             else => return notAllowed(arena, "GET, HEAD, PUT, PATCH"),
         };
@@ -369,9 +468,9 @@ pub const Management = struct {
                         .ok => |v| v,
                         .failed => |a| return a,
                     };
-                    return outcomeAnswer(arena, c.edit(arena, .remap, .{ .put_rule = .{ .name = name, .rule = v } }));
+                    return outcomeAnswer(arena, c.editMode(arena, .remap, .{ .put_rule = .{ .name = name, .rule = v } }, mode));
                 },
-                .DELETE => return outcomeAnswer(arena, c.edit(arena, .remap, .{ .delete_rule = name })),
+                .DELETE => return outcomeAnswer(arena, c.editMode(arena, .remap, .{ .delete_rule = name }, mode)),
                 else => return notAllowed(arena, "GET, HEAD, PUT, DELETE"),
             }
         }
@@ -388,7 +487,8 @@ pub const Management = struct {
         \\    "POST /reload",
         \\    "GET /instance",
         \\    "POST /retire", "DELETE /retire", "GET /retire",
-        \\    "GET /steering", "PUT /steering", "DELETE /steering"
+        \\    "GET /steering", "PUT /steering", "DELETE /steering",
+        \\    "GET /migration", "PUT /migration", "DELETE /migration"
         \\  ]
         \\}
         \\
@@ -450,6 +550,24 @@ test isLocalHost {
     try std.testing.expect(!isLocalHost(""));
 }
 
+/// Whether `target`'s query has `name` (`?check`, `?check=1`, `?a&check`).
+fn queryHas(target: []const u8, name: []const u8) bool {
+    const q = target[(std.mem.indexOfScalar(u8, target, '?') orelse return false) + 1 ..];
+    var it = std.mem.splitScalar(u8, q, '&');
+    while (it.next()) |part| {
+        const key = part[0 .. std.mem.indexOfScalar(u8, part, '=') orelse part.len];
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    return false;
+}
+
+test queryHas {
+    try std.testing.expect(queryHas("/config?check", "check"));
+    try std.testing.expect(queryHas("/config?a=1&check=1", "check"));
+    try std.testing.expect(!queryHas("/config", "check"));
+    try std.testing.expect(!queryHas("/config?checked", "check"));
+}
+
 fn percentDecode(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     const out = try arena.dupe(u8, s);
     return std.Uri.percentDecodeInPlace(out);
@@ -471,6 +589,18 @@ fn errorAnswer(arena: std.mem.Allocator, status: std.http.Status, message: []con
 fn outcomeAnswer(arena: std.mem.Allocator, o: Control.Outcome) !Management.Answer {
     if (o.status != 200) return errorAnswer(arena, @fromBackingInt(@intCast(o.status)), o.message);
     var out: std.Io.Writer.Allocating = .init(arena);
+    if (o.bytes) |bytes| {
+        try std.json.Stringify.value(.{
+            .changed = o.changed,
+            .message = o.message,
+            .path = o.path,
+            .bytes = bytes,
+            .restart_required = o.restart_required,
+            .rules = o.rules,
+        }, .{ .whitespace = .indent_2 }, &out.writer);
+        try out.writer.writeByte('\n');
+        return .{ .body = out.written() };
+    }
     try std.json.Stringify.value(.{
         .changed = o.changed,
         .message = o.message,

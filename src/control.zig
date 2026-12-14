@@ -47,6 +47,20 @@ pub const Control = struct {
         restart_required: []const []const u8 = &.{},
         /// Remap rules in effect afterwards.
         rules: usize = 0,
+        /// A check (`Mode.check`): the file the change would be written
+        /// to, as an absolute path, and what would be written.
+        path: ?[]const u8 = null,
+        bytes: ?[]const u8 = null,
+    };
+
+    /// What `edit` does with a change that is valid.
+    pub const Mode = enum {
+        /// Write it and make it current.
+        apply,
+        /// Neither: say what would be written, and where (for `burrow
+        /// migrate`'s front door, which writes the file once itself and
+        /// has every instance reload it).
+        check,
     };
 
     /// The files `edit` can change.
@@ -67,7 +81,7 @@ pub const Control = struct {
     pub fn reloadFiles(c: *Control, arena: std.mem.Allocator) Outcome {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        return c.install(arena, .{ .cfg_path = c.cfg_path }, null);
+        return c.install(arena, .{ .cfg_path = c.cfg_path }, null, false);
     }
 
     /// The file `target` is, now: for the remap rules, the one the config
@@ -110,15 +124,21 @@ pub const Control = struct {
 
     /// Applies `edit` to `target`'s file and makes the result current.
     pub fn edit(c: *Control, arena: std.mem.Allocator, target: Target, e: Edit) Outcome {
+        return c.editMode(arena, target, e, .apply);
+    }
+
+    /// `edit`, or with `.check` only checked: loaded in full as it would
+    /// be written, nothing written and nothing changed.
+    pub fn editMode(c: *Control, arena: std.mem.Allocator, target: Target, e: Edit, mode: Mode) Outcome {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         return switch (target) {
-            .config => c.editAs(config.Config, arena, target, e),
-            .remap => c.editAs(remap.RulesFile, arena, target, e),
+            .config => c.editAs(config.Config, arena, target, e, mode),
+            .remap => c.editAs(remap.RulesFile, arena, target, e, mode),
         };
     }
 
-    fn editAs(c: *Control, comptime T: type, arena: std.mem.Allocator, target: Target, e: Edit) Outcome {
+    fn editAs(c: *Control, comptime T: type, arena: std.mem.Allocator, target: Target, e: Edit, mode: Mode) Outcome {
         const path = c.pathOf(arena, target) catch return .{ .status = 500, .message = "out of memory" };
         const format = config.formatOf(path);
         const old_bytes = Io.Dir.cwd().readFileAlloc(c.io, path, arena, .limited(64 << 20)) catch |err|
@@ -147,7 +167,16 @@ pub const Control = struct {
             .config => .{ .cfg_path = c.cfg_path, .cfg_bytes = bytes },
             .remap => .{ .cfg_path = c.cfg_path, .remap_bytes = bytes },
         };
-        const o = c.install(arena, sources, .{ .path = path, .bytes = bytes });
+        if (mode == .check) {
+            var o = c.install(arena, sources, null, true);
+            if (o.status != 200) return o;
+            o.path = Io.Dir.cwd().realPathFileAlloc(c.io, path, arena) catch |err|
+                return failed(arena, 500, "{s}: {s}", .{ path, @errorName(err) });
+            o.bytes = bytes;
+            o.message = "checked: not written";
+            return o;
+        }
+        const o = c.install(arena, sources, .{ .path = path, .bytes = bytes }, false);
         if (o.status == 200) {
             std.debug.print("burrow: management: {s} changed and written; {d} remap rule(s)\n", .{ path, o.rules });
             for (o.restart_required) |name| std.debug.print("burrow: management: '{s}' changed; restart to apply it\n", .{name});
@@ -159,7 +188,7 @@ pub const Control = struct {
 
     /// Loads `sources` in full; if that works, writes `write` (if any),
     /// then makes the result current.
-    fn install(c: *Control, arena: std.mem.Allocator, sources: Live.Sources, write: ?Write) Outcome {
+    fn install(c: *Control, arena: std.mem.Allocator, sources: Live.Sources, write: ?Write, check_only: bool) Outcome {
         var ldiag: Live.Diagnostic = .{};
         var from = sources;
         from.plugin_dir = c.running.plugin_dir;
@@ -184,6 +213,10 @@ pub const Control = struct {
         live_mod.restartOnlyChanges(c.running, &new.cfg, Add{ .list = &keys, .arena = arena }, Add.f);
         if (!c.serving_https and new.certs != null) keys.append(arena, "cert_file") catch {};
         const n = new.rules.rules.len;
+        if (check_only) {
+            new.release();
+            return .{ .changed = true, .restart_required = keys.items, .rules = n };
+        }
         c.handler.swap(new);
         return .{
             .changed = true,

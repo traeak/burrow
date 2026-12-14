@@ -30,6 +30,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const linux = std.os.linux;
+const control = @import("control.zig");
 
 /// An instance's name, as it appears in a path: no '/', no "." or "..",
 /// nothing a shell or a unit file would need to quote.
@@ -61,7 +62,31 @@ pub const Instance = struct {
     socket: []const u8,
     listened_ms: i64,
     state: []const u8,
+    /// The front door set on it (`PUT /migration`), if any.
+    front_door_pid: ?i32 = null,
+    /// Its config file, as an absolute path.
+    config_file: ?[]const u8 = null,
 };
+
+/// Every instance socket under `dir`, answering or not: (name, path).
+pub fn sockets(arena: std.mem.Allocator, io: Io, dir_path: []const u8) ![]const [2][]const u8 {
+    var list: std.ArrayList([2][]const u8) = .empty;
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return list.items;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .directory or !instanceNameOk(e.name)) continue;
+        const sock = try std.fs.path.join(arena, &.{ dir_path, e.name, "manage.sock" });
+        Io.Dir.cwd().access(io, sock, .{}) catch continue;
+        try list.append(arena, .{ try arena.dupe(u8, e.name), sock });
+    }
+    std.mem.sort([2][]const u8, list.items, {}, struct {
+        fn lt(_: void, x: [2][]const u8, y: [2][]const u8) bool {
+            return std.mem.lessThan(u8, x[0], y[0]);
+        }
+    }.lt);
+    return list.items;
+}
 
 /// The instances answering under `dir`, by `listened_ms`: their index.
 pub fn discover(arena: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Instance {
@@ -88,6 +113,8 @@ pub fn discover(arena: std.mem.Allocator, io: Io, dir_path: []const u8) ![]Insta
             .socket = sock,
             .listened_ms = listened.integer,
             .state = if (state != null and state.? == .string) state.?.string else "?",
+            .front_door_pid = if (o.get("front_door_pid")) |f| (if (f == .integer) std.math.cast(i32, f.integer) else null) else null,
+            .config_file = if (o.get("config_file")) |f| (if (f == .string) f.string else null) else null,
         });
     }
     std.mem.sort(Instance, list.items, {}, struct {
@@ -211,6 +238,10 @@ pub const Migrate = struct {
     /// behind a passthrough holds up no one else.
     conns: Io.Group = .init,
     active: std.atomic.Value(u32) = .init(0),
+    /// Config writes, one at a time (the front door is the files' only
+    /// writer).
+    writes: Io.Mutex = .init,
+    stopping: std.atomic.Value(bool) = .init(false),
 
     const max_connections = 64;
 
@@ -419,6 +450,37 @@ pub const Migrate = struct {
         return error.Canceled;
     }
 
+    /// Keeps itself the front door of every instance under `dir`, those
+    /// started after it included (`PUT /migration`), until `stopping`.
+    pub fn register(m: *Migrate) void {
+        const me = linux.getpid();
+        var body_buf: [32]u8 = undefined;
+        const body = std.fmt.bufPrint(&body_buf, "{{\"pid\": {d}}}", .{me}) catch unreachable;
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        while (!m.stopping.load(.acquire)) {
+            _ = arena_state.reset(.retain_capacity);
+            const a = arena_state.allocator();
+            const list = discover(a, m.io, m.dir) catch &.{};
+            for (list) |inst| if (inst.front_door_pid != me) {
+                _ = call(a, m.io, inst.socket, "PUT", "/migration", body) catch {};
+            };
+            m.io.sleep(.fromMilliseconds(250), .awake) catch return;
+        }
+    }
+
+    /// Writes taken by each instance again (`DELETE /migration`): at stop.
+    pub fn unregister(m: *Migrate) void {
+        const me = linux.getpid();
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const list = discover(a, m.io, m.dir) catch return;
+        for (list) |inst| if (inst.front_door_pid == me) {
+            _ = call(a, m.io, inst.socket, "DELETE", "/migration", null) catch {};
+        };
+    }
+
     pub const Status = struct {
         phase: Phase,
         from: []const u8,
@@ -509,6 +571,124 @@ pub const Migrate = struct {
         return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch error.BadJson;
     }
 
+    const Forward = struct {
+        method: std.http.Method,
+        target: []const u8,
+        content_type: ?[]const u8,
+        body: ?[]const u8,
+    };
+
+    /// The request, its head's strings copied (reading the body reuses
+    /// the buffer they are in) and its body read.
+    fn takeRequest(arena: std.mem.Allocator, request: *std.http.Server.Request, buf: []u8) !union(enum) { ok: Forward, too_large } {
+        const f: Forward = .{
+            .method = request.head.method,
+            .target = try arena.dupe(u8, request.head.target),
+            .content_type = if (request.head.content_type) |ct| try arena.dupe(u8, ct) else null,
+            .body = null,
+        };
+        var out = f;
+        if (f.method.requestHasBody()) {
+            const reader = request.readerExpectContinue(buf) catch return error.ReadFailed;
+            out.body = reader.allocRemaining(arena, .limited(max_body)) catch |err| switch (err) {
+                error.StreamTooLong => return .too_large,
+                else => return err,
+            };
+        }
+        return .{ .ok = out };
+    }
+
+    fn replyAnswer(r: Reply) Answer {
+        return .{
+            .status = @enumFromInt(r.status),
+            .body = r.body,
+            .content_type = r.content_type orelse "application/octet-stream",
+        };
+    }
+
+    /// The config and remap endpoints (docs/shared-cache.md, "Config
+    /// writes"). A read is the oldest instance's. A change is checked by
+    /// the oldest instance (`?check`: loaded in full as it would be, with
+    /// its caches and its HTTPS), written here once, then `POST /reload`
+    /// to every instance, each one's result in the answer.
+    fn configEndpoint(m: *Migrate, arena: std.mem.Allocator, request: *std.http.Server.Request, buf: []u8) !Answer {
+        const f = switch (try takeRequest(arena, request, buf)) {
+            .ok => |f| f,
+            .too_large => return errorAnswer(arena, .payload_too_large, "the body is too large"),
+        };
+        const writing = f.method == .PUT or f.method == .PATCH or f.method == .DELETE;
+        if (writing) m.writes.lockUncancelable(m.io);
+        defer if (writing) m.writes.unlock(m.io);
+        const list = try discover(arena, m.io, m.dir);
+        if (list.len == 0) return errorAnswer(arena, .service_unavailable, "no instance answers");
+        const first = list[0];
+        if (!writing) {
+            const r = send(arena, m.io, first.socket, @tagName(f.method), f.target, f.content_type, f.body) catch |err|
+                return errorAnswer(arena, .service_unavailable, try std.fmt.allocPrint(arena, "instance '{s}' does not answer ({s})", .{ first.name, @errorName(err) }));
+            return replyAnswer(r);
+        }
+        // One file for every instance, or the front door cannot write it
+        // for them.
+        for (list) |inst| {
+            const same = inst.config_file != null and first.config_file != null and std.mem.eql(u8, inst.config_file.?, first.config_file.?);
+            if (!same) return errorAnswer(arena, .conflict, try std.fmt.allocPrint(arena, "instances '{s}' and '{s}' run from different config files ({s}, {s}): change each on its own socket once no migration runs", .{ first.name, inst.name, first.config_file orelse "?", inst.config_file orelse "?" }));
+        }
+        const check_target = try std.fmt.allocPrint(arena, "{s}{s}check", .{ f.target, if (std.mem.indexOfScalar(u8, f.target, '?') == null) "?" else "&" });
+        const r = send(arena, m.io, first.socket, @tagName(f.method), check_target, f.content_type, f.body) catch |err|
+            return errorAnswer(arena, .service_unavailable, try std.fmt.allocPrint(arena, "instance '{s}' does not answer the check ({s})", .{ first.name, @errorName(err) }));
+        if (r.status != 200) return replyAnswer(r);
+        const checked = std.json.parseFromSliceLeaky(std.json.Value, arena, r.body, .{}) catch return error.BadReply;
+        if (checked != .object) return error.BadReply;
+        const bytes_v = checked.object.get("bytes") orelse return replyAnswer(r); // "no change"
+        const path_v = checked.object.get("path") orelse return error.BadReply;
+        if (bytes_v != .string or path_v != .string) return error.BadReply;
+        control.writeAtomic(m.io, arena, path_v.string, bytes_v.string) catch |err|
+            return errorAnswer(arena, .internal_server_error, try std.fmt.allocPrint(arena, "writing {s}: {s}", .{ path_v.string, @errorName(err) }));
+
+        const Each = struct {
+            name: []const u8,
+            /// null: no answer in time (it may have reloaded).
+            status: ?u16,
+            message: []const u8,
+            restart_required: ?std.json.Value = null,
+        };
+        var each: std.ArrayList(Each) = .empty;
+        var failed: std.ArrayList([]const u8) = .empty;
+        // Every socket, not only the instances that answered a moment
+        // ago: one that takes the connection and says nothing is alive
+        // and running the old config, and is reported so. A socket no
+        // one listens on is a dead instance's, left behind: skipped.
+        for (try sockets(arena, m.io, m.dir)) |ns| {
+            const name = ns[0];
+            const rr = call(arena, m.io, ns[1], "POST", "/reload", null) catch |err| switch (err) {
+                error.ConnectionRefused, error.FileNotFound => continue,
+                else => {
+                    try each.append(arena, .{ .name = name, .status = null, .message = try std.fmt.allocPrint(arena, "no answer ({s}): it may have reloaded", .{@errorName(err)}) });
+                    try failed.append(arena, name);
+                    continue;
+                },
+            };
+            const v = std.json.parseFromSliceLeaky(std.json.Value, arena, rr.body, .{}) catch std.json.Value{ .null = {} };
+            const msg = if (v == .object) (v.object.get("message") orelse v.object.get("error")) else null;
+            try each.append(arena, .{
+                .name = name,
+                .status = rr.status,
+                .message = if (msg != null and msg.? == .string) msg.?.string else "",
+                .restart_required = if (v == .object) v.object.get("restart_required") else null,
+            });
+            if (rr.status != 200) try failed.append(arena, name);
+        }
+        return jsonAnswer(arena, .{
+            .changed = true,
+            .message = if (failed.items.len == 0) "checked, written, and reloaded by every instance" else "checked and written; not every instance reloaded it",
+            .written = path_v.string,
+            .restart_required = checked.object.get("restart_required"),
+            .rules = checked.object.get("rules"),
+            .reload_failed = failed.items,
+            .instances = each.items,
+        });
+    }
+
     /// `/instances/NAME/ENDPOINT`: the request passed to NAME's socket
     /// as it is (method, the endpoint with its query, the body and its
     /// media type), and its answer passed back as it is.
@@ -549,6 +729,8 @@ pub const Migrate = struct {
         const method = request.head.method;
         if (std.mem.startsWith(u8, target, "/instances/"))
             return m.passThrough(arena, request, buf, target["/instances/".len..]);
+        if (std.mem.eql(u8, path, "/config") or std.mem.eql(u8, path, "/remap") or std.mem.startsWith(u8, path, "/remap/rules/"))
+            return m.configEndpoint(arena, request, buf);
         if (std.mem.eql(u8, path, "/instances")) {
             if (method != .GET) return errorAnswer(arena, .method_not_allowed, "GET");
             return jsonAnswer(arena, try discover(arena, m.io, m.dir));
@@ -632,7 +814,7 @@ pub const Migrate = struct {
             });
             return jsonAnswer(arena, try m.status(arena));
         }
-        if (std.mem.eql(u8, path, "/")) return .{ .body = "{\"endpoints\": [\"GET /instances\", \"ANY /instances/NAME/ENDPOINT\", \"PUT /steering\", \"POST /move\", \"GET /move\", \"POST /rollback\"]}\n" };
+        if (std.mem.eql(u8, path, "/")) return .{ .body = "{\"endpoints\": [\"GET /instances\", \"ANY /instances/NAME/ENDPOINT\", \"GET, PUT, PATCH /config\", \"GET, PUT, PATCH /remap\", \"GET, PUT, DELETE /remap/rules/NAME\", \"PUT /steering\", \"POST /move\", \"GET /move\", \"POST /rollback\"]}\n" };
         return errorAnswer(arena, .not_found, "no such endpoint; GET / lists them");
     }
 };

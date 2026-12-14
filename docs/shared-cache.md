@@ -1420,10 +1420,66 @@ instance gave them; a query kept apart from the endpoint; a bad name
 that takes connections and says nothing 503 after ~5 s, `GET /move`
 answering meanwhile in a few ms.
 
-Next: config writes through the front door (checked and written once,
-`POST /reload` to every instance, instances refusing writes of their
-own meanwhile); then the TCP management port's hand-over. Not planned:
+Next (since built, below): config writes through the front door; then
+the TCP management port's hand-over. Not planned:
 `POST /instances` (starting an instance stays the service manager's).
+
+## Status (step 8, the front door, config writes, 2026-12-13)
+
+Built, as "Config writes" says, with one change: the front door does not
+check a change itself. It asks the oldest instance, `?check`: that
+instance edits the file as for a write, loads the result in full (its
+caches, its plugins, the HTTPS it serves: what only an instance knows,
+and nothing `burrow migrate` should load itself, the access log and the
+plugins being opened as they are) and answers the file's absolute path
+and bytes, writing and changing nothing (`Control.Mode.check`). The
+front door then writes the file once (`control.writeAtomic`, the old one
+as FILE.prev) and sends `POST /reload` to every instance, each one's
+result in its answer. An instance started from another config file makes
+it refuse (409): it would write one file for both. During an upgrade, the
+old instance checks, and a new one that refuses the file says so in its
+reload's result, keeping its config, as the doc says.
+
+Instances refuse writes of their own meanwhile: `burrow migrate` sets
+itself as each one's front door (`PUT /migration {"pid": N}`, on the
+socket only), every 250 ms for instances started later. An instance
+watches that pid through a pidfd, looked at as a write comes, so a
+`burrow migrate` killed by -9 leaves nothing stuck. At SIGTERM it clears
+them. `GET /instance` gives `front_door_pid` and `config_file`.
+
+`tools/check-front-door.sh` (io_uring and std's threads): the front door
+set on each instance; their writes refused on the socket and the TCP port
+(409, saying why), a reload still taken, `?check` answering and writing
+nothing; a merge patch through the front door written once (FILE.prev
+kept), reloaded by both, both running it; the same patch again "no
+change", the file untouched; an invalid change 400 from the check, the
+file untouched; a restart-only key reported; a remap rule added (both
+serve it) and removed; an instance started later set and reloaded with
+the others; another config file refused; and once `burrow migrate` is
+stopped, or killed by -9, writes taken by the instance again.
+
+An instance that is alive but not answering (stopped with SIGSTOP in
+the check) is reported in `reload_failed`, `status` null, the others
+reloaded; a dead instance's socket left behind is skipped. A write with
+a failed reload still answers 200 (docs/management.md says why).
+
+Gaps, as built:
+
+- An instance started during a migration takes writes of its own until
+  the 250 ms loop reaches it, and longer if an instance is not answering
+  (the loop waits each call's 5 s).
+- A relative `remap_rules_file` is resolved against the checking
+  instance's working directory (its `path` is absolute), so instances
+  started from different directories would reload different remap
+  files. Only the config file itself is compared.
+- How long a reload takes against the 5 s a call has is not measured
+  (a large rules file, many certificates).
+
+Not yet: the TCP management port's hand-over (step 8's last piece; the
+front door must check the Host as the instances do before it listens on
+TCP, as it passes requests on with `Host: localhost`); an instance
+refusing a reload is not exercised (it needs a config one version
+accepts and another refuses); strix-agent.
 
 ## Steps
 
