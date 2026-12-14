@@ -46,6 +46,12 @@ pub const Config = struct {
     /// as any rule is, is how it is reached from elsewhere. A second
     /// burrow on the machine needs another port (or 0).
     management_port: u16 = 9900,
+    /// Where a burrow started with `-instance NAME` puts its management
+    /// socket: INSTANCE_DIR/NAME/manage.sock (the NAME directory made if
+    /// missing, mode 0750; the socket 0660). The same API as the
+    /// management port, for `burrow migrate` and the operator
+    /// (docs/shared-cache.md). Taken up only at a restart.
+    instance_dir: []const u8 = "/run/burrow",
     remap_rules_file: []const u8 = "remap.zon",
     /// The directory remap.zon's plugins load from (docs/plugins.md); ""
     /// for no plugins. Taken up only at a restart, so a change to the

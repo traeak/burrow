@@ -984,6 +984,47 @@ content), so the ext4 workarounds above are not pursued.
 - An older binary stops replay at a `reserved` or `skip` record, and
   takes a filed `reserved` entry for a damaged one (a miss, dropped).
 
+## Status (management sockets, 2026-12-13)
+
+The first piece of the management side: each instance's own socket,
+as "Management ports" describes. Built:
+
+- `-instance NAME`: the burrow answers its management API on
+  `INSTANCE_DIR/NAME/manage.sock` as well (`instance_dir`, default
+  `/run/burrow`), the directory 0750 and the socket 0660. The socket is
+  bound before anything else is opened, so a second burrow with the
+  same name is refused first. A stale one is replaced, a file that is
+  not a socket is left alone, and the socket is removed at stop.
+  `src/listen.zig`'s `clearStaleUnix` does the stale check for the
+  cache process's socket too.
+- `GET /instance`, on the socket and the port: name, pid, the socket's
+  path, the port, and the cache protocol's version. This is what `burrow
+  migrate` will build its table from. A version of the binary is not
+  there yet: burrow has none to report (build.zig.zon says 0.0.0).
+- `-management-port PORT` overrides the config's port (0 for none):
+  the instance a migration starts holds no port, since the TCP port
+  moves only through `burrow migrate`.
+- `tools/check-instances.sh`: two instances, their identities on the
+  socket and the port, the modes, the API on the socket, a config change
+  through it, the refusals (the same name, the same port, a bad name or
+  port, a file in the way, a missing `instance_dir`, a path too long for
+  a socket), a killed instance's socket replaced, and the sockets gone
+  at stop, with clients holding connections to it. It passes on
+  io_uring and on std's threads.
+- The socket is bound at the very start, so connections queue until the
+  burrow serves (after its stores are opened and replayed): `burrow
+  migrate` waits for an answer, not for the file.
+
+Not yet: two burrows from one config (they share the client ports:
+reuseport and BPF, step 8); the TCP port's hand-over to `burrow
+migrate`; config writes refused on an instance's socket during a
+migration (409); `POST /retire` and idle (step 7); the instance's name
+in the stats and the access log; the cache process's own socket for
+its stats and commands. Two burrows started at the same moment under
+one name can each take the other's socket for stale and remove it (the
+cache process's socket has the same gap); a lock file in `DIR/NAME`
+would close it.
+
 ## Steps
 
 Decided 2026-12-12: the cache process first, shared by burrows that

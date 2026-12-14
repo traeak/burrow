@@ -40,6 +40,7 @@ zig build test                     # unit tests
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
 tools/check-management.sh          # the management port, end to end
+tools/check-instances.sh           # -instance: the management socket, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
 tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd
@@ -882,7 +883,9 @@ burrow listens on 127.0.0.1 at `management_port` (burrow.zon; default
 the config and remap rules read and changed over HTTP in JSON. A change
 is checked as a reload would load it, written back to the file in its
 own format (ZON or JSON; the old one kept as `FILE.prev`), and then takes
-effect, so the files and the running config agree. See
+effect, so the files and the running config agree. A burrow started with
+`-instance NAME` answers the same API on a Unix socket as well,
+`/run/burrow/NAME/manage.sock` (`instance_dir`). See
 [docs/management.md](docs/management.md).
 
 ```sh

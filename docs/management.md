@@ -11,7 +11,57 @@ it changes, so a restart, or a `SIGHUP`, keeps it.
 ```
 
 Each burrow on a machine needs its own port: a second one started with
-the default fails to start, saying the port is in use.
+the default fails to start, saying the port is in use. The command line's
+`-management-port PORT` overrides the config's (0 for none), for a
+second burrow run from the same config.
+
+## An instance's socket
+
+A burrow started with `-instance NAME` answers the same API on a Unix
+socket as well, `INSTANCE_DIR/NAME/manage.sock`, with `instance_dir` in
+burrow.zon (`/run/burrow` by default; taken up at a restart). This is
+how `burrow migrate` will reach each instance (docs/shared-cache.md,
+"Management ports"), and how the operator reaches one alone:
+
+```sh
+burrow -cfg conf/burrow.zon -instance blue
+curl -s --unix-socket /run/burrow/blue/manage.sock http://localhost/instance
+```
+
+```json
+{
+  "name": "blue",
+  "pid": 4242,
+  "management_socket": "/run/burrow/blue/manage.sock",
+  "management_port": 9900,
+  "cache_protocol": 4
+}
+```
+
+- burrow makes the `NAME` directory (mode 0750) if it is missing;
+  `instance_dir` itself must be there (systemd's `RuntimeDirectory=burrow`
+  makes `/run/burrow`). The socket is mode 0660: the file's owner and
+  group may use it, no one else.
+- A name is 1 to 64 letters, digits, `-`, `_` or `.`.
+- A socket another burrow answers on is refused at start, before
+  anything else is opened. One left by a burrow that was killed is
+  replaced, and anything at the path that is not a socket is left alone
+  (burrow refuses to start). The socket is removed when burrow stops
+  cleanly; one left by a crash, or by a start that failed later on, is
+  replaced at the next start.
+- The socket is bound at the very start, but answers only once burrow is
+  serving (after its disk stores are opened): wait for an answer, not
+  for the file.
+- The socket checks the Host as the port does: `curl --unix-socket`
+  sends `localhost`.
+- `GET /instance` answers on the port too: `name` is null for a burrow
+  run without `-instance`, and `management_port` null for one without a
+  port. `cache_protocol` is the version of the protocol it speaks to a
+  cache process (docs/shared-cache.md). `GET /config/effective` shows
+  the port the burrow holds, `-management-port` included.
+
+For now two burrows can't run from one config: they would share the
+client ports, which waits for reuseport and BPF steering.
 
 ## Endpoints
 
@@ -30,6 +80,7 @@ the default fails to start, saying the port is in use.
 | `PUT /remap/rules/NAME` | replace it in place, or add it after the others |
 | `DELETE /remap/rules/NAME` | remove it |
 | `POST /reload` | read the files again, as `SIGHUP` does |
+| `GET /instance` | which burrow this is: name, pid, socket and port ([below](#an-instances-socket)) |
 
 `GET /config` and `GET /remap` return what `PUT` takes, so a whole
 file can be read, edited and put back. In a merge patch, a key set to

@@ -20,6 +20,11 @@
 //!   PUT    /remap/rules/NAME    replace it, or add it after the others
 //!   DELETE /remap/rules/NAME    remove it
 //!   POST   /reload              read the files again (as SIGHUP)
+//!   GET    /instance            which burrow this is: name, pid, sockets
+//!
+//! A burrow started with `-instance NAME` answers the same API on a Unix
+//! socket of its own as well (docs/shared-cache.md, "Management ports"),
+//! whose file mode decides who may use it.
 //!
 //! A change is checked as burrow would load it, written to the file in
 //! its own format (ZON or JSON; comments are not kept, the old file is
@@ -49,10 +54,22 @@ const timeout_ms = 30_000;
 /// idle connection by default (30 s), so a proxy in front closes first.
 const idle_ms = 120_000;
 
+/// Which burrow answers: `GET /instance`, on its port and its socket.
+pub const Identity = struct {
+    /// `-instance NAME`; null for a burrow run without one.
+    name: ?[]const u8 = null,
+    pid: i32,
+    /// The management socket's path, if it has one.
+    socket: ?[]const u8 = null,
+    /// The TCP management port it holds; 0 for none.
+    port: u16 = 0,
+};
+
 pub const Management = struct {
     control: *Control,
     listener: net.Server,
     watchdog: *watchdog.Watchdog,
+    identity: *const Identity,
     active: std.atomic.Value(u32) = .init(0),
     conns: Io.Group = .init,
     accept_future: ?Io.Future(void) = null,
@@ -184,6 +201,20 @@ pub const Management = struct {
             if (method != .GET and method != .HEAD) return notAllowed(arena, "GET, HEAD");
             return .{ .body = try c.handler.statsJson(arena) };
         }
+        if (std.mem.eql(u8, path, "/instance")) {
+            if (method != .GET and method != .HEAD) return notAllowed(arena, "GET, HEAD");
+            const id = m.identity;
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try std.json.Stringify.value(.{
+                .name = id.name,
+                .pid = id.pid,
+                .management_socket = id.socket,
+                .management_port = if (id.port == 0) null else @as(?u16, id.port),
+                .cache_protocol = @import("cache_proto.zig").version,
+            }, .{ .whitespace = .indent_2 }, &out.writer);
+            try out.writer.writeByte('\n');
+            return .{ .body = out.written() };
+        }
         if (std.mem.eql(u8, path, "/reload")) {
             if (method != .POST) return notAllowed(arena, "POST");
             return outcomeAnswer(arena, c.reloadFiles(arena));
@@ -193,7 +224,10 @@ pub const Management = struct {
             const l = c.handler.acquire();
             defer l.release();
             var out: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(live.inEffect(c.running, &l.cfg), .{ .whitespace = .indent_2 }, &out.writer);
+            var eff = live.inEffect(c.running, &l.cfg);
+            // The port it holds: -management-port overrides the file's.
+            eff.management_port = m.identity.port;
+            try std.json.Stringify.value(eff, .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
@@ -252,7 +286,8 @@ pub const Management = struct {
         \\    "GET /config", "GET /config/effective", "PUT /config", "PATCH /config",
         \\    "GET /remap", "PUT /remap", "PATCH /remap",
         \\    "GET /remap/rules/NAME", "PUT /remap/rules/NAME", "DELETE /remap/rules/NAME",
-        \\    "POST /reload"
+        \\    "POST /reload",
+        \\    "GET /instance"
         \\  ]
         \\}
         \\

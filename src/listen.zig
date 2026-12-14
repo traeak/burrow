@@ -75,3 +75,63 @@ test "listens on IPv6" {
     };
     s.deinit(io);
 }
+
+pub const UnixError = error{
+    /// Another process answers on the path.
+    SocketInUse,
+    /// Something other than a socket is at the path; it is left alone.
+    NotASocket,
+    NameTooLong,
+} || net.UnixAddress.ListenError;
+
+/// Makes `path` free for a Unix socket: one that answers is another
+/// process's (`error.SocketInUse`), one that does not was left by a
+/// process that is gone and is removed, and anything but a socket is
+/// not touched (`error.NotASocket`).
+pub fn clearStaleUnix(io: Io, path: []const u8) error{ SocketInUse, NotASocket, NameTooLong }!void {
+    const addr = net.UnixAddress.init(path) catch return error.NameTooLong;
+    if (addr.connect(io)) |s| {
+        s.close(io);
+        return error.SocketInUse;
+    } else |_| {}
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return;
+    if (st.kind != .unix_domain_socket) return error.NotASocket;
+    Io.Dir.cwd().deleteFile(io, path) catch {};
+}
+
+/// Listens on a Unix socket at `path`, after `clearStaleUnix`, and sets
+/// its mode to `mode`: who may connect is decided by the file's
+/// permissions, not by the process's umask.
+pub fn unix(io: Io, path: []const u8, mode: std.posix.mode_t) UnixError!net.Server {
+    try clearStaleUnix(io, path);
+    const addr = net.UnixAddress.init(path) catch return error.NameTooLong;
+    var server = try addr.listen(io, .{});
+    errdefer server.deinit(io);
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
+    if (c.chmod(z, mode) != 0) return error.AccessDenied;
+    return server;
+}
+
+test "a Unix socket: its mode set, a live one refused, a stale one replaced, a file left alone" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/m.sock", .{dir_buf[0..dir_len]});
+    defer std.testing.allocator.free(path);
+
+    var first = try unix(io, path, 0o600);
+    const st = try Io.Dir.cwd().statFile(io, path, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    try std.testing.expectError(error.SocketInUse, unix(io, path, 0o600));
+    first.deinit(io); // the file stays: stale now
+    var second = try unix(io, path, 0o660);
+    second.deinit(io);
+
+    try Io.Dir.cwd().deleteFile(io, path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "x" });
+    try std.testing.expectError(error.NotASocket, unix(io, path, 0o600));
+    try std.testing.expectEqualStrings("x", try Io.Dir.cwd().readFile(io, path, &dir_buf));
+}

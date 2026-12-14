@@ -7,7 +7,7 @@ const Io = std.Io;
 const burrow = @import("burrow");
 
 const usage =
-    \\usage: burrow -cfg FILE
+    \\usage: burrow -cfg FILE [-instance NAME] [-management-port PORT]
     \\       burrow cache -cfg FILE [-socket PATH]
     \\       burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
@@ -34,6 +34,12 @@ const usage =
     \\stores of FILE's .disk and serves them on .disk.socket, to burrows whose
     \\.disk.socket names it. With several disk tiers on cache processes, one
     \\serves one: -socket PATH picks the tier whose .socket is PATH.
+    \\
+    \\-instance NAME names this burrow (docs/shared-cache.md): it answers the
+    \\management API on a Unix socket as well, INSTANCE_DIR/NAME/manage.sock
+    \\(.instance_dir, /run/burrow by default). -management-port overrides
+    \\FILE's .management_port (0 for none), for a burrow whose instance is
+    \\reached on its socket alone.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -110,6 +116,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "cache")) return cacheMain(gpa, io, arena, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
+    var instance: ?[]const u8 = null;
+    var port_override: ?u16 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -117,6 +125,15 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i == args.len) fatal("-cfg needs a file", .{});
             cfg_path = args[i];
+        } else if (std.mem.eql(u8, a, "-instance")) {
+            i += 1;
+            if (i == args.len) fatal("-instance needs a name", .{});
+            if (!instanceNameOk(args[i])) fatal("-instance '{s}': a name is 1 to 64 letters, digits, '-', '_' or '.', and not '.' or '..'", .{args[i]});
+            instance = args[i];
+        } else if (std.mem.eql(u8, a, "-management-port")) {
+            i += 1;
+            if (i == args.len) fatal("-management-port needs a port", .{});
+            port_override = std.fmt.parseInt(u16, args[i], 10) catch fatal("-management-port '{s}': not a port", .{args[i]});
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             std.debug.print("{s}", .{usage});
             return;
@@ -132,6 +149,21 @@ pub fn main(init: std.process.Init) !void {
             fatal("config '{s}': {s}", .{ cfg_path.?, cdiag.message }),
         else => fatal("config '{s}': {s}", .{ cfg_path.?, @errorName(err) }),
     };
+
+    // An instance's management socket, before anything else is opened or
+    // bound: a name another burrow answers as is refused first.
+    const mport = port_override orelse cfg.management_port;
+    var identity: burrow.management.Identity = .{
+        .name = instance,
+        .pid = std.os.linux.getpid(),
+        .port = mport,
+        .socket = if (instance) |name| try instanceSocket(arena, cfg.instance_dir, name) else null,
+    };
+    const unix_listener: ?Io.net.Server = if (identity.socket) |path| burrow.listen.unix(io, path, 0o660) catch |err| switch (err) {
+        error.SocketInUse => fatal("instance '{s}': another burrow answers on '{s}'", .{ instance.?, path }),
+        error.NotASocket => fatal("instance '{s}': '{s}' is there and is not a socket", .{ instance.?, path }),
+        else => fatal("instance '{s}': listening on '{s}': {s}", .{ instance.?, path, @errorName(err) }),
+    } else null;
 
     // The default memory cache. The caches are set up once: changing them
     // takes a restart.
@@ -305,13 +337,21 @@ pub fn main(init: std.process.Init) !void {
         .counters = &counters,
         .serving_https = tls_listener != null,
     };
+    // The management port, and with -instance the Unix socket answering
+    // the same API (bound above). A burrow may have either, both, or neither.
     var management: ?burrow.management.Management = null;
-    if (cfg.management_port != 0) {
-        const ml = burrow.management.Management.listen(io, cfg.management_port) catch |err|
-            fatal("listening on 127.0.0.1:{d} (management_port): {s}", .{ cfg.management_port, @errorName(err) });
-        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog };
+    if (mport != 0) {
+        const ml = burrow.management.Management.listen(io, mport) catch |err|
+            fatal("listening on 127.0.0.1:{d} (management_port): {s}", .{ mport, @errorName(err) });
+        management = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity };
         management.?.start(io) catch |err| fatal("cannot start the management port: {s}", .{@errorName(err)});
-        std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{cfg.management_port});
+        std.debug.print("burrow: management on 127.0.0.1:{d}\n", .{mport});
+    }
+    var management_unix: ?burrow.management.Management = null;
+    if (unix_listener) |ml| {
+        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity };
+        management_unix.?.start(io) catch |err| fatal("cannot start the management socket: {s}", .{@errorName(err)});
+        std.debug.print("burrow: instance '{s}', management on '{s}'\n", .{ instance.?, identity.socket.? });
     }
 
     while (burrow.signals.stops() == 0) {
@@ -319,6 +359,10 @@ pub fn main(init: std.process.Init) !void {
         if (burrow.signals.takeReload()) reload(&ctl);
     }
     if (management) |*m| m.stop(io);
+    if (management_unix) |*m| {
+        m.stop(io);
+        Io.Dir.cwd().deleteFile(io, identity.socket.?) catch {};
+    }
 
     const timeout_ms = handler.live.cfg.shutdown_timeout_ms;
     std.debug.print("burrow: shutting down: {d} connection(s) open; waiting up to {d} ms for requests in progress\n", .{ server.activeConnections(), timeout_ms });
@@ -356,6 +400,48 @@ pub fn main(init: std.process.Init) !void {
             }
         },
     }
+}
+
+/// An instance's name, as it appears in a path: no '/', no "." or "..",
+/// nothing a shell or a unit file would need to quote.
+fn instanceNameOk(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |ch| switch (ch) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
+        else => return false,
+    };
+    return true;
+}
+
+test instanceNameOk {
+    try std.testing.expect(instanceNameOk("blue"));
+    try std.testing.expect(instanceNameOk("v1.2_b-3"));
+    try std.testing.expect(!instanceNameOk(""));
+    try std.testing.expect(!instanceNameOk(".."));
+    try std.testing.expect(!instanceNameOk("a/b"));
+    try std.testing.expect(!instanceNameOk("a b"));
+    const long: [65]u8 = @splat('x');
+    try std.testing.expect(!instanceNameOk(&long));
+}
+
+/// DIR/NAME/manage.sock, making DIR/NAME (mode 0750) if it is missing;
+/// DIR itself must be there (the service manager's runtime directory).
+fn instanceSocket(arena: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+    const sub = try std.fs.path.join(arena, &.{ dir, name });
+    const path = try std.fs.path.join(arena, &.{ sub, "manage.sock" });
+    if (path.len >= @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len)
+        fatal("instance '{s}': the socket path '{s}' is too long for a Unix socket; set a shorter .instance_dir", .{ name, path });
+    const z = try arena.dupeSentinel(u8, sub, 0);
+    // The mode set after, as mkdir's is less the umask.
+    if (std.c.mkdir(z, 0o750) == 0) {
+        if (std.c.chmod(z, 0o750) != 0) fatal("instance '{s}': setting the mode of '{s}'", .{ name, sub });
+    } else switch (std.posix.errno(-1)) {
+        .EXIST => {},
+        .NOENT => fatal("instance '{s}': .instance_dir '{s}' is missing", .{ name, dir }),
+        else => |e| fatal("instance '{s}': making '{s}': {s}", .{ name, sub, @tagName(e) }),
+    }
+    return path;
 }
 
 /// `burrow cache -cfg FILE [-socket PATH]`: the cache process. Opens the
@@ -415,13 +501,11 @@ fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []c
     // A socket left by a cache process that is gone is replaced; one that
     // answers is another cache process's. Anything else at the path is
     // not touched.
-    if (addr.connect(io)) |s| {
-        s.close(io);
-        fatal("cache: a cache process already answers on '{s}'", .{dc.socket});
-    } else |_| if (Io.Dir.cwd().statFile(io, dc.socket, .{})) |st| {
-        if (st.kind != .unix_domain_socket) fatal("cache: '{s}' (.disk.socket) is there and is not a socket", .{dc.socket});
-        Io.Dir.cwd().deleteFile(io, dc.socket) catch {};
-    } else |_| {}
+    burrow.listen.clearStaleUnix(io, dc.socket) catch |err| switch (err) {
+        error.SocketInUse => fatal("cache: a cache process already answers on '{s}'", .{dc.socket}),
+        error.NotASocket => fatal("cache: '{s}' (.disk.socket) is there and is not a socket", .{dc.socket}),
+        error.NameTooLong => unreachable, // UnixAddress.init took it above
+    };
 
     const opened = try openDiskSet(gpa, io, arena, cfg, dc, where, true);
     var stopped = false;
