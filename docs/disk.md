@@ -70,12 +70,10 @@ told `-force`.
 A block device is opened with `O_EXCL`. The kernel then refuses a device
 that is mounted or part of a RAID or LVM volume (`DeviceBusy`, never
 waited for), and holds the claim against them while burrow has it open.
-burrow locks it with `flock`, as it locks a file. Both belong to the open
-file description, so a burrow holding the store's passed fd
-(docs/shared-cache.md) holds both. When the exclusive open is refused,
-the lock tells the two cases apart: held means a burrow has the store
-(`InUse`, which a cache process waits for); free means something else
-has claimed the device. A lock held after the exclusive open succeeded
+burrow locks it with `flock`, as it locks a file; both belong to the
+open file description. When the exclusive open is refused, the lock
+tells the two cases apart: held means a burrow has the store (`InUse`);
+free means something else has claimed the device. A lock held after the exclusive open succeeded
 is not a burrow's: it is udev's, which holds a shared lock while it
 probes a device after any process closes it from writing (a format,
 burrow's own close as it stops). That is waited for, up to a second;
@@ -521,8 +519,7 @@ refusals above are checked too.
      burrow formats over it); a second open and a format refused as
      `InUse` while burrow has it; objects back after a reopen, from the
      checkpoint and replayed;
-   - `tools/check-disk.sh` with `BURROW_TEST_DEVICE` (in process,
-     `--remote`, and `--remote` on threads), and
+   - `tools/check-disk.sh` with `BURROW_TEST_DEVICE`, and
      `tools/check-disk-set.sh` with `BURROW_TEST_DEVICES` (two stores on
      the devices, reached through symlinks): all pass.
 4. Updates and tombstones. Done: `Store.putUpdate` (with `refOf`, which
