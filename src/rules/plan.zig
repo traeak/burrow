@@ -998,8 +998,12 @@ pub fn opChange(plan: Plan, op: Op) Change {
 const NoCaseContext = struct {
     pub fn hash(_: NoCaseContext, name: []const u8) u64 {
         var h = std.hash.Wyhash.init(0);
-        for (name) |ch| {
-            h.update(&.{std.ascii.toLower(ch)});
+        var buf: [64]u8 = undefined;
+        var rest = name;
+        while (rest.len != 0) {
+            const n = @min(rest.len, buf.len);
+            h.update(std.ascii.lowerString(&buf, rest[0..n]));
+            rest = rest[n..];
         }
         return h.final();
     }
@@ -2684,4 +2688,21 @@ test "markRepeatedReads marks reads repeated before a change, in any case" {
         defer std.testing.allocator.free(flags);
         try std.testing.expectEqualSlices(CacheFlags, c.expected, flags);
     }
+}
+
+test "NoCaseContext hashes names that differ only in case alike, past its chunk size" {
+    const ctx: NoCaseContext = .{};
+    const lower: [102]u8 = "x-".* ++ @as([100]u8, @splat('a'));
+    var mixed = lower;
+    mixed[0] = 'X';
+    for (mixed[2..], 0..) |*ch, i| {
+        if (i % 2 == 1) {
+            ch.* = 'A';
+        }
+    }
+    var other = lower;
+    other[101] = 'b';
+    try std.testing.expect(ctx.eql(&lower, &mixed));
+    try std.testing.expectEqual(ctx.hash(&lower), ctx.hash(&mixed));
+    try std.testing.expect(ctx.hash(&lower) != ctx.hash(&other));
 }

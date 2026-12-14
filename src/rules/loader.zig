@@ -636,7 +636,20 @@ const Lowerer = struct {
         return self.fail(token, method ++ "() is only available in read_response and send_response, which have a response", .{});
     }
 
+    /// The source text of token. A plain identifier, the commonest token the
+    /// lowerer reads, ends at its first character that can't continue a
+    /// name; tokenSlice runs the tokenizer to find that, which loading many
+    /// rules pays for on every name.
     fn tokenText(self: *const Lowerer, token: TokenIndex) []const u8 {
+        const source = self.tree.source;
+        const start = self.tree.tokenStart(token);
+        if (self.tree.tokenTag(token) == .identifier and (std.ascii.isAlphabetic(source[start]) or source[start] == '_')) {
+            var end = start + 1;
+            while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') {
+                end += 1;
+            }
+            return source[start..end];
+        }
         return self.tree.tokenSlice(token);
     }
 
@@ -877,9 +890,9 @@ const Lowerer = struct {
         return self.tokenIs(self.tree.nodeMainToken(lhs), self.dsl_name orelse "burrow") and self.tokenIs(field, member);
     }
 
-    /// Whether identifier token is text. Unlike tokenText, it doesn't run
-    /// the tokenizer to find where the token ends, which matters on paths
-    /// that test every call against several names.
+    /// Whether identifier token is text. It compares in place without
+    /// finding where the token ends, which matters on paths that test every
+    /// call against several names.
     fn tokenIs(self: *const Lowerer, token: TokenIndex, text: []const u8) bool {
         const rest = self.tree.source[self.tree.tokenStart(token)..];
         if (!std.mem.startsWith(u8, rest, text)) {
@@ -938,6 +951,15 @@ const Lowerer = struct {
             return self.failNode(node, "expected a string literal", .{});
         }
         const token = self.tree.nodeMainToken(node);
+        // A literal without escapes is its source text between the quotes,
+        // which the arena already holds for as long as the rules.
+        const source = self.tree.source;
+        const start = self.tree.tokenStart(token) + 1;
+        if (std.mem.indexOfAnyPos(u8, source, start, "\"\\\n")) |end| {
+            if (source[end] == '"') {
+                return source[start..end];
+            }
+        }
         return std.zig.string_literal.parseAlloc(self.a, self.tokenText(token)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return self.fail(token, "invalid escape sequence in string literal", .{}),
@@ -1417,7 +1439,7 @@ const Lowerer = struct {
     fn lowerTest(self: *Lowerer, node: Node.Index) Error!Op {
         var buf: [1]Node.Index = undefined;
         const call = self.tree.fullCall(&buf, node).?;
-        const args = try self.a.dupe(Node.Index, call.ast.params);
+        const args = call.ast.params;
         const subject_node, const method_token = try self.methodCall(call.ast.fn_expr);
         const method = self.tokenText(method_token);
         // req.header("A") alone reads a value but tests nothing.
@@ -1944,7 +1966,7 @@ const Lowerer = struct {
         var buf: [1]Node.Index = undefined;
         const call = self.tree.fullCall(&buf, node) orelse
             return self.failNode(node, "expected header(...), method(), path(), host() or status()", .{});
-        const args = try self.a.dupe(Node.Index, call.ast.params);
+        const args = call.ast.params;
         const recv, const method_token = try self.methodCall(call.ast.fn_expr);
         if (self.isDslMember(call.ast.fn_expr, "cacheStatus")) {
             try self.expectArgs(method_token, args, 0);
@@ -2013,7 +2035,7 @@ const Lowerer = struct {
     fn lowerCallStatement(self: *Lowerer, node: Node.Index) Error!void {
         var buf: [1]Node.Index = undefined;
         const call = self.tree.fullCall(&buf, node).?;
-        const args = try self.a.dupe(Node.Index, call.ast.params);
+        const args = call.ast.params;
         const recv, const method_token = try self.methodCall(call.ast.fn_expr);
         const method = self.tokenText(method_token);
         const token = self.tree.firstToken(node);
