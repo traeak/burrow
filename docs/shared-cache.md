@@ -541,27 +541,178 @@ runs: shareable ports, then its stores handed to a cache process, then
 
 ## Upgrading the cache process without losing the disk tier
 
-The disk tier keeps answering throughout. A new cache process takes the
-store over from the old one, catching up first, as recovery does:
+The disk tier keeps answering throughout: a new cache process takes
+the stores over from the running one. (First written as a read-only
+open of the stores, following the log, with an fcntl lock deciding the
+writer. Revised 2026-12-14, below: the store's own lock cannot change
+hands that way, as a block device is opened exclusively, and following
+the log cannot rebuild an index whose removals are partly in memory.)
 
-1. The new cache process opens the store read-only and loads the newest
-   checkpoint and the records after it, while the old one keeps
-   writing.
-2. It goes on following the log: each record carries its seq and checks
-   itself, so the new process reads what the old one writes, as replay
-   does, and stays close behind.
-3. The hand-over: the old process stops taking writes (stores queue in
-   the burrows meanwhile), finishes the write in progress, and writes a
-   checkpoint. The new one reads the last records and becomes the
-   writer. A lock on the store (an fcntl lock) makes sure only one
-   process ever writes it.
-4. burrows reconnect to the new process. Reads go on meanwhile: the
-   records do not move, and both processes can answer lookups from the
-   same log while the writer changes hands.
+**The stores' files are passed, not opened.** The new process
+(`burrow cache -cfg FILE -take-over`) connects to the running one's
+socket and says it is its successor; the old one passes its stores'
+files (SCM_RIGHTS) once it has stopped writing. The lock and a
+device's exclusive claim belong to the open file, so they pass with
+it: no other process can open the stores meanwhile. As the kernel no
+longer tells the two apart, burrow does: the old process's `frozen`
+message is the only thing that lets the new one write, and it is
+irrevocable. Until it, any failure ends the new process (it never
+promotes itself); after it, the old one writes nothing.
 
-Stores are paused only for step 3, about one write and one checkpoint.
-To check: how long a checkpoint takes for a large store, since the
-writer waits for it.
+**Steps** (first slice: a final checkpoint, not yet following the log):
+
+1. The new process connects and asks (`successor`, a version of its
+   own: the two are different versions by definition). The old one
+   checks the new one's stores are its own (store ids).
+2. The old one tells every burrow `hold`: a burrow stops sending keeps,
+   freshens and drops (held, in order, as while a connection is down:
+   past its bounds a keep is dropped into the dirty list), and answers
+   `holding`. Finds go on. A find of a key with a change held is a
+   miss here (the change is not in the store yet).
+3. The old one drains: its queue and tombstones written, open
+   reservations settled (or, after a bound, forgotten as at a stop:
+   their space stays passed by the writer).
+4. `frozen`: the old one stops its writers, writes a checkpoint, and
+   passes the stores' files and the limits' memfd with the store ids
+   and the head and seq it froze at. From here it writes nothing, and
+   still answers finds from its frozen index (located records are
+   checked as ever, against the limits the new one now writes).
+5. The new one opens the stores from the files (the checkpoint, no
+   replay to speak of), mirrors the limits into the memfd it was given
+   (its own shared index, a new memfd), and listens on a new socket
+   path it renames over the old one (atomic: a burrow connecting finds
+   one or the other). It says `serving`.
+6. The old one tells every burrow `moved`. A burrow sends nothing more
+   on that connection; once everything it sent there is answered, it
+   ends it without failing or forgetting anything, connects to the path
+   (the new process) at once, and sends what it held there, in order.
+   A find made meanwhile waits for the new connection rather than
+   missing, and the shared index is not read meanwhile (the old
+   process's is frozen, and may still hold a key the new one has
+   dropped since).
+7. Once no burrow is left on it, or after a bound (then it ends the
+   ones left, which reconnect as after any end), the old one closes the
+   stores' files and exits.
+
+**What is not lost.** A hit from the disk tier, except a key a burrow
+changed during the hand-over (a miss, the object usually in its memory
+cache). A drop: held, then sent to the new process, its tombstone
+waited for as ever (so an invalidation waits out the hand-over). A
+keep may be dropped if held past the burrow's queue bound (then its key
+is dropped, as when a connection is down). A drop through one burrow
+on the new process while another is still on the old one: the new
+process answers drops only once the old one says every burrow has left
+it (or after 1.5 s: the old one disconnects burrows still there after
+1 s), and a burrow's memory cache forgets everything as each of its
+connections ends, a find read before not promoted after (the
+connection's end bumps an epoch the hit's generation carries); so a
+drop answered is in no burrow's memory, nor put back.
+
+**The pause** is steps 2 to 5 for writes (the drain, the checkpoint,
+the new process loading it), none for reads. To measure: a checkpoint
+and its load for a large store. If it is long, the new process follows
+the log before step 4 (through files the old one passes early, read
+only until `frozen`), and `frozen` then
+carries the old index's count and a digest, checked against what it
+followed, the checkpoint as the fallback.
+
+Kills: the old one killed before `frozen` leaves the new one without
+stores (it exits; burrows reconnect to a cache process the service
+manager starts, which opens the stores as after any crash). After
+`frozen`, the new one is the writer; the old one killed only ends its
+connections early. The new one killed after `frozen` is a crash of the
+cache process, as today.
+
+## Status (step 9, upgrading the cache process, first slice, 2026-12-14)
+
+Built as "Upgrading the cache process" says, with a final checkpoint
+(not yet following the log): `burrow cache -cfg FILE -take-over`.
+
+- **The old process** (`Server.handOver`, on the successor's
+  connection): checks the successor's stores are its own in its order
+  (the limits are by that order), tells burrows `hold` and waits for
+  `holding` (1 s; one that does not answer is disconnected), drains its
+  queue (5 s), forgets reservations still open (as at a stop), freezes
+  its stores (`DiskSet.freeze`: writers stopped, a checkpoint, the
+  files kept open for reads) and passes them with the limits' memfd in
+  `frozen`. From `frozen` a change ends its connection (the burrow
+  replays it as a drop on the new process); one that saw the phase
+  before is waited for (`Server.applying`) so it is written and in the
+  checkpoint; from `moved` a find of a
+  whole body misses (the new process writes over what it would read)
+  while locates still answer (their reads are checked against the
+  limits the new process writes, in the same memfd). It waits for
+  `serving` (30 s), tells burrows `moved`, waits for them to leave
+  (1 s, then disconnects the rest), tells the successor, and exits 0
+  without removing the socket's path. Frozen but not taken, it exits 1,
+  writing nothing.
+- **The new process** (`takeOverStores` in main.zig): asks, receives
+  the files, opens the set from them (`DiskSet.openFiles`, then
+  `Store.openFile`: the checkpoint, no replay), adopts the limits'
+  memfd, makes its own shared index, listens on PATH.take-over and
+  renames it over PATH, then says `serving`. It answers drops only once
+  the old process says its burrows have left (`predecessor_gone`).
+- **Burrows** (protocol 6: `hold`, `holding`, `moved`): `Conn.holding`
+  keeps changes in `out`, in order, while finds go on; `holding` is
+  sent after what the writer had taken already. `Conn.moving`: nothing
+  more is sent, the connection ends cleanly once all it sent is
+  answered (`clean_end`: nothing failed, the dirty list untouched),
+  and the next connects at once. Held or moving, a request waits up to
+  40 s (`handover_timeout_ms`) instead of 2: the pause is a checkpoint
+  and the successor's start.
+  Burrows speaking 4 or 5 are disconnected at `moved` (they reconnect
+  after their backoff, replaying their changes as drops).
+
+**Measured** (tools/check-cache-upgrade.sh, this machine, a 256 MiB
+store with 100 objects, two burrows under load): the old process held
+its burrows in 0.1 to 0.2 ms, drained in 0.1 to 0.2, froze (the
+checkpoint) at 8 to 35 ms, the new one served 3 ms later, and every
+burrow had moved 10 ms after that (20 to 50 ms in all). About 14,000
+requests during it: none failed, every body the origin's, no disk hit
+became an origin fetch, and 47 or 48 invalidations through one burrow,
+each fetched at once through the other, all came from the origin. The
+control (stop, then start) cost 64 to 184 origin fetches. To measure: a
+large store's checkpoint and its load, which are the pause for writes.
+
+**Found on the way:**
+
+- io_uring's `futexWake` asked the kernel to wake -1 waiters (the
+  count is an int; `Event.set` and `Condition.broadcast` pass
+  maxInt(u32)), which wakes only the first. Every set or broadcast
+  with several waiters woke one, the others sleeping to their timeout
+  or forever. Seen as drops waiting on the successor's gate past the
+  burrows' 2 s timeout. Fixed (clamped to maxInt(i32)), with a test.
+  burrow's io_uring.zig is a copy of std's: std's Io/Uring.zig (0.17.1) has it too.
+- A burrow moving read the shared index through the old process's
+  views, frozen: a key the new process had dropped meanwhile, its
+  record still whole, was served. Moving, it no longer reads it.
+
+**Checks:** tools/check-cache-upgrade.sh (above; passes 12 runs out of
+12 on io_uring, and on std's threads). With STORES=2, two stores of a
+set (`.paths`, `.state`) are handed over in their order, each opened
+with its objects. With TAKEOVER_PAUSE=3000 the successor sleeps 3 s
+between taking the stores and serving: burrows held past their 2 s
+request timeout fail nothing. Its last part kills the successor (-9)
+once it holds the stores: the old process ends with 1, and a cache
+process started then opens the stores with every object (the freeze's
+checkpoint). Unit tests: a successor without these stores, or with
+them in another order, is refused and the cache process goes on
+writing; one gone after `frozen` ends the cache process (`failed`),
+which then writes nothing, and a second successor meanwhile is
+refused.
+
+**Limits:** a successor that fails after `frozen` leaves no cache
+process running (the old one ends, as it must not write what the
+successor may have); a cache process started then opens the stores.
+Each burrow's memory cache forgets everything as it moves. Burrows
+speaking 4 or 5 are disconnected. A reservation the old process forgot
+(a burrow writing a body into it) is unknown to the new one, as at a
+stop: its space was passed by the write head, so only a body written
+a whole store's wrap late could land on another's.
+
+**Not yet:** following the log, to make the pause shorter than a
+checkpoint and its load; the first upgrade from b18c4a8 is still a
+stop and a start (its burrows speak 5).
 
 ## Customer separation (not built)
 

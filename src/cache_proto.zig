@@ -50,10 +50,11 @@ const std = @import("std");
 const Io = std.Io;
 const meta = @import("disk/meta.zig");
 
-pub const version: u16 = 5;
+pub const version: u16 = 6;
 /// The oldest version still spoken: a 4 is answered as before, without
-/// the shared index (`index`), so burrows of either version share a
-/// cache process during a migration.
+/// the shared index (`index`), a 5 without `hold` and `moved` (it is
+/// disconnected when the cache process hands over), so burrows of any
+/// of them share a cache process during a migration.
 pub const min_version: u16 = 4;
 
 /// Both ends' socket buffers (SO_SNDBUF, SO_RCVBUF), the kernel's limit
@@ -95,6 +96,14 @@ pub const Kind = enum(u8) {
     put = 10,
     /// A `put`'s body written (1) or not (0), with its id. Unanswered.
     written = 11,
+    /// From version 6, the answer to `hold` (its id): no keep, freshen,
+    /// drop, put or rewrite is sent from here.
+    holding = 12,
+    /// In place of a hello: a new cache process taking the stores over
+    /// (`Successor`, JSON; docs/shared-cache.md, "Upgrading the cache
+    /// process"). Then `serving`, once it serves on the socket's path.
+    successor = 32,
+    serving = 33,
 
     // The cache process's.
     hello_ok = 64,
@@ -118,6 +127,15 @@ pub const Kind = enum(u8) {
     /// (`shared_index.zig`), its memfd passed with it; an empty payload
     /// and no fd when there is none.
     index = 75,
+    /// From version 6: hold every change until `moved` (answer `holding`).
+    hold = 76,
+    /// From version 6: the stores have a new cache process, on the same
+    /// path: connect to it, send it what was held, and end this
+    /// connection once everything sent on it is answered.
+    moved = 77,
+    /// To a successor: `Frozen` (JSON), with the limits' memfd and the
+    /// stores' files. Nothing is written by this process from here.
+    frozen = 78,
     _,
 };
 
@@ -307,6 +325,25 @@ pub fn writePut(w: *Io.Writer, id: u64, key: []const u8, m: []const u8, body_len
 /// and whether bodies are checked against their CRCs.
 pub const Stores = struct {
     verify_bodies: bool,
+    store_ids: []const []const u8,
+};
+
+/// The successor exchange's own version: the two cache processes are of
+/// different versions by definition.
+pub const successor_version: u16 = 1;
+
+/// A successor's ask: its config's stores, in its order (hex ids; the
+/// stores it can read).
+pub const Successor = struct {
+    version: u16,
+    store_ids: []const []const u8,
+};
+
+/// The stores handed over, in the order of the files passed after the
+/// limits' memfd (the old process's order, which the new one keeps: the
+/// limits are by it).
+pub const Frozen = struct {
+    version: u16,
     store_ids: []const []const u8,
 };
 

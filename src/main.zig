@@ -8,7 +8,7 @@ const burrow = @import("burrow");
 
 const usage =
     \\usage: burrow -cfg FILE [-instance NAME] [-management-port PORT]
-    \\       burrow cache -cfg FILE [-socket PATH]
+    \\       burrow cache -cfg FILE [-socket PATH] [-take-over]
     \\       burrow migrate -cfg FILE [-socket PATH]
     \\       burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
@@ -35,6 +35,8 @@ const usage =
     \\stores of FILE's .disk and serves them on .disk.socket, to burrows whose
     \\.disk.socket names it. With several disk tiers on cache processes, one
     \\serves one: -socket PATH picks the tier whose .socket is PATH.
+    \\-take-over upgrades the cache process serving there: the new one is
+    \\handed its stores, and the old one ends once its burrows have moved.
     \\
     \\-instance NAME names this burrow (docs/shared-cache.md): it answers the
     \\management API on a Unix socket as well, INSTANCE_DIR/NAME/manage.sock
@@ -572,13 +574,25 @@ fn instanceSocket(arena: std.mem.Allocator, dir: []const u8, name: []const u8) !
 /// stores of one of the config's disk tiers (the one with a `.socket`, or
 /// with `.socket` PATH when several have one: a cache process per tier)
 /// and serves them on that socket until SIGTERM or SIGINT, then writes
-/// what is queued and checkpoints them.
+/// what is queued and checkpoints them. With `-take-over`, the stores are
+/// taken over from the cache process serving on the socket (it is
+/// upgraded: docs/shared-cache.md, "Upgrading the cache process").
 fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     var cfg_path: ?[]const u8 = null;
     var want_socket: ?[]const u8 = null;
+    var take_over = false;
+    // For tests: a pause after the stores are handed over, before opening
+    // them (the burrows held meanwhile).
+    var pause_ms: u32 = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "-cfg") or std.mem.eql(u8, args[i], "--cfg")) {
+        if (std.mem.eql(u8, args[i], "-take-over")) {
+            take_over = true;
+        } else if (std.mem.eql(u8, args[i], "-test-take-over-pause")) {
+            i += 1;
+            if (i == args.len) fatal("-test-take-over-pause needs milliseconds", .{});
+            pause_ms = std.fmt.parseInt(u32, args[i], 10) catch fatal("-test-take-over-pause: not a number of milliseconds", .{});
+        } else if (std.mem.eql(u8, args[i], "-cfg") or std.mem.eql(u8, args[i], "--cfg")) {
             i += 1;
             if (i == args.len) fatal("-cfg needs a file", .{});
             cfg_path = args[i];
@@ -620,23 +634,38 @@ fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []c
     };
     const dc = disk_cfgs[di];
     const where = try diskWhere(arena, disk_cfgs.len, di);
-    const addr = Io.net.UnixAddress.init(dc.socket) catch fatal("cache: .disk.socket '{s}' is too long", .{dc.socket});
+    // Checked before anything else: the path a burrow connects to.
+    _ = Io.net.UnixAddress.init(dc.socket) catch fatal("cache: .disk.socket '{s}' is too long", .{dc.socket});
 
-    // A socket left by a cache process that is gone is replaced; one that
-    // answers is another cache process's. Anything else at the path is
-    // not touched.
-    burrow.listen.clearStaleUnix(io, dc.socket) catch |err| switch (err) {
-        error.SocketInUse => fatal("cache: a cache process already answers on '{s}'", .{dc.socket}),
-        error.NotASocket => fatal("cache: '{s}' (.disk.socket) is there and is not a socket", .{dc.socket}),
-        error.NameTooLong => unreachable, // UnixAddress.init took it above
-    };
+    // Taking over: the stores' files from the cache process there, once
+    // it has frozen them; until then, anything amiss ends this process,
+    // which never writes them on its own.
+    var handed: ?TakenOver = null;
+    if (take_over) {
+        handed = takeOverStores(gpa, io, arena, dc) catch |err| fatal("cache: -take-over: {s}", .{@errorName(err)});
+        if (pause_ms != 0) try io.sleep(.fromMilliseconds(pause_ms), .awake);
+    } else {
+        // A socket left by a cache process that is gone is replaced; one
+        // that answers is another cache process's. Anything else at the
+        // path is not touched.
+        burrow.listen.clearStaleUnix(io, dc.socket) catch |err| switch (err) {
+            error.SocketInUse => fatal("cache: a cache process already answers on '{s}' (-take-over upgrades it)", .{dc.socket}),
+            error.NotASocket => fatal("cache: '{s}' (.disk.socket) is there and is not a socket", .{dc.socket}),
+            error.NameTooLong => unreachable, // UnixAddress.init took it above
+        };
+    }
 
-    const opened = try openDiskSet(gpa, io, arena, cfg, dc, where, true);
+    const opened = try openDiskSetWith(gpa, io, arena, cfg, dc, where, true, if (handed) |h| h.files else null);
     var stopped = false;
     defer if (!stopped) opened.set.stop();
 
     burrow.signals.install();
-    const listener = addr.listen(io, .{}) catch |err| fatal("cache: listening on '{s}': {s}", .{ dc.socket, @errorName(err) });
+    // Taking over, a path of its own first, renamed over the socket's
+    // once serving: a burrow connecting finds one process or the other.
+    const listen_path = if (handed != null) try std.fmt.allocPrint(arena, "{s}.take-over", .{dc.socket}) else dc.socket;
+    if (handed != null) Io.Dir.cwd().deleteFile(io, listen_path) catch {};
+    const listen_addr = Io.net.UnixAddress.init(listen_path) catch fatal("cache: '{s}' is too long", .{listen_path});
+    const listener = listen_addr.listen(io, .{}) catch |err| fatal("cache: listening on '{s}': {s}", .{ listen_path, @errorName(err) });
     var srv: burrow.cache_server.Server = .{
         .gpa = gpa,
         .io = io,
@@ -644,17 +673,35 @@ fn cacheMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []c
         .listener = listener,
         .label = opened.name,
         .limits = .{ .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes) },
+        .adopt_limits_fd = if (handed) |h| h.limits_fd else null,
+        .predecessor = handed != null,
     };
     srv.start() catch |err| fatal("cache: cannot start serving: {s}", .{@errorName(err)});
-    std.debug.print("burrow cache: serving cache '{s}' on '{s}'\n", .{ opened.name, dc.socket });
+    if (handed) |*h| {
+        Io.Dir.cwd().rename(listen_path, Io.Dir.cwd(), dc.socket, io) catch |err| fatal("cache: -take-over: renaming '{s}' over '{s}': {s}", .{ listen_path, dc.socket, @errorName(err) });
+        h.say(io);
+    }
+    var watching: ?Io.Future(void) = if (handed) |*h| io.concurrent(TakenOver.watch, .{ h, io, &srv }) catch blk: {
+        srv.predecessor_gone.set(io);
+        break :blk null;
+    } else null;
+    defer if (watching) |*f| f.cancel(io);
+    std.debug.print("burrow cache: serving cache '{s}' on '{s}'{s}\n", .{ opened.name, dc.socket, if (handed != null) " (taken over)" else "" });
 
-    while (burrow.signals.stops() == 0) io.sleep(.fromMilliseconds(100), .awake) catch break;
-    std.debug.print("burrow cache: shutting down: {d} burrow(s) connected\n", .{srv.connections.load(.monotonic)});
+    while (burrow.signals.stops() == 0 and srv.handover_end.load(.acquire) == .none) io.sleep(.fromMilliseconds(100), .awake) catch break;
+    const end = srv.handover_end.load(.acquire);
+    switch (end) {
+        .none => std.debug.print("burrow cache: shutting down: {d} burrow(s) connected\n", .{srv.connections.load(.monotonic)}),
+        .handed => std.debug.print("burrow cache: handed over; ending\n", .{}),
+        .failed => std.debug.print("burrow cache: the hand-over failed after the stores froze; ending without writing\n", .{}),
+    }
     srv.stop();
-    Io.Dir.cwd().deleteFile(io, dc.socket) catch {};
+    // Handed over, the path is the successor's now.
+    if (end == .none) Io.Dir.cwd().deleteFile(io, dc.socket) catch {};
     opened.set.stop();
     stopped = true;
     std.debug.print("burrow cache: stopped\n", .{});
+    if (end == .failed) std.process.exit(1);
 }
 
 /// "disk" for a config's one disk tier, "disks[I]" for one of several:
@@ -692,10 +739,111 @@ fn storePaths(d: *const burrow.config.Disk) []const []const u8 {
     return &.{};
 }
 
+const OpenedSet = struct { set: *burrow.disk_set.DiskSet, name: []const u8 };
+
+/// The stores a cache process handed over (`-take-over`): by `dc`'s
+/// paths, and the limits' memfd; the connection, to say `serving` on.
+const TakenOver = struct {
+    files: []const ?Io.File,
+    limits_fd: std.posix.fd_t,
+    stream: Io.net.Stream,
+
+    /// Tells the old process this one serves on the path (it then moves
+    /// its burrows).
+    fn say(t: *TakenOver, io: Io) void {
+        var wbuf: [64]u8 = undefined;
+        var w = t.stream.writer(io, &wbuf);
+        burrow.cache_proto.writeHeader(&w.interface, .{ .len = 0, .kind = .serving, .id = 0 }) catch {};
+        w.interface.flush() catch {};
+    }
+
+    /// Waits for the old process to say every burrow left it (`moved`),
+    /// or to end, then lets drops be answered (`predecessor_gone`).
+    fn watch(t: *TakenOver, io: Io, srv: *burrow.cache_server.Server) void {
+        defer srv.predecessor_gone.set(io);
+        defer t.stream.close(io);
+        var rbuf: [256]u8 = undefined;
+        var r = t.stream.reader(io, &rbuf);
+        _ = burrow.cache_proto.readHeader(&r.interface, .{ .max_body = 1 << 20 }) catch return;
+    }
+};
+
+/// Asks the cache process on `dc.socket` for its stores (`successor`), and
+/// waits for them (`frozen`), which it sends once it has stopped writing.
+fn takeOverStores(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, dc: burrow.config.Disk) !TakenOver {
+    const proto = burrow.cache_proto;
+    const paths = storePaths(&dc);
+    // Our stores' ids, by path (empty: unreadable, not asked for).
+    const ids = try arena.alloc([]const u8, paths.len);
+    var asked: std.ArrayList([]const u8) = .empty;
+    for (paths, ids) |p, *id| {
+        const sb = burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch {
+            id.* = "";
+            continue;
+        };
+        id.* = try std.fmt.allocPrint(arena, "{x}", .{&sb.store_id});
+        try asked.append(arena, id.*);
+    }
+    const addr = try Io.net.UnixAddress.init(dc.socket);
+    const stream = addr.connect(io) catch |err| {
+        std.debug.print("burrow cache: -take-over: no cache process answers on '{s}': {s}\n", .{ dc.socket, @errorName(err) });
+        return error.NoCacheProcess;
+    };
+    errdefer stream.close(io);
+    var wbuf: [64 * 1024]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    const ask = try std.json.Stringify.valueAlloc(arena, proto.Successor{ .version = proto.successor_version, .store_ids = asked.items }, .{});
+    try proto.writeHeader(&sw.interface, .{ .len = @intCast(ask.len), .kind = .successor, .id = 0 });
+    try sw.interface.writeAll(ask);
+    try sw.interface.flush();
+    std.debug.print("burrow cache: -take-over: asked the cache process on '{s}' for its stores\n", .{dc.socket});
+
+    var rbuf: [64 * 1024]u8 = undefined;
+    var cbuf: [proto.control_space]u8 align(Io.net.cmsg_align) = undefined;
+    var sr = stream.readerWithControl(io, &rbuf, &cbuf);
+    const r = &sr.interface;
+    const h = try proto.readHeader(r, .{ .max_body = 1 << 20 });
+    if (h.kind == .err) {
+        var left: u64 = h.len;
+        const why = try proto.readString(r, gpa, &left, 4096);
+        defer gpa.free(why);
+        std.debug.print("burrow cache: -take-over: refused: {s}\n", .{why});
+        return error.Refused;
+    }
+    if (h.kind != .frozen or h.len > 64 * 1024) return error.BadFrame;
+    const json = try arena.alloc(u8, @intCast(h.len));
+    try r.readSliceAll(json);
+    var fds: [proto.max_stores + 1]std.posix.fd_t = undefined;
+    const n = proto.takeRights(sr.controlSlice(), &fds);
+    sr.clearControl();
+    // From here the stores are this process's: the old one writes no more.
+    const frozen = std.json.parseFromSliceLeaky(proto.Frozen, arena, json, .{ .ignore_unknown_fields = true }) catch return error.BadFrame;
+    if (n != frozen.store_ids.len + 1) return error.BadFrame;
+    const files = try arena.alloc(?Io.File, paths.len);
+    @memset(files, null);
+    for (frozen.store_ids, fds[1..n]) |fid, fd| {
+        const at = for (ids, 0..) |id, k| {
+            if (std.mem.eql(u8, id, fid)) break k;
+        } else {
+            _ = std.os.linux.close(fd);
+            continue;
+        };
+        files[at] = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    }
+    std.debug.print("burrow cache: -take-over: {d} store(s) handed over\n", .{frozen.store_ids.len});
+    return .{ .files = files, .limits_fd = fds[0], .stream = stream };
+}
+
 /// Opens the stores of `dc` (`.path` or `.paths`) as a set, saying what
 /// each had; the cache name is the config's, or else the first readable
 /// store's label. Fatal if they cannot serve.
-fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burrow.config.Config, dc: burrow.config.Disk, where: []const u8, wait_in_use: bool) !struct { set: *burrow.disk_set.DiskSet, name: []const u8 } {
+fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burrow.config.Config, dc: burrow.config.Disk, where: []const u8, wait_in_use: bool) !OpenedSet {
+    return openDiskSetWith(gpa, io, arena, cfg, dc, where, wait_in_use, null);
+}
+
+/// As `openDiskSet`, over `files` (by path) if given: a cache process's,
+/// handed over.
+fn openDiskSetWith(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burrow.config.Config, dc: burrow.config.Disk, where: []const u8, wait_in_use: bool, files: ?[]const ?Io.File) !OpenedSet {
     if (dc.paths.len != 0 and dc.path.len != 0) fatal("{s}: .path and .paths both given; use one", .{where});
     const paths: []const []const u8 = if (dc.paths.len != 0) dc.paths else if (dc.path.len != 0) &.{dc.path} else fatal("{s}: no .path or .paths", .{where});
     if (paths.len > 1 and dc.state.len == 0) fatal("{s}: .paths needs .state, the set's state file (on a disk that is not one of the stores')", .{where});
@@ -709,7 +857,7 @@ fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: bu
         break :label "";
     };
     var why: []const u8 = "";
-    const t = burrow.disk_set.DiskSet.open(gpa, io, arena, paths, if (dc.state.len != 0) dc.state else null, .{
+    const opts: burrow.disk_tier.Options = .{
         .queue_bytes = dc.queue_bytes,
         .checkpoint_interval_s = dc.checkpoint_interval_s,
         .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
@@ -718,7 +866,12 @@ fn openDiskSet(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: bu
         .cache_name = name,
         .cache_name_given = dc.name != null,
         .wait_in_use = wait_in_use,
-    }, &why) catch |err| switch (err) {
+    };
+    const state: ?[]const u8 = if (dc.state.len != 0) dc.state else null;
+    const t = (if (files) |fs|
+        burrow.disk_set.DiskSet.openFiles(gpa, io, arena, paths, fs, state, opts, &why)
+    else
+        burrow.disk_set.DiskSet.open(gpa, io, arena, paths, state, opts, &why)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => fatal("{s}", .{why}),
     };

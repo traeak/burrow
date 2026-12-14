@@ -125,7 +125,25 @@ pub const DiskSet = struct {
         /// the new generation, the next is checkpointed but its generation
         /// not written, and the open fails (`error.Crashed`).
         crash_after: ?usize = null,
+        /// The stores' files, opened already, by path (null: not passed,
+        /// as if it failed to open): a cache process taking over.
+        files: ?[]const ?Io.File = null,
     };
+
+    /// As `open`, over the stores' files another cache process passed
+    /// (`files[i]` for `paths[i]`, null where it has none), which the set
+    /// owns from here, closing them on failure too.
+    pub fn openFiles(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, files: []const ?Io.File, state_path: ?[]const u8, opts: disk_tier.Options, why: *[]const u8) OpenError!*DiskSet {
+        return openWith(gpa, io, arena, paths, state_path, opts, .{ .files = files }, why);
+    }
+
+    /// Every store frozen (`DiskTier.freeze`): nothing written from here,
+    /// reads go on. Whether every checkpoint was written.
+    pub fn freeze(set: *DiskSet) bool {
+        var ok = true;
+        for (set.tiers) |t| ok = t.freeze() and ok;
+        return ok;
+    }
 
     fn openWith(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, ctl: Controls, why: *[]const u8) OpenError!*DiskSet {
         const members = try arena.alloc(Member, paths.len);
@@ -135,9 +153,20 @@ pub const DiskSet = struct {
         @memset(stores, null);
         errdefer for (stores) |*s| if (s.*) |*st| st.close();
 
+        // Passed files not taken over by a store are closed.
+        const passed = try arena.alloc(?Io.File, paths.len);
+        @memset(passed, null);
+        if (ctl.files) |fs| for (passed, 0..) |*f, i| {
+            if (i < fs.len) f.* = fs[i];
+        };
+        defer for (passed) |f| if (f) |x| x.close(io);
         var set_id: ?format.StoreId = null;
-        for (paths, members, stores) |p, *m, *slot| {
-            const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
+        for (paths, members, stores, passed) |p, *m, *slot, *pf| {
+            if (ctl.files != null and pf.* == null) {
+                m.failed = "not passed by the cache process handing over";
+                continue;
+            }
+            const sb = (if (pf.*) |f| disk.store.readSuperblockOf(io, f) else disk.store.readSuperblock(io, Io.Dir.cwd(), p)) catch |err| {
                 m.failed = @errorName(err);
                 continue;
             };
@@ -153,6 +182,14 @@ pub const DiskSet = struct {
                 return error.OtherSet;
             };
             set_id = sb.set_id;
+            if (pf.*) |f| {
+                pf.* = null;
+                slot.* = Store.openFile(gpa, io, f, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies }) catch |err| {
+                    m.failed = @errorName(err);
+                    continue;
+                };
+                continue;
+            }
             slot.* = DiskTier.openStore(gpa, io, p, opts) catch |err| {
                 m.failed = @errorName(err);
                 continue;

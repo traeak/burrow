@@ -2238,7 +2238,10 @@ fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
         .flags = linux.IOSQE_CQE_SKIP_SUCCESS,
         .ioprio = 0,
         .fd = @bitCast(linux.FUTEX2_FLAGS{ .size = .U32, .private = true }),
-        .off = max_waiters,
+        // The kernel takes the count as an int: maxInt(u32), "all" to
+        // `Event.set` and `Condition.broadcast`, would be -1, and only the
+        // first waiter woken (the others sleep to their timeout, if any).
+        .off = @min(max_waiters, std.math.maxInt(i32)),
         .addr = @intFromPtr(ptr),
         .len = 0,
         .rw_flags = 0,
@@ -7215,4 +7218,40 @@ test "io_uring: a fiber stays on its thread when woken from another, and its chi
     var used: u32 = 0;
     for (&p.threads) |*t| used += @intFromBool(t.load(.monotonic));
     try std.testing.expect(used >= 2);
+}
+
+const EventProbe = struct {
+    io: Io,
+    event: Io.Event = .unset,
+    woke: std.atomic.Value(u32) = .init(0),
+    late: std.atomic.Value(u32) = .init(0),
+
+    fn waiter(p: *EventProbe) void {
+        const t0 = Io.Clock.awake.now(p.io);
+        p.event.waitTimeout(p.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+        if (t0.durationTo(Io.Clock.awake.now(p.io)).toMilliseconds() > 1000) _ = p.late.fetchAdd(1, .monotonic);
+        _ = p.woke.fetchAdd(1, .monotonic);
+    }
+
+    fn setter(p: *EventProbe) void {
+        p.io.sleep(.fromMilliseconds(50), .awake) catch {};
+        p.event.set(p.io);
+    }
+};
+
+test "io_uring: waiters with a timeout on an event, on several threads, woken by a set from another" {
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 3 });
+    defer ev.deinit();
+    const t_io = ev.io();
+    for (0..20) |_| {
+        var p: EventProbe = .{ .io = t_io };
+        placeChildrenInTurn();
+        var g: Io.Group = .init;
+        for (0..6) |_| try g.concurrent(t_io, EventProbe.waiter, .{&p});
+        try g.concurrent(t_io, EventProbe.setter, .{&p});
+        try g.await(t_io);
+        try std.testing.expectEqual(@as(u32, 6), p.woke.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 0), p.late.load(.monotonic));
+    }
 }

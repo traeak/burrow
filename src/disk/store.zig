@@ -177,6 +177,10 @@ pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: Forma
 pub fn readSuperblock(io: Io, dir: Io.Dir, path: []const u8) (Superblock.DecodeError || Io.File.OpenError || Io.File.ReadPositionalError)!Superblock {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
+    return readSuperblockOf(io, file);
+}
+
+pub fn readSuperblockOf(io: Io, file: Io.File) (Superblock.DecodeError || Io.File.ReadPositionalError)!Superblock {
     var b: [block]u8 = undefined;
     if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
     return Superblock.decode(&b);
@@ -439,7 +443,14 @@ pub const Store = struct {
     /// holds it locked until `close`. Refuses anything that is not a store,
     /// or is shorter than one.
     pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, opts: OpenOptions) OpenError!Store {
-        const file = try openLocked(io, dir, path, false);
+        return openFile(gpa, io, try openLocked(io, dir, path, false), opts);
+    }
+
+    /// As `open`, over `file`, opened and locked already: another
+    /// process's, passed to this one (a cache process taking over,
+    /// docs/shared-cache.md). The store owns it from here, closing it on
+    /// failure too.
+    pub fn openFile(gpa: std.mem.Allocator, io: Io, file: Io.File, opts: OpenOptions) OpenError!Store {
         errdefer file.close(io);
         var b: [block]u8 = undefined;
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;

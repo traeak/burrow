@@ -864,6 +864,99 @@ test "remote: a burrow speaking version 4 is served as before: no index frame; o
     }
 }
 
+/// A successor (`burrow cache -take-over`) by hand: asks for the stores
+/// with `ids`; the answer's kind, and the fds passed with it (closed).
+fn askAsSuccessor(sock: []const u8, ids: []const []const u8, then_close: bool) !struct { kind: cache_proto.Kind, fds: usize, conn: std.Io.net.Stream } {
+    const addr = try std.Io.net.UnixAddress.init(sock);
+    const conn = try addr.connect(tio);
+    errdefer conn.close(tio);
+    var wbuf: [4096]u8 = undefined;
+    var ww = conn.writer(tio, &wbuf);
+    const ask = try std.json.Stringify.valueAlloc(testing.allocator, cache_proto.Successor{ .version = cache_proto.successor_version, .store_ids = ids }, .{});
+    defer testing.allocator.free(ask);
+    try cache_proto.writeHeader(&ww.interface, .{ .len = @intCast(ask.len), .kind = .successor, .id = 0 });
+    try ww.interface.writeAll(ask);
+    try ww.interface.flush();
+    var rbuf: [64 * 1024]u8 = undefined;
+    var cbuf: [cache_proto.control_space]u8 align(std.Io.net.cmsg_align) = undefined;
+    var sr = conn.readerWithControl(tio, &rbuf, &cbuf);
+    const h = try cache_proto.readHeader(&sr.interface, .{ .max_body = 1 << 20 });
+    try cache_proto.skip(&sr.interface, h.len);
+    var fds: [cache_proto.max_stores + 1]std.posix.fd_t = undefined;
+    const n = cache_proto.takeRights(sr.controlSlice(), &fds);
+    for (fds[0..n]) |fd| _ = std.os.linux.close(fd);
+    if (then_close) {
+        conn.close(tio);
+        return .{ .kind = h.kind, .fds = n, .conn = undefined };
+    }
+    return .{ .kind = h.kind, .fds = n, .conn = conn };
+}
+
+fn storeIds(t: *TestDisk) ![]const []const u8 {
+    const a = t.arena.allocator();
+    const ids = try a.alloc([]const u8, t.set.tiers.len);
+    for (t.set.tiers, ids) |tier, *id| id.* = try std.fmt.allocPrint(a, "{x}", .{&tier.store.sb.store_id});
+    return ids;
+}
+
+test "remote: a successor without these stores, or with them in another order, is refused; the cache process goes on" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    const ids = try storeIds(t);
+    try testing.expect(ids.len == 2);
+    const swapped: []const []const u8 = &.{ ids[1], ids[0] };
+    const one: []const []const u8 = &.{ids[0]};
+    for ([_][]const []const u8{ swapped, one }) |asked| {
+        const got = try askAsSuccessor(t.sock, asked, true);
+        try testing.expectEqual(cache_proto.Kind.err, got.kind);
+        try testing.expectEqual(@as(usize, 0), got.fds);
+    }
+    try testing.expectEqual(cache_server.Phase.serving, t.srv.?.phase.load(.acquire));
+    // Still serving and writing.
+    try keepAll(d, &.{"GET:http://k/after"});
+    const hit = (try d.find("GET:http://k/after")) orelse return error.NotFound;
+    hit.obj.release();
+}
+
+test "remote: a successor gone after frozen: the cache process ends without writing; a second successor meanwhile is refused" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    try keepAll(d, &.{"GET:http://k/1"});
+    const srv = t.srv.?;
+    srv.serving_timeout_ms = 5000;
+    const ids = try storeIds(t);
+    // Frozen, the files passed (the limits' memfd and two stores), and
+    // the connection held open: the hand-over waits for `serving`.
+    const first = try askAsSuccessor(t.sock, ids, false);
+    try testing.expectEqual(cache_proto.Kind.frozen, first.kind);
+    try testing.expectEqual(@as(usize, 3), first.fds);
+    try testing.expectEqual(cache_server.Phase.frozen, srv.phase.load(.acquire));
+    const second = try askAsSuccessor(t.sock, ids, true);
+    try testing.expectEqual(cache_proto.Kind.err, second.kind);
+    // Gone without `serving`.
+    first.conn.close(tio);
+    for (0..400) |_| {
+        if (srv.handover_end.load(.acquire) != .none) break;
+        try tio.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(cache_server.HandoverEnd.failed, srv.handover_end.load(.acquire));
+    // Nothing written after: a keep now is not.
+    const w0 = (try statsOf(d)).written;
+    const o = try testObj("late");
+    defer o.release();
+    d.keep("GET:http://k/late", o);
+    try tio.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(w0, (try statsOf(d)).written);
+}
+
+fn statsOf(d: DiskCache) !DiskTier.Stats {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    return (try d.stats(a.allocator())).sum;
+}
+
 test "remote: a find right after a keep or drop sees it, not the shared index's older entry; control: read regardless" {
     for ([_]bool{ false, true }) |control| {
         const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 1, .skip_change_check = control });

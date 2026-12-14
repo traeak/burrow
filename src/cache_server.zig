@@ -30,6 +30,19 @@ const disk_tier = @import("disk_tier.zig");
 const io_uring = @import("io_uring.zig");
 const shared_index = @import("shared_index.zig");
 
+/// Where a hand-over to a successor is (`Server.phase`).
+pub const Phase = enum(u8) {
+    serving,
+    /// Burrows told to hold their changes; the queue draining.
+    holding,
+    /// Nothing written from here; changes end their connections.
+    frozen,
+    /// The successor serves (and writes): finds of whole bodies miss.
+    moved,
+};
+
+pub const HandoverEnd = enum(u8) { none, handed, failed };
+
 pub const Server = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -60,6 +73,36 @@ pub const Server = struct {
     index: ?*shared_index.Table = null,
     /// Tests and benches: no shared index (burrows locate every find).
     skip_index: bool = false,
+    /// A limits memfd to mirror into, passed by the cache process this
+    /// one took the stores over from (burrows still on it check reads
+    /// against it); else one is made.
+    adopt_limits_fd: ?std.posix.fd_t = null,
+    /// Handing the stores over to a successor (docs/shared-cache.md,
+    /// "Upgrading the cache process"): `Phase`, and how it ended.
+    phase: std.atomic.Value(Phase) = .init(.serving),
+    /// Changes (keeps, freshens, drops, puts, rewrites) being applied: a
+    /// change that saw the phase before `frozen` is queued before the
+    /// stores freeze (which waits for it), so it is written, or acked by
+    /// no one.
+    applying: std.atomic.Value(u32) = .init(0),
+    /// Set once it is over: `handed` (the successor serves; this process
+    /// exits, the socket's path now the successor's) or `failed` (frozen
+    /// but not taken: this process exits, writing nothing).
+    handover_end: std.atomic.Value(HandoverEnd) = .init(.none),
+    /// Taken over from another cache process: its burrows move here a few
+    /// at a time, and one still there misses this one's evicts. A drop is
+    /// answered only once `predecessor_gone` (every burrow left it, so
+    /// each has emptied its memory, connecting here or ending), or after
+    /// `leave_timeout_ms` and a margin.
+    predecessor: bool = false,
+    predecessor_gone: Io.Event = .unset,
+    /// Bounds of a hand-over: burrows answering `hold`, the queue's
+    /// drain, the successor's `serving`, burrows leaving after `moved`.
+    hold_timeout_ms: u32 = 1000,
+    drain_timeout_ms: u32 = 5000,
+    serving_timeout_ms: u32 = 30000,
+    leave_timeout_ms: u32 = 1000,
+
     /// Bytes of bodies a connection's burrow may have reserved and not
     /// yet settled (`put`); past it a put is refused (the key dropped,
     /// counted as a full queue's). 0: the disk set's queues' bytes, which
@@ -121,9 +164,27 @@ pub const Server = struct {
         const fd: std.posix.fd_t = @intCast(rc);
         errdefer _ = linux.close(fd);
         const len = std.mem.alignForward(usize, @max(1, s.set.tiers.len) * 8, std.heap.page_size_min);
+        if (s.adopt_limits_fd) |a| {
+            // The predecessor's: as long, its stores in this order.
+            _ = linux.close(fd);
+            return s.adoptLimits(a, len);
+        }
         if (linux.errno(linux.ftruncate(fd, @intCast(len))) != .SUCCESS) return error.SystemResources;
         const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         s.limits_fd = fd;
+        s.limits_map = map;
+        const limits: [*]std.atomic.Value(u64) = @ptrCast(map.ptr);
+        for (s.set.tiers, 0..) |t, i| t.store.mirrorLimit(&limits[i]);
+    }
+
+    fn adoptLimits(s: *Server, fd: std.posix.fd_t, len: usize) !void {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS) return error.SystemResources;
+        if (st.size < len) return error.SystemResources;
+        const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        s.limits_fd = fd;
+        s.adopt_limits_fd = null;
         s.limits_map = map;
         const limits: [*]std.atomic.Value(u64) = @ptrCast(map.ptr);
         for (s.set.tiers, 0..) |t, i| t.store.mirrorLimit(&limits[i]);
@@ -171,6 +232,21 @@ pub const Server = struct {
             c.release();
             return;
         };
+    }
+
+    /// The burrows' connections, each retained.
+    fn snapshot(s: *Server, arena: std.mem.Allocator) ![]*Conn {
+        s.reg_mutex.lockUncancelable(s.io);
+        defer s.reg_mutex.unlock(s.io);
+        const out = try arena.dupe(*Conn, s.registry.items);
+        for (out) |x| x.retain();
+        return out;
+    }
+
+    fn registered(s: *Server) usize {
+        s.reg_mutex.lockUncancelable(s.io);
+        defer s.reg_mutex.unlock(s.io);
+        return s.registry.items.len;
     }
 
     /// `key` out of every other burrow's memory: an `evict` on one live
@@ -280,7 +356,7 @@ pub const Server = struct {
         var sr = stream.reader(s.io, &rbuf);
         const ended: anyerror = if (c.run(&sr.interface)) error.EndOfStream else |err| err;
         switch (ended) {
-            error.EndOfStream, error.Canceled, error.ReadFailed, error.WriteFailed => {},
+            error.EndOfStream, error.Canceled, error.ReadFailed, error.WriteFailed, error.HandedOver => {},
             else => std.debug.print("burrow cache: a burrow's connection: {s}\n", .{@errorName(ended)}),
         }
         // Reservations still open: the burrow may be writing their
@@ -306,6 +382,8 @@ const Conn = struct {
     wmutex: Io.Mutex = .init,
     /// Finds and drops waiting.
     waits: Io.Group = .init,
+    /// Its burrow answered `hold`.
+    held: Io.Event = .unset,
     /// The burrow's, from its hello.
     instance: u64 = 0,
     /// The protocol version its hello spoke (answered in it).
@@ -466,6 +544,7 @@ const Conn = struct {
         // The hello: the version, and the name the burrow puts the disk
         // behind, if its config gives one.
         const hh = try proto.readHeader(r, s.limits);
+        if (hh.kind == .successor) return c.handOver(r, hh);
         if (hh.kind != .hello) return c.refuse("the first frame must be the hello");
         const hello = try proto.readHello(r, gpa, hh);
         defer if (hello.name) |n| gpa.free(n);
@@ -479,17 +558,45 @@ const Conn = struct {
             // it, and misses none after.
             try c.wmutex.lock(s.io);
             defer c.wmutex.unlock(s.io);
+            if (s.phase.load(.acquire) == .moved) return c.refuse("the stores have a new cache process: connect again");
             try s.register(c);
             try proto.writeHelloAs(&c.w.interface, .hello_ok, c.version, s.label, 0);
             try c.w.interface.flush();
             try c.sendStores();
             if (c.version >= 5) try c.sendIndex();
+            // Handing over: held from the start (not waited for: it sends
+            // nothing it would not hold).
+            if (s.phase.load(.acquire) != .serving and c.version >= 6) {
+                try proto.writeHeader(&c.w.interface, .{ .len = 0, .kind = .hold, .id = 0 });
+                try c.w.interface.flush();
+            }
         }
 
         while (true) {
             const h = try proto.readHeader(r, s.limits);
             var left: u64 = h.len;
+            // Frozen: a change can no longer be written. The connection
+            // ends; the burrow sends it again, as a drop, once it has
+            // connected to the successor.
+            const change = switch (h.kind) {
+                .keep, .freshen, .drop, .put, .rewrite => true,
+                else => false,
+            };
+            if (change) {
+                _ = s.applying.fetchAdd(1, .seq_cst);
+                if (@intFromEnum(s.phase.load(.seq_cst)) >= @intFromEnum(Phase.frozen)) {
+                    _ = s.applying.fetchSub(1, .seq_cst);
+                    return error.HandedOver;
+                }
+            }
+            defer if (change) {
+                _ = s.applying.fetchSub(1, .seq_cst);
+            };
             switch (h.kind) {
+                .holding => {
+                    try proto.skip(r, left);
+                    c.held.set(s.io);
+                },
                 .keep, .freshen => {
                     const key = try proto.readString(r, gpa, &left, s.limits.max_key);
                     defer gpa.free(key);
@@ -688,7 +795,161 @@ const Conn = struct {
         defer s.gpa.free(key);
         s.set.awaitTombstone(ticket);
         if (!s.skip_fanout) s.fanOut(c.instance, key);
+        // Bounded under a burrow's request timeout (2 s): the old process
+        // disconnects burrows still there after `leave_timeout_ms`.
+        if (s.predecessor) s.predecessor_gone.waitTimeout(s.io, .{ .duration = .{ .raw = .fromMilliseconds(s.leave_timeout_ms + 500), .clock = .awake } }) catch {};
         c.answer(.dropped, id, "") catch {};
+    }
+
+    /// The stores handed over to a successor, on its connection (`c`):
+    /// docs/shared-cache.md, "Upgrading the cache process". Burrows hold
+    /// their changes, the queue drains, the stores freeze (a checkpoint
+    /// written, nothing written after), and their files go to the
+    /// successor with `frozen`, which lets it write. Once it serves on
+    /// the socket's path, burrows are told `moved`, and this process
+    /// ends when they have gone (`handover_end`).
+    fn handOver(c: *Conn, r: *Io.Reader, hh: proto.Header) !void {
+        const s = c.srv;
+        const io = s.io;
+        const gpa = s.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (hh.len > 64 * 1024) return c.refuse("successor: too long");
+        const json = try arena.alloc(u8, @intCast(hh.len));
+        try r.readSliceAll(json);
+        const ask = std.json.parseFromSliceLeaky(proto.Successor, arena, json, .{ .ignore_unknown_fields = true }) catch return c.refuse("successor: not understood");
+        if (ask.version != proto.successor_version) return c.refuse("successor: exchange version not spoken here");
+        // Its stores, among which ours in our order (the limits, which it
+        // takes over, are by that order).
+        const ours = try arena.alloc([]const u8, s.set.tiers.len);
+        for (s.set.tiers, ours) |t, *id| id.* = try std.fmt.allocPrint(arena, "{x}", .{&t.store.sb.store_id});
+        {
+            var next: usize = 0;
+            for (ask.store_ids) |id| {
+                if (next < ours.len and std.mem.eql(u8, id, ours[next])) next += 1;
+            }
+            if (next != ours.len) return c.refuse("successor: its config does not have these stores, in this order");
+        }
+        if (s.set.tiers.len > proto.max_stores) return c.refuse("successor: too many stores");
+        if (s.phase.cmpxchgStrong(.serving, .holding, .acq_rel, .acquire) != null) return c.refuse("successor: a hand-over is under way");
+        std.debug.print("burrow cache: handing the stores over to a successor\n", .{});
+        const t0 = Io.Clock.awake.now(io);
+        const ms = struct {
+            fn since(i: Io, from: Io.Timestamp) f64 {
+                return @as(f64, @floatFromInt(from.durationTo(Io.Clock.awake.now(i)).toMicroseconds())) / 1000.0;
+            }
+        }.since;
+
+        // Burrows hold their changes (those of version 6; the others are
+        // ended once frozen, if they send one, and at the end).
+        const conns = try s.snapshot(arena);
+        defer for (conns) |x| x.release();
+        for (conns) |x| if (x.version >= 6) {
+            x.answer(.hold, 0, "") catch x.kill();
+        };
+        {
+            const deadline = Io.Clock.awake.now(io).addDuration(.fromMilliseconds(s.hold_timeout_ms));
+            for (conns) |x| if (x.version >= 6) {
+                x.held.waitTimeout(io, .{ .deadline = .{ .raw = deadline, .clock = .awake } }) catch {
+                    std.debug.print("burrow cache: a burrow did not hold in time; disconnected\n", .{});
+                    x.kill();
+                };
+            };
+        }
+        // The queue drained: what was asked before the hold is written.
+        {
+            var waited: u32 = 0;
+            while (waited < s.drain_timeout_ms) : (waited += 5) {
+                var n: u64 = 0;
+                for (s.set.tiers) |t| n += t.unwritten();
+                if (n == 0) break;
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+        const held_ms = ms(io, t0);
+        // Reservations still open are forgotten (their space passed by the
+        // writer), as at a stop.
+        s.stopping.store(true, .release);
+        s.phase.store(.frozen, .seq_cst);
+        // Changes that saw the phase before: queued before the writers
+        // stop, so written and in the checkpoint.
+        while (s.applying.load(.seq_cst) != 0) try io.sleep(.fromMilliseconds(1), .awake);
+        const drained_ms = ms(io, t0);
+        if (!s.set.freeze()) {
+            s.handover_end.store(.failed, .release);
+            return c.refuse("successor: the stores could not be checkpointed; this cache process ends without handing them over");
+        }
+        // `frozen`, with the limits and the stores' files: the successor
+        // writes from here.
+        {
+            var fds: [proto.max_stores + 1]std.posix.fd_t = undefined;
+            fds[0] = s.limits_fd;
+            for (s.set.tiers, 0..) |t, i| fds[i + 1] = t.store.file.handle;
+            const out = try std.json.Stringify.valueAlloc(arena, proto.Frozen{ .version = proto.successor_version, .store_ids = ours }, .{});
+            try c.wmutex.lock(io);
+            defer c.wmutex.unlock(io);
+            var cbuf: [proto.control_space]u8 align(Io.net.cmsg_align) = undefined;
+            c.w.control = proto.rightsControl(&cbuf, fds[0 .. s.set.tiers.len + 1]);
+            proto.writeHeader(&c.w.interface, .{ .len = @intCast(out.len), .kind = .frozen, .id = 0 }) catch |err| {
+                s.handover_end.store(.failed, .release);
+                return err;
+            };
+            c.w.interface.writeAll(out) catch |err| {
+                s.handover_end.store(.failed, .release);
+                return err;
+            };
+            c.w.interface.flush() catch |err| {
+                s.handover_end.store(.failed, .release);
+                return err;
+            };
+        }
+        const frozen_ms = ms(io, t0);
+        // `serving`: it listens on the path. Not heard (it ended, or took
+        // too long): this process ends anyway, writing nothing; the
+        // stores are the successor's or, if it is gone, the next cache
+        // process's to open.
+        var heard: std.atomic.Value(bool) = .init(false);
+        var timer = io.concurrent(servingTimer, .{ c, &heard }) catch null;
+        defer if (timer) |*f| f.cancel(io);
+        const sh = proto.readHeader(r, s.limits) catch {
+            s.handover_end.store(.failed, .release);
+            std.debug.print("burrow cache: the successor did not say it serves; ending\n", .{});
+            return error.HandedOver;
+        };
+        heard.store(true, .release);
+        if (sh.kind != .serving) {
+            s.handover_end.store(.failed, .release);
+            return error.HandedOver;
+        }
+        s.phase.store(.moved, .release);
+        std.debug.print("burrow cache: the successor serves; burrows moving (held {d:.1} ms, drained {d:.1}, frozen {d:.1}, serving {d:.1})\n", .{ held_ms, drained_ms, frozen_ms, ms(io, t0) });
+        const now = try s.snapshot(arena);
+        defer for (now) |x| x.release();
+        for (now) |x| if (x.version >= 6) {
+            x.answer(.moved, 0, "") catch x.kill();
+        } else x.kill();
+        var waited: u32 = 0;
+        while (waited < s.leave_timeout_ms) : (waited += 10) {
+            if (s.registered() == 0) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        } else {
+            const left = try s.snapshot(arena);
+            defer for (left) |x| x.release();
+            std.debug.print("burrow cache: {d} burrow(s) still here after the hand-over; disconnected\n", .{left.len});
+            for (left) |x| x.kill();
+        }
+        // The successor's drops are answered from here.
+        c.answer(.moved, 0, "") catch {};
+        s.handover_end.store(.handed, .release);
+        std.debug.print("burrow cache: every burrow moved ({d:.1} ms in all)\n", .{ms(io, t0)});
+        return error.HandedOver;
+    }
+
+    fn servingTimer(c: *Conn, heard: *const std.atomic.Value(bool)) void {
+        const s = c.srv;
+        s.io.sleep(.fromMilliseconds(s.serving_timeout_ms), .awake) catch return;
+        if (!heard.load(.acquire)) c.stream.shutdown(s.io, .recv) catch {};
     }
 
     /// The `stores` frame: the stores' files and their limits' memfd; or
@@ -754,6 +1015,12 @@ const Conn = struct {
     fn find(c: *Conn, id: u64, key: []u8) void {
         const s = c.srv;
         defer s.gpa.free(key);
+        // The successor writes: a whole body read here, against limits
+        // that no longer move, might be read as it is overwritten.
+        if (s.phase.load(.acquire) == .moved) {
+            c.answer(.miss, id, "") catch {};
+            return;
+        }
         const hit = s.set.find(key) catch null orelse {
             c.answer(.miss, id, "") catch {};
             return;

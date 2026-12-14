@@ -68,6 +68,10 @@ pub const Options = struct {
     /// A find, drop or stats not answered in this long ends its
     /// connection (a cache process stalled, not gone).
     request_timeout_ms: u32 = 2000,
+    /// While the cache process hands over (told `hold`, or `moved`), a
+    /// request waits up to this instead: its freeze is a checkpoint, and
+    /// the successor has 30 s to serve.
+    handover_timeout_ms: u32 = 40_000,
     /// Negative controls for tests: promote whatever the generation;
     /// forget the dirty list rather than send it; and bump a keep's,
     /// freshen's or drop's generation apart from queueing it, calling
@@ -139,6 +143,11 @@ pub const Client = struct {
     write_failures: std.atomic.Value(u64) = .init(0),
     /// Under the key's connection's `mutex`.
     gens: [gen_slots]u64 = @splat(0),
+    /// Bumped as a connection ends, before memory forgets everything: a
+    /// find read before (through the old cache process's views, say)
+    /// and promoted after would put back what memory forgot. In the top
+    /// bits of a hit's generation (`genOf`).
+    epoch: std.atomic.Value(u64) = .init(0),
     /// Keeps, freshens and drops sent and not yet answered, by the slot of
     /// `gens`: while one is, the key's finds go through the socket, after
     /// it, as the shared index may not show it yet.
@@ -249,6 +258,11 @@ pub const Client = struct {
         return std.hash.Wyhash.hash(0x6275_7272_6f77, key);
     }
 
+    /// The generation a hit carries: the slot's, with the epoch above.
+    fn genOf(c: *Client, slot: usize) u64 {
+        return c.gens[slot] ^ (c.epoch.load(.acquire) << 48);
+    }
+
     fn connOf(c: *Client, h: u64) *Conn {
         return &c.conns[@intCast((h >> 32) % c.conns.len)];
     }
@@ -326,11 +340,12 @@ pub const Client = struct {
         const v, const gen = blk: {
             k.mutex.lockUncancelable(c.io);
             defer k.mutex.unlock(c.io);
-            if (!k.up or c.off.load(.acquire)) return null;
+            // Not while moving: the views are the old process's.
+            if (!k.up or k.moving or c.off.load(.acquire)) return null;
             const v = k.views orelse return null;
             if (v.index == null) return null;
             if (!c.opts.skip_change_check and c.changing[slot].load(.acquire) != 0) return null;
-            break :blk .{ v.retain(), c.gens[slot] };
+            break :blk .{ v.retain(), c.genOf(slot) };
         };
         defer v.release();
         const r = &v.index.?;
@@ -368,7 +383,7 @@ pub const Client = struct {
         const k = c.connOf(h);
         k.mutex.lockUncancelable(c.io);
         defer k.mutex.unlock(c.io);
-        if (!c.opts.skip_promote_check and c.gens[h % gen_slots] != hit.gen) return;
+        if (!c.opts.skip_promote_check and c.genOf(h % gen_slots) != hit.gen) return;
         mem.add(key, hit.obj) catch {};
     }
 
@@ -438,6 +453,9 @@ pub const Wait = struct {
     key: []u8,
     /// Counted in `Client.changing` until freed.
     counted: bool = false,
+    /// Written on the connection (else still in `out`, for the next one
+    /// after a move).
+    sent: bool = false,
     event: Io.Event = .unset,
     /// No one waits: freed when answered (a keep, freshen, or a drop that
     /// took a full queue's keep's place).
@@ -529,6 +547,17 @@ const Conn = struct {
     cond: Io.Condition = .init,
     /// Connected, its hello answered and its dirty list sent.
     up: bool = false,
+    /// The cache process hands its stores over (docs/shared-cache.md,
+    /// "Upgrading the cache process"): `holding`, no change is sent (they
+    /// wait in `out`, in order); `moving`, nothing more is sent on this
+    /// connection, which ends once everything sent is answered
+    /// (`clean_end`), and the next connects at once, to the successor,
+    /// where what waits is sent. Requests made meanwhile wait for it, and
+    /// the shared index is not read (the old process's is frozen: it may
+    /// still hold a key the successor dropped since, its record whole).
+    holding: bool = false,
+    moving: bool = false,
+    clean_end: bool = false,
     /// The connection ended: the writer stops.
     broken: bool = false,
     out: std.ArrayList(Out) = .empty,
@@ -559,7 +588,7 @@ const Conn = struct {
     /// bodies included: written, and `written` sent, or the cache process
     /// gives them up at the end of file.
     fn outstandingLocked(k: *const Conn) u64 {
-        if (!k.up) return 0;
+        if (!k.up and !k.moving) return 0;
         return k.out.items.len + k.pending.count() + k.bodies.items.len + @intFromBool(k.body_busy) + k.answers.items.len;
     }
 
@@ -623,12 +652,12 @@ const Conn = struct {
         defer k.mutex.unlock(io);
         const slot = Client.hashOf(key) % gen_slots;
         if (how.bump) c.gens[slot] += 1;
-        if (how.gen) |g| g.* = c.gens[slot];
-        if (how.views) |out| if (kind == .find) if (k.views) |v| if (k.up) {
+        if (how.gen) |g| g.* = c.genOf(slot);
+        if (how.views) |out| if (kind == .find) if (k.views) |v| if (k.up or k.moving) {
             kind = .locate;
             out.* = v.retain();
         };
-        if (!k.up or c.off.load(.acquire)) {
+        if ((!k.up and !k.moving) or c.off.load(.acquire)) {
             if (changes(kind)) k.addDirty(key);
             return null;
         }
@@ -699,15 +728,36 @@ const Conn = struct {
     fn await(k: *Conn, w: *Wait) void {
         const io = k.client.io;
         const t: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(k.client.opts.request_timeout_ms), .clock = .awake } };
-        w.event.waitTimeout(io, t) catch {
+        const t0 = Io.Clock.awake.now(io);
+        while (true) {
+            w.event.waitTimeout(io, t) catch |err| {
+                if (err == error.Timeout and k.handingOver(t0)) continue;
+                stalled(k, w);
+            };
+            break;
+        }
+        if (w.kind == .drop) k.free(w);
+    }
+
+    /// Told `hold` or `moved`, and within `handover_timeout_ms` of `t0`.
+    fn handingOver(k: *Conn, t0: Io.Timestamp) bool {
+        const io = k.client.io;
+        k.mutex.lockUncancelable(io);
+        defer k.mutex.unlock(io);
+        if (!k.holding and !k.moving) return false;
+        return t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < k.client.opts.handover_timeout_ms;
+    }
+
+    fn stalled(k: *Conn, w: *Wait) void {
+        const io = k.client.io;
+        {
             // Stalled (or canceled): the connection ends, which answers it
             // (its reader first, as `wake` ends it).
             k.mutex.lockUncancelable(io);
             if (k.stream) |s| s.shutdown(io, .recv) catch {};
             k.mutex.unlock(io);
             w.event.waitUncancelable(io);
-        };
-        if (w.kind == .drop) k.free(w);
+        }
     }
 
     /// Frees `w` (a put's under `mutex`: its bytes are counted there).
@@ -737,6 +787,9 @@ const Conn = struct {
         k.mutex.lockUncancelable(io);
         defer k.mutex.unlock(io);
         k.up = false;
+        k.holding = false;
+        k.moving = false;
+        k.clean_end = false;
         if (k.views) |v| v.release();
         k.views = null;
         for (k.out.items) |o| if (o.obj) |obj| obj.release();
@@ -750,6 +803,41 @@ const Conn = struct {
             if (w.detached) k.free(w) else w.event.set(io);
         }
         k.pending.clearRetainingCapacity();
+    }
+
+    /// Whether the connection ended for a move (`clean_end`): then it is
+    /// down, `out` kept (with everything in `pending`: answered or not
+    /// sent), the views kept, and `moving` stays set.
+    fn endMoved(k: *Conn) bool {
+        const io = k.client.io;
+        k.mutex.lockUncancelable(io);
+        defer k.mutex.unlock(io);
+        if (!k.clean_end or k.client.stopping.load(.acquire)) return false;
+        k.clean_end = false;
+        k.up = false;
+        k.answers.clearRetainingCapacity();
+        return true;
+    }
+
+    /// Moving, and everything sent on this connection answered: it may
+    /// end, cleanly (a body still being written is waited for as the
+    /// reader ends; its reservation is the old process's to forget).
+    /// Under `mutex`.
+    fn drainedLocked(k: *const Conn) bool {
+        if (!k.moving) return false;
+        var it = k.pending.valueIterator();
+        while (it.next()) |w| if (w.*.sent) return false;
+        return true;
+    }
+
+    /// After each frame read: ends the reader once moved and drained.
+    fn checkMoved(k: *Conn) bool {
+        const io = k.client.io;
+        k.mutex.lockUncancelable(io);
+        defer k.mutex.unlock(io);
+        if (!k.drainedLocked()) return false;
+        k.clean_end = true;
+        return true;
     }
 
     fn take(k: *Conn, id: u64) ?*Wait {
@@ -767,9 +855,24 @@ const Conn = struct {
         defer _ = c.running.fetchSub(1, .acq_rel);
         var backoff_ms: i64 = 100;
         while (!c.stopping.load(.acquire) and !c.off.load(.acquire)) {
-            if (k.session()) backoff_ms = 100 else |err| switch (err) {
-                error.Canceled => return,
-                else => {},
+            const ok = if (k.session()) true else |err| switch (err) {
+                error.Canceled => {
+                    k.failAll();
+                    return;
+                },
+                else => false,
+            };
+            if (ok) backoff_ms = 100;
+            const moving = blk: {
+                k.mutex.lockUncancelable(io);
+                defer k.mutex.unlock(io);
+                break :blk k.moving;
+            };
+            if (moving) {
+                // Moved: to the successor at once. Not reached: what waits
+                // is answered as at any end.
+                if (ok) continue;
+                k.failAll();
             }
             // In slices, so a stop is not kept waiting.
             var slept: i64 = 0;
@@ -910,6 +1013,11 @@ const Conn = struct {
                     if (c.stopping.load(.acquire)) return error.Canceled;
                     k.up = true;
                     k.broken = false;
+                    // Moved here: what waited is sent now, in order.
+                    k.holding = false;
+                    k.moving = false;
+                    if (k.out.items.len != 0) k.cond.signal(io);
+                    if (k.views) |old| old.release();
                     k.views = views;
                     views = null;
                     break;
@@ -948,10 +1056,17 @@ const Conn = struct {
                 }
             }
         }
-        defer k.failAll();
-        // Evicts may be missed from here until it is back up: memory
-        // forgets everything first.
-        defer if (c.peer.load(.acquire)) |p| p.lost(p.ctx);
+        // Ended as the cache process handed over (`clean_end`): what waits
+        // is kept for the successor, and nothing is answered. Else every
+        // request is answered as at an end.
+        // Either way memory forgets everything, a hit read before not
+        // promoted after (`epoch`): on the successor, the evicts the old
+        // process would have sent meanwhile are missed.
+        defer {
+            _ = c.epoch.fetchAdd(1, .acq_rel);
+            if (c.peer.load(.acquire)) |p| p.lost(p.ctx);
+            if (!k.endMoved()) k.failAll();
+        }
 
         {
             k.mutex.lockUncancelable(io);
@@ -986,12 +1101,35 @@ const Conn = struct {
                 k.mutex.lockUncancelable(io);
                 defer k.mutex.unlock(io);
                 if (k.answers.items.len != 0) continue;
-                while (k.out.items.len == 0 and k.answers.items.len == 0 and !k.broken and !c.stopping.load(.acquire)) {
+                while (!k.sendableLocked() and k.answers.items.len == 0 and !k.broken and !c.stopping.load(.acquire)) {
                     k.cond.waitUncancelable(io, &k.mutex);
                 }
                 if (k.broken or c.stopping.load(.acquire)) return;
-                std.mem.swap(std.ArrayList(Out), &batch, &k.out);
-                k.out_bytes = 0;
+                if (k.answers.items.len != 0) continue;
+                if (!k.holding) {
+                    std.mem.swap(std.ArrayList(Out), &batch, &k.out);
+                    k.out_bytes = 0;
+                } else {
+                    // Held: the changes stay, in order; the rest is sent.
+                    var keep: usize = 0;
+                    for (k.out.items) |o| {
+                        if (changes(o.kind) or o.kind == .rewrite) {
+                            k.out.items[keep] = o;
+                            keep += 1;
+                        } else {
+                            batch.append(gpa, o) catch {
+                                k.out.items[keep] = o;
+                                keep += 1;
+                                continue;
+                            };
+                            k.out_bytes -= o.key.len;
+                        }
+                    }
+                    k.out.shrinkRetainingCapacity(keep);
+                }
+                for (batch.items) |o| if (k.pending.get(o.id)) |pw| {
+                    pw.sent = true;
+                };
             }
             defer {
                 for (batch.items) |o| if (o.obj) |obj| obj.release();
@@ -1020,11 +1158,21 @@ const Conn = struct {
                         try proto.writeRewrite(w, o.id, o.key, o.seq, m, obj.body);
                     },
                     .stats => try proto.writeHeader(w, .{ .len = 0, .kind = .stats, .id = o.id }),
+                    .holding => try proto.writeHeader(w, .{ .len = 0, .kind = .holding, .id = o.id }),
                     else => unreachable,
                 }
             }
             try w.flush();
         }
+    }
+
+    /// Whether `out` has anything to send now (not while moving; while
+    /// holding, only what is not a change). Under `mutex`.
+    fn sendableLocked(k: *const Conn) bool {
+        if (k.moving) return false;
+        if (!k.holding) return k.out.items.len != 0;
+        for (k.out.items) |o| if (!(changes(o.kind) or o.kind == .rewrite)) return true;
+        return false;
     }
 
     fn readLoop(k: *Conn, r: *Io.Reader) void {
@@ -1080,7 +1228,29 @@ const Conn = struct {
         const io = c.io;
         const gpa = c.gpa;
         while (true) {
+            if (k.checkMoved()) return;
             const h = try proto.readHeader(r, c.limits);
+            if (h.kind == .hold) {
+                try proto.skip(r, h.len);
+                // Answered after whatever the writer has taken already (a
+                // change among it reaches the cache process first): in
+                // `out`, not among the answers, which go between.
+                k.mutex.lockUncancelable(io);
+                defer k.mutex.unlock(io);
+                k.holding = true;
+                k.out.append(gpa, .{ .kind = .holding, .id = h.id, .key = "", .obj = null }) catch return error.OutOfMemory;
+                k.cond.signal(io);
+                continue;
+            }
+            if (h.kind == .moved) {
+                try proto.skip(r, h.len);
+                k.mutex.lockUncancelable(io);
+                defer k.mutex.unlock(io);
+                k.holding = true;
+                k.moving = true;
+                k.cond.broadcast(io);
+                continue;
+            }
             if (h.kind == .err) {
                 var left: u64 = h.len;
                 const why = try proto.readString(r, gpa, &left, 1024);

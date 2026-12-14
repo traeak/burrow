@@ -185,6 +185,9 @@ pub const DiskTier = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     writer: ?Io.Future(void) = null,
     checkpointer: ?Io.Future(void) = null,
+    /// Its writer and checkpoints stopped and a checkpoint written, the
+    /// store still open for reads (`freeze`).
+    frozen: bool = false,
     counters: Counters = .{},
 
     /// Opens the store at `path` (recovering it) and starts the writer
@@ -240,6 +243,16 @@ pub const DiskTier = struct {
     /// Writes what is queued, checkpoints, and closes the store. Call once
     /// nothing calls `keep` any more.
     pub fn stop(t: *DiskTier) void {
+        if (!t.frozen) _ = t.quiesce(!t.opts.no_stop_checkpoint);
+        t.pending.deinit(t.gpa);
+        t.store.close();
+        t.gpa.destroy(t);
+    }
+
+    /// Stops writing: what is queued is written first (a reservation not
+    /// yet made is given up), then the writer and the checkpoints end,
+    /// and a checkpoint is written if `checkpoint`. Whether it was.
+    fn quiesce(t: *DiskTier, checkpoint: bool) bool {
         t.stopping.store(true, .release);
         {
             t.mutex.lockUncancelable(t.io);
@@ -247,14 +260,27 @@ pub const DiskTier = struct {
             t.cond.broadcast(t.io);
         }
         if (t.writer) |*f| f.await(t.io);
+        t.writer = null;
         if (t.checkpointer) |*f| f.await(t.io);
-        if (!t.opts.no_stop_checkpoint) t.store.checkpoint() catch |err| {
+        t.checkpointer = null;
+        if (!checkpoint) return true;
+        t.store.checkpoint() catch |err| {
             _ = t.counters.checkpoint_errors.fetchAdd(1, .monotonic);
             std.debug.print("burrow: disk: checkpoint at shutdown: {s}\n", .{@errorName(err)});
+            return false;
         };
-        t.pending.deinit(t.gpa);
-        t.store.close();
-        t.gpa.destroy(t);
+        return true;
+    }
+
+    /// For a cache process handing its stores over (docs/shared-cache.md,
+    /// "Upgrading the cache process"): stops writing, as `stop` does, and
+    /// writes a checkpoint, but keeps the store open, to be read (finds,
+    /// locates) until `stop`. Whether the checkpoint was written: if not,
+    /// the stores must not be handed over.
+    pub fn freeze(t: *DiskTier) bool {
+        if (t.frozen) return true;
+        t.frozen = true;
+        return t.quiesce(true);
     }
 
     /// Queues `obj` (a whole object the memory cache kept) to be written
