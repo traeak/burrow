@@ -37,7 +37,9 @@ const usage =
     \\
     \\-instance NAME names this burrow (docs/shared-cache.md): it answers the
     \\management API on a Unix socket as well, INSTANCE_DIR/NAME/manage.sock
-    \\(.instance_dir, /run/burrow by default). -management-port overrides
+    \\(.instance_dir, /run/burrow by default), and shares its client ports with
+    \\the other instances (reuseport; PUT /steering splits new connections
+    \\between them). -management-port overrides
     \\FILE's .management_port (0 for none), for a burrow whose instance is
     \\reached on its socket alone.
     \\
@@ -296,13 +298,21 @@ pub fn main(init: std.process.Init) !void {
 
     burrow.signals.install();
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
-    const listener = burrow.listen.exclusive(addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
+    // An instance shares its client ports with the other instances of a
+    // migration (reuseport); a burrow run alone holds them alone.
+    const listenFn = if (instance != null) &burrow.listen.reusePort else &burrow.listen.exclusive;
+    const listener = listenFn(addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
     // HTTPS: with cert_file and key_file (checked by `Live.load`).
     var tls_listener: ?Io.net.Server = null;
     if (cfg.https_port != 0 and live.certs != null) {
         const tls_addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.https_port) };
-        tls_listener = burrow.listen.exclusive(tls_addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
+        tls_listener = listenFn(tls_addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.https_port, @errorName(err) });
     }
+    var steer: burrow.steering.Listeners = .{
+        .fds = .{ listener.socket.handle, if (tls_listener) |l| l.socket.handle else -1 },
+        .count = if (tls_listener != null) 2 else 1,
+        .listened_ms = burrow.watchdog.nowMs(io),
+    };
     if (tls_listener != null) {
         std.debug.print("burrow: listening on port {d} and {d} (HTTPS), {d} remap rule(s)\n", .{ cfg.port, cfg.https_port, live.rules.rules.len });
     } else {
@@ -355,7 +365,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var management_unix: ?burrow.management.Management = null;
     if (unix_listener) |ml| {
-        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring };
+        management_unix = .{ .control = &ctl, .listener = ml, .watchdog = &server.watchdog, .identity = &identity, .retire = &retiring, .steer = &steer };
         management_unix.?.start(io) catch |err| fatal("cannot start the management socket: {s}", .{@errorName(err)});
         std.debug.print("burrow: instance '{s}', management on '{s}'\n", .{ instance.?, identity.socket.? });
     }

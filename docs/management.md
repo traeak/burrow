@@ -63,6 +63,26 @@ curl -s --unix-socket /run/burrow/blue/manage.sock http://localhost/instance
 For now two burrows can't run from one config: they would share the
 client ports, which waits for reuseport and BPF steering.
 
+## Steering
+
+An instance binds its client ports with SO_REUSEPORT, so instances
+started from one config share them (a burrow run alone does not, and
+keeps others out). `PUT /steering`, on an instance's socket only,
+attaches a classic BPF program to each port's group giving the socket
+at index *i* `shares[i]` percent of new connections; the index is the
+order the instances started listening (`listened_ms` in `GET
+/instance`), and when one stops the last moves into its place. The
+program is the group's, whichever instance set it. `burrow migrate`
+will set it; by hand:
+
+```sh
+curl -s --unix-socket /run/burrow/blue/manage.sock -X PUT \
+  -H 'Content-Type: application/json' -d '{"shares": [90, 10]}' http://localhost/steering
+```
+
+With no program, two instances on a port split new connections by the
+kernel's hash.
+
 ## Retiring and idle
 
 What `burrow migrate` will ask of the burrow it moves traffic away from
@@ -144,6 +164,9 @@ connections first. SIGTERM while retiring drains as ever.
 | `POST /retire` | start retiring ([below](#retiring-and-idle)); the body `{}` or `{"quiet_ms": N, "closes_per_second": N}` |
 | `DELETE /retire` | stop retiring |
 | `GET /retire` | retiring or idle, and what idle waits for |
+| `GET /steering` | an instance's steering: the shares it last set, and when it listened |
+| `PUT /steering` | `{"shares": [P0, P1, ...]}`: each socket of its client ports' groups, by the order they listened, that percent of new connections |
+| `DELETE /steering` | no program: the kernel hashes new connections over the group |
 
 `GET /config` and `GET /remap` return what `PUT` takes, so a whole
 file can be read, edited and put back. In a merge patch, a key set to

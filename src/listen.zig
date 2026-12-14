@@ -15,6 +15,20 @@ const c = std.c;
 pub const Error = error{ AddressInUse, AccessDenied, SystemResources, Unexpected };
 
 pub fn exclusive(addr: net.IpAddress, backlog: u31) Error!net.Server {
+    return bindListen(addr, backlog, false);
+}
+
+/// As `exclusive`, with SO_REUSEPORT as well: the socket joins the port's
+/// reuseport group, which other burrow instances of the same user join
+/// too, for a migration (docs/shared-cache.md, "Steering with BPF").
+/// Which of them takes each new connection is the group's program's to
+/// say (`steering.zig`); with none, the kernel hashes over them. A port
+/// held by a socket bound without it is still `error.AddressInUse`.
+pub fn reusePort(addr: net.IpAddress, backlog: u31) Error!net.Server {
+    return bindListen(addr, backlog, true);
+}
+
+fn bindListen(addr: net.IpAddress, backlog: u31, reuse_port: bool) Error!net.Server {
     const family: c_uint = switch (addr) {
         .ip4 => c.AF.INET,
         .ip6 => c.AF.INET6,
@@ -27,6 +41,7 @@ pub fn exclusive(addr: net.IpAddress, backlog: u31) Error!net.Server {
     errdefer _ = c.close(fd);
     const one: c_int = 1;
     if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.SystemResources;
+    if (reuse_port and c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEPORT, &one, @sizeOf(c_int)) != 0) return error.SystemResources;
     const rc = switch (addr) {
         .ip4 => |a| blk: {
             const sa: c.sockaddr.in = .{
@@ -65,6 +80,25 @@ test "a second listener on the port is refused" {
     const port = std.mem.bigToNative(u16, sa.port);
     try std.testing.expectError(error.AddressInUse, exclusive(.{ .ip4 = .loopback(port) }, 16));
     try std.testing.expectError(error.AddressInUse, exclusive(.{ .ip6 = .unspecified(port) }, 16));
+}
+
+test "reuseport: a second instance joins the port; an exclusive burrow does not" {
+    const io = std.testing.io;
+    var first = try reusePort(.{ .ip4 = .loopback(0) }, 16);
+    defer first.deinit(io);
+    var sa: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(first.socket.handle, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.port);
+    var second = try reusePort(.{ .ip4 = .loopback(port) }, 16);
+    defer second.deinit(io);
+    try std.testing.expectError(error.AddressInUse, exclusive(.{ .ip4 = .loopback(port) }, 16));
+    // And an exclusive one keeps reuseport ones out.
+    var alone = try exclusive(.{ .ip4 = .loopback(0) }, 16);
+    defer alone.deinit(io);
+    len = @sizeOf(c.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(alone.socket.handle, @ptrCast(&sa), &len));
+    try std.testing.expectError(error.AddressInUse, reusePort(.{ .ip4 = .loopback(std.mem.bigToNative(u16, sa.port)) }, 16));
 }
 
 test "listens on IPv6" {

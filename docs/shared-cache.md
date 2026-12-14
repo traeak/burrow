@@ -431,10 +431,34 @@ The plan as understood. Each point is to verify before building on it.
   hashes over the group, which has one socket. Connections already
   open are not touched. Its socket keeps SO_REUSEPORT, ready for the
   next migration.
-- To verify:
-  - how each burrow's listening sockets (HTTP and HTTPS) get into the
-    map: passed to `burrow migrate` over a Unix socket (SCM_RIGHTS),
-    or taken with `pidfd_getfd`;
+- **Verified (2026-12-13, Linux 7.3, as an ordinary user):**
+  - Loading eBPF needs privilege that burrow does not have here or on
+    strix-agent (`unprivileged_bpf_disabled` 1, no CAP_BPF, `/sys/fs/bpf`
+    root's). Classic BPF on the group (`SO_ATTACH_REUSEPORT_CBPF`, a
+    setsockopt) needs none: decided (user, 2026-12-13) to steer with it
+    now, behind `src/steering.zig`, and add eBPF as a second backend
+    where it may be loaded.
+  - A classic program returns an index into the group's sockets: the
+    order they called `listen()` (not `bind()`); when one closes, the
+    last moves into its place. So with two instances the old is 0 and
+    the new 1, and once the old closes the new is 0.
+  - An index past the end, or no program, and the kernel hashes over
+    the group; nothing is dropped. `SO_DETACH_REUSEPORT_BPF` (68) takes
+    the program away, unprivileged.
+  - The program is the group's, attached through any member, and
+    outlives the socket that attached it.
+  - Attached while the old socket is alone, sending everything to index
+    0, a socket that joins after gets nothing: no connection is hashed
+    to the new instance before its share is set.
+  - Replacing the program 200 times under connect load: 17,242
+    connections, none failed.
+  - With `tcp_migrate_req` 0 (as here), connections queued on a listener
+    that closes are reset. The old instance must keep accepting at 0%
+    until its queue has emptied, as retiring does, before it is stopped.
+  - `pidfd_getfd` on another process needs ptrace rights (`ptrace_scope`
+    1 here), so each instance attaches the program itself, asked on its
+    management socket (`PUT /steering`): no listener is passed around.
+- Still to verify:
   - what the kernel does when the program selects no socket, or the
     one it selects has closed: as understood, it falls back to hashing
     across the group (unless the program drops the connection), which
@@ -1105,6 +1129,35 @@ retire (nothing is refused now); a connection that never asks holds
 idle off until the header timeout; the instance's name in
 the stats and the access log; the TCP port's hand-over and `burrow
 migrate` (step 8).
+
+## Status (step 8, steering, first slice, 2026-12-13)
+
+Built: an instance (`-instance NAME`) binds its client ports with
+SO_REUSEPORT (`listen.reusePort`), so instances started from one config
+share them; a burrow run alone keeps `listen.exclusive`, and neither can
+join a port the other holds. `src/steering.zig` builds the classic
+program (random % 100 against the shares, by group index) and attaches
+or detaches it; an instance's management socket has `GET`, `PUT` and
+`DELETE /steering`, and `GET /instance` gives `listened_ms`, the
+listening time that orders the indexes.
+
+`tools/check-steering.sh` (io_uring and std's threads): two instances
+from one config on one port; with no program the kernel's hash (about
+half each); [100, 0] all to the first; [70, 30] about 30% (116 and 114
+of 400); [0, 100], set through the other instance's socket, all to it;
+`DELETE` the hash again; refusals (shares not adding to 100, out of
+range, `/steering` on the TCP port); a burrow run alone kept off the
+instances' port; and, the first instance stopped, the second taking
+index 0. Unit tests: the program's shares, run as the kernel would, and
+attached to a real group (70/30 of 400, all to one, detached).
+
+Next: `burrow migrate`, the flow (shares moved, the old instance
+retired, stopped at idle, a rollback), with the classic backend limited
+to two instances; then the front door (dispatch, the TCP port's
+hand-over, config writes). Starting and stopping instances is the
+service manager's (the check scripts play it). Not checked yet: HTTPS
+listeners in a group (attached to both, as built), and io_uring accepts
+on a socket whose share is 0.
 
 ## Steps
 

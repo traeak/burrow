@@ -25,6 +25,11 @@
 //!                               `{}` or {"quiet_ms": N, "closes_per_second": N}
 //!   DELETE /retire              stop retiring
 //!   GET    /retire              retiring and idle, and what idle waits for
+//!   GET    /steering            an instance's client ports' steering
+//!   PUT    /steering            {"shares": [P0, P1, ...]}: percent of new
+//!                               connections to each socket of the ports'
+//!                               reuseport groups, by the order they listened
+//!   DELETE /steering            no program: the kernel hashes over them
 //!
 //! A burrow started with `-instance NAME` answers the same API on a Unix
 //! socket of its own as well (docs/shared-cache.md, "Management ports"),
@@ -50,6 +55,7 @@ const live = @import("live.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
 const retire = @import("retire.zig");
+const steering = @import("steering.zig");
 
 const max_connections = 16;
 const max_body = 16 << 20;
@@ -77,6 +83,9 @@ pub const Management = struct {
     identity: *const Identity,
     /// Retiring and idle; null where there is none (tests).
     retire: ?*retire.Retire = null,
+    /// An instance's listeners, for `/steering`; null for a burrow run
+    /// alone (its ports are its own) and on the TCP port.
+    steer: ?*steering.Listeners = null,
     active: std.atomic.Value(u32) = .init(0),
     conns: Io.Group = .init,
     accept_future: ?Io.Future(void) = null,
@@ -219,6 +228,7 @@ pub const Management = struct {
                 .management_port = if (id.port == 0) null else @as(?u16, id.port),
                 .cache_protocol = @import("cache_proto.zig").version,
                 .state = if (m.retire) |r| @tagName(r.report().state) else "serving",
+                .listened_ms = if (m.steer) |l| @as(?i64, l.listened_ms) else null,
             }, .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
@@ -255,6 +265,52 @@ pub const Management = struct {
             }
             var out: std.Io.Writer.Allocating = .init(arena);
             try std.json.Stringify.value(r.report(), .{ .whitespace = .indent_2 }, &out.writer);
+            try out.writer.writeByte('\n');
+            return .{ .body = out.written() };
+        }
+        if (std.mem.eql(u8, path, "/steering")) {
+            const l = m.steer orelse return errorAnswer(arena, .conflict, "no steering here: an instance's management socket has it (-instance)");
+            switch (method) {
+                .GET, .HEAD => {},
+                .PUT => {
+                    const v = switch (try readJson(arena, request, body_buf, false)) {
+                        .ok => |v| v,
+                        .failed => |a| return a,
+                    };
+                    const list = if (v == .object) v.object.get("shares") else null;
+                    if (list == null or list.? != .array or (v.object.count() != 1))
+                        return errorAnswer(arena, .bad_request, "the body is {\"shares\": [P0, P1, ...]}, percents adding up to 100");
+                    var shares: [steering.max_sockets]u8 = undefined;
+                    if (list.?.array.items.len > shares.len) return errorAnswer(arena, .bad_request, "too many shares");
+                    for (list.?.array.items, 0..) |item, i| shares[i] = switch (item) {
+                        .integer => |n| std.math.cast(u8, n) orelse return errorAnswer(arena, .bad_request, "a share is 0 to 100"),
+                        else => return errorAnswer(arena, .bad_request, "a share is a whole number"),
+                    };
+                    l.set(m.control.io, shares[0..list.?.array.items.len]) catch |err| return errorAnswer(arena, switch (err) {
+                        error.AttachFailed, error.DetachFailed => .internal_server_error,
+                        else => .bad_request,
+                    }, switch (err) {
+                        error.SharesNotHundred => "the shares must add up to 100",
+                        error.NoShares => "no shares",
+                        error.TooManySockets => "too many shares",
+                        error.AttachFailed, error.DetachFailed => "the kernel refused the program",
+                    });
+                },
+                .DELETE => l.clear(m.control.io) catch return errorAnswer(arena, .internal_server_error, "the kernel refused to take the program away"),
+                else => return notAllowed(arena, "GET, HEAD, PUT, DELETE"),
+            }
+            var cur: [steering.max_sockets]u8 = undefined;
+            // As numbers: JSON would write bytes as a string.
+            var nums: [steering.max_sockets]u32 = undefined;
+            const shown: ?[]const u32 = if (l.current(m.control.io, &cur)) |got| blk: {
+                for (got, 0..) |p, i| nums[i] = p;
+                break :blk nums[0..got.len];
+            } else null;
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try std.json.Stringify.value(.{
+                .shares = shown,
+                .listened_ms = l.listened_ms,
+            }, .{ .whitespace = .indent_2 }, &out.writer);
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
@@ -331,7 +387,8 @@ pub const Management = struct {
         \\    "GET /remap/rules/NAME", "PUT /remap/rules/NAME", "DELETE /remap/rules/NAME",
         \\    "POST /reload",
         \\    "GET /instance",
-        \\    "POST /retire", "DELETE /retire", "GET /retire"
+        \\    "POST /retire", "DELETE /retire", "GET /retire",
+        \\    "GET /steering", "PUT /steering", "DELETE /steering"
         \\  ]
         \\}
         \\
