@@ -1,0 +1,343 @@
+# Fast restart (steps 1 and 2 built; the rest planned)
+
+A restart should refuse no connections and lose no disk hits, whether it
+is planned (a new binary, or a config key a reload cannot change) or a
+crash. This page covers what a restart costs today, what to change, and
+in which order.
+
+Restarts are started in two ways, and both are kept: by systemd, and by
+hand or a deploy script.
+
+## What a restart costs today (main, 16d5b05)
+
+**One store, its open timed alone** (strix-agent, NVMe ext4, a 64 GiB
+store file of 16 million objects, ReleaseFast; a temporary
+timing subcommand, not kept):
+
+| | Time |
+| --- | --- |
+| Open after a clean stop, right after the fill (writeback still running) | 6.7 s |
+| Open after a clean stop, quiet disk | 4.1 s |
+| ... of which: load the checkpoint (780 MB, CRC, checks) | 1.25 s |
+| ... build the index and the write order | 1.25 s |
+| ... sort | 0.05 s |
+| ... the checkpoint every open writes at its end | 1.5 s |
+| ... replay after a crash, quiet disk: 500,000 records of 512 B | 1.5 s (3 µs a record) |
+| ... 100,000 records of 16 KiB | 0.5 s (5 µs a record) |
+
+The replays read records the fill had just written, from the page cache.
+A replay after a host crash reads them from the device. That is not
+measured; 500,000 records of 16 KiB is 8 GB, about 3 s at this NVMe's
+sequential rate. The page cache was never dropped (no root on
+strix-agent), so "cold" opens are not measured either. A first replay
+right after the fill, with writeback still running, took 18.6 µs a
+record: a busy disk triples it.
+
+On this machine (tmpfs), 765,000 objects opened in 107 ms, and SIGTERM
+to exit (the stop's checkpoint) took 245 ms. Both grow with the
+entries.
+
+**Under load, across a restart** (strix-agent, tools/bench-restart.sh:
+a 1 GiB memory cache, a 16 GiB store holding 306,000 objects, 400,000
+keys of 16 KiB in a Zipf distribution with s=0.9, about 13,000
+requests a second):
+
+- the old process exited 434 ms after SIGTERM, and the new one answered
+  84 ms after it started. **781 requests failed** in that half second:
+  every connection was refused while the port was closed;
+- memory hits fell from 70% to 31% of requests in the first second
+  back, and recovered within about 10 s. The disk took the difference:
+  disk hits rose from 26% to 64%, and **origin fetches did not rise**.
+
+So, measured:
+
+1. **The closed port is the main cost.** `Server.drain` stops listening
+   before anything else, then waits up to `shutdown_timeout_ms` (60 s)
+   for requests in progress. Every new connection is refused through
+   the drain, the stop, the exec and the store's open. With a store of
+   16 million objects, the open alone is 4 to 7 s: at 13,000 requests a
+   second that is 50,000 to 90,000 failures. A slow download in
+   progress adds up to 60 s.
+2. **The store's open is the second cost**, and the only one that grows
+   with the store. It decides how long the port stays closed (today),
+   or how long the disk is missing (once burrow serves without it,
+   step 2).
+3. **A crash adds the replay**, 3 to 5 µs a record from the page cache.
+   Assuming 8,000 writes a second (not measured) and the default 60 s
+   checkpoint interval, that is up to 480,000 records: 1.5 to 2.5 s,
+   more from the device after a host crash, or with the disk busy.
+4. **The empty memory cache costs little** here. With a warm page cache
+   the disk refills it in about 10 s, without the origin. A memory cache
+   much larger than the page cache would take longer. Measure that
+   before building anything for it.
+
+## The plan
+
+Steps 1 to 3 help both kinds of restart; 4 and 5 are for planned
+restarts; 6 is for crashes.
+
+### Step 1: the port never closes
+
+- **Under systemd: socket activation.** systemd opens the listening
+  sockets (`burrow.socket`) and passes them to burrow (`LISTEN_FDS`).
+  They stay open while burrow is down, crashed or restarting: a
+  connection waits in the listen backlog instead of being refused. This
+  is the one measure that keeps the port open across a crash. burrow
+  takes the sockets it is given in place of `listen.exclusive` for
+  `.port`, `.https_port` and `.management_port`, matched by address.
+- **For planned restarts, by hand or under systemd: SIGUSR2.** The
+  running burrow starts its successor itself (src/handover.zig): the
+  binary at the path it was started by (`argv[0]` made absolute, links
+  not followed, so a binary or a `current` link replaced since is the
+  one run), with its arguments and environment, its listening sockets
+  passed as systemd passes them (`LISTEN_FDS`), and a channel (a socket
+  pair, `BURROW_HANDOVER_FD`). Over the channel:
+  1. the successor, set up but not accepting, says `ready`;
+  2. from then on the old burrow sends it every invalidation it makes
+     and answers the request only once the successor has dropped the
+     key too, then says `go`;
+  3. the successor accepts and says `serving`; the old burrow tells
+     systemd the successor is the main process now (`MAINPID=`), stops
+     accepting (cancelling its accept, never `shutdown()` on the shared
+     socket), drains and exits. Its stores then free, the successor's
+     tiers open (step 2).
+
+  A successor that cannot start, or does not get to `serving` within
+  30 s, is killed, and the old burrow goes on. The successor starts
+  with no file but those passed (store files are close-on-exec).
+  "By hand" is `kill -USR2 PID`; there is no `-take-over` option.
+- **Under systemd:** `Type=notify` (burrow sends `READY=1` as it
+  serves), `ExecReload=/bin/kill -USR2 $MAINPID` for a planned restart
+  (SIGHUP stays the config reload), `burrow.socket` for the ports. The
+  MAINPID hand-over is checked against a stand-in for systemd's notify
+  socket (tools/check-handover.sh), not yet against systemd itself: no
+  host here runs it.
+
+### Step 2: serve before the disk is open
+
+**A trade, for you to choose.** With step 1 alone, connections wait in
+the listen backlog (4,096; the host's somaxconn is 4,096 too) while
+the stores open, 4 s or more at 16 million entries. Each waits that
+long, and past 4,096 pending connections the kernel drops SYNs, which
+clients retry after 1 s, then 3 s. The alternative:
+
+burrow accepts as soon as the config and rules are loaded. Each disk
+tier opens in the background and answers "miss" until it has (and
+takes no keeps). Requests are served from memory and the parents
+meanwhile, as they would be without a disk tier. That is what the
+parents pay: after a crash memory is empty, so every request goes to
+them for the open's seconds. After a planned restart, step 4 makes
+this window nearly empty.
+
+Two things must not be lost while a tier opens:
+
+- a drop (an invalidation, RFC 9111 §4.4): the open would bring the
+  object back. Drops are kept in a list and applied as the tier
+  finishes opening, before its first find;
+- a refetch: an object fetched again from a parent meanwhile is newer
+  than the store's copy. Its key goes in the same list, so the store's
+  copy is dropped.
+
+The list is bounded (1 million keys). Past that the tier opens
+empty (each store emptied and checkpointed before its first find), as
+when the set's state file is lost, rather than serving what it may have
+missed.
+
+Built (src/disk_slot.zig, `openTier` in src/main.zig):
+
+- What can be checked without the stores' locks (each store's cache
+  and set, the state file's set) is checked before burrow serves, so a
+  successor whose stores would be refused fails while the old burrow
+  still serves. A store that fails later, as it opens, is fatal, as at
+  any start: that happens after the old burrow has gone.
+- A store another process holds (the burrow handing over) is waited
+  for, not left out: leaving it out would move its keys to the others
+  and empty it when it came back.
+- Stopped while a tier waits with keys noted, burrow waits for it to
+  open and drop them before it ends; a second stop gives up, saying so.
+- A hand-over (SIGUSR2) while a tier is still opening is refused: the
+  successor would not get the noted keys. Send it again once open.
+- A burrow that has handed over gives up a tier still opening, so it
+  never takes a store from under its successor.
+- **Not covered:** a crash (or kill -9) while a tier opens loses the
+  noted keys, and the next start may serve the stores' older copies of
+  them (fetched again or invalidated in that window). Step 6, or
+  writing the list down as it grows, would close this.
+
+### Step 3: a faster open
+
+From the breakdown above, at 16 million entries:
+
+- **Skip the checkpoint at the end of an open**, 1.5 s of 4.1. It is
+  not only a copy of what was loaded: just before it, the open moves
+  `next_seq` past every seq a torn tail could hold (records a power
+  cut wrote out of order after the one replay stopped at), and the
+  checkpoint is what makes that durable. Without it, a crash before the
+  next checkpoint would reuse those seqs. So the skip needs a small
+  durable write of the new `next_seq` (a superblock field, or a
+  minimal checkpoint header) before the first put, not nothing.
+  Checked by the crash tests in `store.zig`, which kill at each step
+  and compare with a twin.
+- **Open a set's stores in parallel.** `DiskSet.open` opens them one
+  after another; a set of 4 NVMe stores would take a quarter of the
+  time. Cheaper than anything below.
+- **Load and index on several threads.** Read the checkpoint in parts
+  with CRC and checks in parallel. Build the index in shards by hash
+  (one map a shard, already how a lookup could pick it). This should
+  bring 2.5 s down to a fraction on 32 CPUs. Measure it.
+- After a host crash: **replay with reads ahead.** The records are
+  applied in order, but their reads and body CRCs can run ahead on
+  other threads (or io_uring), so a replay from the device runs near
+  its sequential read rate. Only if a replay from the device measures
+  slow.
+
+### Step 4: a planned restart passes the stores
+
+The successor (step 1) also takes the stores, so it opens nothing from
+cold. As in step 9 of the shared cache (87e074f), the old process
+**freezes** them: the writers stop, the queue is written, a checkpoint
+is taken, and the files stay open for its draining requests' reads. It
+passes them; the successor opens them from the fds (`Store.openFile`,
+`DiskSet.openFiles`) and is then the only writer.
+
+Order: freeze, pass the stores, the successor opens them, pass the
+listening sockets, the old process stops accepting and drains.
+
+While draining, the old process:
+
+- gets no new requests: each kept-alive connection is closed after its
+  current request (h2 gets GOAWAY). Only requests already in progress
+  read the disk;
+- reads its frozen stores only behind the successor's write head. The
+  successor publishes each store's head in a memfd passed back to the
+  old process (step 9's limits memfd did this). A read checks it before
+  and after, and a body being sent stops (the connection is reset)
+  once the head reaches it. A failed CRC is not enough: with
+  `verify_bodies` off, bodies are sent as read;
+- writes nothing more. A keep from a request draining there is dropped,
+  and the successor fetches it again;
+- **forwards every invalidation** to the successor on the hand-over
+  socket, and answers only once the successor has applied it.
+  Otherwise the successor's disk would serve what the old process
+  invalidated. Step 9 found this the hardest part. It gets its own
+  check: an invalidation through a connection still on the old process,
+  then a GET through the successor, must go to the parent.
+
+With step 2 the successor could also simply open the stores itself
+after the old one stops. Passing them is the faster path: it skips the
+stop's checkpoint and the open's load.
+
+### Step 5 (if measured worth it): warm memory from a key list
+
+The old process sends its memory cache's keys, most recently used
+first, up to its byte size. The successor reads them from its stores,
+in that order, in the background, at a bounded rate. That isn't a
+shared-memory arena: objects hold pointers, references and allocator
+memory, and an arena would fix their layout across versions, which is
+the opposite of what an upgrade needs. Built only if a large memory
+cache's refill (point 4 above) costs the origin.
+
+### Step 6: crash restarts
+
+With steps 1 to 3, a crash costs a few seconds without the disk
+(served from memory, which is empty, and the parents), then the replay.
+To shorten the replay:
+
+- At 3 to 5 µs a record, the replay is a second or two, less than the
+  open itself. Steps 1 to 3 come first.
+- If it still matters: **checkpoints written as deltas.** A checkpoint
+  writes the whole index (780 MB at 16 million entries), so it cannot
+  run every few seconds. A delta records only the entries added and
+  removed since the last checkpoint, so it is small and can be written
+  every 1 to 5 s. The open loads the full checkpoint, then the deltas,
+  and replays only what follows the last one. Records are synced
+  before a delta names them, as before a checkpoint. This changes the
+  store format (a new format version: an older burrow refuses such a
+  store, and a store of the old format is read as today), and adds a
+  sync every few seconds, whose cost on the writer needs measuring.
+
+### Shared memory: considered, not proposed
+
+- **For a planned restart**, the old process is alive and can pass
+  whatever it has: the stores' fds (step 4) and, if the open is still
+  too slow after step 3, the index in a memfd (the shared index of
+  b18c4a8 was such a table). The index layout would then have to match
+  across versions, so it waits for a measurement.
+- **For a crash**, a memfd dies with the process. A named segment
+  (`/dev/shm`, or a file mapped shared) survives a crash of the
+  process, but not of the host. It would have to be checked against
+  the store before use (its checkpoint generation, the head). It would
+  save the open's load and index, which steps 2 and 3 shrink. Worth it
+  only if process crashes (not host crashes) are common and steps 2
+  and 3 are not enough.
+- **For the memory cache**, objects hold pointers, references and
+  allocator memory: an arena would fix their layout across versions,
+  the opposite of what an upgrade needs. Step 5's key list does the
+  same job across any versions.
+
+## Rules carried over from step 9
+
+- One writer per store, always. The old process freezes before the
+  successor opens.
+- If the successor dies after the freeze, the old process keeps serving
+  from its frozen stores and logs it. It still holds the listening
+  sockets (its copies), so it resumes accepting. It does not resume
+  writing, since the successor may have written: it serves without
+  keeps until it exits. A later successor then does a full recovery
+  (checkpoint and replay), not an open from the freeze's checkpoint,
+  because the frozen index may be out of date.
+- Two processes hold two indexes (about 4.3 GB at 16 million entries)
+  and two memory caches while the old one drains, up to
+  `shutdown_timeout_ms`. The host needs that headroom, or the old
+  process drops its memory cache at hand-over.
+- Everything passed carries a version (the hand-over protocol, the key
+  list). On a mismatch the successor starts cold.
+- The successor refuses stores its config does not name, or names in
+  another order. A second successor during a hand-over is refused.
+
+## Checks
+
+Built so far: tools/check-socket-activation.sh (passed sockets across
+a kill -9 and a SIGTERM, kept-alive and a connection a request) and
+tools/check-handover.sh (a hand-over under load on kept-alive and new
+connections, HTTPS, h2 over TLS and cleartext, a kept h2 connection;
+invalidations forwarded; a failed successor; the successor's files; a
+successor stopped while its tier waits; several stores and tiers; the
+notifications to systemd), each with its controls, on both backends.
+
+- Under load (tools/bench-restart.sh), a restart of each kind (by
+  hand, SIGUSR2 under systemd, a crash under systemd socket
+  activation): no request failed. Control: today's restart, which
+  fails some.
+- A take-over: every body the origin's, no disk hit turned into an
+  origin fetch.
+- An invalidation through the old process while it drains, then a GET
+  through the successor: the GET goes to the origin. Also an
+  invalidation while a tier is still opening (step 2).
+- The successor killed (-9) at each stage: the old process keeps
+  serving. A cold start after it exits finds every store's objects.
+- The open's phases (load, index, sort, closing checkpoint, replay) at
+  16 million entries, before and after each change.
+
+## Order
+
+1. Socket activation and the take-over of listening sockets (step 1):
+   the most failures, removed for both kinds of restart.
+2. Serve before the disk is open (step 2).
+3. Open a set's stores in parallel; skip the closing checkpoint (with
+   its `next_seq` write); then parallel load and index (step 3).
+4. Pass the stores on a planned restart (step 4).
+5. Delta checkpoints and replay with reads ahead (step 6, step 3's
+   last point).
+6. The key list (step 5), only if a measurement asks for it.
+
+## Measuring
+
+- The single-store open times above came from a temporary subcommand
+  (fill a store with N objects, checkpoint, time the open, then again
+  after writes past the last checkpoint). It was not kept; a step that
+  changes the open times it again.
+- `tools/bench-restart.sh WORKDIR [...]`: the load across a restart,
+  with tools/restart-load.py.
+- strix-agent keeps the 16 million object store
+  (~/restart-bench/st64, 64 GiB) for before and after.

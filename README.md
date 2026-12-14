@@ -395,6 +395,32 @@ When it passes, or on a second `SIGTERM` or `SIGINT`, every client
 connection is shut down; if requests are still waiting on a parent a
 second later, burrow exits 1 without waiting for them.
 
+### Restarting without closing the port
+
+`SIGUSR2` restarts burrow in place (docs/fast-restart.md): it starts a
+new burrow, the binary at the path it was started by (a new one, if it
+was replaced) with the same arguments, and hands it the listening
+sockets. Once the new one accepts, the old one stops accepting and
+drains as above, and no connection is refused. Invalidations made by
+requests still running on the old one reach the new one before they
+are answered. The new burrow serves at once, from memory and the
+parents; each disk tier opens in the background once the old burrow
+has let its stores go, and keys changed meanwhile are dropped from it
+first. If the new burrow cannot start (a config that no longer parses,
+a store of another set), it is stopped, the old one goes on, and the
+log says why. While a disk tier is still opening, `SIGUSR2` is refused.
+
+Sockets may also be passed in, as systemd's socket activation does
+(`LISTEN_FDS`, `LISTEN_PID`): a listening TCP socket on the port of
+`port`, `https_port` or `management_port` is used rather than a new
+one (the management port's must be bound to loopback). Then the port
+stays open across any restart, a crash included: connections wait in
+the backlog. For systemd, burrow sends `READY=1` as it serves (`Type=notify`), and
+at a `SIGUSR2` the old burrow names the new one as the main process
+(`MAINPID=`), so `ExecReload=/bin/kill -USR2 $MAINPID` should restart
+it in place. That is checked against a stand-in for systemd's notify
+socket only, not yet under systemd itself.
+
 Each port is burrow's alone. A second burrow started on a port another
 process listens on (`port`, `https_port` or `management_port`) exits
 with `AddressInUse` rather than silently taking half the connections. A

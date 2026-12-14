@@ -1,0 +1,456 @@
+#!/bin/sh
+# End-to-end check of a burrow handing over to its successor on SIGUSR2
+# (docs/fast-restart.md, step 1; src/handover.zig):
+#  - under load (tools/restart-load.py), a hand-over fails no request (one
+#    on a kept-alive connection the drain closed is sent again on a new
+#    one, as clients do); the old burrow exits 0, the successor serves on
+#    the same port, its disk tier opens once the old one let the store go,
+#    and it serves disk hits;
+#  - an invalidation (POST, RFC 9111 4.4) in progress on the old burrow as
+#    it hands over reaches the successor: a GET of the object through the
+#    successor after the POST goes to the origin, not to the successor's
+#    memory. Control: with forwarding off
+#    (BURROW_TEST_HANDOVER_NO_FORWARD), the successor serves it from
+#    memory;
+#  - control: a stop and start fails requests.
+#
+# usage: tools/check-handover.sh   (after `zig build`; needs python3 and
+# curl. BURROW_IO is passed on. STORE=DEVICE puts the main store on a
+# block device, formatted over: a loop or RAM disk, never one with data.)
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+burrow="$here/../zig-out/bin/burrow"
+[ -x "$burrow" ] || { echo "build burrow first (zig build)" >&2; exit 1; }
+T=$(mktemp -d)
+origin_pid= load_pid= fresh_pid= pids=
+cleanup() {
+    touch "$T/stop-load"
+    for p in $load_pid $fresh_pid $origin_pid $pids $(cat "$T/pids" 2>/dev/null); do kill -9 "$p" 2>/dev/null || true; done
+    wait 2>/dev/null || true
+    if [ -n "${KEEP:-}" ]; then echo "kept $T" >&2; else rm -rf "${T:?}"; fi
+}
+trap cleanup EXIT INT TERM
+problems=0
+ok() { echo "ok: $*"; }
+problem() { echo "PROBLEM: $*"; problems=$((problems + 1)); }
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+oport=$(free_port) port=$(free_port)
+
+# The origin: /obj/SIZE/N as bench-origin.py; POST answered after 2 s;
+# GETs of /p/N logged.
+cat > "$T/origin.py" <<'PY'
+import http.server, sys, time
+log = open(sys.argv[2], "a", buffering=1)
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def body(self, b, cc="max-age=3600"):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", cc)
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p.startswith("/p/"):
+            log.write("GET %s\n" % p)
+        if p.startswith("/obj/"):
+            size = int(p.split("/")[2])
+            return self.body(b"x" * size)
+        self.body(("object %s at %f" % (p, time.time())).encode())
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(n)
+        time.sleep(2)
+        self.body(b"posted", "no-store")
+http.server.ThreadingHTTPServer.daemon_threads = True
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+: > "$T/origin.log"
+python3 "$T/origin.py" "$oport" "$T/origin.log" &
+origin_pid=$!
+cat > "$T/remap.zon" <<ZON
+.{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
+   .rules = .{ .{ .name = "o", .from = "http://127.0.0.1:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} } } }
+ZON
+if [ -n "${STORE:-}" ]; then
+    store=$STORE
+    "$burrow" -format-disk "$store" -avg-object 16K -force > /dev/null
+else
+    store=$T/store
+    "$burrow" -format-disk "$store" 256M -avg-object 16K > /dev/null
+fi
+cat > "$T/burrow.zon" <<ZON
+.{ .port = $port, .https_port = 0, .management_port = 0, .stats_path = "/_stats",
+   .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 67108864,
+   .disk = .{ .path = "$store", .checkpoint_interval_s = 1 } }
+ZON
+
+start_burrow() { # LOG [env...]; waits for TIERS (default 1) tiers to open
+    log=$1; shift
+    env "$@" "$burrow" -cfg "$T/burrow.zon" > "$log" 2>&1 &
+    first=$!
+    echo "$first" >> "$T/pids"
+    i=0
+    until curl -s -o /dev/null "http://127.0.0.1:$port/_stats"; do
+        i=$((i + 1)); [ $i -lt 500 ] || { cat "$log" >&2; echo "FAIL: burrow did not start" >&2; exit 1; }
+        sleep 0.01
+    done
+    i=0
+    until [ "${TIERS:-1}" -le "$(grep -c 'open after' "$log")" ]; do
+        i=$((i + 1)); [ $i -lt 1000 ] || { cat "$log" >&2; echo "FAIL: the disk tier did not open" >&2; exit 1; }
+        sleep 0.01
+    done
+}
+# Waits for a process that is not this shell's child to end.
+gone() { i=0; while kill -0 "$1" 2>/dev/null; do i=$((i + 1)); [ $i -lt 3000 ] || return 1; sleep 0.01; done; }
+# The successor's pid, from the old burrow's log.
+# SIGUSR2 to PID once the serving burrow's tier is open (one still
+# opening refuses to hand over).
+usr2() {
+    i=0
+    until stat_of objects > /dev/null 2>&1; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+    kill -USR2 "$1"
+}
+# The newest successor's pid, from the log; handed_over counts them.
+successor_of() { sed -n 's/^burrow: handed over to \([0-9]*\): draining$/\1/p' "$1" | tail -n 1; }
+handed_over() { grep -c '^burrow: handed over to' "$1" || true; }
+gets() { grep -c "^GET $1\$" "$T/origin.log" || true; }
+stat_of() { # FIELD [CACHE]: a cache's disk stat (the default cache's)
+    curl -s "http://127.0.0.1:$port/_stats" | python3 -I -c '
+import json, sys
+s = json.load(sys.stdin)
+print([c for c in s["caches"] if c["name"] == sys.argv[2]][0]["disk"][sys.argv[1]])' "$1" "${2:-}"
+}
+# A process's open files but sockets (they come and go with the load),
+# one a line, sorted: what a successor must have as a burrow started
+# anew does (an fd inherited and not closed shows here).
+files_of() {
+    for f in /proc/"$1"/fd/*; do readlink "$f"; done 2>/dev/null | grep -v -e '^socket:' -e '\.out$' | sed 's/\[[0-9]*\]$//' | sort
+}
+
+# --- control: a stop and start under load -----------------------------
+start_burrow "$T/b0.out"
+files_of "$first" > "$T/files-fresh"
+rm -f "$T/stop-load"
+python3 -u "$here/restart-load.py" "$port" 4096 2000 0.9 8 "$T/stop-load" > "$T/load-control.out" 2>&1 &
+load_pid=$!
+python3 -u "$here/restart-load.py" "$port" 4096 2000 0.9 4 "$T/stop-load" fresh > "$T/load-control-fresh.out" 2>&1 &
+fresh_pid=$!
+sleep 2
+kill -TERM "$first"; wait "$first" 2>/dev/null || true
+start_burrow "$T/b1.out"
+sleep 2
+touch "$T/stop-load"; wait "$load_pid" || true; wait "$fresh_pid" || true; load_pid=
+fail=$(awk '{ s += $3 } END { print s + 0 }' "$T/load-control.out" "$T/load-control-fresh.out")
+if [ 0 -lt "$fail" ]; then ok "control: a stop and start failed $fail request(s)"; else problem "control: a stop and start failed nothing: the check does not see it"; fi
+
+# --- a hand-over under load --------------------------------------------
+old=$first
+rm -f "$T/stop-load"
+python3 -u "$here/restart-load.py" "$port" 4096 2000 0.9 8 "$T/stop-load" > "$T/load-handover.out" 2>&1 &
+load_pid=$!
+python3 -u "$here/restart-load.py" "$port" 4096 2000 0.9 4 "$T/stop-load" fresh > "$T/load-handover-fresh.out" 2>&1 &
+fresh_pid=$!
+sleep 2
+sockets_of() { for f in /proc/"$1"/fd/*; do readlink "$f"; done 2>/dev/null | grep '^socket:' | sort -u; }
+sockets_of "$old" > "$T/sockets-old"
+kill -USR2 "$old"
+i=0
+until [ -n "$(successor_of "$T/b1.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+sockets_of "$(successor_of "$T/b1.out")" > "$T/sockets-new"
+rc=0; wait "$old" 2>/dev/null || rc=$?
+new=$(successor_of "$T/b1.out")
+[ -n "$new" ] || { cat "$T/b1.out" >&2; echo "FAIL: no successor" >&2; exit 1; }
+echo "$new" >> "$T/pids"
+sleep 2
+touch "$T/stop-load"; wait "$load_pid" || true; wait "$fresh_pid" || true; load_pid=
+reqs=$(awk '{ s += $2 } END { print s + 0 }' "$T/load-handover.out")
+fail=$(awk '{ s += $3 } END { print s + 0 }' "$T/load-handover.out")
+retried=$(awk '{ s += $4 } END { print s + 0 }' "$T/load-handover.out")
+freqs=$(awk '{ s += $2 } END { print s + 0 }' "$T/load-handover-fresh.out")
+ffail=$(awk '{ s += $3 } END { print s + 0 }' "$T/load-handover-fresh.out")
+echo "hand-over: kept-alive $reqs answered, $fail failed, $retried retried; a connection each $freqs answered, $ffail failed"
+[ "$fail" = 0 ] && ok "a hand-over under load failed no request on kept-alive connections" || problem "$fail request(s) failed across the hand-over"
+[ "$ffail" = 0 ] && ok "a hand-over failed no new connection ($freqs)" || problem "$ffail new connection(s) failed across the hand-over"
+[ "$rc" = 0 ] && ok "the old burrow exited 0" || problem "the old burrow exited $rc"
+# Under load, the old burrow had client and parent connections: the
+# successor shares only the listening socket with it.
+shared=$(comm -12 "$T/sockets-old" "$T/sockets-new" | wc -l)
+[ "$shared" = 1 ] && ok "the successor shares only the listening socket with the old burrow ($(wc -l < "$T/sockets-old") socket(s) open there)" || problem "the successor shares $shared socket(s) with the old burrow"
+kill -0 "$new" 2>/dev/null && ok "the successor ($new) serves" || problem "the successor is gone"
+# The successor's output goes where the old one's did.
+[ 2 -le "$(grep -c 'disk: open after' "$T/b1.out")" ] && ok "the successor's disk tier opened" || problem "the successor's disk tier did not open: $(tail -3 "$T/b1.out")"
+h0=$(stat_of hits)
+curl -sf -o /dev/null "http://127.0.0.1:$port/obj/4096/1"
+curl -sf -o /dev/null "http://127.0.0.1:$port/obj/4096/1999"
+sleep 0.5
+[ "$h0" -lt "$(stat_of hits)" ] && ok "the successor serves disk hits" || problem "no disk hit on the successor"
+
+# --- an invalidation in progress on the old burrow as it hands over ----
+# forwarded MODE: 1 with forwarding, 0 without (control). Ends with the
+# successor running, as `cur`.
+invalidation() {
+    mode=$1 key=/p/$2
+    cur=$new
+    if [ "$mode" = 0 ]; then
+        # The control needs forwarding off in the burrow handing over:
+        # restart it so (the store free first).
+        kill -TERM "$cur"; gone "$cur"
+        start_burrow "$T/c-$2.out" BURROW_TEST_HANDOVER_NO_FORWARD=1
+        cur=$first
+        log="$T/c-$2.out"
+    else
+        log="$T/b1.out"
+    fi
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    [ "$(gets "$key")" = 1 ] || problem "$key: not cached before"
+    # The POST, in progress on this burrow (the origin takes 2 s).
+    curl -sf -o /dev/null -X POST -d x "http://127.0.0.1:$port$key" &
+    post=$!
+    sleep 0.3
+    was=$(handed_over "$log")
+    usr2 "$cur"
+    # The successor serving: a GET now caches the object there (from the
+    # origin: its disk is not open yet).
+    i=0
+    until [ "$was" -lt "$(handed_over "$log")" ]; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+    next=$(successor_of "$log")
+    echo "$next" >> "$T/pids"
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    wait "$post" || problem "$key: the POST failed"
+    before=$(gets "$key")
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    after=$(gets "$key")
+    gone "$cur"
+    new=$next
+    [ "$before" -lt "$after" ]
+}
+if invalidation 1 1; then ok "an invalidation on the old burrow while it handed over reached the successor: the GET after it went to the origin"; else problem "the successor served an object invalidated on the old burrow"; fi
+if invalidation 0 2; then problem "control: without forwarding the GET still went to the origin: the check does not see it"; else ok "control: without forwarding, the successor served the invalidated object"; fi
+
+# --- a successor that cannot start: the old burrow goes on -----------
+cur=$new
+log="$T/c-2.out"
+cp "$T/burrow.zon" "$T/burrow.zon.good"
+echo '.{ .port = "not a port" }' > "$T/burrow.zon"
+was=$(handed_over "$log")
+usr2 "$cur"
+i=0
+until grep -q 'did not serve' "$log"; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+cp "$T/burrow.zon.good" "$T/burrow.zon"
+if grep -q 'did not serve' "$log" && [ "$was" = "$(handed_over "$log")" ] && kill -0 "$cur" 2>/dev/null && curl -sf -o /dev/null "http://127.0.0.1:$port/obj/4096/1"; then
+    ok "a successor that could not start: the old burrow still serves"
+else
+    problem "after a failed successor: $(tail -n 3 "$log")"
+fi
+# And it can hand over after that.
+usr2 "$cur"
+i=0
+until [ "$was" -lt "$(handed_over "$log")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+next=$(successor_of "$log")
+[ -n "$next" ] && echo "$next" >> "$T/pids"
+gone "$cur" && [ -n "$next" ] && curl -sf -o /dev/null "http://127.0.0.1:$port/obj/4096/1" && ok "then a hand-over succeeds" || problem "no hand-over after a failed one"
+cur=$next
+
+# --- the successor's files: as a burrow started anew's ----------------
+i=0
+until stat_of objects > /dev/null 2>&1; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+files_of "$cur" > "$T/files-successor"
+if diff "$T/files-fresh" "$T/files-successor" > "$T/files.diff"; then ok "the successor has the files a burrow started anew has (no fd inherited and left open)"; else problem "the successor's files differ from a fresh burrow's: $(cat "$T/files.diff" | tr '\n' ' ')"; fi
+
+# --- a successor stopped while its tier waits --------------------------
+# A slow POST keeps the old burrow draining (and its store held); the
+# successor fetches a key cached on disk again (noted), refuses a
+# hand-over, and is stopped. It waits for its tier, drops the key from it
+# and ends: a burrow started then does not serve the store's older copy.
+# Control: stopped twice, it does not wait, and the next start serves it.
+stopped_waiting() { # MODE (1: stop once; 0: twice) KEY
+    mode=$1 key=/p/$2
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    sleep 1.5 # written to the store
+    curl -sf -o /dev/null -X POST -d x "http://127.0.0.1:$port/p/slow$2" &
+    post=$!
+    sleep 0.3
+    was=$(handed_over "$log")
+    usr2 "$cur"
+    i=0
+    until [ "$was" -lt "$(handed_over "$log")" ]; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+    next=$(successor_of "$log")
+    echo "$next" >> "$T/pids"
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    [ "$(gets "$key")" = 2 ] || problem "$key: not fetched again by the successor"
+    refused=$(grep -c 'hand-over refused: a disk tier is still opening' "$log" || true)
+    kill -USR2 "$next"
+    sleep 0.2
+    [ "$refused" -lt "$(grep -c 'hand-over refused: a disk tier is still opening' "$log" || true)" ] && ok "a successor refuses a hand-over while its tier opens" || problem "a successor handed over while its tier opened"
+    kill -TERM "$next"
+    [ "$mode" = 0 ] && { sleep 0.1; kill -TERM "$next"; }
+    wait "$post" || true
+    gone "$cur"; gone "$next"
+    start_burrow "$T/d-$2.out"
+    cur=$first log="$T/d-$2.out"
+    before=$(gets "$key")
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    [ "$before" -lt "$(gets "$key")" ]
+}
+if stopped_waiting 1 4; then ok "a successor stopped while its tier waited dropped the key changed meanwhile from it"; else problem "a successor stopped while its tier waited left the store's older copy to be served"; fi
+if stopped_waiting 0 5; then problem "control: stopped twice, the key was still dropped: the check does not see it"; else ok "control: stopped twice, the store's older copy is served"; fi
+
+# --- HTTPS and HTTP/2 across a hand-over --------------------------------
+# Clients: HTTPS (HTTP/1.1) and h2 over TLS a connection each; h2 with
+# prior knowledge on the plain port a connection each; and one h2
+# connection over TLS kept for 300 requests at 100/s (the old burrow's
+# GOAWAY sends the rest to a new one, RFC 9113 6.8). None may fail.
+kill -TERM "$cur"; gone "$cur"
+sport=$(free_port)
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$T/key.pem" -out "$T/cert.pem" -days 2 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
+cat > "$T/remap.zon" <<ZON
+.{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
+   .rules = .{
+     .{ .name = "s", .from = "https://127.0.0.1:$sport", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+     .{ .name = "o", .from = "http://127.0.0.1:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} } } }
+ZON
+cat > "$T/burrow.zon" <<ZON
+.{ .port = $port, .https_port = $sport, .management_port = 0, .stats_path = "/_stats", .http2 = true,
+   .cert_file = "$T/cert.pem", .key_file = "$T/key.pem",
+   .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 67108864,
+   .disk = .{ .path = "$store", .checkpoint_interval_s = 1 } }
+ZON
+start_burrow "$T/t.out"
+cur=$first
+rm -f "$T/stop-load"
+each() { # NAME CURL-ARGS URL-BASE: a connection a request until stop-load
+    n=0
+    while [ ! -e "$T/stop-load" ]; do
+        n=$((n % 500 + 1))
+        curl -s -o /dev/null -w '%{http_code} %{http_version}\n' --max-time 10 $2 "$3/obj/4096/$n" >> "$T/tls-$1.txt" || echo "000 fail" >> "$T/tls-$1.txt"
+    done
+}
+: > "$T/tls-https.txt"; : > "$T/tls-h2.txt"; : > "$T/tls-h2c.txt"
+each https "-k --http1.1" "https://127.0.0.1:$sport" &
+p1=$!
+each h2 "-k --http2" "https://127.0.0.1:$sport" &
+p2=$!
+each h2c "--http2-prior-knowledge" "http://127.0.0.1:$port" &
+p3=$!
+urls=$(for n in $(seq 1 300); do printf -- '-o /dev/null https://127.0.0.1:%s/obj/4096/%s ' "$sport" "$n"; done)
+# shellcheck disable=SC2086
+curl -s -k --http2 --rate 100/s -w '%{http_code} %{http_version} %{num_connects}\n' --max-time 30 $urls > "$T/tls-kept.txt" 2>&1 &
+p4=$!
+pids="$pids $p1 $p2 $p3 $p4"
+sleep 1
+was=$(handed_over "$T/t.out")
+usr2 "$cur"
+gone "$cur"
+next=$(successor_of "$T/t.out")
+echo "$next" >> "$T/pids"
+sleep 1.5
+touch "$T/stop-load"
+wait "$p1" "$p2" "$p3" "$p4" || true
+for c in https h2 h2c; do
+    n=$(wc -l < "$T/tls-$c.txt")
+    bad=$(grep -vc '^200 ' "$T/tls-$c.txt" || true)
+    want=1.1; [ "$c" = https ] || want=2
+    wrong=$(grep '^200 ' "$T/tls-$c.txt" | grep -vc " $want\$" || true)
+    [ "$bad" = 0 ] && [ "$wrong" = 0 ] && [ 0 -lt "$n" ] && ok "$c across a hand-over: $n request(s), each on its own connection, none failed" || problem "$c across a hand-over: $bad of $n failed, $wrong not HTTP/$want"
+done
+kn=$(wc -l < "$T/tls-kept.txt")
+kbad=$(grep -vc '^200 2 ' "$T/tls-kept.txt" || true)
+kconns=$(awk '{ s += $3 } END { print s + 0 }' "$T/tls-kept.txt")
+[ "$kn" = 300 ] && [ "$kbad" = 0 ] && ok "one kept h2 connection across a hand-over: 300 requests, none failed, on $kconns connection(s)" || problem "kept h2 across a hand-over: $kbad of $kn failed: $(grep -v '^200 2 ' "$T/tls-kept.txt" | head -3 | tr '\n' ' ')"
+[ 2 -le "$kconns" ] && ok "the kept h2 connection moved to the successor" || problem "the kept h2 connection never moved ($kconns connection(s)): the hand-over did not reach it"
+cur=$next
+
+# --- systemd's notifications (sd_notify) --------------------------------
+# A stand-in for systemd's notify socket logs each datagram with its
+# sender's pid (SCM_CREDENTIALS): READY=1 from burrow as it serves; at a
+# hand-over, MAINPID= naming the successor, from the old burrow (the
+# main process, the only one NotifyAccess=main hears); the successor
+# sends no READY=1 of its own.
+cat > "$T/notify.py" <<'PY'
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+s.bind(sys.argv[1])
+log = open(sys.argv[2], "a", buffering=1)
+while True:
+    msg, anc, _, _ = s.recvmsg(4096, socket.CMSG_SPACE(12))
+    pid = [struct.unpack("iII", d)[0] for l, t, d in anc if t == socket.SCM_CREDENTIALS][0]
+    log.write("%d %s\n" % (pid, msg.decode().replace("\n", " ")))
+PY
+: > "$T/notify.log"
+python3 "$T/notify.py" "$T/notify.sock" "$T/notify.log" &
+pids="$pids $!"
+i=0; until [ -S "$T/notify.sock" ]; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+kill -TERM "$cur"; gone "$cur"
+start_burrow "$T/n.out" NOTIFY_SOCKET="$T/notify.sock"
+cur=$first
+usr2 "$cur"
+gone "$cur"
+next=$(successor_of "$T/n.out")
+echo "$next" >> "$T/pids"
+sleep 0.3
+grep -qx "$cur READY=1" "$T/notify.log" && ok "systemd: READY=1 from burrow as it serves" || problem "systemd: no READY=1 from $cur: $(cat "$T/notify.log")"
+grep -q "^$cur MAINPID=$next " "$T/notify.log" && ok "systemd: at the hand-over, MAINPID=$next from the old burrow" || problem "systemd: no MAINPID=$next from $cur: $(cat "$T/notify.log")"
+grep -q "^$next " "$T/notify.log" && problem "systemd: the successor sent: $(grep "^$next " "$T/notify.log")" || ok "systemd: the successor sent nothing (it is not the main process when it starts)"
+cur=$next
+
+# --- several stores (.paths) and several tiers (.disks) ----------------
+kill -TERM "$cur"; gone "$cur"
+first_set=$("$burrow" -format-disk "$T/s1" 64M -avg-object 16K 2>&1 | sed -n 's/.*set \([0-9a-f]*\)$/\1/p')
+"$burrow" -format-disk "$T/s2" 64M -avg-object 16K -set "$first_set" > /dev/null
+"$burrow" -format-disk "$T/s3" 64M -avg-object 16K -set "$first_set" > /dev/null
+"$burrow" -format-disk "$T/live" 64M -avg-object 16K -cache live > /dev/null
+cat > "$T/remap.zon" <<ZON
+.{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
+   .rules = .{
+     .{ .name = "live", .from = "http://127.0.0.1:$port/live/", .to = .{.{ .url = "http://127.0.0.1:$oport/" }}, .cache_name = "live" },
+     .{ .name = "o", .from = "http://127.0.0.1:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} } } }
+ZON
+cat > "$T/burrow.zon" <<ZON
+.{ .port = $port, .https_port = 0, .management_port = 0, .stats_path = "/_stats",
+   .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 4194304, .file_mem_bytes = 4194304,
+   .disks = .{
+     .{ .paths = .{ "$T/s1", "$T/s2", "$T/s3" }, .state = "$T/set.state", .checkpoint_interval_s = 1 },
+     .{ .path = "$T/live", .checkpoint_interval_s = 1 } } }
+ZON
+TIERS=2 start_burrow "$T/m.out"
+cur=$first
+for n in $(seq 1 300); do curl -sf -o /dev/null "http://127.0.0.1:$port/obj/4096/$n"; done
+for n in $(seq 1 100); do curl -sf -o /dev/null "http://127.0.0.1:$port/live/obj/4096/$n"; done
+sleep 2
+objs=$(stat_of objects) live_objs=$(stat_of objects live)
+rm -f "$T/stop-load"
+python3 -u "$here/restart-load.py" "$port" 4096 300 0.9 4 "$T/stop-load" fresh > "$T/load-multi.out" 2>&1 &
+fresh_pid=$!
+sleep 1
+was=$(handed_over "$T/m.out")
+usr2 "$cur"
+gone "$cur"
+next=$(successor_of "$T/m.out")
+echo "$next" >> "$T/pids"
+i=0
+until [ 4 -le "$(grep -c 'open after' "$T/m.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+sleep 1
+touch "$T/stop-load"; wait "$fresh_pid" || true
+mfail=$(awk '{ s += $3 } END { print s + 0 }' "$T/load-multi.out")
+mreqs=$(awk '{ s += $2 } END { print s + 0 }' "$T/load-multi.out")
+after=$(sed -n '/^burrow: handed over to/,$p' "$T/m.out")
+[ "$mfail" = 0 ] && ok "several tiers: a hand-over failed no new connection ($mreqs)" || problem "several tiers: $mfail new connection(s) failed"
+[ 4 -le "$(grep -c 'open after' "$T/m.out")" ] && ok "several tiers: both of the successor's tiers opened" || problem "several tiers: the successor's tiers did not both open: $(tail -n 4 "$T/m.out")"
+if echo "$after" | grep -E '\(changed\)|emptied|now another store|started without it|missing: every store'; then problem "several tiers: the successor changed the set's members"; else ok "several tiers: the successor opened every store, the set unchanged"; fi
+o2=$(stat_of objects) l2=$(stat_of objects live)
+# Keys the successor kept or dropped while its tiers opened (the load
+# fetches them again) are dropped from the disk as they open: those
+# alone may be missing.
+noted=$(echo "$after" | sed -n 's/.* \([0-9]*\) key(s) changed while the tier opened.*/\1/p' | awk '{ s += $1 } END { print s + 0 }')
+[ "$objs" -le $((o2 + noted)) ] && [ "$live_objs" -le "$l2" ] && ok "several tiers: the successor has every object but the $noted changed while its tiers opened ($objs then $o2; live $live_objs then $l2)" || problem "several tiers: objects lost ($objs then $o2, $noted changed while opening; live $live_objs then $l2)"
+cur=$next
+
+# Every burrow that ended checked its memory (a debug build).
+if grep -l 'leaked' "$T"/*.out; then problem "a burrow leaked memory: $(grep -h -m1 -A3 leaked "$T"/*.out | grep src/ | head -3)"; else ok "no burrow leaked memory"; fi
+
+echo
+if [ $problems -eq 0 ]; then echo "check-handover: all passed"; else echo "check-handover: $problems problem(s)"; exit 1; fi

@@ -88,9 +88,19 @@ fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
 /// belong to the open file description, so a burrow holding the store's
 /// passed fd holds both.
 fn openDevice(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
-    const fd = std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDWR, .EXCL = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
-        // Claimed: by burrow (the lock is held), or by the system.
-        error.DeviceBusy => return if (lockHeld(io, dir, path)) error.InUse else error.DeviceBusy,
+    var busy_tries: u32 = 0;
+    const fd = while (true) break std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDWR, .EXCL = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        // Claimed: by burrow (the lock is held), or by the system. A
+        // burrow that let it go between the two (one handing over as it
+        // ends) leaves neither: tried again, briefly, before the device
+        // is taken for the system's.
+        error.DeviceBusy => {
+            if (lockHeld(io, dir, path)) return error.InUse;
+            busy_tries += 1;
+            if (busy_tries == device_lock_tries) return error.DeviceBusy;
+            try io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        },
         error.FileNotFound => return error.FileNotFound,
         error.AccessDenied => return error.AccessDenied,
         error.PermissionDenied => return error.PermissionDenied,
@@ -117,7 +127,7 @@ fn openDevice(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
 const device_lock_tries = 50;
 
 /// Whether another open file description holds `path`'s lock.
-fn lockHeld(io: Io, dir: Io.Dir, path: []const u8) bool {
+pub fn lockHeld(io: Io, dir: Io.Dir, path: []const u8) bool {
     const f = dir.openFile(io, path, .{}) catch return false;
     defer f.close(io);
     const got = f.tryLock(io, .shared) catch return false;

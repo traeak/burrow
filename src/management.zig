@@ -60,9 +60,11 @@ pub const Management = struct {
     /// Listens on 127.0.0.1:`port`, refusing a port another process
     /// holds (see `listen.exclusive`): two burrows sharing it would take
     /// changes at random. A port in use is `error.AddressInUse`.
-    pub fn listen(io: Io, port: u16) !net.Server {
+    /// One passed in on `port` (systemd socket activation) is taken
+    /// instead, if it is bound to a loopback address.
+    pub fn listen(io: Io, port: u16, passed: *@import("listen.zig").Passed) !net.Server {
         _ = io;
-        return @import("listen.zig").exclusive(.{ .ip4 = .loopback(port) }, 128);
+        return (try @import("listen.zig").listenOrTake(passed, .{ .ip4 = .loopback(port) }, 128)).server;
     }
 
     pub fn start(m: *Management, io: Io) !void {
@@ -71,10 +73,10 @@ pub const Management = struct {
 
     /// Stops accepting, and ends the connections open.
     pub fn stop(m: *Management, io: Io) void {
-        const ls: net.Stream = .{ .socket = m.listener.socket };
-        const shut = if (ls.shutdown(io, .both)) |_| @import("builtin").os.tag == .linux else |_| false;
+        // Canceled, not shut down: the socket may be systemd's too
+        // (see `Server.stopListening`).
         if (m.accept_future) |*f| {
-            if (shut) f.await(io) else f.cancel(io);
+            f.cancel(io);
             m.accept_future = null;
         }
         m.listener.deinit(io);

@@ -16,6 +16,12 @@ const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
 const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
+const DiskSlot = @import("disk_slot.zig").DiskSlot;
+const handover = @import("handover.zig");
+
+/// The successor this burrow hands over to, while it drains: every
+/// invalidation is sent to it too (`NamedCache.drop`).
+pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
@@ -43,8 +49,9 @@ fn noParent(code: u16) bool {
 pub const NamedCache = struct {
     name: []const u8,
     mem: *MemCache,
-    /// Written through: every whole object memory keeps (`keep`).
-    disk: ?*DiskSet = null,
+    /// Written through: every whole object memory keeps (`keep`). Not
+    /// there while it opens (`DiskSlot`).
+    disk: ?*DiskSlot = null,
     /// Which new objects the memory cache takes; null: all.
     admission: ?*udi.Table = null,
 
@@ -134,20 +141,23 @@ pub const NamedCache = struct {
     /// counted as a hit, nor brought into memory.
     fn peekAt(c: *const NamedCache, key: []const u8) !?*CacheObj {
         if (c.mem.peek(key)) |obj| return obj;
-        const d = c.disk orelse return null;
+        const d = (c.disk orelse return null).get() orelse return null;
         const hit = try d.find(key) orelse return null;
         return hit.obj;
     }
 
     fn keepAt(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
         var tombstone: DiskSet.Ticket = .{};
-        if (c.disk) |d| {
+        // While the tier opens, the key is noted: the store's copy is
+        // older than this one, and is dropped as it opens.
+        const disk = if (c.disk) |slot| slot.getOrNote(key) else null;
+        if (disk) |d| {
             if (!obj.storable or !obj.complete() or obj.size > c.mem.max_bytes) {
                 // Not written: what the disk has for the key is out of date.
                 tombstone = d.drop(key);
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
         }
-        defer if (c.disk) |d| d.awaitTombstone(tombstone);
+        defer if (disk) |d| d.awaitTombstone(tombstone);
         try c.mem.add(key, obj);
     }
 
@@ -156,7 +166,17 @@ pub const NamedCache = struct {
     /// the request that dropped it is answered only when a crash can no
     /// longer bring it back.
     fn drop(c: *const NamedCache, key: []const u8) void {
-        const d = c.disk orelse return c.mem.remove(key);
+        c.dropHere(key);
+        // Handing over: the successor drops it too before this is
+        // answered, or it could serve it.
+        if (handing_over.load(.acquire)) |succ| {
+            if (!succ.forwardDrop(c.name, key)) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
+        }
+    }
+
+    fn dropHere(c: *const NamedCache, key: []const u8) void {
+        // While the tier opens, noted: dropped from it as it opens.
+        const d = (c.disk orelse return c.mem.remove(key)).getOrNote(key) orelse return c.mem.remove(key);
         const tombstone = d.drop(key);
         c.mem.remove(key);
         d.awaitTombstone(tombstone);
@@ -179,7 +199,7 @@ pub const NamedCache = struct {
     fn lookupAt(c: *const NamedCache, key: []const u8, from_disk: *bool) !?*CacheObj {
         from_disk.* = false;
         if (c.mem.get(key)) |obj| return obj;
-        const d = c.disk orelse return null;
+        const d = (c.disk orelse return null).get() orelse return null;
         const hit = try d.find(key) orelse return null;
         from_disk.* = true;
         // Into memory only (the disk has it), unless the key changed
@@ -267,6 +287,13 @@ pub const Handler = struct {
         const l = h.acquire();
         defer l.release();
         return l.client_timeouts;
+    }
+
+    /// An invalidation the burrow handing over to this one made: `key`
+    /// leaves cache `cache` (memory, and the disk tier or its notes).
+    pub fn dropFromPredecessor(ctx: *anyopaque, cache: []const u8, key: []const u8) void {
+        const h: *Handler = @ptrCast(@alignCast(ctx));
+        for (h.caches) |*c| if (std.mem.eql(u8, c.name, cache)) return c.dropHere(key);
     }
 
     pub fn isDraining(h: *const Handler) bool {
@@ -2412,8 +2439,8 @@ const Stats = struct {
             .bytes = c.mem.size(),
             .objects = c.mem.count(),
             .admission = if (c.admission) |t| t.stats() else null,
-            .disk = if (c.disk) |d| d.stats() else null,
-            .disk_stores = if (c.disk) |d| try d.storeStats(arena) else &.{},
+            .disk = if (c.disk) |slot| if (slot.get()) |d| d.stats() else null else null,
+            .disk_stores = if (c.disk) |slot| if (slot.get()) |d| try d.storeStats(arena) else &.{} else &.{},
         };
         const rep = try h.counters.report(arena, h.io, g.rules.rules, g.parents);
         return .{
