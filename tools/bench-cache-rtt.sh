@@ -73,10 +73,12 @@ EOF
     for _ in $(seq 200); do grep -q 'serving cache' "$W/rtt-cache.log" && break; sleep 0.05; done
     taskset -c "$client_cpus" "$B" cache-rtt -socket "$W/rtt.sock" -phase fill -objects "$OBJECTS" -size "$size" 2>&1
     for r in $(seq 1 "$ROUNDS"); do
-      for phase in miss hit; do
+      # hit: found in the shared index; hit/0: located through the socket.
+      for phase in miss hit hit/0; do
         for inflight in 1 8 64; do
           t0=$(cpu_ns $cp); s0=$(switches $cp)
-          line=$(taskset -c "$client_cpus" "$B" cache-rtt -socket "$W/rtt.sock" -phase $phase -n "$N" -objects "$OBJECTS" -size "$size" -inflight $inflight 2>&1)
+          line=$(taskset -c "$client_cpus" "$B" cache-rtt -socket "$W/rtt.sock" -phase ${phase%/0} -index $([ "$phase" = hit/0 ] && echo 0 || echo 1) -n "$N" -objects "$OBJECTS" -size "$size" -inflight $inflight 2>&1)
+          [ "$phase" = hit/0 ] && line="(index 0) $line"
           t1=$(cpu_ns $cp); s1=$(switches $cp)
           # The cache process's share, per find (the warm-up's finds, up
           # to 2000, counted in too).

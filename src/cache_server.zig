@@ -28,6 +28,7 @@ const CacheObj = @import("cacheobj.zig").CacheObj;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const disk_tier = @import("disk_tier.zig");
 const io_uring = @import("io_uring.zig");
+const shared_index = @import("shared_index.zig");
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -54,6 +55,11 @@ pub const Server = struct {
     limits_map: []align(std.heap.page_size_min) u8 = &.{},
     /// Tests: burrows read through the socket (`find`), as before.
     skip_stores: bool = false,
+    /// The stores' indexes, mirrored for burrows to find records without
+    /// asking (`shared_index.zig`); passed to burrows speaking version 5.
+    index: ?*shared_index.Table = null,
+    /// Tests and benches: no shared index (burrows locate every find).
+    skip_index: bool = false,
     /// Bytes of bodies a connection's burrow may have reserved and not
     /// yet settled (`put`); past it a put is refused (the key dropped,
     /// counted as a full queue's). 0: the disk set's queues' bytes, which
@@ -76,7 +82,36 @@ pub const Server = struct {
         };
         try s.shareLimits();
         errdefer s.unshareLimits();
+        if (!s.skip_index) s.shareIndex() catch |err| {
+            std.debug.print("burrow: cache: no shared index ({s}): burrows locate every find\n", .{@errorName(err)});
+        };
+        errdefer s.unshareIndex();
         try s.group.concurrent(s.io, acceptLoop, .{s});
+    }
+
+    fn shareIndex(s: *Server) !void {
+        if (s.set.tiers.len > shared_index.max_stores) return error.TooManyStores;
+        var objects: u64 = 0;
+        for (s.set.tiers) |t| objects += t.store.sb.max_entries;
+        const table = try shared_index.Table.create(s.gpa, objects, s.set.tiers.len);
+        if (s.set.tiers.len > 1) table.owner = .{ .ctx = s.set, .f = ownerOf };
+        for (s.set.tiers, 0..) |t, i| {
+            const window = if (t.opts.rewrite_window_pct == 0) 0 else t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
+            t.store.mirrorIndex(table, @intCast(i), window);
+        }
+        s.index = table;
+    }
+
+    fn ownerOf(ctx: *const anyopaque, hash: shared_index.KeyHash) u32 {
+        const set: *const DiskSet = @ptrCast(@alignCast(ctx));
+        return DiskSet.nodeOf(set.nodes, hash);
+    }
+
+    fn unshareIndex(s: *Server) void {
+        const table = s.index orelse return;
+        for (s.set.tiers) |t| t.store.unmirrorIndex();
+        table.destroy(s.gpa);
+        s.index = null;
     }
 
     fn shareLimits(s: *Server) !void {
@@ -111,6 +146,7 @@ pub const Server = struct {
         s.listener.deinit(s.io);
         s.registry.deinit(s.gpa);
         s.unshareLimits();
+        s.unshareIndex();
     }
 
     /// A put refused here: the key's older copy goes, as a full queue
@@ -272,6 +308,8 @@ const Conn = struct {
     waits: Io.Group = .init,
     /// The burrow's, from its hello.
     instance: u64 = 0,
+    /// The protocol version its hello spoke (answered in it).
+    version: u16 = proto.version,
     /// Its fiber's, the registry's, and each drop's writing to it.
     refs: std.atomic.Value(u32) = .init(1),
     /// Shut down: no evict is sent on it.
@@ -431,7 +469,8 @@ const Conn = struct {
         if (hh.kind != .hello) return c.refuse("the first frame must be the hello");
         const hello = try proto.readHello(r, gpa, hh);
         defer if (hello.name) |n| gpa.free(n);
-        if (hello.version != proto.version) return c.refuse("protocol version not spoken here");
+        if (hello.version < proto.min_version or hello.version > proto.version) return c.refuse("protocol version not spoken here");
+        c.version = hello.version;
         if (hello.name) |n| if (!std.mem.eql(u8, n, s.label)) return c.refuse("the stores are labeled for another cache");
         c.instance = hello.instance;
         {
@@ -441,9 +480,10 @@ const Conn = struct {
             try c.wmutex.lock(s.io);
             defer c.wmutex.unlock(s.io);
             try s.register(c);
-            try proto.writeHello(&c.w.interface, .hello_ok, s.label, 0);
+            try proto.writeHelloAs(&c.w.interface, .hello_ok, c.version, s.label, 0);
             try c.w.interface.flush();
             try c.sendStores();
+            if (c.version >= 5) try c.sendIndex();
         }
 
         while (true) {
@@ -675,6 +715,23 @@ const Conn = struct {
         c.w.control = proto.rightsControl(&cbuf, fds[0 .. s.set.tiers.len + 1]);
         try proto.writeHeader(&c.w.interface, .{ .len = @intCast(json.len), .kind = .stores, .id = 0 });
         try c.w.interface.writeAll(json);
+        try c.w.interface.flush();
+    }
+
+    /// The `index` frame: the shared index's memfd, if the burrow reads
+    /// the stores itself; else none (it locates every find).
+    fn sendIndex(c: *Conn) !void {
+        const s = c.srv;
+        const table = s.index orelse return c.noIndex();
+        if (s.skip_stores or s.set.tiers.len > proto.max_stores) return c.noIndex();
+        var cbuf: [proto.control_space]u8 align(Io.net.cmsg_align) = undefined;
+        c.w.control = proto.rightsControl(&cbuf, &.{table.fd});
+        try proto.writeHeader(&c.w.interface, .{ .len = 0, .kind = .index, .id = 0 });
+        try c.w.interface.flush();
+    }
+
+    fn noIndex(c: *Conn) !void {
+        try proto.writeHeader(&c.w.interface, .{ .len = 0, .kind = .index, .id = 0 });
         try c.w.interface.flush();
     }
 

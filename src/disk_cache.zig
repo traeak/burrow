@@ -11,6 +11,7 @@
 const std = @import("std");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const DiskSet = @import("disk_set.zig").DiskSet;
+const shared_index = @import("shared_index.zig");
 const DiskTier = @import("disk_tier.zig").DiskTier;
 const cache_client = @import("cache_client.zig");
 
@@ -518,6 +519,7 @@ test "remote: a stalled cache process ends the connection; nothing waits past th
     const no_stores = "{\"verify_bodies\":true,\"store_ids\":[]}";
     try cache_proto.writeHeader(&ww.interface, .{ .len = no_stores.len, .kind = .stores, .id = 0 });
     try ww.interface.writeAll(no_stores);
+    try cache_proto.writeHeader(&ww.interface, .{ .len = 0, .kind = .index, .id = 0 });
     try ww.interface.flush();
     try awaitUp(t.client.?);
     const t0 = std.Io.Clock.awake.now(tio);
@@ -779,9 +781,10 @@ test "two burrows: one with a backlog of keeps answers an evict in time, not dis
     try testing.expect(b.holds("GET:http://k/2"));
 }
 
-test "remote: hits are read from the stores here, the cache process only locating; control: through the socket" {
-    for ([_]bool{ false, true }) |through_socket| {
-        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 2, .skip_views = through_socket });
+test "remote: hits are found in the shared index and read from the stores here; or located; control: through the socket" {
+    for ([_]enum { shared, located, socket }{ .shared, .located, .socket }) |how| {
+        const through_socket = how == .socket;
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 2, .skip_views = through_socket, .skip_shared_index = how == .located });
         defer t.deinit();
         const d = t.cache();
         const keys = [_][]const u8{ "GET:http://k/1", "GET:http://k/2", "GET:http://k/3", "GET:http://k/4", "GET:http://k/5" };
@@ -795,10 +798,163 @@ test "remote: hits are read from the stores here, the cache process only locatin
         const c = t.client.?;
         try testing.expectEqual(@as(u64, if (through_socket) 0 else keys.len), c.reads.load(.acquire));
         try testing.expectEqual(@as(u64, 0), c.read_failures.load(.acquire));
+        try testing.expectEqual(@as(u64, if (how == .shared) keys.len else 0), c.shared_hits.load(.acquire));
         // Dropped: located nowhere.
         d.awaitTombstone(d.drop("GET:http://k/1"));
         try testing.expect(try d.find("GET:http://k/1") == null);
     }
+}
+
+/// The shared index holds exactly the stores' indexes, each key's entry
+/// from the store that owns it, field for field (once nothing changes).
+fn expectMirrored(t: *TestDisk) !void {
+    const table = t.srv.?.index.?;
+    var r = shared_index.Reader.open(table.fd) orelse return error.NotMapped;
+    defer r.close();
+    var owned: u64 = 0;
+    for (t.set.tiers, 0..) |tier, i| {
+        const s = &tier.store;
+        s.lock.lockUncancelable(tio);
+        defer s.lock.unlock(tio);
+        var it = s.index.iterator();
+        while (it.next()) |kv| {
+            if (DiskSet.nodeOf(t.set.nodes, kv.key_ptr.*) != i) continue;
+            owned += 1;
+            const f = r.lookup(kv.key_ptr.*) orelse return error.NotMirrored;
+            try testing.expectEqual(@as(u32, @intCast(i)), f.tier);
+            try testing.expectEqual(kv.value_ptr.*, f.entry);
+        }
+    }
+    try testing.expectEqual(owned, table.count() + table.unplaced.load(.acquire));
+}
+
+test "remote: a burrow speaking version 4 is served as before: no index frame; one speaking 3 is refused" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    for ([_]u16{ 4, 3 }) |v| {
+        const addr = try std.Io.net.UnixAddress.init(t.sock);
+        const conn = try addr.connect(tio);
+        defer conn.close(tio);
+        var wbuf: [4096]u8 = undefined;
+        var ww = conn.writer(tio, &wbuf);
+        try cache_proto.writeHelloAs(&ww.interface, .hello, v, null, 0x5108);
+        try ww.interface.flush();
+        var rbuf: [64 * 1024]u8 = undefined;
+        var rr = conn.reader(tio, &rbuf);
+        const r = &rr.interface;
+        const lim: cache_proto.Limits = .{ .max_body = 1 << 20 };
+        const hh = try cache_proto.readHeader(r, lim);
+        if (v == 3) {
+            try testing.expectEqual(cache_proto.Kind.err, hh.kind);
+            continue;
+        }
+        try testing.expectEqual(cache_proto.Kind.hello_ok, hh.kind);
+        const hello = try cache_proto.readHello(r, testing.allocator, hh);
+        if (hello.name) |n| testing.allocator.free(n);
+        try testing.expectEqual(@as(u16, 4), hello.version);
+        const sh = try cache_proto.readHeader(r, lim);
+        try testing.expectEqual(cache_proto.Kind.stores, sh.kind);
+        try cache_proto.skip(r, sh.len);
+        // The next frame answers its find: no index frame came between.
+        try cache_proto.writeStringFrame(&ww.interface, .find, 9, "GET:http://k/none");
+        try ww.interface.flush();
+        const fh = try cache_proto.readHeader(r, lim);
+        try testing.expectEqual(cache_proto.Kind.miss, fh.kind);
+        try testing.expectEqual(@as(u64, 9), fh.id);
+    }
+}
+
+test "remote: a find right after a keep or drop sees it, not the shared index's older entry; control: read regardless" {
+    for ([_]bool{ false, true }) |control| {
+        const t = try TestDisk.initWith(.remote, .{ .path = "", .max_body = 1 << 20, .connections = 1, .skip_change_check = control });
+        defer t.deinit();
+        const d = t.cache();
+        var stale: u32 = 0;
+        var kb: [32]u8 = undefined;
+        var bb: [32]u8 = undefined;
+        for (0..20) |i| {
+            const key = try std.fmt.bufPrint(&kb, "GET:http://k/{d}", .{i});
+            try keepAll(d, &.{key});
+            // The shared index has it now.
+            const first = (try d.find(key)) orelse return error.NotFound;
+            first.obj.release();
+            // A newer object, found at once: from the queue, or written.
+            const o = try testObj(try std.fmt.bufPrint(&bb, "new {d}", .{i}));
+            defer o.release();
+            d.keep(key, o);
+            if (try d.find(key)) |hit| {
+                defer hit.obj.release();
+                if (!std.mem.startsWith(u8, hit.obj.body, "new")) stale += 1;
+            }
+            // Dropped, then found at once: a miss.
+            d.awaitTombstone(d.drop(key));
+            if (try d.find(key)) |hit| {
+                hit.obj.release();
+                stale += 1;
+            }
+        }
+        for (0..400) |_| {
+            if (d.unwritten() == 0) break;
+            try tio.sleep(.fromMilliseconds(5), .awake);
+        }
+        try expectMirrored(t);
+        if (control) try testing.expect(stale > 0) else try testing.expectEqual(@as(u32, 0), stale);
+    }
+}
+
+test "remote: keeps, drops and evictions while finds read the shared index: every hit is its key's" {
+    const t = try TestDisk.init(.remote);
+    defer t.deinit();
+    const d = t.cache();
+    const Churn = struct {
+        fn run(dc: DiskCache, stop: *std.atomic.Value(bool)) void {
+            var kb: [32]u8 = undefined;
+            var bb: [3000]u8 = undefined;
+            var n: u64 = 0;
+            while (!stop.load(.acquire)) : (n += 1) {
+                const key = std.fmt.bufPrint(&kb, "GET:http://c/{d}", .{n % 300}) catch unreachable;
+                if (n % 7 == 0) {
+                    dc.awaitTombstone(dc.drop(key));
+                    continue;
+                }
+                // The key, then filler: big enough that the stores wrap.
+                @memset(&bb, '.');
+                @memcpy(bb[0..key.len], key);
+                const o = testObj(&bb) catch continue;
+                defer o.release();
+                dc.keep(key, o);
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var g: std.Io.Group = .init;
+    try g.concurrent(tio, Churn.run, .{ d, &stop });
+    var kb: [32]u8 = undefined;
+    var hits: u64 = 0;
+    for (0..20_000) |i| {
+        const key = try std.fmt.bufPrint(&kb, "GET:http://c/{d}", .{(i * 7919) % 300});
+        if (try d.find(key)) |hit| {
+            defer hit.obj.release();
+            try testing.expect(std.mem.startsWith(u8, hit.obj.body, key));
+            try testing.expect(hit.obj.body.len == 3000 and hit.obj.body[key.len] == '.');
+            hits += 1;
+        }
+        if (i % 64 == 0) try tio.sleep(.fromMilliseconds(1), .awake);
+    }
+    stop.store(true, .release);
+    g.await(tio) catch {};
+    try testing.expect(hits > 0);
+    try testing.expect(t.client.?.shared_hits.load(.acquire) > 0);
+    // The stores wrapped: records were evicted under the finds.
+    var wrapped = false;
+    for (t.set.tiers) |tier| wrapped = wrapped or tier.store.pos > tier.store.sb.logLen();
+    try testing.expect(wrapped);
+    // Once everything is written, the table is the indexes.
+    for (0..400) |_| {
+        if (d.unwritten() == 0) break;
+        try tio.sleep(.fromMilliseconds(5), .awake);
+    }
+    try expectMirrored(t);
 }
 
 test "remote: a hit about to be overwritten, read here, is sent back to be written again" {

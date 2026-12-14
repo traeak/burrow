@@ -50,7 +50,11 @@ const std = @import("std");
 const Io = std.Io;
 const meta = @import("disk/meta.zig");
 
-pub const version: u16 = 4;
+pub const version: u16 = 5;
+/// The oldest version still spoken: a 4 is answered as before, without
+/// the shared index (`index`), so burrows of either version share a
+/// cache process during a migration.
+pub const min_version: u16 = 4;
 
 /// Both ends' socket buffers (SO_SNDBUF, SO_RCVBUF), the kernel's limit
 /// permitting: a 256 KiB body crosses in one or two writes, not many
@@ -110,6 +114,10 @@ pub const Kind = enum(u8) {
     stores = 73,
     /// `WriteAt`.
     write_at = 74,
+    /// From version 5, right after `stores`: the shared index
+    /// (`shared_index.zig`), its memfd passed with it; an empty payload
+    /// and no fd when there is none.
+    index = 75,
     _,
 };
 
@@ -194,11 +202,16 @@ pub fn writeStringFrame(w: *Io.Writer, kind: Kind, id: u64, s: []const u8) Io.Wr
     try writeString(w, s);
 }
 
-/// The hello's payload: the version, a flag, and the name.
+/// The hello's payload: the version, a flag, and the name (laid out alike
+/// from `min_version` to `version`).
 pub fn writeHello(w: *Io.Writer, kind: Kind, name: ?[]const u8, instance: u64) Io.Writer.Error!void {
+    return writeHelloAs(w, kind, version, name, instance);
+}
+
+pub fn writeHelloAs(w: *Io.Writer, kind: Kind, v: u16, name: ?[]const u8, instance: u64) Io.Writer.Error!void {
     const s = name orelse "";
     try writeHeader(w, .{ .len = @intCast(2 + 1 + 4 + s.len + 8), .kind = kind, .id = 0 });
-    try w.writeInt(u16, version, .little);
+    try w.writeInt(u16, v, .little);
     try w.writeByte(@intFromBool(name != null));
     try writeString(w, s);
     try w.writeInt(u64, instance, .little);
@@ -214,7 +227,7 @@ pub fn readHello(r: *Io.Reader, gpa: std.mem.Allocator, h: Header) ReadError!Hel
     left -= 3;
     // Another version's hello may be laid out otherwise: only its version
     // is read, for the answer to say so.
-    if (v != version) {
+    if (v < min_version or v > version) {
         try skip(r, left);
         return .{ .version = v, .name = null };
     }

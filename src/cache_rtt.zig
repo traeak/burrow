@@ -1,7 +1,8 @@
 //! `burrow cache-rtt`: what one round trip to a cache process costs a
 //! burrow (docs/shared-cache.md, "What a round trip costs"). It is the
 //! burrow's own client (`cache_client.zig`), with no memory cache in
-//! front, so every find is a `locate` over the socket:
+//! front, so every find goes to the disk tier: found in the shared index
+//! (no round trip), or with `-index 0` a `locate` over the socket:
 //!
 //! - `-fill`: keeps `-objects` objects of `-size` bytes
 //!   (`GET:http://rtt/N`), and waits until the cache process has written
@@ -29,6 +30,8 @@ pub const Options = struct {
     size: u32 = 1024,
     inflight: u32 = 1,
     connections: u32 = 4,
+    /// Finds read the shared index (else every find locates).
+    index: bool = true,
 };
 
 const Usage = struct { cpu_ns: u64, switches: u64 };
@@ -87,6 +90,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options) !void {
         .path = o.socket,
         .connections = o.connections,
         .max_body = @max(o.size, 1 << 20),
+        .skip_shared_index = !o.index,
     });
     defer c.stop();
     _ = c.awaitLabel(5000) orelse return error.NoCacheProcess;
@@ -143,6 +147,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options) !void {
         for (0..@min(o.objects, 2000)) |i| if (try c.find(keyOf(&kb, o.phase, i))) |h| h.obj.release();
     }
     const reads0 = c.reads.load(.monotonic);
+    const shared0 = c.shared_hits.load(.monotonic);
     const before = usage();
     const t0 = nowNs(io);
     var group: Io.Group = .init;
@@ -169,10 +174,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options) !void {
         }
     }.of;
     const n: f64 = @floatFromInt(o.n);
-    std.debug.print("{s} size {d} inflight {d}: p50 {d:.1} p90 {d:.1} p99 {d:.1} mean {d:.1} us; {d:.0} finds/s; found {d}, read here {d}; client {d:.2} cpu-us/find, {d:.3} switches/find\n", .{
-        @tagName(o.phase),                                            o.size,                                        inflight,
-        us(pct(times, 50)),                                           us(pct(times, 90)),                            us(pct(times, 99)),
-        us(sum) / n,                                                  n / (@as(f64, @floatFromInt(elapsed)) / 1e9), found,
-        c.reads.load(.monotonic) - reads0,                            us(after.cpu_ns - before.cpu_ns) / n,                 @as(f64, @floatFromInt(after.switches - before.switches)) / n,
+    std.debug.print("{s} size {d} inflight {d}: p50 {d:.1} p90 {d:.1} p99 {d:.1} mean {d:.1} us; {d:.0} finds/s; found {d}, read here {d}, from the shared index {d}; client {d:.2} cpu-us/find, {d:.3} switches/find\n", .{
+        @tagName(o.phase),                                             o.size,                                       inflight,
+        us(pct(times, 50)),                                            us(pct(times, 90)),                           us(pct(times, 99)),
+        us(sum) / n,                                                   n / (@as(f64, @floatFromInt(elapsed)) / 1e9), found,
+        c.reads.load(.monotonic) - reads0,                             c.shared_hits.load(.monotonic) - shared0,     us(after.cpu_ns - before.cpu_ns) / n,
+        @as(f64, @floatFromInt(after.switches - before.switches)) / n,
     });
 }

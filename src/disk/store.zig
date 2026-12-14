@@ -11,6 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const format = @import("format.zig");
 const Meta = @import("meta.zig").Meta;
+const shared_index = @import("../shared_index.zig");
 
 const block = format.block;
 const Header = format.Header;
@@ -397,6 +398,11 @@ pub const Store = struct {
     /// A copy of `oldest_live` that burrows reading this store from
     /// another process check (`View`): written with it, before it.
     limit_mirror: ?*std.atomic.Value(u64) = null,
+    /// The shared index the entries are mirrored into, for burrows to
+    /// find records without asking (`mirrorIndex`), and this store's
+    /// number there; under `lock`.
+    index_mirror: ?*shared_index.Table = null,
+    index_tier: u32 = 0,
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
     /// Checkpoints the writer wrote before passing the last one's head.
@@ -521,6 +527,12 @@ pub const Store = struct {
     fn setEntry(s: *Store, hash: KeyHash, e: Entry) !void {
         const old = try s.index.fetchPut(s.gpa, hash, e);
         if (old) |kv| s.noteOld(hash, kv.value);
+        if (s.index_mirror) |t| t.put(hash, s.index_tier, e);
+    }
+
+    /// The head moved (under `lock`, or before burrows read).
+    fn headMoved(s: *Store) void {
+        if (s.index_mirror) |t| t.setHead(s.index_tier, s.head);
     }
 
     /// Drops `hash`'s entry (under `lock`), noting it as `setEntry` does.
@@ -562,6 +574,7 @@ pub const Store = struct {
     fn removeEntry(s: *Store, hash: KeyHash) ?Entry {
         const kv = s.index.fetchRemove(hash) orelse return null;
         s.noteOld(hash, kv.value);
+        if (s.index_mirror) |t| t.remove(hash, s.index_tier);
         return kv.value;
     }
 
@@ -588,6 +601,7 @@ pub const Store = struct {
         const filed = if (cancel) |c| !c.load(.acquire) else true;
         if (filed) try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = seq, .body_off = s.head });
         s.head += n;
+        s.headMoved();
         s.pos += n;
         s.next_seq = seq + 1;
         return filed;
@@ -679,6 +693,7 @@ pub const Store = struct {
         const filed = live and if (cancel) |c| !c.load(.acquire) else true;
         if (filed) try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
         s.head += n;
+        s.headMoved();
         s.pos += n;
         s.next_seq = seq + 1;
         return filed;
@@ -709,6 +724,7 @@ pub const Store = struct {
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
         _ = s.removeEntry(hash);
         s.head += n;
+        s.headMoved();
         s.pos += n;
         s.next_seq = seq + 1;
     }
@@ -759,6 +775,7 @@ pub const Store = struct {
         s.next_reservation += 1;
         s.reservations.putAssumeCapacity(id, .{ .off = at, .len = n, .seq = seq, .hash = hash });
         s.head += n;
+        s.headMoved();
         s.pos += n;
         s.next_seq = seq + 1;
         return .{ .id = id, .seq = seq, .off = at, .body_at = at + probe.prefixLen() };
@@ -847,6 +864,7 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         s.head += len;
+        s.headMoved();
         s.pos += len;
         s.next_seq = seq + 1;
     }
@@ -922,6 +940,7 @@ pub const Store = struct {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
             s.head = s.sb.log_start;
+            s.headMoved();
             return;
         }
         try s.room(block);
@@ -936,6 +955,7 @@ pub const Store = struct {
         defer s.lock.unlock(s.io);
         s.pos += s.sb.log_end - s.head;
         s.head = s.sb.log_start;
+        s.headMoved();
         s.next_seq = seq + 1;
     }
 
@@ -1285,6 +1305,26 @@ pub const Store = struct {
         defer s.lock.unlock(s.io);
         m.store(s.oldest_live.load(.acquire), .release);
         s.limit_mirror = m;
+    }
+
+    /// Mirrors the index into `t` as store `tier` from now on: what it
+    /// holds now, then every change (`setEntry`, `removeEntry`), and the
+    /// head, with `window`, the bytes ahead of it a `locate` rewrites from.
+    pub fn mirrorIndex(s: *Store, t: *shared_index.Table, tier: u32, window: u64) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        t.setStore(tier, .{ .head = s.head, .log_start = s.sb.log_start, .log_end = s.sb.log_end, .window = window });
+        var it = s.index.iterator();
+        while (it.next()) |kv| t.put(kv.key_ptr.*, tier, kv.value_ptr.*);
+        s.index_mirror = t;
+        s.index_tier = tier;
+    }
+
+    /// Stops mirroring the index (before the table goes).
+    pub fn unmirrorIndex(s: *Store) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.index_mirror = null;
     }
 
     /// Stops mirroring `oldest_live` (before the memory goes).

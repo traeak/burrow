@@ -538,7 +538,7 @@ fn cacheRttMain(gpa: std.mem.Allocator, io: Io, args: []const []const u8) !void 
             o.phase = std.meta.stringToEnum(burrow.cache_rtt.Phase, v) orelse fatal("cache-rtt: -phase is fill, hit or miss", .{});
         } else {
             const n = std.fmt.parseInt(u32, v, 10) catch fatal("cache-rtt: {s} '{s}': not a number", .{ a, v });
-            if (std.mem.eql(u8, a, "-n")) o.n = n else if (std.mem.eql(u8, a, "-objects")) o.objects = n else if (std.mem.eql(u8, a, "-size")) o.size = n else if (std.mem.eql(u8, a, "-inflight")) o.inflight = n else if (std.mem.eql(u8, a, "-connections")) o.connections = n else fatal("cache-rtt: unknown argument '{s}'", .{a});
+            if (std.mem.eql(u8, a, "-n")) o.n = n else if (std.mem.eql(u8, a, "-objects")) o.objects = n else if (std.mem.eql(u8, a, "-size")) o.size = n else if (std.mem.eql(u8, a, "-inflight")) o.inflight = n else if (std.mem.eql(u8, a, "-connections")) o.connections = n else if (std.mem.eql(u8, a, "-index")) o.index = n != 0 else fatal("cache-rtt: unknown argument '{s}'", .{a});
         }
     }
     if (o.socket.len == 0) fatal("cache-rtt: no -socket given", .{});

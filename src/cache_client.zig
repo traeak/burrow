@@ -50,6 +50,7 @@ const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const disk_tier = @import("disk_tier.zig");
 const store = @import("disk/store.zig");
+const shared_index = @import("shared_index.zig");
 const crc = @import("disk/crc.zig");
 
 pub const Options = struct {
@@ -77,6 +78,13 @@ pub const Options = struct {
     gap_hook: ?Hook = null,
     /// Tests: read through the socket even when the stores were passed.
     skip_views: bool = false,
+    /// Tests and benches: every find locates through the socket, the
+    /// shared index passed or not.
+    skip_shared_index: bool = false,
+    /// A negative control: the shared index is read even with a keep,
+    /// freshen or drop of the key not yet answered (which it may not
+    /// show yet).
+    skip_change_check: bool = false,
     /// For tests: called after an evict is applied, before it is
     /// answered (a burrow slow to answer).
     evict_hook: ?Hook = null,
@@ -131,6 +139,18 @@ pub const Client = struct {
     write_failures: std.atomic.Value(u64) = .init(0),
     /// Under the key's connection's `mutex`.
     gens: [gen_slots]u64 = @splat(0),
+    /// Keeps, freshens and drops sent and not yet answered, by the slot of
+    /// `gens`: while one is, the key's finds go through the socket, after
+    /// it, as the shared index may not show it yet.
+    changing: [gen_slots]std.atomic.Value(u32) = @splat(.init(0)),
+    /// The seq of the record last sent back to be written again, by slot
+    /// of `gens`: a hit near eviction found in the shared index sends its
+    /// body once, not with every find until the rewrite lands.
+    rewrote: [gen_slots]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Finds answered from the shared index, without asking: in all, and
+    /// by store (added to the cache process's hits in `stats`).
+    shared_hits: std.atomic.Value(u64) = .init(0),
+    shared_hits_by: [proto.max_stores]std.atomic.Value(u64) = @splat(.init(0)),
 
     /// Sent in each hello: the cache process passes on other burrows'
     /// drops by it, and not this one's own.
@@ -274,6 +294,7 @@ pub const Client = struct {
         const h = hashOf(key);
         var gen: u64 = 0;
         const k = c.connOf(h);
+        if (!c.opts.skip_shared_index and !c.opts.skip_views) if (c.findShared(k, key, h)) |hit| return hit;
         var views: ?*Views = null;
         const w = k.send(.find, key, null, .{ .gen = &gen, .views = if (c.opts.skip_views) null else &views }) orelse return null;
         defer if (views) |v| v.release();
@@ -293,6 +314,40 @@ pub const Client = struct {
         k.await(w2);
         defer k.free(w2);
         const obj = w2.hit orelse return null;
+        return .{ .obj = obj, .gen = gen };
+    }
+
+    /// `key`'s object, found in the shared index and read from its store
+    /// here, without asking; null if it is not there (or cannot be read,
+    /// or the index may not show this burrow's own change yet: the key's
+    /// find then asks the socket, as before).
+    fn findShared(c: *Client, k: *Conn, key: []const u8, h: u64) ?Hit {
+        const slot = h % gen_slots;
+        const v, const gen = blk: {
+            k.mutex.lockUncancelable(c.io);
+            defer k.mutex.unlock(c.io);
+            if (!k.up or c.off.load(.acquire)) return null;
+            const v = k.views orelse return null;
+            if (v.index == null) return null;
+            if (!c.opts.skip_change_check and c.changing[slot].load(.acquire) != 0) return null;
+            break :blk .{ v.retain(), c.gens[slot] };
+        };
+        defer v.release();
+        const r = &v.index.?;
+        const found = r.lookup(store.keyHash(key)) orelse return null;
+        const e = found.entry;
+        const l: proto.Located = .{ .tier = found.tier, .rewrite = false, .seq = e.seq, .off = e.off, .len = e.len, .body_seq = e.body_seq, .body_off = e.body_off };
+        const obj = c.readLocated(v, key, l) orelse {
+            _ = c.read_failures.fetchAdd(1, .monotonic);
+            return null;
+        };
+        _ = c.reads.fetchAdd(1, .monotonic);
+        _ = c.shared_hits.fetchAdd(1, .monotonic);
+        _ = c.shared_hits_by[found.tier].fetchAdd(1, .monotonic);
+        // About to be written over: written again (the cache process
+        // checks again, as for a located hit).
+        if (r.storeInfo(found.tier).near(e.body_off) and c.rewrote[slot].swap(e.seq, .monotonic) != e.seq)
+            _ = k.send(.rewrite, key, obj, .{ .seq = e.seq });
         return .{ .obj = obj, .gen = gen };
     }
 
@@ -352,7 +407,15 @@ pub const Client = struct {
         defer c.gpa.free(json);
         const T = struct { sum: Stats, stores: []const StoreStats };
         const got = std.json.parseFromSliceLeaky(T, arena, json, .{ .allocate = .alloc_always }) catch return none;
-        return .{ .sum = got.sum, .stores = got.stores };
+        // Hits it never heard of: this burrow's own from the shared index
+        // (other burrows' are theirs to add).
+        var sum = got.sum;
+        sum.hits += c.shared_hits.load(.monotonic);
+        const stores = try arena.dupe(StoreStats, got.stores);
+        for (stores, 0..) |*st, i| if (i < proto.max_stores) {
+            st.stats.hits += c.shared_hits_by[i].load(.monotonic);
+        };
+        return .{ .sum = sum, .stores = stores };
     }
 
     fn setLabel(c: *Client, label: []const u8) !void {
@@ -373,6 +436,8 @@ pub const Wait = struct {
     hash: u64,
     /// The key (owned), for the dirty list if the connection ends first.
     key: []u8,
+    /// Counted in `Client.changing` until freed.
+    counted: bool = false,
     event: Io.Event = .unset,
     /// No one waits: freed when answered (a keep, freshen, or a drop that
     /// took a full queue's keep's place).
@@ -413,6 +478,8 @@ const Views = struct {
     fds: []std.posix.fd_t,
     map: []align(std.heap.page_size_min) u8,
     views: []store.View,
+    /// The shared index, if the cache process passed one (`index`).
+    index: ?shared_index.Reader = null,
 
     fn create(gpa: std.mem.Allocator, io: Io, fds: []const std.posix.fd_t, desc: proto.Stores) !*Views {
         if (fds.len < 2 or desc.store_ids.len != fds.len - 1) return error.NoStores;
@@ -448,6 +515,7 @@ const Views = struct {
         if (v.refs.fetchSub(1, .acq_rel) != 1) return;
         for (v.fds) |fd| _ = std.os.linux.close(fd);
         std.posix.munmap(v.map);
+        if (v.index) |*r| r.close();
         v.gpa.free(v.fds);
         v.gpa.free(v.views);
         v.gpa.destroy(v);
@@ -612,6 +680,10 @@ const Conn = struct {
             return null;
         };
         k.out_bytes += bytes;
+        if (changes(kind)) {
+            w.counted = true;
+            _ = c.changing[slot].fetchAdd(1, .acq_rel);
+        }
         if (put_views) |v| {
             w.obj = obj.?.retain();
             w.views = v.retain();
@@ -640,6 +712,7 @@ const Conn = struct {
 
     /// Frees `w` (a put's under `mutex`: its bytes are counted there).
     fn free(k: *Conn, w: *Wait) void {
+        if (w.counted) _ = k.client.changing[w.hash % gen_slots].fetchSub(1, .acq_rel);
         if (w.obj) |o| {
             k.put_bytes -= o.body.len;
             o.release();
@@ -741,13 +814,17 @@ const Conn = struct {
         const w = &sw.interface;
 
         try proto.writeHello(w, .hello, c.opts.name, c.instance);
+        // The version the cache process answers in: ours, or an older one
+        // it speaks (without what came after it).
+        var spoken: u16 = proto.version;
         try w.flush();
         const hh = try proto.readHeader(r, c.limits);
         switch (hh.kind) {
             .hello_ok => {
                 const hello = try proto.readHello(r, gpa, hh);
                 defer if (hello.name) |n| gpa.free(n);
-                if (hello.version != proto.version) return error.OtherVersion;
+                if (hello.version < proto.min_version or hello.version > proto.version) return error.OtherVersion;
+                spoken = hello.version;
                 c.setLabel(hello.name orelse "") catch {
                     std.debug.print("burrow: disk: the cache process at '{s}' now serves another cache; not used\n", .{c.opts.path});
                     return error.OtherCache;
@@ -784,6 +861,20 @@ const Conn = struct {
             if (made) |v| {
                 views = v;
             } else for (fds[0..n]) |fd| {
+                _ = std.os.linux.close(fd);
+            }
+        }
+        // The shared index, from version 5 (none: every find locates).
+        if (spoken >= 5) {
+            const ih = try proto.readHeader(r, c.limits);
+            if (ih.kind != .index or ih.len != 0) return error.BadFrame;
+            var fds: [proto.max_stores + 1]std.posix.fd_t = undefined;
+            const n = proto.takeRights(sr.controlSlice(), &fds);
+            sr.clearControl();
+            for (fds[0..n], 0..) |fd, i| {
+                if (i == 0) if (views) |v| {
+                    v.index = shared_index.Reader.open(fd);
+                };
                 _ = std.os.linux.close(fd);
             }
         }

@@ -408,7 +408,8 @@ option discussed 2026-12-14), the one that pays is taking the locate off
 the socket: an index the cache process publishes in shared memory, read
 by the burrows under a seqlock, would remove the round trip from a hit,
 which is what the burrow pays more. More batching on the socket would
-gain little: under load it is batched already. Not built.
+gain little: under load it is batched already. Built since: "Status
+(the shared index, 2026-12-14)".
 
 **Not on tmpfs.** A first run with the stores in tmpfs had the cache
 process ahead at 16 KiB (7% more requests). Profiled, that was tmpfs
@@ -578,7 +579,11 @@ process may be a third. What has to agree:
 
 - the protocol between a burrow and the cache process, versioned in
   its first message, with the cache process refusing a version it
-  doesn't speak;
+  doesn't speak (it speaks 4 and 5, answering in the burrow's; a burrow
+  refuses a cache process older than its own oldest, so the cache
+  process is upgraded first);
+- the shared index's layout (`shared_index.layout`, in its header): a
+  burrow that does not know it locates every find through the socket;
 - the record format and `meta.zig`'s metadata version (with the data
   path that has burrows reading records, every burrow must read the
   cache process's format);
@@ -1617,6 +1622,129 @@ Gaps, as built:
 An instance's own `POST /reload` on its port takes no body and no media
 type, so a web page could ask for a reload (it only reads the files
 again); unchanged here.
+
+## Status (the shared index, 2026-12-14)
+
+A disk hit no longer needs a round trip: the cache process mirrors its
+stores' indexes into shared memory, and a burrow finds the record
+there, reads it from the store as before (step 6), and asks nothing.
+src/shared_index.zig.
+
+- **The table.** One memfd for the cache process
+  ("burrow-cache-index"), all its stores' entries in it: open
+  addressing (linear probing, deletion by moving the cluster back, no
+  tombstones), sized for the stores' "up to N objects" under 3/4 full,
+  64 bytes a slot (the key's hash, the entry, the store). 20,000
+  objects take 2 MiB; a 1 TiB store of 64 KiB objects about 2 GiB (on
+  top of the index's own hash map). A header page says the layout
+  (magic, version, slot size, slots) and, for each store, its head,
+  its log's bounds and the rewrite window.
+- **Mirrored, not moved.** `Store.mirrorIndex` copies what the index
+  holds under the store's lock, then `setEntry` and `removeEntry`
+  write every change, and the head is written where it moves. The
+  table holds exactly what a `locate` would read, for the store that
+  owns the key (rendezvous hashing: a store that lost a key to a new
+  member is not mirrored for it). A key with a write queued has no
+  entry: queueing it took the entry (`cancelLocked`), so the table
+  never shows an object older than the queue's.
+- **One writer, a seqlock.** Stores change the table under a spin lock
+  of its own (a leaf, under each store's lock); one sequence word for
+  the table, odd while it changes; every word read and written
+  atomically. A reader tries four times, then asks the socket. What it
+  finds is checked as a located record is: header, key, seq, and the
+  write limit after the read.
+- **What still asks the socket.** A key not in the table (a miss, or
+  queued: the cache process answers from the queue), a record that
+  fails its checks, and a key with a keep, freshen or drop of this
+  burrow's not yet answered (`Client.changing`, counted by slot): its
+  find goes after the change on the connection, as before, so a burrow
+  sees its own writes. The miss is still a round trip by design: only
+  the cache process knows the queue.
+- **Rewrites.** The burrow tells a record about to be written over
+  from the published head and window (`StoreInfo.near`, as
+  `Store.nearEviction`) and sends a `rewrite`, as after a locate; the
+  cache process checks again. It does not know the cache process's
+  queue (no rewrite with a write pending, or with the queue over half
+  full), so it may send a body the cache process then declines: once
+  for each record (`Client.rewrote`, the last seq sent by slot), not
+  with every find. Not measured: neither bench's stores wrapped.
+- **The protocol.** Version 5: after `stores`, an `index` frame passing
+  the memfd (or none). The cache process still speaks 4, without it,
+  so burrows of either version share one during a migration; a
+  version-5 burrow refuses a version-4 cache process: the cache
+  process is upgraded first.
+- **A full probe.** A key with no free slot within 64 of its home is
+  not mirrored (`Table.unplaced`, logged once): it is located through
+  the socket. Under 3/4 full this is rare; not seen in the tests.
+- **Counts.** `Client.shared_hits` (by store too) is added to the hits
+  the cache process reports, in the burrow's stats: each burrow sees
+  its own shared hits and everyone's socket hits.
+- **Switches.** `skip_index` (the cache process) and `skip_shared_index`
+  (the client) turn it off; `burrow cache-rtt -index 0` measures the
+  locate.
+
+Checks: shared_index.zig's tests (put, replace, remove, a cluster
+moved back with wrap-around, a full probe, another layout refused,
+only the owning store's entries, a reader during changes seeing whole
+entries), and disk_cache.zig's: hits found in the shared index, or
+located, or (control) through the socket; a find right after a keep or
+drop sees it (control, `skip_change_check`: it sees the older entry);
+keeps, drops and evictions while finds read (every hit is its key's);
+a version-4 burrow served without the index frame, a version 3
+refused; and after the keep and drop test and the churn (the stores
+wrapped), the table equals the stores' owned entries, field for field.
+With real binaries: 6e383ef's `cache-rtt` filled and found through
+this cache process (once it found 1953 of 2000, not seen again in
+twelve runs, nor with 6e383ef on both sides); this `cache-rtt` against
+6e383ef's cache process is refused ("protocol version not spoken
+here") and finds nothing on disk. tools/check-disk.sh --remote, check-disk-set, check-disk-tiers,
+check-retire, check-steering, check-migrate, check-instances,
+check-front-door, check-port-handover pass on io_uring and std's
+threads.
+
+### Measured (2026-12-14, strix-agent)
+
+tools/bench-cache-rtt.sh as in "What a round trip costs": the stores on
+ext4, ReleaseFast, 3 rounds, medians (the first round of part A slower
+while the box warmed). "Located" is `cache-rtt -index 0`, the same
+binary finding every record through the socket.
+
+**Part A, a find in the client** (1 KiB; 16 KiB in brackets):
+
+| finds in flight | shared index p50 / p99 | finds/s | client CPU, switches | cache process | located p50 / p99 | finds/s | client CPU, switches |
+|---|---|---|---|---|---|---|---|
+| 1 | 2.8 / 3.2 µs (4.1 / 5.0) | 345k (236k) | 2.9 µs, 0 (4.2) | 0.01 µs | 8.8 / 13.3 µs (10.3 / 17.9) | 112k (96k) | 7.5 µs, 2.5 (8.9) |
+| 8 | 6.7 / 8.4 µs (10.4 / 12.7) | 1.16M (740k) | 3.4 µs, 0 (5.3) | 0.01 µs | 15.0 / 23.4 µs (19.0 / 28.7) | 518k (409k) | 6.9 µs, 0.4 (8.9) |
+| 64 | 51.8 / 59.3 µs (90.9 / 111.9) | 1.19M (680k) | 3.3 µs, 0 (5.8) | 0.01 µs | 80.1 / 109.0 µs (115.8 / 159.1) | 785k (534k) | 5.1 µs, 0 (7.4) |
+
+Misses are still a round trip (p50 6.1 µs one at a time), and cost the
+client a little more: 4.9 to 5.0 µs of CPU against 4.7, the key's
+SHA-256 and the probe done before asking.
+
+**Part B, in a burrow**, the old binary (7f6a7ca) run right after on
+the same box:
+
+| | in-process | through the cache process | before (7f6a7ca): in-process, through it |
+|---|---|---|---|
+| 1 KiB: req/s | 424.0k | 448.8k | 414.5k, 304.3k |
+| 1 KiB: p50, p99 | 47, 398 µs | 50, 380 µs | 47, 419 µs; 62, 386 µs |
+| 1 KiB: burrow CPU per request | 6.4 µs | 6.1 µs, the cache process 0.0 | 6.5 µs; 9.1 µs and 0.4 |
+| 16 KiB: req/s | 340.7k | 342.6k | 338.7k, 282.8k |
+| 16 KiB: p50, p99 | 87, 267 µs | 93, 253 µs | 85, 267 µs; 125, 245 µs |
+| 16 KiB: burrow CPU per request | 8.5 µs | 8.7 µs, the cache process 0.0 | 8.6 µs; 10.2 µs and 0.5 |
+
+What it says:
+
+- A disk hit through the cache process now costs the burrow what an
+  in-process hit does: 1 KiB 6.1 against 6.4 µs (it was 9.1), 16 KiB
+  8.7 against 8.5 (it was 10.2). The cache process does nothing for it.
+- At 1 KiB it serves 6% more than the in-process tier (448.8k against
+  424.0k; it served 73% of it), and at 16 KiB the same (it served 84%).
+  Why it is ahead at 1 KiB is not profiled; one difference is that the
+  in-process tier finds under the store's lock and the shared index
+  reads with no lock.
+- In the client a hit takes no context switch and 2.8 µs one at a time
+  (8.8 located), and the rate with 8 in flight more than doubles.
 
 ## Steps
 
