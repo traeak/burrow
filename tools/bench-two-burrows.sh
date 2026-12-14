@@ -16,10 +16,14 @@
 # 32 connections from h2load on 4 CPUs of its own, for SECONDS (after 2 s
 # of warm-up). Reported per burrow: req/s, p50/p99, and each process's
 # CPU (user+system) per 10k requests of all burrows together.
+#
+# OBJ=BYTES and COUNT=N change the objects (256 KiB, 2000), MODES the
+# modes run ("local1 cp1 cp2"); tools/bench-cache-rtt.sh runs it on
+# small objects.
 set -euo pipefail
 B=$1 W=$2 ROUNDS=$3 SECS=${4:-8}
 here=$(cd "$(dirname "$0")" && pwd)
-obj=262144 N=2000
+obj=${OBJ:-262144} N=${COUNT:-2000}
 mkdir -p "$W"
 mapfile -t order < <(lscpu -p=CPU,CORE | grep -v '^#' | sort -t, -k2,2n -k1,1n | cut -d, -f1)
 cpus() { local IFS=,; echo "${order[*]:$1:$2}"; }
@@ -47,7 +51,11 @@ sed 's/:18910\//:18920\//' "$W/urls" > "$W/urls-b"
 
 if [ ! -f "$W/store.filled" ]; then
   rm -f "$W/store"
-  "$B" -format-disk "$W/store" $((4 * N * obj)) >/dev/null
+  if [ -n "${OBJ:-}" ]; then
+    "$B" -format-disk "$W/store" $((4 * N * obj + (256 << 20))) -avg-object $(( obj < 4096 ? 4096 : obj )) >/dev/null
+  else
+    "$B" -format-disk "$W/store" $((4 * N * obj)) >/dev/null
+  fi
 fi
 
 # config FILE PORT MGMT [socket]
@@ -119,7 +127,7 @@ PY
 }
 
 for r in $(seq 1 "$ROUNDS"); do
-  for mode in local1 cp1 cp2; do
+  for mode in ${MODES:-local1 cp1 cp2}; do
     a= b= cp=
     if [ "$mode" != local1 ]; then start_cache; fi
     config "$W/a.zon" 18910 9910 ${cp:+"$W/cache.sock"}

@@ -32,6 +32,7 @@ pub const disk_cache = @import("disk_cache.zig");
 pub const cache_proto = @import("cache_proto.zig");
 pub const cache_server = @import("cache_server.zig");
 pub const cache_client = @import("cache_client.zig");
+pub const cache_rtt = @import("cache_rtt.zig");
 pub const doc = @import("doc.zig");
 pub const control = @import("control.zig");
 pub const management = @import("management.zig");

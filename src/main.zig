@@ -123,6 +123,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "-format-disk")) return formatDisk(io, args[2..]);
     if (args.len > 1 and std.mem.eql(u8, args[1], "cache")) return cacheMain(gpa, io, arena, args[2..]);
     if (args.len > 1 and std.mem.eql(u8, args[1], "migrate")) return migrateMain(gpa, io, arena, args[2..]);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "cache-rtt")) return cacheRttMain(gpa, io, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
     var instance: ?[]const u8 = null;
@@ -518,6 +519,30 @@ fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: [
     m.handBack();
     m.unregister();
     std.debug.print("burrow migrate: stopped\n", .{});
+}
+
+/// `burrow cache-rtt -socket PATH -phase fill|hit|miss [-n N] [-objects N]
+/// [-size BYTES] [-inflight N] [-connections N]`: a bench of the round
+/// trip to a cache process (`cache_rtt.zig`, tools/bench-cache-rtt.sh).
+fn cacheRttMain(gpa: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var o: burrow.cache_rtt.Options = .{ .socket = "", .phase = .hit };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (i + 1 == args.len) fatal("cache-rtt: {s} needs a value", .{a});
+        i += 1;
+        const v = args[i];
+        if (std.mem.eql(u8, a, "-socket")) {
+            o.socket = v;
+        } else if (std.mem.eql(u8, a, "-phase")) {
+            o.phase = std.meta.stringToEnum(burrow.cache_rtt.Phase, v) orelse fatal("cache-rtt: -phase is fill, hit or miss", .{});
+        } else {
+            const n = std.fmt.parseInt(u32, v, 10) catch fatal("cache-rtt: {s} '{s}': not a number", .{ a, v });
+            if (std.mem.eql(u8, a, "-n")) o.n = n else if (std.mem.eql(u8, a, "-objects")) o.objects = n else if (std.mem.eql(u8, a, "-size")) o.size = n else if (std.mem.eql(u8, a, "-inflight")) o.inflight = n else if (std.mem.eql(u8, a, "-connections")) o.connections = n else fatal("cache-rtt: unknown argument '{s}'", .{a});
+        }
+    }
+    if (o.socket.len == 0) fatal("cache-rtt: no -socket given", .{});
+    burrow.cache_rtt.run(gpa, io, o) catch |err| fatal("cache-rtt: {s}", .{@errorName(err)});
 }
 
 fn stopsAsked() bool {

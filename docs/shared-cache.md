@@ -352,6 +352,62 @@ Ways to cut it, none built:
   read anyway, `verify_bodies`), if profiling shows the CRCs are the
   cost.
 
+### What a round trip costs (measured 2026-12-14)
+
+Since step 6 only small frames cross the socket for a disk hit: a
+`locate` and its answer; the burrow reads the record from the store
+itself. `tools/bench-cache-rtt.sh` measures what that round trip costs,
+ReleaseFast, the store in tmpfs, on the 16-CPU workstation (not
+strix-agent: to be repeated there), 3 rounds, medians (the rounds agree
+to a few percent).
+
+**Part A, the round trip alone** (`burrow cache-rtt`: the burrow's own
+client, no memory cache in front, the cache process on 4 CPUs and the
+client on 4 others). A miss is the round trip and nothing else; a hit
+adds the record's read and check in the client. 1 KiB objects (16 KiB
+differ only in the hit's read: p50 20.5 µs one at a time):
+
+| finds in flight | miss p50 / p99 | misses/s | hit p50 / p99 | hits/s | client CPU, switches per miss | per hit | cache process per find |
+|---|---|---|---|---|---|---|---|
+| 1 | 9.6 / 12.9 µs | 107k | 18.6 / 23.4 µs | 54k | 7.1 µs, 2.5 | 16.1 µs, 6.5 | 3.2 µs, 1.0 |
+| 8 | 13.2 / 22.1 µs | 587k | 40.6 / 76.4 µs | 187k | 5.5 µs, 0.5 | 17.3 µs, 3.5 | 2.5 to 3.3 µs, 0.6 to 0.8 |
+| 64 | 43.7 / 87.0 µs | 1.36M | 167 / 264 µs | 375k | 2.9 µs, 0.01 | 10.6 µs, 1.9 | 1.6 to 2.0 µs, 0.2 to 0.3 |
+
+**Part B, in a burrow** (tools/bench-two-burrows.sh with `OBJ`, `COUNT`
+20000 and `MODES="local1 cp1"`: every request a disk hit, 32
+connections):
+
+| | in-process | through the cache process |
+|---|---|---|
+| 1 KiB: req/s, p50, p99 | 155.8k, 125 µs, 1.04 ms | 111.0k, 280 µs, 0.91 ms |
+| 1 KiB: CPU per request | 10.9 µs | 15.7 µs, and 0.9 µs in the cache process |
+| 16 KiB: req/s, p50, p99 | 122.3k, 264 µs, 0.74 ms | 100.2k, 343 µs, 0.70 ms |
+| 16 KiB: CPU per request | 14.3 µs | 17.3 µs, and 0.9 µs in the cache process |
+
+What it says:
+
+- For small disk hits the cache process costs 29% of the rate (1 KiB)
+  and 18% (16 KiB). Nearly all of it is the burrow's own CPU, about 5 µs
+  a request more; the cache process's share is under 1 µs (busy, its
+  frames come in batches).
+- The round trip's time is not the wire: the cache process spends 2 to
+  3 µs a locate, the client 3 to 7 µs, most of it waking fibers (2.5
+  context switches a miss one at a time). With many in flight the
+  client's cost falls to 2.9 µs and the switches to almost none: the
+  connections' readers and writers batch already.
+- The hit's own read in the client (`pread` and the check, 8 to 10 µs
+  and 4 switches more than a miss one at a time) is the in-process
+  tier's cost too, and is not part of the difference.
+
+So of the ways to a faster path ("The data path", and the shared-index
+option discussed 2026-12-14), the one that pays is taking the locate off
+the socket: an index the cache process publishes in shared memory, read
+by the burrows under a seqlock, would remove the round trip from a hit,
+about 5 µs of a burrow's CPU each, and bring the 1 KiB rate near the
+in-process tier's. More batching on the socket would gain little: under
+load it is batched already. Not built; to be measured on strix-agent
+first.
+
 ### A burrow taking its stores back (design, not built)
 
 Asked 2026-12-13: when the cache process is stopped, can a burrow go
