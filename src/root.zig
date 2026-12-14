@@ -38,6 +38,7 @@ pub const management = @import("management.zig");
 pub const listen = @import("listen.zig");
 pub const retire = @import("retire.zig");
 pub const steering = @import("steering.zig");
+pub const migrate = @import("migrate.zig");
 pub const io_uring = @import("io_uring.zig");
 
 test {

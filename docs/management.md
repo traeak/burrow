@@ -73,7 +73,7 @@ at index *i* `shares[i]` percent of new connections; the index is the
 order the instances started listening (`listened_ms` in `GET
 /instance`), and when one stops the last moves into its place. The
 program is the group's, whichever instance set it. `burrow migrate`
-will set it; by hand:
+(below) sets it by name; by hand:
 
 ```sh
 curl -s --unix-socket /run/burrow/blue/manage.sock -X PUT \
@@ -82,6 +82,53 @@ curl -s --unix-socket /run/burrow/blue/manage.sock -X PUT \
 
 With no program, two instances on a port split new connections by the
 kernel's hash.
+
+## burrow migrate
+
+`burrow migrate -cfg FILE [-socket PATH]` runs for a migration only. It
+finds the instances under FILE's `instance_dir` (each one's `GET
+/instance`), orders them by `listened_ms`, and takes commands on its own
+socket (`INSTANCE_DIR/migrate.sock` by default), in JSON:
+
+| | |
+|---|---|
+| `GET /instances` | the instances, in group order |
+| `PUT /steering` | `{"blue": 90, "green": 10}`: shares by name, an instance not named getting 0; 409 with more than two instances (classic BPF) |
+| `POST /move` | `{"from": "blue", "to": "green"}`, and optionally `steps` (default `[10, 25, 50, 100]`, the last 100), `step_ms` (5000), `quiet_ms` (2000) and `closes_per_second` (1000) for the retire, `idle_timeout_ms` (600000). 202, the move running |
+| `GET /move` | `phase` (moving, retiring, stopping, done, rolled_back, failed), `share`, `message` |
+| `POST /rollback` | stops the move: all to `from`, its retire cleared |
+
+A move sets each step's shares and holds it `step_ms`; then retires
+`from` (`POST /retire`), waits for `GET /retire` to say idle, sends it
+SIGTERM through a pidfd, waits for it to exit, and takes the program
+away (`DELETE /steering` on `to`), leaving `to` alone on the ports. If
+`to` dies during the move, `from` gets everything again and its retire
+is cleared (phase failed); if `from` dies, the move goes on to the end,
+`to` left alone. Each call to an instance has 5 s to be answered (an
+instance's socket takes connections before it serves).
+
+Starting the new instance is the service manager's. Give the old one
+everything first (`PUT /steering`, while it is alone): with no program a
+joiner takes about half the new connections by the kernel's hash at
+once. Then start the new one (with `-instance` and, during a migration,
+`-management-port 0`), wait for it to answer, and `POST /move`:
+
+```sh
+m() { curl -s --unix-socket /run/burrow/migrate.sock -H 'Content-Type: application/json' "$@"; }
+m -X PUT -d '{"blue": 100}' http://localhost/steering
+burrow -cfg burrow.zon -instance green -management-port 0 &
+until curl -s -o /dev/null --unix-socket /run/burrow/green/manage.sock http://localhost/instance; do sleep 0.1; done
+m -X POST -d '{"from": "blue", "to": "green"}' http://localhost/move
+m http://localhost/move
+```
+
+The classic program names sockets by their index in the group, which
+`burrow migrate` takes from the order the instances listened. That holds
+only while no third instance has joined the group and left: when one
+leaves, the kernel moves the last into its place. So a move is between
+the instance that was alone and the one started after it (`from` must
+have listened first), and a third instance is never started on the
+ports during a migration.
 
 ## Retiring and idle
 

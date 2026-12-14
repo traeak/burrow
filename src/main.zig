@@ -9,6 +9,7 @@ const burrow = @import("burrow");
 const usage =
     \\usage: burrow -cfg FILE [-instance NAME] [-management-port PORT]
     \\       burrow cache -cfg FILE [-socket PATH]
+    \\       burrow migrate -cfg FILE [-socket PATH]
     \\       burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
     \\
@@ -42,6 +43,11 @@ const usage =
     \\between them). -management-port overrides
     \\FILE's .management_port (0 for none), for a burrow whose instance is
     \\reached on its socket alone.
+    \\
+    \\`burrow migrate` moves new connections from one instance to another
+    \\sharing its ports, for a migration only (docs/shared-cache.md): it takes
+    \\commands on PATH (INSTANCE_DIR/migrate.sock by default) and finds the
+    \\instances under FILE's .instance_dir.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -116,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "-format-disk")) return formatDisk(io, args[2..]);
     if (args.len > 1 and std.mem.eql(u8, args[1], "cache")) return cacheMain(gpa, io, arena, args[2..]);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "migrate")) return migrateMain(gpa, io, arena, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
     var instance: ?[]const u8 = null;
@@ -416,6 +423,52 @@ pub fn main(init: std.process.Init) !void {
             }
         },
     }
+}
+
+/// `burrow migrate -cfg FILE [-socket PATH]` (`migrate.zig`): serves its
+/// commands on PATH until SIGTERM or SIGINT.
+fn migrateMain(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
+    var cfg_path: ?[]const u8 = null;
+    var socket: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-cfg") or std.mem.eql(u8, args[i], "--cfg")) {
+            i += 1;
+            if (i == args.len) fatal("-cfg needs a file", .{});
+            cfg_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "-socket")) {
+            i += 1;
+            if (i == args.len) fatal("-socket needs a path", .{});
+            socket = args[i];
+        } else fatal("unknown argument '{s}'\n\n{s}", .{ args[i], usage });
+    }
+    const path = cfg_path orelse fatal("migrate: no -cfg given\n\n{s}", .{usage});
+    var cdiag: burrow.config.Diagnostic = .{};
+    const cfg = burrow.config.load(arena, io, path, &cdiag) catch |err| fatal("migrate: config '{s}': {s}", .{ path, if (err == error.InvalidConfig) cdiag.message else @errorName(err) });
+    const sock = socket orelse try std.fs.path.join(arena, &.{ cfg.instance_dir, "migrate.sock" });
+    var listener = burrow.listen.unix(io, sock, 0o660) catch |err| switch (err) {
+        error.SocketInUse => fatal("migrate: another burrow migrate answers on '{s}'", .{sock}),
+        error.NotASocket => fatal("migrate: '{s}' is there and is not a socket", .{sock}),
+        else => fatal("migrate: listening on '{s}': {s}", .{ sock, @errorName(err) }),
+    };
+    var m: burrow.migrate.Migrate = .{ .gpa = gpa, .io = io, .dir = cfg.instance_dir };
+    burrow.signals.install();
+    var serving = try io.concurrent(burrow.migrate.Migrate.serve, .{ &m, &listener, &stopsAsked });
+    std.debug.print("burrow migrate: on '{s}', instances under '{s}'\n", .{ sock, cfg.instance_dir });
+    while (burrow.signals.stops() == 0) io.sleep(.fromMilliseconds(100), .awake) catch break;
+    // Wakes the accept.
+    const ls: Io.net.Stream = .{ .socket = listener.socket };
+    ls.shutdown(io, .both) catch {};
+    serving.cancel(io);
+    listener.deinit(io);
+    Io.Dir.cwd().deleteFile(io, sock) catch {};
+    m.cancel.store(true, .release);
+    if (m.task) |*t| t.await(io);
+    std.debug.print("burrow migrate: stopped\n", .{});
+}
+
+fn stopsAsked() bool {
+    return burrow.signals.stops() != 0;
 }
 
 /// An instance's name, as it appears in a path: no '/', no "." or "..",

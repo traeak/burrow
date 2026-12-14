@@ -1151,13 +1151,80 @@ instances' port; and, the first instance stopped, the second taking
 index 0. Unit tests: the program's shares, run as the kernel would, and
 attached to a real group (70/30 of 400, all to one, detached).
 
-Next: `burrow migrate`, the flow (shares moved, the old instance
+Next (since built, the next section): `burrow migrate`, the flow (shares moved, the old instance
 retired, stopped at idle, a rollback), with the classic backend limited
 to two instances; then the front door (dispatch, the TCP port's
 hand-over, config writes). Starting and stopping instances is the
 service manager's (the check scripts play it). Not checked yet: HTTPS
 listeners in a group (attached to both, as built), and io_uring accepts
 on a socket whose share is 0.
+
+## Status (step 8, burrow migrate on classic BPF, 2026-12-13)
+
+Built: `burrow migrate -cfg FILE` (`src/migrate.zig`), run for a
+migration only, with commands on its own socket
+(`INSTANCE_DIR/migrate.sock`); docs/management.md has the API. It finds
+the instances from their sockets under `instance_dir`, orders them by
+`listened_ms` (their index in the groups), and refuses more than two
+(the classic program names sockets by index). `PUT /steering` takes
+shares by name. `POST /move` steps the shares from one instance to the
+other, retires the old one, waits for idle, stops it with SIGTERM
+through a pidfd, waits for it to exit, and detaches the program, so the
+new one is left alone with no program, as a burrow outside a migration.
+The instances are watched through pidfds: the new one dying sends
+everything back to the old (and clears its retire); the old one dying
+ends the steps early, and the move ends with the new one alone.
+`POST /rollback` stops a move, all to the old instance, its retire
+cleared, talking to the old instance only (the new one may be the sick
+one). Each call to an instance has 5 s (`call_timeout_ms`): a socket
+takes connections before its burrow serves. The index order is
+`listened_ms` only while no third instance has joined and left (the
+kernel moves the last into a leaver's place), so `from` must have
+listened first and a third is never started during a migration. The old instance keeps accepting at 0%
+until it is stopped: connections queued on a closing listener are reset
+(`tcp_migrate_req` 0).
+
+`tools/check-migrate.sh` (io_uring and std's threads):
+
+- Under load, `tools/load-client.py`: 32 HTTP/1.1 clients kept alive,
+  each a request every 5 ms, reconnecting when told `Connection: close`,
+  counting a request failed if it got no whole 2xx answer. A move blue
+  → green (25, 50, 100, 1.5 s each, quiet 300 ms): ~50,000
+  requests, none failed, blue exiting 0, green then alone with no
+  program, new connections all to it. The clients' connections stay on
+  blue through the steps (64 connections: the first 32, and 32 opened
+  again after the retire's `Connection: close`); 40 new connections at
+  50% split 17 to 28 of 40 to green. Blue and green together served
+  ~44,000 of the client's requests from the move's start.
+- The same through a child burrow asking over HTTP/2 (its parent
+  configured `.http2`; no-store, so each request reaches the
+  instances), green → cyan: ~37,000 requests, none failed, ~33,000 of
+  them counted by the instances. The child sends again what a GOAWAY
+  says was not processed.
+- A rollback mid-move: shares back to [100, 0], the retire cleared, no
+  new connection to the new instance. The new instance killed mid-move:
+  phase failed, saying so, all to the old one, no program. The old
+  instance killed mid-step: the move done, the new one alone with no
+  program, answering every new connection.
+- A third instance: `PUT /steering` refused, 409.
+- The negative control: the instance holding every share killed under
+  load with no move: 32 requests failed (one per client), so the check
+  sees failures.
+
+h2load is not the client for this: over HTTP/1.1 it does not reconnect
+after `Connection: close` (with `-n` the rest of that client's requests
+count as failed), over HTTP/2 it does not send again what a GOAWAY says
+was not processed, and with `-D` the requests in flight at the end are
+counted neither done nor failed. Killing an instance under h2load `-D`
+showed 0 failed for that reason; `tools/load-client.py` counts it.
+
+Not yet: the front door (dispatch to the instances' sockets, the TCP
+management port's hand-over, config writes refused on instances during a
+migration); a move's state survives only in `burrow migrate` (a rerun
+finds the instances again but not a move in progress); the commands
+are served one at a time; eBPF (more than
+two instances, a readable map). Not checked yet: HTTPS listeners in a
+move, and strix-agent.
 
 ## Steps
 
