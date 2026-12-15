@@ -327,6 +327,18 @@ pub const Recovery = struct {
     /// a record torn where replay stopped may have reached them.
     dropped_from: u64 = 0,
     dropped_to: u64 = 0,
+    /// How long each part of the open took, in microseconds: loading the
+    /// checkpoints (reads, CRC, checks), building the index and the write
+    /// order, sorting it, the replay, and the checkpoint at its end.
+    times: Times = .{},
+
+    pub const Times = struct {
+        load_us: u64 = 0,
+        index_us: u64 = 0,
+        sort_us: u64 = 0,
+        replay_us: u64 = 0,
+        checkpoint_us: u64 = 0,
+    };
 
     pub const Stop = enum {
         /// A lap after the checkpoint: the writer never goes further
@@ -991,6 +1003,8 @@ pub const Store = struct {
     /// it (`replay`), then a checkpoint of the result. With neither
     /// checkpoint usable, the store starts over (`startOver`).
     fn recover(s: *Store) !void {
+        var t = Io.Clock.awake.now(s.io);
+        var times: Recovery.Times = .{};
         var best: ?Loaded = null;
         defer if (best) |b| s.gpa.free(b.entries);
         for ([_]u64{ s.sb.checkpoint_a, s.sb.checkpoint_b }) |at| {
@@ -1001,6 +1015,7 @@ pub const Store = struct {
             } else s.gpa.free(l.entries);
         }
         const b = best orelse return s.startOver();
+        times.load_us = sinceUs(s.io, &t);
 
         // The write order: every entry's record, and the records updates
         // take their bodies from (evicting those drops the update).
@@ -1011,19 +1026,32 @@ pub const Store = struct {
             if (e.body_seq != e.seq) s.order.appendAssumeCapacity(.{ .seq = e.body_seq, .off = e.body_off, .hash = e.hash });
             s.index.putAssumeCapacity(e.hash, .{ .seq = e.seq, .off = e.off, .len = e.len, .body_seq = e.body_seq, .body_off = e.body_off });
         }
+        times.index_us = sinceUs(s.io, &t);
         std.mem.sort(Live, s.order.items, {}, Live.bySeq);
+        times.sort_us = sinceUs(s.io, &t);
         s.head = if (b.c.head == s.sb.log_end) s.sb.log_start else b.c.head;
         s.next_seq = b.c.next_seq;
         s.oldest_live.store(if (s.order.items.len > 0) s.order.items[0].seq else s.next_seq, .release);
         s.ckpt_gen = b.c.gen;
         s.recovery = .{ .gen = b.c.gen };
         try s.replay();
+        times.replay_us = sinceUs(s.io, &t);
         // Records after the one replay stopped at may have been written
         // (a power cut keeps writes out of order). Their seqs are never
         // used again: a record written over the one that stopped replay
         // must not be followed, at the next replay, by one of them.
         if (!s.hooks.no_seq_gap) s.next_seq += s.sb.logLen() / block + 1;
         try s.checkpoint();
+        times.checkpoint_us = sinceUs(s.io, &t);
+        s.recovery.times = times;
+    }
+
+    /// Microseconds since `t`, which moves to now.
+    fn sinceUs(io: Io, t: *Io.Timestamp) u64 {
+        const now = Io.Clock.awake.now(io);
+        const us = t.durationTo(now).toMicroseconds();
+        t.* = now;
+        return @intCast(@max(us, 0));
     }
 
     /// Applies the records after the checkpoint's head as the writer did:

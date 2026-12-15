@@ -1,4 +1,4 @@
-# Fast restart (steps 1, 2 and 4 built; the rest planned)
+# Fast restart (steps 1, 2 and 4 built, step 3 begun; the rest planned)
 
 A restart should refuse no connections and lose no disk hits, whether it
 is planned (a new binary, or a config key a reload cannot change) or a
@@ -167,7 +167,34 @@ Built (src/disk_slot.zig, `openTier` in src/main.zig):
 
 ### Step 3: a faster open
 
-From the breakdown above, at 16 million entries:
+**Built: a set's stores open at once, off the serving threads.** Each
+store opens on a thread of its own, with std's threaded Io (any thread
+may call it), and the set's opener waits in 2 ms sleeps. On io_uring the
+open had run on the ring thread its fiber started on (a fiber's
+children stay on its thread), and its seconds of reading, checking and
+indexing held up every connection served there: step 2's background
+open was not in the background there. Measured on strix-agent
+(ReleaseFast, `tools/latency-probe.py`: 64 kept-alive connections
+asking for `/_stats` through the open):
+
+| | Before | After |
+| --- | --- | --- |
+| 4 stores, 6 million objects: the set's open | 1.5-1.6 s | 0.57-0.59 s |
+| ... the slowest request meanwhile, io_uring | 244-297 ms | 31-34 ms |
+| 1 store, 15.3 million objects, io_uring: the open | 5.3 s | 4.0 s |
+| ... the slowest request meanwhile | 1,593 ms | 18 ms |
+
+On threads (`BURROW_IO=threaded`) the slowest request was 13-15 ms
+before, 33-38 ms after (four opens now take the CPU at once), and 18 ms
+through the single store's open. Four stores open 2.6 times faster, not
+4: they share the memory bandwidth and the page cache. They also hold
+their checkpoints in memory at once: an open reads one whole (780 MB at
+16 million entries) and decodes its entries, so the peak is now the sum
+over the set's stores, where it was the largest one's. Not capped. The open now logs its parts
+(`opened in ms: load, index, sort, replay, checkpoint`): at 15.3
+million entries 1.2 s, 1.2 s, 0.06 s, 0, 1.4 s.
+
+Still planned, from the breakdown above, at 16 million entries:
 
 - **Skip the checkpoint at the end of an open**, 1.5 s of 4.1. It is
   not only a copy of what was loaded: just before it, the open moves
@@ -179,9 +206,6 @@ From the breakdown above, at 16 million entries:
   minimal checkpoint header) before the first put, not nothing.
   Checked by the crash tests in `store.zig`, which kill at each step
   and compare with a twin.
-- **Open a set's stores in parallel.** `DiskSet.open` opens them one
-  after another; a set of 4 NVMe stores would take a quarter of the
-  time. Cheaper than anything below.
 - **Load and index on several threads.** Read the checkpoint in parts
   with CRC and checks in parallel. Build the index in shards by hash
   (one map a shard, already how a lookup could pick it). This should
@@ -385,7 +409,7 @@ unfrozen one does).
 1. Socket activation and the take-over of listening sockets (step 1):
    the most failures, removed for both kinds of restart.
 2. Serve before the disk is open (step 2).
-3. Open a set's stores in parallel; skip the closing checkpoint (with
+3. Open a set's stores in parallel (built); skip the closing checkpoint (with
    its `next_seq` write); then parallel load and index (step 3).
 4. Pass the stores on a planned restart (step 4).
 5. Delta checkpoints and replay with reads ahead (step 6, step 3's
@@ -394,10 +418,13 @@ unfrozen one does).
 
 ## Measuring
 
-- The single-store open times above came from a temporary subcommand
-  (fill a store with N objects, checkpoint, time the open, then again
-  after writes past the last checkpoint). It was not kept; a step that
-  changes the open times it again.
+- The single-store open times at the top came from a temporary
+  subcommand, not kept. The open now logs its parts (`opened in ms:
+  load, index, sort, replay, checkpoint`), and `tools/time-open.sh`
+  times it with `tools/latency-probe.py` running through it.
+  `tools/fill-set.sh` makes a set of four stores to time.
+  strix-agent keeps such a set of 6 million objects
+  (~/restart-bench/set4).
 - `tools/bench-restart.sh WORKDIR [...]`: the load across a restart,
   with tools/restart-load.py.
 - strix-agent keeps the 16 million object store

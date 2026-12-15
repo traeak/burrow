@@ -217,6 +217,48 @@ pub const DiskSet = struct {
         set_id.* = sb.set_id;
     }
 
+    /// A store's open, on a thread of its own with an Io any thread may
+    /// call: the open is seconds of work at millions of entries (reading
+    /// and checking the checkpoint, building the index, the checkpoint at
+    /// its end), which on an io_uring thread would hold up every
+    /// connection served there.
+    const Opening = struct {
+        gpa: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        passed: ?Passed,
+        opts: disk_tier.Options,
+        result: Store.OpenError!Store = error.Crashed,
+        thread: ?std.Thread = null,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(o: *Opening) void {
+            o.result = if (o.passed) |f|
+                DiskTier.openStoreFile(o.gpa, o.io, f.file, f.limit, o.opts)
+            else
+                DiskTier.openStore(o.gpa, o.io, o.path, o.opts);
+            o.done.store(true, .release);
+        }
+
+        /// Runs every opening at once, and returns when all are done:
+        /// waits in short sleeps on `io` (not a join, which would hold the
+        /// calling thread); joins once they are, or if a sleep fails
+        /// (canceled: burrow never cancels an open, a stop waits for it,
+        /// as it did for one on the calling thread).
+        fn all(io: Io, openings: []?Opening) void {
+            for (openings) |*o| if (o.*) |*x| {
+                x.thread = std.Thread.spawn(.{}, run, .{x}) catch blk: {
+                    x.run(); // no thread: here.
+                    break :blk null;
+                };
+            };
+            wait: for (openings) |*o| if (o.*) |*x| {
+                while (!x.done.load(.acquire)) io.sleep(.fromMilliseconds(2), .awake) catch break :wait;
+            };
+            for (openings) |*o| if (o.*) |*x| if (x.thread) |t| t.join();
+        }
+    };
+
     /// Negative controls, for the tests.
     const Controls = struct {
         /// `openOrInUse`.
@@ -251,30 +293,41 @@ pub const DiskSet = struct {
         }
         defer for (passed) |f| if (f) |x| x.file.close(io);
 
+        // The superblocks, in order (the first store's set is the set's),
+        // then the stores opened at once, each on a thread of its own.
         var set_id: ?format.StoreId = null;
-        for (paths, members, stores, passed) |p, *m, *slot, *pf| {
+        const openings = try arena.alloc(?Opening, paths.len);
+        @memset(openings, null);
+        const open_io = opts.open_io orelse io;
+        for (paths, members, passed, openings) |p, *m, *pf, *o| {
             const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
                 m.failed = @errorName(err);
                 continue;
             };
             try checkSuperblock(arena, p, sb, opts, &set_id, why);
-            if (pf.*) |f| {
-                pf.* = null; // the store owns it now, and closes it on failure.
-                slot.* = DiskTier.openStoreFile(gpa, io, f.file, f.limit, opts) catch |err| {
-                    m.failed = @errorName(err);
-                    continue;
-                };
-                continue;
-            }
-            slot.* = DiskTier.openStore(gpa, io, p, opts) catch |err| {
+            o.* = .{ .gpa = gpa, .io = open_io, .path = p, .passed = pf.*, .opts = opts };
+        }
+        // No return before the opens: a passed file is the store's now,
+        // which closes it on failure too.
+        for (openings, passed) |o, *pf| if (o != null) {
+            pf.* = null;
+        };
+        Opening.all(io, openings);
+        // Every store opened is held before any failure returns.
+        for (openings, stores) |o, *slot| if (o) |x| {
+            var st = x.result catch continue;
+            st.io = io;
+            slot.* = st;
+        };
+        for (openings, members) |o, *m| if (o) |x| {
+            _ = x.result catch |err| {
                 if (ctl.in_use_fails and err == error.InUse) {
-                    why.* = std.fmt.allocPrint(arena, "disk '{s}': in use", .{p}) catch "disk: a store in use";
+                    why.* = std.fmt.allocPrint(arena, "disk '{s}': in use", .{x.path}) catch "disk: a store in use";
                     return error.InUse;
                 }
                 m.failed = @errorName(err);
-                continue;
             };
-        }
+        };
 
         // The set's state file: which generation it last ran with.
         var state_lost = false;
@@ -933,6 +986,42 @@ test "a store of another set or cache refuses the set; none opened refuses it" {
     try testing.expectError(error.WrongCache, DiskSet.open(testing.allocator, testing.io, ar, &.{ a, try ts.path("media") }, null, .{}, &why));
     try testing.expectError(error.NoStore, DiskSet.open(testing.allocator, testing.io, ar, &.{ try ts.path("x"), try ts.path("y") }, null, .{}, &why));
     try testing.expect(std.mem.indexOf(u8, why, "(FileNotFound)") != null);
+}
+
+test "a set refused after a store was passed: the passed file is closed, its lock let go" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    _ = try disk.store.formatStore(testing.io, ts.tmp.dir, "other", 8 << 20, .{ .avg_object_bytes = 4096 });
+    // As a burrow handing over passes it: open and locked.
+    const f = try ts.tmp.dir.openFile(testing.io, "a", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    try testing.expect(disk.store.lockHeld(testing.io, Io.Dir.cwd(), a));
+    var why: []const u8 = "";
+    const passed = [_]?DiskSet.Passed{ .{ .file = f, .limit = null }, null };
+    try testing.expectError(error.OtherSet, DiskSet.openPassed(testing.allocator, testing.io, ts.arena.allocator(), &.{ a, try ts.path("other") }, &passed, null, .{}, false, &why));
+    try testing.expect(!disk.store.lockHeld(testing.io, Io.Dir.cwd(), a));
+}
+
+test "stores opened at once: of several in use, the first in path order is the one named" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    const c = try ts.add("c", 8);
+    const fb = try ts.tmp.dir.openFile(testing.io, "b", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    defer fb.close(testing.io);
+    const fc = try ts.tmp.dir.openFile(testing.io, "c", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    defer fc.close(testing.io);
+    const ar = ts.arena.allocator();
+    for ([_][3][]const u8{ .{ a, b, c }, .{ a, c, b } }) |order| {
+        for (0..5) |_| {
+            var why: []const u8 = "";
+            try testing.expectError(error.InUse, DiskSet.openOrInUse(testing.allocator, testing.io, ar, &order, try ts.path("set.state"), .{}, false, &why));
+            try testing.expect(std.mem.indexOf(u8, why, order[1]) != null);
+        }
+        // Every store opened was closed again: a is free.
+        try testing.expect(!disk.store.lockHeld(testing.io, Io.Dir.cwd(), a));
+    }
 }
 
 test "stores used before sets keep their entries only if one alone has any" {

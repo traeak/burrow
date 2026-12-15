@@ -97,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
     // tier's) go to the threads in turn, as connections do.
     if (use_uring) IoUring.placeChildrenInTurn();
     const io = if (use_uring) uring.io() else init.io;
+    threads_io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     // For a successor (SIGUSR2): this binary's path as it is now, so a
@@ -594,8 +595,13 @@ fn diskState(dc: *const burrow.config.Disk) ?[]const u8 {
     return if (dc.state.len != 0) dc.state else null;
 }
 
+/// std's threaded Io, which any thread may call: stores open on threads
+/// of their own with it (`disk_tier.Options.open_io`).
+var threads_io: ?Io = null;
+
 fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: []const u8) burrow.disk_tier.Options {
     return .{
+        .open_io = threads_io,
         .queue_bytes = dc.queue_bytes,
         .checkpoint_interval_s = dc.checkpoint_interval_s,
         .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
@@ -617,6 +623,12 @@ fn sayOpened(t: *burrow.disk_set.DiskSet, dc: *const burrow.config.Disk) void {
         const d = t.tiers[m.tier.?];
         const rec = d.store.recovery;
         std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
+        const ms = struct {
+            fn f(us: u64) u64 {
+                return us / 1000;
+            }
+        }.f;
+        if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, index {d}, sort {d}, replay {d}, checkpoint {d})", .{ ms(rec.times.load_us), ms(rec.times.index_us), ms(rec.times.sort_us), ms(rec.times.replay_us), ms(rec.times.checkpoint_us) });
         if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
         if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
         std.debug.print("\n", .{});

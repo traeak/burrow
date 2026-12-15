@@ -30,6 +30,12 @@ const Store = disk.Store;
 const KeyHash = disk.store.KeyHash;
 
 pub const Options = struct {
+    /// The Io a set's stores are opened on, each on a thread of its own
+    /// (`DiskSet.open`): one that any thread may call (std's threaded Io),
+    /// so that an open's seconds of work leave the threads serving
+    /// connections alone. Null: the Io the set is opened with, which then
+    /// must be such an Io too.
+    open_io: ?Io = null,
     /// Bytes of objects waiting to be written; past it, a store is
     /// dropped (and counted).
     queue_bytes: u64 = 64 * 1024 * 1024,
