@@ -479,6 +479,9 @@ const Request = struct {
     /// The path and query a rules file set, for parent selection; null
     /// for the client's own.
     changed_target: ?[]const u8 = null,
+    /// What consistent hashing picks a parent by, if a rules file set one
+    /// (`setParentKey`): in place of the path and query.
+    parent_key: ?[]const u8 = null,
     /// The URL the cache is keyed on (`remap.Rule.cacheUrl`, or a rules
     /// file's key), set once the rule is matched.
     cache_url: []const u8 = "",
@@ -622,7 +625,10 @@ const Request = struct {
         var cache_key: ?[]const u8 = null;
         if (r.rule_set.has(.remap)) {
             switch (try r.remapHook(rule)) {
-                .go_on => |k| cache_key = k,
+                .go_on => |k| {
+                    cache_key = k.cache_key;
+                    r.parent_key = k.parent_key;
+                },
                 .answered => return,
             }
         }
@@ -849,6 +855,7 @@ const Request = struct {
                     .path => |v| .{ .path = try a.dupe(u8, v) },
                 },
                 .changed_target = if (r.changed_target) |t| try a.dupe(u8, t) else null,
+                .parent_key = if (r.parent_key) |k| try a.dupe(u8, k) else null,
                 .cache_url = try a.dupe(u8, r.cache_url),
                 .target = try a.dupe(u8, r.target),
                 .from_uri = try a.dupe(u8, r.from_uri),
@@ -1556,7 +1563,7 @@ const Request = struct {
             };
         }
         // Hashed on the client's path and query, or on those a rules file
-        // set.
+        // set, or on the key it set.
         const sel_target = r.changed_target orelse r.target;
         const q = std.mem.indexOfScalar(u8, sel_target, '?');
         const path = sel_target[0 .. q orelse sel_target.len];
@@ -1568,7 +1575,7 @@ const Request = struct {
         var failures: usize = 0;
         const start = rule.firstParent();
         while (failures <= rule.retry_num) : (failures += 1) {
-            const to = rule.parent(path, query, failures, start);
+            const to = if (r.parent_key) |k| rule.parentByKey(k, failures, start) else rule.parent(path, query, failures, start);
             const uri = r.mappedUri(rule, to.url, rule.query_string.remap) catch return last;
             var opts = g.parent_options;
             const ot = r.origin_timeouts;
@@ -1786,8 +1793,8 @@ const Request = struct {
     }
 
     const RemapOutcome = union(enum) {
-        /// On to the cache, with the key the rules set, if any.
-        go_on: ?[]const u8,
+        /// On to the cache, with the keys the rules set, if any.
+        go_on: struct { cache_key: ?[]const u8, parent_key: ?[]const u8 },
         /// The client has its answer.
         answered,
     };
@@ -1822,7 +1829,7 @@ const Request = struct {
             try r.sendAnswer(a);
             return .answered;
         }
-        return .{ .go_on = host.cache_key };
+        return .{ .go_on = .{ .cache_key = host.cache_key, .parent_key = host.parent_key } };
     }
 
     const SendRequest = union(enum) {

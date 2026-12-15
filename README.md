@@ -39,6 +39,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
+tools/check-rules-keys.sh          # rules' cache keys without some parameters, and parent keys
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches

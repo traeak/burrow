@@ -677,6 +677,7 @@ const Lowerer = struct {
     checks: std.ArrayList(CheckDecl) = .empty,
     geo_dbs: std.ArrayList(GeoDecl) = .empty,
     regexes: std.ArrayList(plan.Regex) = .empty,
+    query_filters: std.ArrayList(plan.QueryFilter) = .empty,
     captures: std.ArrayList(plan.Capture) = .empty,
     cidr_lists: std.ArrayList([]const plan.Cidr) = .empty,
     string_sets: std.ArrayList([]const plan.StrId) = .empty,
@@ -783,6 +784,7 @@ const Lowerer = struct {
                 p.captures = self.captures.items;
                 p.cidr_lists = self.cidr_lists.items;
                 p.string_sets = self.string_sets.items;
+                p.query_filters = self.query_filters.items;
                 p.cache_flags = try plan.markRepeatedReads(self.a, p.*);
                 var vd: plan.Diagnostic = .{};
                 plan.validate(p.*, &vd) catch |err| {
@@ -2274,6 +2276,9 @@ const Lowerer = struct {
         if (std.mem.eql(u8, self.tokenText(method_token), "prefix")) {
             return self.lowerPrefix(recv, method_token, args);
         }
+        if (queryFilterMethod(self.tokenText(method_token)) != null) {
+            return self.fail(method_token, "{s}() is part of a value, such as a cache key; test query() or queryParam() instead", .{self.tokenText(method_token)});
+        }
         if (self.isDslMember(call.ast.fn_expr, "cacheStatus")) {
             try self.expectArgs(method_token, args, 0);
             if (!plan.cacheStatusAvailable(self.hook)) {
@@ -2622,6 +2627,17 @@ const Lowerer = struct {
             _ = try self.emit(.{ .set_cache_key = try self.lowerUrlValue(args[0]) }, token);
             return;
         }
+        if (std.mem.eql(u8, method, "setParentKey")) {
+            try self.expectArgs(method_token, args, 1);
+            if (self.hook != .remap or target != .client_request) {
+                return self.fail(method_token, "setParentKey() must run before the parents are chosen, so it is only available on the client request in remap", .{});
+            }
+            if (self.tree.nodeTag(args[0]) == .string_literal and !plan.cacheKeyAllowed(try self.stringLiteral(args[0]))) {
+                return self.failNode(args[0], "a parent key is not empty and has no spaces or control characters", .{});
+            }
+            _ = try self.emit(.{ .set_parent_key = try self.lowerUrlValue(args[0]) }, token);
+            return;
+        }
         if (std.mem.eql(u8, method, "setEffectiveAddress")) {
             try self.expectArgs(method_token, args, 1);
             if (self.hook != .remap or target != .client_request) {
@@ -2701,7 +2717,7 @@ const Lowerer = struct {
         else
             null;
         if (!is_set and !is_add and !is_rm and cookie_op == null) {
-            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, setCongestionControl, respond, setBody, setBodyFrom, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey and setEffectiveAddress", .{method});
+            return self.fail(method_token, "unknown method '{s}'; messages have setHeader, addHeader, rmHeader, setCookie, addCookie, rmCookie, setCookieAttribute, setStatus, setReason, setDscp, setMark, setCongestionControl, respond, setBody, setBodyFrom, setUrl, setHost, setPath, setQuery, setQueryParam, rmQueryParam, keepQueryParams, setScheme, setPort, setNextHopStrategy, setCacheKey, setParentKey and setEffectiveAddress", .{method});
         }
         if (!plan.canWrite(self.hook, target)) {
             return self.fail(method_token, "{s} cannot change the {s}", .{ @tagName(self.hook), targetName(target) });
@@ -2956,6 +2972,9 @@ const Lowerer = struct {
         if (try self.capturePart(node)) |part| {
             return part;
         }
+        if (try self.queryFilterPart(node)) |part| {
+            return part;
+        }
         const accessor, const decode = try self.lowerSource(node);
         return switch (accessor) {
             .header => |h| if (decode) .{ .header_decoded = .{ .target = h.target, .name = h.name } } else .{ .header = .{ .target = h.target, .name = h.name } },
@@ -2978,6 +2997,50 @@ const Lowerer = struct {
             .unique_id => .unique_id,
             .http_date => .http_date,
         };
+    }
+
+    /// The methods that pick a query's parameters for a value (burrow
+    /// only): `without` and `only` take names, the `Matching` ones a
+    /// pattern.
+    const query_filter_methods = [_]struct { []const u8, bool, bool }{
+        .{ "without", false, false },
+        .{ "only", true, false },
+        .{ "withoutMatching", false, true },
+        .{ "onlyMatching", true, true },
+    };
+
+    fn queryFilterMethod(name: []const u8) ?struct { keep: bool, pattern: bool } {
+        for (query_filter_methods) |f| {
+            if (std.mem.eql(u8, name, f[0])) return .{ .keep = f[1], .pattern = f[2] };
+        }
+        return null;
+    }
+
+    /// Lowers query().without(...) and the like, on query() or
+    /// sortedQuery(); null for anything else.
+    fn queryFilterPart(self: *Lowerer, node: Node.Index) Error!?Part {
+        var buf: [1]Node.Index = undefined;
+        const call = self.tree.fullCall(&buf, node) orelse return null;
+        if (self.tree.nodeTag(call.ast.fn_expr) != .field_access) {
+            return null;
+        }
+        const recv, const method_token = self.tree.nodeData(call.ast.fn_expr).node_and_token;
+        const method = self.tokenText(method_token);
+        const how = queryFilterMethod(method) orelse return null;
+        try self.expectArgs(method_token, call.ast.params, 1);
+        const sort = switch (try self.lowerAccessor(recv)) {
+            .url => |u| if (u == .query) false else null,
+            .sorted_query => true,
+            else => null,
+        } orelse return self.fail(method_token, "{s}() applies to query() and sortedQuery()", .{method});
+        const arg = call.ast.params[0];
+        const pick: @FieldType(plan.QueryFilter, "pick") = if (how.pattern)
+            .{ .pattern = try self.compilePattern(arg, false) }
+        else
+            .{ .names = try self.queryParamNames(arg) };
+        const index = std.math.cast(u16, self.query_filters.items.len) orelse return self.fail(method_token, "too many query filters", .{});
+        try self.query_filters.append(self.a, .{ .keep = how.keep, .sort = sort, .pick = pick });
+        return .{ .query_filter = index };
     }
 
     /// Lowers m.group(n) for a capture m in scope; null for anything else.
@@ -3112,6 +3175,9 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",
+        error.ParentKeyNotAllowed => "the parent key can only be set in remap",
+        error.InvalidParentKey => "a parent key has no spaces or control characters",
+        error.QueryFilterOutOfRange => "internal error: index out of range",
         error.EffectiveAddressNotAllowed => "setEffectiveAddress is only available in remap",
         error.InvalidAddress => "an effective address is an IPv4 or IPv6 address",
         error.DscpNotAllowed => "setDscp marks the connection to the client, so it is only available in remap and send_response",

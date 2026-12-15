@@ -3383,6 +3383,119 @@ test "setCacheKey, cacheKey() and sortedQuery() are checked when the rules load"
     }
 }
 
+test "query filters pick parameters for a value, the request's query untouched" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Without", req.query().without(.{ "utm_source", "utm_medium" }));
+        \\    req.setHeader("X-Sorted-Without", req.sortedQuery().without("utm_source"));
+        \\    req.setHeader("X-Only", req.query().only(.{ "id", "v" }));
+        \\    req.setHeader("X-Without-Matching", req.sortedQuery().withoutMatching("^utm_"));
+        \\    req.setHeader("X-Only-Matching", req.query().onlyMatching("^(id|v)$"));
+        \\    req.setCacheKey(.{ "/", req.path(), "?", req.sortedQuery().withoutMatching("^utm_") });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const Case = struct { query: []const u8, headers: [5][]const u8, key: []const u8 };
+    const cases = [_]Case{
+        .{
+            .query = "v=2&utm_source=x&id=7&%75tm_medium=y&utm_campaign=z",
+            .headers = .{ "v=2&id=7&utm_campaign=z", "%75tm_medium=y&id=7&utm_campaign=z&v=2", "v=2&id=7", "id=7&v=2", "v=2&id=7" },
+            .key = "/p?id=7&v=2",
+        },
+        // Nothing left: empty values, and a key ending in "?".
+        .{ .query = "utm_source=1", .headers = .{ "", "", "", "", "" }, .key = "/p?" },
+        .{ .query = "", .headers = .{ "", "", "", "", "" }, .key = "/p?" },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        const req = &host.messages[@backingInt(Target.client_request)];
+        req.path = "p";
+        req.query = c.query;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        for ([_][]const u8{ "X-Without", "X-Sorted-Without", "X-Only", "X-Without-Matching", "X-Only-Matching" }, c.headers) |name, want| {
+            try expectHeader(&host, .client_request, name, &.{want});
+        }
+        try testing.expectEqualStrings(c.key, host.cache_key.items);
+        // Values only: the query the parent gets is as it was.
+        try testing.expectEqualStrings(c.query, host.messages[@backingInt(Target.client_request)].query);
+    }
+}
+
+test "a pattern filter that reaches a bound fails the op, as a matches() test does" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setCacheKey(.{ "/k?", req.query().withoutMatching("^x") });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    // A name longer than a pattern may match.
+    const long = try testing.allocator.alloc(u8, 5000);
+    defer testing.allocator.free(long);
+    @memset(long, 'a');
+    host.messages[@backingInt(Target.client_request)].query = long;
+    var scratch: [16384]u8 = undefined;
+    try testing.expect(interp.run(MockHost, &host, rules.planFor(.remap).?, &scratch).outcome != .completed);
+    try testing.expectEqual(@as(usize, 0), host.cache_key_calls);
+    // Control: a short one is filtered.
+    host.messages[@backingInt(Target.client_request)].query = "xa=1&b=2";
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.remap).?, &scratch).outcome);
+    try testing.expectEqualStrings("/k?b=2", host.cache_key.items);
+}
+
+test "setParentKey builds a key from the request; the first stays" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().matches("^video/([^/]+)/")) |m| {
+        \\        req.setParentKey(.{ "video/", m.group(1) });
+        \\    }
+        \\    req.setParentKey("/fallback");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const cases = [_]struct { []const u8, []const u8, usize }{
+        .{ "video/abc/seg-1.ts", "video/abc", 2 },
+        .{ "video/abc/seg-2.ts", "video/abc", 2 },
+        .{ "img/a.png", "/fallback", 1 },
+    };
+    for (cases) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].path = c[0];
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqualStrings(c[1], host.parent_key.items);
+        try testing.expectEqual(c[2], host.parent_key_calls);
+    }
+}
+
+test "query filters and setParentKey are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const remap = head ++ "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ remap ++ "    req.setParentKey(\"\");\n}", 3, "a parent key is not empty" },
+        .{ remap ++ "    req.setParentKey(\"a b\");\n}", 3, "no spaces or control characters" },
+        .{ head ++ "pub fn send_request(req: burrow.ServerRequest) void {\n    req.setParentKey(\"a\");\n}", 3, "only available on the client request in remap" },
+        .{ remap ++ "    req.setHeader(\"X\", req.path().without(\"a\"));\n}", 3, "applies to query() and sortedQuery()" },
+        .{ remap ++ "    req.setHeader(\"X\", req.query().without(\"a=b\"));\n}", 3, "is not a query parameter name" },
+        .{ remap ++ "    req.setHeader(\"X\", req.query().without(.{}));\n}", 3, "name at least one query parameter" },
+        .{ remap ++ "    req.setHeader(\"X\", req.query().onlyMatching(\"(\"));\n}", 3, "invalid pattern" },
+        .{ remap ++ "    req.setHeader(\"X\", req.query().only());\n}", 3, "takes 1 argument(s), not 0" },
+        .{ remap ++ "    if (req.query().without(\"a\").eql(\"b\")) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", 3, "is part of a value" },
+        .{ head ++ "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"X\", resp.query().without(\"a\"));\n}", 3, "only available on the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "setCookieAttribute edits a response's Set-Cookie fields" {
     const source =
         \\const burrow = @import("burrow");

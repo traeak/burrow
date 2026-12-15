@@ -130,6 +130,10 @@ strategy_set: bool = false,
 /// first. cache_key_calls counts every call.
 cache_key: std.ArrayList(u8) = .empty,
 cache_key_calls: usize = 0,
+/// The key setParentKey set, copied; a later call keeps the first, as
+/// burrow does. parent_key_calls counts every call.
+parent_key: std.ArrayList(u8) = .empty,
+parent_key_calls: usize = 0,
 /// The states, by index; set ones are owned copies, which, as the request
 /// arena's do, last until deinit.
 states: [64]?[]u8 = @splat(null),
@@ -204,6 +208,7 @@ pub fn deinit(self: *MockHost) void {
     for (self.state_copies.items) |c| self.gpa.free(c);
     self.state_copies.deinit(self.gpa);
     self.cache_key.deinit(self.gpa);
+    self.parent_key.deinit(self.gpa);
     self.plugins_called.deinit(self.gpa);
     self.configs_set.deinit(self.gpa);
     for (self.url_values.items) |v| {
@@ -587,6 +592,14 @@ pub fn setMark(self: *MockHost, value: u32) Error!void {
 pub fn setCongestionControl(self: *MockHost, name: []const u8) Error!void {
     try self.tick();
     self.congestion_controls.append(self.gpa, name) catch return error.HostFailure;
+}
+
+pub fn setParentKey(self: *MockHost, key: []const u8) Error!void {
+    try self.tick();
+    self.parent_key_calls += 1;
+    if (self.parent_key_calls == 1) {
+        self.parent_key.appendSlice(self.gpa, key) catch return error.HostFailure;
+    }
 }
 
 pub fn setCacheKey(self: *MockHost, key: []const u8) Error!void {

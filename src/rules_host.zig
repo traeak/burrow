@@ -423,6 +423,9 @@ pub const Host = struct {
 
     /// Set by the rules.
     cache_key: ?[]const u8 = null,
+    /// What consistent-hash parent selection hashes, in place of the path
+    /// and query (`setParentKey`).
+    parent_key: ?[]const u8 = null,
     answer: ?Answer = null,
     body: ?struct { body: []const u8, content_type: []const u8 } = null,
     /// From `setBodyFrom`: the URL whose body answers in place of the
@@ -855,6 +858,12 @@ pub const Host = struct {
     pub fn setCacheKey(h: *Host, key: []const u8) Error!void {
         if (h.cache_key != null) return;
         h.cache_key = try h.dupe(key);
+    }
+
+    /// The first key set stays, as a cache key's does.
+    pub fn setParentKey(h: *Host, key: []const u8) Error!void {
+        if (h.parent_key != null) return;
+        h.parent_key = try h.dupe(key);
     }
 
     pub fn cacheKey(h: *Host, dst: []u8) Error!?usize {

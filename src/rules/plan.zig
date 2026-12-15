@@ -529,6 +529,9 @@ pub const Part = union(enum) {
     sorted_query,
     /// The URL the cache lookup used, "" when there was none.
     cache_key,
+    /// The client request URL's query with some parameters kept or
+    /// dropped, sorted or not: Plan.query_filters[n]. Burrow only.
+    query_filter: u16,
     /// The nth state the rule set declared (n < Plan.state_count), or
     /// nothing when the request hasn't set it.
     state: u16,
@@ -542,6 +545,24 @@ pub const Part = union(enum) {
     /// The current UTC time as an HTTP date, from the same instant time_in
     /// tests; see httpDate.
     http_date,
+};
+
+/// Which parameters a query_filter part keeps: the query's, without
+/// changing the request's (`query.filtered`). Burrow only.
+pub const QueryFilter = struct {
+    /// Keeps the parameters picked (only, onlyMatching), or drops them
+    /// (without, withoutMatching).
+    keep: bool,
+    /// Ordered as sorted_query orders them.
+    sort: bool,
+    pick: union(enum) {
+        /// Parameter names, joined by '&' (as rm_query_params has them),
+        /// compared as query.find compares them.
+        names: StrId,
+        /// Plan.regexes[n], matched against each name percent-decoded; a
+        /// match failing (a bound reached) fails the op.
+        pattern: u16,
+    },
 };
 
 /// A value built by concatenating Plan.parts[start .. start + len].
@@ -891,6 +912,11 @@ pub const Op = union(enum) {
     /// the first key a transaction sets. A built value failing
     /// cacheKeyAllowed fails the op.
     set_cache_key: Value,
+    /// Sets what consistent-hash parent selection hashes, in place of the
+    /// path and query; in remap only, as the parents are chosen after it.
+    /// The first key a transaction sets stays. A built value failing
+    /// cacheKeyAllowed fails the op. Burrow only.
+    set_parent_key: Value,
     /// Gives the transaction the built address as the one a plugin verified
     /// for it (TSHttpTxnVerifiedAddrSet), and makes clientIp() give it from
     /// then on; in remap only, as header_rewrite's set-effective-address.
@@ -1015,6 +1041,8 @@ pub const Plan = struct {
     cidr_lists: []const []const Cidr = &.{},
     /// The strings each oneOf test compares against, as Plan.strings ids.
     string_sets: []const []const StrId = &.{},
+    /// What each query_filter part keeps.
+    query_filters: []const QueryFilter = &.{},
     /// Empty, or one entry per op saying how it uses the interpreter's read
     /// cache (see markRepeatedReads). Empty means no op uses it.
     cache_flags: []const CacheFlags = &.{},
@@ -1064,7 +1092,7 @@ pub fn partRead(part: Part) ?Read {
     return switch (part) {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
-        .query_param, .query_param_decoded, .query_suffix, .sorted_query => .{ .url = .query },
+        .query_param, .query_param_decoded, .query_suffix, .sorted_query, .query_filter => .{ .url = .query },
         .literal, .cookie, .method, .capture, .ip, .ip_prefix, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id, .http_date => null,
     };
 }
@@ -1076,7 +1104,7 @@ pub fn opValue(op: Op) ?Value {
         .add_header => |h| h.value,
         .set_cookie => |c| c.value,
         .set_cookie_attribute => |c| c.value,
-        .set_reason, .replace_url, .set_cache_key, .set_effective_address => |v| v,
+        .set_reason, .replace_url, .set_cache_key, .set_parent_key, .set_effective_address => |v| v,
         .set_url => |u| u.value,
         .set_query_param => |q| q.value,
         .redirect => |r| r.value,
@@ -1108,7 +1136,7 @@ pub fn opChange(plan: Plan, op: Op) Change {
         // transaction's settings and state, or what core does later.
         .set_status, .set_reason, .set_config, .set_debug, .set_ip_source, .set_http_cntl, .set_origin_timeout => return .none,
         .increment, .set_strategy, .set_dscp, .set_mark, .set_congestion_control, .set_session, .set_state => return .none,
-        .set_cache_key, .set_effective_address, .set_body_from => return .none,
+        .set_cache_key, .set_parent_key, .set_effective_address, .set_body_from => return .none,
         .set_url, .set_query_param, .rm_query_params, .replace_url, .set_port, .call_plugin => return .all,
         .redirect, .respond, .set_body => return .all,
     };
@@ -1273,6 +1301,9 @@ pub const ValidationError = error{
     StrategyNotAllowed,
     CacheKeyNotAllowed,
     InvalidCacheKey,
+    ParentKeyNotAllowed,
+    InvalidParentKey,
+    QueryFilterOutOfRange,
     EffectiveAddressNotAllowed,
     InvalidAddress,
     DscpNotAllowed,
@@ -1918,6 +1949,18 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                 }
             }
         },
+        .set_parent_key => |v| {
+            if (plan.hook != .remap) {
+                return error.ParentKeyNotAllowed;
+            }
+            const parts = try valueParts(plan, v);
+            for (parts) |part| {
+                try validatePart(plan, part);
+                if (part == .literal and !cacheKeyAllowed(try string(plan, part.literal))) {
+                    return error.InvalidParentKey;
+                }
+            }
+        },
         .set_effective_address => |v| {
             if (plan.hook != .remap) {
                 return error.EffectiveAddressNotAllowed;
@@ -2221,6 +2264,24 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         },
         .geo => |g| if (plan.geo_count <= g.db) {
             return error.GeoOutOfRange;
+        },
+        .query_filter => |i| {
+            if (plan.query_filters.len <= i) {
+                return error.QueryFilterOutOfRange;
+            }
+            switch (plan.query_filters[i].pick) {
+                .names => |id| {
+                    var it = std.mem.splitScalar(u8, try string(plan, id), '&');
+                    while (it.next()) |name| {
+                        if (!query.nameAllowed(name)) {
+                            return error.InvalidQueryParam;
+                        }
+                    }
+                },
+                .pattern => |re| if (plan.regexes.len <= re) {
+                    return error.RegexOutOfRange;
+                },
+            }
         },
         .capture => |c| try validateCapturePart(c.slot, c.group),
         .cache_status, .cache_key => if (!cacheStatusAvailable(plan.hook)) {

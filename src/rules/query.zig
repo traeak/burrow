@@ -215,6 +215,76 @@ pub fn sorted(dst: []u8, query: []const u8) error{ NoSpaceLeft, TooManyParams }!
     return w.buffered();
 }
 
+/// Writes query's parameters into dst, those picker picks kept (keep) or
+/// dropped (!keep), ordered as sorted orders them when sort, and returns
+/// them: a cache key's query, without changing the request's. picker has
+/// `picks(raw_name) !bool`, given each parameter's name as sent. Every
+/// parameter written keeps its bytes; empty ones between "&&" go.
+pub fn filtered(dst: []u8, query: []const u8, keep: bool, sort: bool, picker: anytype) ![]u8 {
+    var params: [max_sorted_params]Param = undefined;
+    var count: usize = 0;
+    var w: std.Io.Writer = .fixed(dst);
+    var it: Params = .{ .rest = query };
+    while (it.next()) |param| {
+        if (try picker.picks(param.name) != keep) {
+            continue;
+        }
+        if (!sort) {
+            separate(&w) catch return error.NoSpaceLeft;
+            w.writeAll(param.text) catch return error.NoSpaceLeft;
+            continue;
+        }
+        if (count == params.len) {
+            return error.TooManyParams;
+        }
+        params[count] = param;
+        count += 1;
+    }
+    if (sort) {
+        std.mem.sort(Param, params[0..count], {}, paramLessThan);
+        for (params[0..count]) |param| {
+            separate(&w) catch return error.NoSpaceLeft;
+            w.writeAll(param.text) catch return error.NoSpaceLeft;
+        }
+    }
+    return w.buffered();
+}
+
+/// Picks the parameters named one of names, joined by '&', compared as
+/// find compares them.
+pub const Names = struct {
+    names: []const u8,
+
+    pub fn picks(n: Names, raw: []const u8) error{}!bool {
+        return inList(raw, n.names);
+    }
+};
+
+/// raw, a request's parameter name, percent-decoded as names are compared
+/// (every escape that is two hex digits), into dst; null when it doesn't
+/// fit.
+pub fn decodeName(dst: []u8, raw: []const u8) ?[]u8 {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < raw.len) : (n += 1) {
+        if (n == dst.len) {
+            return null;
+        }
+        var ch = raw[i];
+        i += 1;
+        if (ch == '%' and 2 <= raw.len - i) {
+            const hi = std.fmt.charToDigit(raw[i], 16) catch 0xff;
+            const lo = std.fmt.charToDigit(raw[i + 1], 16) catch 0xff;
+            if (hi != 0xff and lo != 0xff) {
+                ch = hi * 16 + lo;
+                i += 2;
+            }
+        }
+        dst[n] = ch;
+    }
+    return dst[0..n];
+}
+
 fn paramLessThan(_: void, a: Param, b: Param) bool {
     return switch (std.mem.order(u8, a.name, b.name)) {
         .lt => true,
@@ -252,6 +322,44 @@ test "find reads the first parameter of a name, decoding request names" {
     try testing.expectEqualStrings("3", find("%41=3", "A").?);
     try testing.expect(find("%2541=1", "%41") == null);
     try testing.expectEqualStrings("1", find("%2541=1", "%2541").?);
+}
+
+test "filtered keeps or drops the named parameters, sorted or not, the query untouched" {
+    var buf: [128]u8 = undefined;
+    const q = "utm_source=x&id=7&b=2&utm_medium=y&%75tm_source=z&a=1&&a=0";
+    const utm: Names = .{ .names = "utm_source&utm_medium" };
+    try testing.expectEqualStrings("id=7&b=2&a=1&a=0", try filtered(&buf, q, false, false, utm));
+    try testing.expectEqualStrings("a=0&a=1&b=2&id=7", try filtered(&buf, q, false, true, utm));
+    try testing.expectEqualStrings("utm_source=x&utm_medium=y&%75tm_source=z", try filtered(&buf, q, true, false, utm));
+    try testing.expectEqualStrings("%75tm_source=z&utm_medium=y&utm_source=x", try filtered(&buf, q, true, true, utm));
+    // Nothing left; nothing to drop.
+    try testing.expectEqualStrings("", try filtered(&buf, "utm_source=1", false, false, utm));
+    try testing.expectEqualStrings("", try filtered(&buf, "", true, true, utm));
+    try testing.expectEqualStrings("a=1&b", try filtered(&buf, "a=1&b", false, false, utm));
+    // A name only as a value's prefix, or a malformed escape, is another name.
+    try testing.expectEqualStrings("utm_sourcex=1&utm%5source=2", try filtered(&buf, "utm_sourcex=1&utm%5source=2", false, false, utm));
+    var small: [4]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, filtered(&small, "a=12345", true, false, Names{ .names = "a" }));
+}
+
+test "filtered: a picker's error ends it" {
+    const Failing = struct {
+        fn picks(_: @This(), _: []const u8) error{MatchFailed}!bool {
+            return error.MatchFailed;
+        }
+    };
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.MatchFailed, filtered(&buf, "a=1", true, false, Failing{}));
+    // No parameter, no pick.
+    try testing.expectEqualStrings("", try filtered(&buf, "", true, false, Failing{}));
+}
+
+test "decodeName decodes every two-digit escape, as names compare" {
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("utm_a", decodeName(&buf, "%75tm%5Fa").?);
+    try testing.expectEqualStrings("a%4z%", decodeName(&buf, "a%4z%").?);
+    try testing.expectEqualStrings("a&b", decodeName(&buf, "a%26b").?);
+    try testing.expect(decodeName(&buf, "abcdefghi") == null);
 }
 
 test "edit sets, removes and keeps parameters" {

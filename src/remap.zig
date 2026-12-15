@@ -113,7 +113,7 @@ pub const Rule = struct {
     /// `firstParent`'s.
     pub fn parent(r: *const Rule, path: []const u8, query: []const u8, failures: usize, start: usize) *const To {
         switch (r.parent_selection) {
-            .consistent_hash => if (r.ring) |ring| {
+            .consistent_hash => {
                 // Hashed on the decoded path (Go's `r.URL.Path`), and the
                 // raw query if it is passed on.
                 var buf: [4096]u8 = undefined;
@@ -123,10 +123,21 @@ pub const Rule = struct {
                     if (r.query_string.remap and query.len != 0) w.print("?{s}", .{query}) catch break :blk path;
                     break :blk w.buffered();
                 };
-                if (ring.parent(name, failures)) |i| return &r.to[i];
+                return r.parentByKey(name, failures, start);
             },
             // Each request the next parent in turn, each retry the one
             // after; weights are for consistent hashing.
+            .round_robin => return &r.to[(start +% failures) % r.to.len],
+        }
+    }
+
+    /// As `parent`, by `key` (a rules file's `setParentKey`), hashed as it
+    /// is: no decoding, and no query added.
+    pub fn parentByKey(r: *const Rule, key: []const u8, failures: usize, start: usize) *const To {
+        switch (r.parent_selection) {
+            .consistent_hash => if (r.ring) |ring| {
+                if (ring.parent(key, failures)) |i| return &r.to[i];
+            },
             .round_robin => return &r.to[(start +% failures) % r.to.len],
         }
         return &r.to[0];
@@ -734,6 +745,42 @@ test "round robin takes each parent in turn, and a retry the next one" {
             try testing.expectEqual(&r.to[(i + f) % 3], r.parent("/x", "", f, start));
         }
     }
+}
+
+test "a parent key picks one parent for every path that shares it; round robin ignores it" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\.{
+        \\    .retry_num = 2,
+        \\    .timeout_ms = 1,
+        \\    .retry_codes = .{},
+        \\    .parent_selection = .consistent_hash,
+        \\    .rules = .{
+        \\        .{ .from = "http://a", .to = .{ .{ .url = "http://p1" }, .{ .url = "http://p2" }, .{ .url = "http://p3" } } },
+        \\        .{ .from = "http://b", .parent_selection = .round_robin, .to = .{ .{ .url = "http://p1" }, .{ .url = "http://p2" }, .{ .url = "http://p3" } } },
+        \\    },
+        \\}
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    const r = &rs.rules[0];
+    var by_path: [3]usize = @splat(0);
+    for (0..40) |i| {
+        var buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "/video/abc/seg-{d}.ts", .{i});
+        // Each retry too: the key's next parent, the same for every path.
+        for (0..3) |f| try testing.expectEqual(r.parentByKey("video/abc", f, 0), r.parentByKey("video/abc", f, 7));
+        by_path[r.parent(path, "", 0, 0) - &r.to[0]] += 1;
+    }
+    try testing.expect(r.parentByKey("video/abc", 0, 0) != r.parentByKey("video/abc", 1, 0));
+    // Control: by path, the same requests spread.
+    var spread: usize = 0;
+    for (by_path) |n| spread += @intFromBool(n != 0);
+    try testing.expect(2 <= spread);
+    // Round robin: the key changes nothing.
+    const rr = &rs.rules[1];
+    for (0..3) |start| try testing.expectEqual(rr.parent("/x", "", 0, start), rr.parentByKey("video/abc", 0, start));
 }
 
 test "parent hashing decodes the path" {

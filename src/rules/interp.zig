@@ -48,6 +48,7 @@
 //!   increment(index) Error!void              (adds 1 to the indexth counter)
 //!   setStrategy(?index) Error!void           (the indexth strategy, or null to clear)
 //!   setCacheKey(key) Error!void              (core keeps the first key set)
+//!   setParentKey(key) Error!void             (burrow: what consistent hashing hashes; the first set stays)
 //!   setDscp(u6) Error!void                   (marks the response to the client)
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
 //!   setCongestionControl([]const u8) Error!void (sets TCP_CONGESTION on the client connection)
@@ -478,6 +479,13 @@ fn Context(comptime Host: type) type {
                             return error.InvalidUrlValue;
                         }
                         try self.host.setCacheKey(key);
+                    },
+                    .set_parent_key => |v| {
+                        const key = try self.buildValue(v);
+                        if (!plan_mod.cacheKeyAllowed(key)) {
+                            return error.InvalidUrlValue;
+                        }
+                        try self.host.setParentKey(key);
                     },
                     .set_effective_address => |v| {
                         if (plan_mod.parseAddress(try self.buildValue(v))) |addr| {
@@ -998,6 +1006,7 @@ fn Context(comptime Host: type) type {
                     },
                     .cache_status => try self.append(&len, try self.host.cacheStatus()),
                     .sorted_query => try self.appendSortedQuery(&len),
+                    .query_filter => |i| try self.appendFilteredQuery(i, &len),
                     .cache_key => if (try self.host.cacheKey(self.scratch[len..])) |n| {
                         if (std.mem.indexOfAny(u8, self.scratch[len..][0..n], "\r\n\x00") != null) {
                             return error.InvalidHeaderValue;
@@ -1108,6 +1117,46 @@ fn Context(comptime Host: type) type {
             const out = query.sorted(self.scratch[len.*..], q) catch |err| return switch (err) {
                 error.NoSpaceLeft => error.ScratchOverflow,
                 error.TooManyParams => error.InvalidQueryValue,
+            };
+            len.* += out.len;
+        }
+
+        /// Picks parameters by a pattern on their decoded names.
+        const PatternPicker = struct {
+            re: plan_mod.Regex,
+
+            pub fn picks(p: PatternPicker, raw: []const u8) error{MatchFailed}!bool {
+                var buf: [regex.max_subject_len]u8 = undefined;
+                const name = query.decodeName(&buf, raw) orelse return error.MatchFailed;
+                return (try regex.match(p.re, name)) != null;
+            }
+        };
+
+        noinline fn appendFilteredQuery(self: *Self, index: u16, len: *usize) Error!void {
+            if (self.plan.query_filters.len <= index) {
+                return error.InvalidPlan;
+            }
+            const f = self.plan.query_filters[index];
+            const q = try self.urlPart(.query);
+            if (std.mem.indexOfAny(u8, q, "\r\n\x00") != null) {
+                return error.InvalidHeaderValue;
+            }
+            const dst = self.scratch[len.*..];
+            const out = switch (f.pick) {
+                .names => |id| query.filtered(dst, q, f.keep, f.sort, query.Names{ .names = try self.str(id) }) catch |err| return switch (err) {
+                    error.NoSpaceLeft => error.ScratchOverflow,
+                    error.TooManyParams => error.InvalidQueryValue,
+                },
+                .pattern => |re| blk: {
+                    if (self.plan.regexes.len <= re) {
+                        return error.InvalidPlan;
+                    }
+                    break :blk query.filtered(dst, q, f.keep, f.sort, PatternPicker{ .re = self.plan.regexes[re] }) catch |err| return switch (err) {
+                        error.NoSpaceLeft => error.ScratchOverflow,
+                        error.TooManyParams => error.InvalidQueryValue,
+                        error.MatchFailed => error.RegexMatchFailed,
+                    };
+                },
             };
             len.* += out.len;
         }

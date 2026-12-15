@@ -136,6 +136,7 @@ but `zig ast-check` reports them as errors.
 | `req.queryParam("name")` | The value of the URL query parameter `name`. See [Query parameters](#query-parameters). |
 | `req.querySuffix()` | The URL query with the `?` or `&` that joins it to a URL, or nothing when there is none. Only in whole URLs: redirect targets, `setCacheKey` and header values. See [Redirects](#redirects). |
 | `req.sortedQuery()` | The URL query, without the `?`, with its parameters ordered by name. Only in values. See [Cache key](#cache-key). |
+| `req.query().without(...)`, `.only(...)`, `.withoutMatching("re")`, `.onlyMatching("re")` | The URL query with some parameters dropped or kept, the request's own query unchanged; also after `sortedQuery()`. Only in values. See [A key's query](#a-keys-query). |
 | `req.scheme()` | The URL scheme of the rule's first parent, such as `http`. |
 | `req.port()` | The URL port in decimal, or the scheme's default port when the URL names none. |
 | `req.cookie("name")` | The value of the cookie `name` in the request's `Cookie` header. See [Cookies](#cookies). |
@@ -761,6 +762,65 @@ empty.
 - **Changing keys** points requests at new objects; the ones stored under
   the old keys stay until they expire or are evicted.
 - `HEAD` shares `GET`'s key, as without rules.
+
+### A key's query
+
+A key can leave out parameters that don't change the response, such as
+tracking parameters, while the parent still gets them all. After
+`req.query()` or `req.sortedQuery()`:
+
+```zig
+// "?id=1&utm_source=mail" and "?utm_campaign=x&id=1" are one object.
+req.setCacheKey(.{ "http://www.example.com/", req.path(), "?", req.sortedQuery().withoutMatching("^utm_") });
+// Only the parameters that pick the response.
+req.setCacheKey(.{ "http://www.example.com/", req.path(), "?", req.query().only(.{ "id", "v" }) });
+```
+
+| Method | Keeps |
+| --- | --- |
+| `.without(names)` | every parameter not named |
+| `.only(names)` | only the parameters named |
+| `.withoutMatching("re")` | every parameter whose name the pattern doesn't match |
+| `.onlyMatching("re")` | only the parameters whose names it matches |
+
+- **Names** are one string or a tuple of them, compared as `rmQueryParam`
+  compares them: once percent-decoded, with case. A pattern is matched
+  against each name percent-decoded, as [Regular
+  expressions](#regular-expressions) describes; a name that reaches a
+  bound (over 4 KiB) fails the operation, as `on_error` says.
+- **Kept parameters** keep their bytes and, after `query()`, their order;
+  after `sortedQuery()` they are ordered as it orders them. With none left
+  the value is empty.
+- **Values only.** These don't change the query the parent is asked for
+  (`rmQueryParam` and `keepQueryParams` do), and can't be tested.
+- **burrow only**: Traffic Server's language has no such methods; its
+  `cachekey` plugin has `--exclude-params` and the like.
+
+## Parent key
+
+With `.parent_selection = .consistent_hash`, burrow picks a request's
+parent by hashing its decoded path (and its query, if passed on). In
+`remap`, `req.setParentKey(value)` gives it another key to hash, so that
+requests for different URLs go to the same parent:
+
+```zig
+// Every segment of one video from the parent that has the others.
+if (req.path().matches("^video/([^/]+)/")) |m| {
+    req.setParentKey(.{ "video/", m.group(1) });
+}
+```
+
+- **The first key stays,** as a cache key's does.
+- **Hashed as it is:** not decoded, and no query added.
+- **Retries** go to the key's next parent, and a background revalidation
+  uses the key too.
+- **Only with consistent hashing.** Under `.round_robin` it changes
+  nothing.
+- **The key only picks.** The parent is asked for the request's path and
+  query, and the cache key is unchanged.
+- It must be one line with no spaces, and is checked as a value is.
+- **burrow only**: in Traffic Server, the `cachekey` plugin's
+  `--key-type=parent_selection_url` does this. Plugins can't set it yet.
 
 ## Redirects
 
