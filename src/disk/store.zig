@@ -248,6 +248,112 @@ const Live = struct {
     }
 };
 
+/// The index: a key's hash to its entry, in maps by the hash's top bits
+/// (a SHA-256's, so even), which an open fills on several threads, a map
+/// to each (`Store.buildIndex`).
+pub const Index = struct {
+    pub const shard_bits = 6;
+    pub const shards = 1 << shard_bits;
+    pub const Map = std.AutoHashMapUnmanaged(KeyHash, Entry);
+
+    maps: [shards]Map = @splat(.empty),
+
+    pub fn shardOf(h: KeyHash) usize {
+        return @intCast(h >> (128 - shard_bits));
+    }
+
+    pub fn deinit(x: *Index, gpa: std.mem.Allocator) void {
+        for (&x.maps) |*m| m.deinit(gpa);
+    }
+
+    pub fn count(x: *const Index) usize {
+        var n: usize = 0;
+        for (&x.maps) |*m| n += m.count();
+        return n;
+    }
+
+    pub fn get(x: *const Index, h: KeyHash) ?Entry {
+        return x.maps[shardOf(h)].get(h);
+    }
+
+    pub fn contains(x: *const Index, h: KeyHash) bool {
+        return x.maps[shardOf(h)].contains(h);
+    }
+
+    pub fn put(x: *Index, gpa: std.mem.Allocator, h: KeyHash, e: Entry) error{OutOfMemory}!void {
+        return x.maps[shardOf(h)].put(gpa, h, e);
+    }
+
+    pub fn fetchPut(x: *Index, gpa: std.mem.Allocator, h: KeyHash, e: Entry) error{OutOfMemory}!?Map.KV {
+        return x.maps[shardOf(h)].fetchPut(gpa, h, e);
+    }
+
+    pub fn fetchRemove(x: *Index, h: KeyHash) ?Map.KV {
+        return x.maps[shardOf(h)].fetchRemove(h);
+    }
+
+    pub fn iterator(x: *const Index) Iterator {
+        return .{ .x = x, .it = x.maps[0].iterator() };
+    }
+
+    pub fn keyIterator(x: *const Index) KeyIterator {
+        return .{ .it = x.iterator() };
+    }
+
+    /// Every entry, map by map.
+    pub const Iterator = struct {
+        x: *const Index,
+        shard: usize = 0,
+        it: Map.Iterator,
+
+        pub fn next(i: *Iterator) ?Map.Entry {
+            while (true) {
+                if (i.it.next()) |kv| return kv;
+                if (shards <= i.shard + 1) return null;
+                i.shard += 1;
+                i.it = i.x.maps[i.shard].iterator();
+            }
+        }
+    };
+
+    pub const KeyIterator = struct {
+        it: Iterator,
+
+        pub fn next(i: *KeyIterator) ?*KeyHash {
+            return if (i.it.next()) |kv| kv.key_ptr else null;
+        }
+    };
+};
+
+/// Runs `f(ctx, i)` for each i below `n`, on up to `threads` threads, this
+/// one among them; returns when all are done. CPU work only: the others
+/// are plain threads, which may not call an Io. With no thread to be had,
+/// fewer do it, this one at least.
+fn forEach(threads: usize, n: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize) void) void {
+    const W = struct {
+        next: std.atomic.Value(usize) = .init(0),
+        n: usize,
+        ctx: @TypeOf(ctx),
+
+        fn run(w: *@This()) void {
+            while (true) {
+                const i = w.next.fetchAdd(1, .monotonic);
+                if (w.n <= i) return;
+                f(w.ctx, i);
+            }
+        }
+    };
+    var w: W = .{ .n = n, .ctx = ctx };
+    var spawned: [max_open_threads]?std.Thread = @splat(null);
+    const others = @min(threads, n, max_open_threads) -| 1;
+    for (spawned[0..others]) |*t| t.* = std.Thread.spawn(.{}, W.run, .{&w}) catch null;
+    w.run();
+    for (spawned[0..others]) |t| if (t) |x| x.join();
+}
+
+/// The most threads one store's open uses (`OpenOptions.threads`).
+pub const max_open_threads = 16;
+
 /// Where a crash test stops the store, as a crash there would (the
 /// design's kills at fault points). The store must then be closed and
 /// opened again, as after a restart.
@@ -297,6 +403,9 @@ pub const Hooks = struct {
     walk_chunk: usize = 0,
     /// Called between a checkpoint's chunks, `lock` not held (tests).
     between_chunks: ?Callback = null,
+    /// An open on several threads works in parts of at least this many
+    /// entries (0: 4096): small, for tests to have several parts.
+    open_part_len: usize = 0,
     /// A negative control: entries leaving the index during a walk are
     /// not kept aside for it.
     skip_walk_notes: bool = false,
@@ -374,6 +483,10 @@ pub const OpenOptions = struct {
     /// published here, in memory it shares, before a byte is written
     /// over a record; it checks its reads against it (`setPeerLimit`).
     publish_limit: ?*std.atomic.Value(u64) = null,
+    /// Threads the open decodes the checkpoint and builds the index on, this
+    /// one among them (at most `max_open_threads`): plain threads, CPU
+    /// work only.
+    threads: u16 = 1,
 };
 
 pub const Store = struct {
@@ -387,7 +500,9 @@ pub const Store = struct {
     lock: Io.Mutex = .init,
     /// `OpenOptions.verify_bodies`.
     verify_bodies: bool = true,
-    index: std.AutoHashMapUnmanaged(KeyHash, Entry) = .empty,
+    index: Index = .{},
+    /// `OpenOptions.threads`.
+    threads: u16 = 1,
     /// Every record from the oldest live one on, in write order:
     /// `order.items[front..]`.
     order: std.ArrayList(Live) = .empty,
@@ -451,7 +566,7 @@ pub const Store = struct {
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
         if (try storeLength(io, file) < sb.size) return error.Truncated;
-        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit };
+        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit, .threads = @max(1, opts.threads) };
         errdefer s.freeMemory();
         try s.recover();
         s.publish(s.oldest_live.load(.acquire));
@@ -966,7 +1081,6 @@ pub const Store = struct {
     /// order, in the log, before its next seq).
     fn loadCheckpoint(s: *Store, at: u64) !?Loaded {
         const hl = format.checkpoint_header_len;
-        const el = format.checkpoint_entry_len;
         var hb: [hl]u8 = undefined;
         if (try s.file.readPositionalAll(s.io, &hb, at) != hl) return null;
         const c = format.Checkpoint.decode(&hb) catch return null;
@@ -981,23 +1095,187 @@ pub const Store = struct {
         if (check and format.Crc.hash(buf[hl..]) != c.entries_crc) return null;
         const entries = try s.gpa.alloc(format.CheckpointEntry, @intCast(c.count));
         errdefer s.gpa.free(entries);
-        var prev: u64 = 0;
-        for (entries, 0..) |*e, i| {
-            e.* = .decode(buf[hl + i * el ..][0..el]);
-            const sane = e.seq > prev and e.seq < c.next_seq and e.off >= s.sb.log_start and e.off % block == 0 and
-                e.len > 0 and e.len % block == 0 and e.off + e.len <= s.sb.log_end and
-                (e.body_seq == e.seq and e.body_off == e.off or
-                    e.body_seq < e.seq and e.body_off >= s.sb.log_start and e.body_off < s.sb.log_end and e.body_off % block == 0);
-            if (check and !sane) {
-                s.gpa.free(entries);
-                return null;
-            }
-            prev = e.seq;
+        // Decoded and checked in parts, on `threads` threads.
+        var d: Decoding = .{ .s = s, .c = c, .buf = buf[hl..], .entries = entries, .check = check, .parts = s.partsFor(entries.len) };
+        forEach(s.threads, d.parts, &d, Decoding.part);
+        if (d.bad.load(.monotonic)) {
+            s.gpa.free(entries);
+            return null;
         }
         return .{ .c = c, .entries = entries };
     }
 
+    /// A checkpoint's entries, decoded and checked a part at a time.
+    const Decoding = struct {
+        s: *const Store,
+        c: format.Checkpoint,
+        buf: []const u8,
+        entries: []format.CheckpointEntry,
+        check: bool,
+        parts: usize,
+        bad: std.atomic.Value(bool) = .init(false),
+
+        fn part(d: *Decoding, k: usize) void {
+            const el = format.checkpoint_entry_len;
+            const from, const to = partRange(d.entries.len, d.parts, k);
+            // In write order across parts too: the entry before the part's
+            // first is read again for its seq.
+            var prev: u64 = if (from == 0) 0 else format.CheckpointEntry.decode(d.buf[(from - 1) * el ..][0..el]).seq;
+            const sb = &d.s.sb;
+            for (d.entries[from..to], from..) |*e, i| {
+                e.* = .decode(d.buf[i * el ..][0..el]);
+                const sane = prev < e.seq and e.seq < d.c.next_seq and sb.log_start <= e.off and e.off % block == 0 and
+                    0 < e.len and e.len % block == 0 and e.off + e.len <= sb.log_end and
+                    (e.body_seq == e.seq and e.body_off == e.off or
+                        e.body_seq < e.seq and sb.log_start <= e.body_off and e.body_off < sb.log_end and e.body_off % block == 0);
+                if (d.check and !sane) {
+                    d.bad.store(true, .monotonic);
+                    return;
+                }
+                prev = e.seq;
+            }
+        }
+    };
+
+    /// How many parts an open works `n` entries in, on `threads` threads:
+    /// one, on one; else several a thread, so a slow one holds up less.
+    fn partsFor(s: *const Store, n: usize) usize {
+        if (s.threads <= 1) return 1;
+        const len = if (s.hooks.open_part_len == 0) 4096 else s.hooks.open_part_len;
+        return @max(1, @min(n / len, @as(usize, s.threads) * 4));
+    }
+
+    /// Part `k` of `parts` of `n` items: [from, to).
+    fn partRange(n: usize, parts: usize, k: usize) struct { usize, usize } {
+        return .{ n * k / parts, n * (k + 1) / parts };
+    }
+
     // ----------------------------------------------------------- recovery
+
+    /// The generation of the checkpoint at `at`, from its header alone;
+    /// null if the header does not check (or is another store's).
+    fn checkpointGen(s: *Store, at: u64) !?u64 {
+        var hb: [format.checkpoint_header_len]u8 = undefined;
+        if (try s.file.readPositionalAll(s.io, &hb, at) != hb.len) return null;
+        const c = format.Checkpoint.decode(&hb) catch return null;
+        if (!std.mem.eql(u8, &c.store_id, &s.sb.store_id)) return null;
+        return c.gen;
+    }
+
+    /// The index and the write order from a checkpoint's entries: every
+    /// entry's record, and the records updates take their bodies from
+    /// (evicting those drops the update). On `threads` threads: the
+    /// entries counted, then placed (in the order, and by map), in parts;
+    /// then each map filled by one thread, in the entries' order, so a
+    /// hash named twice ends as on one thread: the later entry.
+    fn buildIndex(s: *Store, entries: []const format.CheckpointEntry) !void {
+        try s.order.ensureTotalCapacity(s.gpa, 2 * entries.len);
+        if (s.threads <= 1 or std.math.maxInt(u32) < entries.len) {
+            // Each map sized once, for its entries.
+            var in_map: [Index.shards]usize = @splat(0);
+            for (entries) |e| in_map[Index.shardOf(e.hash)] += 1;
+            for (&s.index.maps, in_map) |*m, n| try m.ensureTotalCapacity(s.gpa, @intCast(n));
+            for (entries) |e| {
+                s.order.appendAssumeCapacity(.{ .seq = e.seq, .off = e.off, .hash = e.hash });
+                if (e.body_seq != e.seq) s.order.appendAssumeCapacity(.{ .seq = e.body_seq, .off = e.body_off, .hash = e.hash });
+                s.index.maps[Index.shardOf(e.hash)].putAssumeCapacity(e.hash, entryOf(e));
+            }
+            return;
+        }
+        var b: Building = .{ .entries = entries, .parts = s.partsFor(entries.len), .index = &s.index };
+        b.counts = try s.gpa.alloc(usize, b.parts * Index.shards);
+        defer s.gpa.free(b.counts);
+        b.bodies = try s.gpa.alloc(usize, b.parts);
+        defer s.gpa.free(b.bodies);
+        b.picks = try s.gpa.alloc(u32, entries.len);
+        defer s.gpa.free(b.picks);
+        forEach(s.threads, b.parts, &b, Building.count);
+        // Counts made places: where each part's records start in the
+        // order, and its picks in each map's run of `picks`.
+        var at: usize = 0;
+        for (b.bodies, 0..) |*n, k| {
+            const from, const to = partRange(entries.len, b.parts, k);
+            const records = to - from + n.*;
+            n.* = at;
+            at += records;
+        }
+        var pos: usize = 0;
+        for (&b.map_end, &s.index.maps, 0..) |*end, *map, m| {
+            const start = pos;
+            for (0..b.parts) |k| {
+                const c = &b.counts[k * Index.shards + m];
+                const n = c.*;
+                c.* = pos;
+                pos += n;
+            }
+            end.* = pos;
+            try map.ensureTotalCapacity(s.gpa, @intCast(pos - start));
+        }
+        s.order.items.len = at;
+        b.order = s.order.items;
+        forEach(s.threads, b.parts, &b, Building.place);
+        forEach(s.threads, Index.shards, &b, Building.fill);
+    }
+
+    /// `buildIndex` on several threads.
+    const Building = struct {
+        entries: []const format.CheckpointEntry,
+        parts: usize,
+        index: *Index,
+        /// By part, then map: the part's entries in the map; then where
+        /// the next of them goes in `picks`.
+        counts: []usize = &.{},
+        /// By part: its records with a body elsewhere; then where its
+        /// records start in `order`.
+        bodies: []usize = &.{},
+        /// The entries, by map (each map's run in entry order).
+        picks: []u32 = &.{},
+        /// Where each map's run of `picks` ends.
+        map_end: [Index.shards]usize = undefined,
+        order: []Live = &.{},
+
+        fn count(b: *Building, k: usize) void {
+            const from, const to = partRange(b.entries.len, b.parts, k);
+            const c = b.counts[k * Index.shards ..][0..Index.shards];
+            @memset(c, 0);
+            var n: usize = 0;
+            for (b.entries[from..to]) |e| {
+                c[Index.shardOf(e.hash)] += 1;
+                n += @intFromBool(e.body_seq != e.seq);
+            }
+            b.bodies[k] = n;
+        }
+
+        fn place(b: *Building, k: usize) void {
+            const from, const to = partRange(b.entries.len, b.parts, k);
+            const c = b.counts[k * Index.shards ..][0..Index.shards];
+            var o = b.bodies[k];
+            for (b.entries[from..to], from..) |e, i| {
+                b.order[o] = .{ .seq = e.seq, .off = e.off, .hash = e.hash };
+                o += 1;
+                if (e.body_seq != e.seq) {
+                    b.order[o] = .{ .seq = e.body_seq, .off = e.body_off, .hash = e.hash };
+                    o += 1;
+                }
+                const m = Index.shardOf(e.hash);
+                b.picks[c[m]] = @intCast(i);
+                c[m] += 1;
+            }
+        }
+
+        fn fill(b: *Building, m: usize) void {
+            const from = if (m == 0) 0 else b.map_end[m - 1];
+            const map = &b.index.maps[m];
+            for (b.picks[from..b.map_end[m]]) |i| {
+                const e = b.entries[i];
+                map.putAssumeCapacity(e.hash, entryOf(e));
+            }
+        }
+    };
+
+    fn entryOf(e: format.CheckpointEntry) Entry {
+        return .{ .seq = e.seq, .off = e.off, .len = e.len, .body_seq = e.body_seq, .body_off = e.body_off };
+    }
 
     /// The newest checkpoint that checks, then the records written after
     /// it (`replay`), then a checkpoint of the result. With neither
@@ -1005,27 +1283,22 @@ pub const Store = struct {
     fn recover(s: *Store) !void {
         var t = Io.Clock.awake.now(s.io);
         var times: Recovery.Times = .{};
+        // The newest checkpoint that checks: the slots by their headers'
+        // generations, newest first, and only the first that checks read
+        // whole (after a clean stop, both do).
+        var slots = [2]u64{ s.sb.checkpoint_a, s.sb.checkpoint_b };
+        const gen_a = try s.checkpointGen(slots[0]) orelse 0;
+        const gen_b = try s.checkpointGen(slots[1]) orelse 0;
+        if (gen_a < gen_b) std.mem.swap(u64, &slots[0], &slots[1]);
         var best: ?Loaded = null;
         defer if (best) |b| s.gpa.free(b.entries);
-        for ([_]u64{ s.sb.checkpoint_a, s.sb.checkpoint_b }) |at| {
-            const l = try s.loadCheckpoint(at) orelse continue;
-            if (best == null or l.c.gen > best.?.c.gen) {
-                if (best) |b| s.gpa.free(b.entries);
-                best = l;
-            } else s.gpa.free(l.entries);
+        for (slots) |at| {
+            best = try s.loadCheckpoint(at) orelse continue;
+            break;
         }
         const b = best orelse return s.startOver();
         times.load_us = sinceUs(s.io, &t);
-
-        // The write order: every entry's record, and the records updates
-        // take their bodies from (evicting those drops the update).
-        try s.order.ensureTotalCapacity(s.gpa, 2 * b.entries.len);
-        try s.index.ensureTotalCapacity(s.gpa, @intCast(b.entries.len));
-        for (b.entries) |e| {
-            s.order.appendAssumeCapacity(.{ .seq = e.seq, .off = e.off, .hash = e.hash });
-            if (e.body_seq != e.seq) s.order.appendAssumeCapacity(.{ .seq = e.body_seq, .off = e.body_off, .hash = e.hash });
-            s.index.putAssumeCapacity(e.hash, .{ .seq = e.seq, .off = e.off, .len = e.len, .body_seq = e.body_seq, .body_off = e.body_off });
-        }
+        try s.buildIndex(b.entries);
         times.index_us = sinceUs(s.io, &t);
         std.mem.sort(Live, s.order.items, {}, Live.bySeq);
         times.sort_us = sinceUs(s.io, &t);
@@ -2550,5 +2823,94 @@ test "checkpoints while the writer writes: reopened, the index is the same" {
     while (wit.next()) |kv| {
         const got = t.store.index.get(kv.key_ptr.*) orelse return error.Missing;
         try testing.expectEqual(kv.value_ptr.*, got);
+    }
+}
+
+/// The index and the write order of `s`, as copies to compare.
+const Built = struct {
+    index: std.AutoHashMapUnmanaged(KeyHash, Entry) = .empty,
+    order: []Live = &.{},
+
+    fn of(s: *const Store) !Built {
+        var b: Built = .{};
+        errdefer b.deinit();
+        var it = s.index.iterator();
+        while (it.next()) |kv| try b.index.put(testing.allocator, kv.key_ptr.*, kv.value_ptr.*);
+        b.order = try testing.allocator.dupe(Live, s.order.items[s.front..]);
+        return b;
+    }
+
+    fn same(a: *const Built, b: *const Built) bool {
+        if (a.index.count() != b.index.count() or a.order.len != b.order.len) return false;
+        var it = a.index.iterator();
+        while (it.next()) |kv| {
+            const o = b.index.get(kv.key_ptr.*) orelse return false;
+            if (!std.meta.eql(o, kv.value_ptr.*)) return false;
+        }
+        for (a.order, b.order) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+
+    fn deinit(b: *Built) void {
+        b.index.deinit(testing.allocator);
+        testing.allocator.free(b.order);
+    }
+};
+
+test "an open on several threads builds the index and the write order one thread does" {
+    var t = try T.init(32 << 20, 4096);
+    defer t.deinit();
+    var kb: [32]u8 = undefined;
+    for (0..2000) |i| {
+        const key = try std.fmt.bufPrint(&kb, "GET http://h/{d}", .{i});
+        _ = try t.store.put(key, testMeta(200), "body");
+    }
+    // Updates: records whose body is an earlier one's.
+    for (0..2000) |i| if (i % 7 == 0) {
+        const key = try std.fmt.bufPrint(&kb, "GET http://h/{d}", .{i});
+        const ref = (try t.store.refOf(key, t.store.index.get(keyHash(key)).?)).?;
+        _ = (try t.store.putUpdate(key, testMeta(304), ref, null)).?;
+    };
+    try t.store.checkpoint();
+    t.store.close();
+
+    t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
+    var one = try Built.of(&t.store);
+    defer one.deinit();
+    t.store.close();
+    try testing.expectEqual(@as(usize, 2000), one.index.count());
+    try testing.expect(2000 < one.order.len);
+
+    t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .threads = 4, .hooks = .{ .open_part_len = 64 } });
+    try testing.expectEqual(@as(usize, 16), t.store.partsFor(2000));
+    var four = try Built.of(&t.store);
+    defer four.deinit();
+    try testing.expect(one.same(&four));
+    // Control: the comparison sees one entry changed.
+    four.index.getPtr(keyHash("GET http://h/7")).?.len += block;
+    try testing.expect(!one.same(&four));
+}
+
+test "a checkpoint decoded in parts: entries out of order where parts meet are refused" {
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    t.store.threads = 4;
+    t.store.hooks.open_part_len = 4;
+    const el = format.checkpoint_entry_len;
+    var buf: [32 * el]u8 = undefined;
+    var entries: [32]format.CheckpointEntry = undefined;
+    const c: format.Checkpoint = .{ .store_id = t.store.sb.store_id, .gen = 2, .head = t.store.sb.log_start, .next_seq = 100, .count = 32, .entries_crc = 0 };
+    for (0..2) |round| {
+        for (0..32) |i| {
+            // Round 1: the entry that starts part 1 (of 8) goes back a seq.
+            const seq: u64 = if (round == 1 and i == 4) 3 else i + 1;
+            const e: format.CheckpointEntry = .{ .hash = i, .seq = seq, .off = t.store.sb.log_start + i * block, .len = block, .body_seq = seq, .body_off = t.store.sb.log_start + i * block };
+            e.encode(buf[i * el ..][0..el]);
+        }
+        var d: Store.Decoding = .{ .s = &t.store, .c = c, .buf = &buf, .entries = &entries, .check = true, .parts = t.store.partsFor(32) };
+        try testing.expectEqual(@as(usize, 8), d.parts);
+        forEach(t.store.threads, d.parts, &d, Store.Decoding.part);
+        // Round 0 is the control: in order, it checks.
+        try testing.expectEqual(round == 1, d.bad.load(.monotonic));
     }
 }

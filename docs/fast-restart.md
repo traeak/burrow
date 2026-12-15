@@ -1,4 +1,4 @@
-# Fast restart (steps 1, 2 and 4 built, step 3 begun; the rest planned)
+# Fast restart (steps 1, 2 and 4 built, step 3 mostly; the rest planned)
 
 A restart should refuse no connections and lose no disk hits, whether it
 is planned (a new binary, or a config key a reload cannot change) or a
@@ -194,9 +194,42 @@ over the set's stores, where it was the largest one's. Not capped. The open now 
 (`opened in ms: load, index, sort, replay, checkpoint`): at 15.3
 million entries 1.2 s, 1.2 s, 0.06 s, 0, 1.4 s.
 
+**Built: the checkpoint loaded once, and decoded and indexed on several
+threads.** The load was both checkpoint slots read, checked and decoded
+whole (about 0.56 s each: read 0.24 s, CRC 0.03 s, decode and checks
+0.2 s), then the newer kept. Now the slots' headers are read first and
+only the newer is loaded; the older only if the newer does not check (a
+torn one), which the crash tests in `store.zig` exercise. Its entries
+are decoded and checked in parts on several threads (each part reads
+the entry before its first again, for the order check). The index is
+64 maps by the key hash's top bits (`Index`); the open counts and
+places the entries in parts, then fills each map on one thread, in the
+entries' order, as one thread would (a test opens one store both ways
+and compares the index and the write order). The threads are plain
+ones, CPU work only, with no Io: half the CPUs (`std.Thread.getCpuCount`),
+shared out among the set's stores, at most 16 a store
+(`disk_tier.Options.open_threads`). On strix-agent (32 CPUs: 16 threads
+for the one store, 4 each for the set's four; ReleaseFast; the same
+probe, two runs each), against the build before:
+
+| | Before | After |
+| --- | --- | --- |
+| 1 store, 15.3 million objects: load | 1.11-1.13 s | 0.31-0.41 s |
+| ... index | 1.13-1.15 s | 0.17 s |
+| ... the open | 3.74-3.84 s | 2.05-2.16 s |
+| ... the slowest request meanwhile (both backends) | 16-17 ms | 13-22 ms |
+| 4 stores, 6 million objects: the set's open | 0.50-0.55 s | 0.35-0.39 s |
+| ... the slowest request meanwhile (both backends) | 30-38 ms | 30-43 ms |
+
+The set gains less: its stores have 4 threads each, and four opens at
+once share the memory bandwidth (as the parallel open found). The read of the
+checkpoint (0.24 s, from the page cache) stays on the open's thread.
+At 15.3 million entries the checkpoint at the end of the open is now
+1.4 s of 2.1.
+
 Still planned, from the breakdown above, at 16 million entries:
 
-- **Skip the checkpoint at the end of an open**, 1.5 s of 4.1. It is
+- **Skip the checkpoint at the end of an open**, 1.4 s of 2.1 now. It is
   not only a copy of what was loaded: just before it, the open moves
   `next_seq` past every seq a torn tail could hold (records a power
   cut wrote out of order after the one replay stopped at), and the
@@ -206,10 +239,6 @@ Still planned, from the breakdown above, at 16 million entries:
   minimal checkpoint header) before the first put, not nothing.
   Checked by the crash tests in `store.zig`, which kill at each step
   and compare with a twin.
-- **Load and index on several threads.** Read the checkpoint in parts
-  with CRC and checks in parallel. Build the index in shards by hash
-  (one map a shard, already how a lookup could pick it). This should
-  bring 2.5 s down to a fraction on 32 CPUs. Measure it.
 - After a host crash: **replay with reads ahead.** The records are
   applied in order, but their reads and body CRCs can run ahead on
   other threads (or io_uring), so a replay from the device runs near
@@ -409,8 +438,9 @@ unfrozen one does).
 1. Socket activation and the take-over of listening sockets (step 1):
    the most failures, removed for both kinds of restart.
 2. Serve before the disk is open (step 2).
-3. Open a set's stores in parallel (built); skip the closing checkpoint (with
-   its `next_seq` write); then parallel load and index (step 3).
+3. Open a set's stores in parallel, and load and index on several
+   threads (both built); skip the closing checkpoint, with its `next_seq`
+   write, if a shorter open still matters (step 3).
 4. Pass the stores on a planned restart (step 4).
 5. Delta checkpoints and replay with reads ahead (step 6, step 3's
    last point).

@@ -602,6 +602,9 @@ var threads_io: ?Io = null;
 fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: []const u8) burrow.disk_tier.Options {
     return .{
         .open_io = threads_io,
+        // Half the CPUs, for the opens' checkpoints and indexes: the
+        // other half go on serving (docs/fast-restart.md, step 3).
+        .open_threads = if (threads_io == null) 1 else @intCast(@max(1, @min(std.math.maxInt(u16), (std.Thread.getCpuCount() catch 2) / 2))),
         .queue_bytes = dc.queue_bytes,
         .checkpoint_interval_s = dc.checkpoint_interval_s,
         .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),

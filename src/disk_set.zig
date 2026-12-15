@@ -308,9 +308,15 @@ pub const DiskSet = struct {
             o.* = .{ .gpa = gpa, .io = open_io, .path = p, .passed = pf.*, .opts = opts };
         }
         // No return before the opens: a passed file is the store's now,
-        // which closes it on failure too.
+        // which closes it on failure too. The threads shared out.
+        var opening: usize = 0;
         for (openings, passed) |o, *pf| if (o != null) {
             pf.* = null;
+            opening += 1;
+        };
+        const each: u16 = @intCast(@max(1, @min(disk.store.max_open_threads, opts.open_threads / @max(1, opening))));
+        for (openings) |*o| if (o.*) |*x| {
+            x.opts.open_threads = each;
         };
         Opening.all(io, openings);
         // Every store opened is held before any failure returns.

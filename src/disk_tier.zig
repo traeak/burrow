@@ -36,6 +36,11 @@ pub const Options = struct {
     /// connections alone. Null: the Io the set is opened with, which then
     /// must be such an Io too.
     open_io: ?Io = null,
+    /// Threads a set's opens may use in all, beside their own, for
+    /// reading checkpoints and building indexes: shared out among the
+    /// stores (`DiskSet.open`; each at most `disk.store.max_open_threads`).
+    /// 1: each store's open on its own thread alone.
+    open_threads: u16 = 1,
     /// Bytes of objects waiting to be written; past it, a store is
     /// dropped (and counted).
     queue_bytes: u64 = 64 * 1024 * 1024,
@@ -183,14 +188,14 @@ pub const DiskTier = struct {
     /// would, without starting one: for a set, which may change its index
     /// before `start`.
     pub fn openStore(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !Store {
-        return Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies });
+        return Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .threads = opts.open_threads });
     }
 
     /// As `openStore`, over `file` (opened and locked: a burrow handing
     /// over passed it), publishing the write limit at `limit`
     /// (`OpenOptions.publish_limit`).
     pub fn openStoreFile(gpa: std.mem.Allocator, io: Io, file: Io.File, limit: ?*std.atomic.Value(u64), opts: Options) !Store {
-        return Store.openFile(gpa, io, file, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .publish_limit = limit });
+        return Store.openFile(gpa, io, file, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .publish_limit = limit, .threads = opts.open_threads });
     }
 
     /// Starts the writer and the checkpoints over `store` (opened), which
