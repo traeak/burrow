@@ -261,8 +261,7 @@ pub const Names = struct {
 };
 
 /// raw, a request's parameter name, percent-decoded as names are compared
-/// (every escape that is two hex digits), into dst; null when it doesn't
-/// fit.
+/// (decodedByte), into dst; null when it doesn't fit.
 pub fn decodeName(dst: []u8, raw: []const u8) ?[]u8 {
     var i: usize = 0;
     var n: usize = 0;
@@ -270,17 +269,7 @@ pub fn decodeName(dst: []u8, raw: []const u8) ?[]u8 {
         if (n == dst.len) {
             return null;
         }
-        var ch = raw[i];
-        i += 1;
-        if (ch == '%' and 2 <= raw.len - i) {
-            const hi = std.fmt.charToDigit(raw[i], 16) catch 0xff;
-            const lo = std.fmt.charToDigit(raw[i + 1], 16) catch 0xff;
-            if (hi != 0xff and lo != 0xff) {
-                ch = hi * 16 + lo;
-                i += 2;
-            }
-        }
-        dst[n] = ch;
+        dst[n] = decodedByte(raw, &i);
     }
     return dst[0..n];
 }
@@ -340,6 +329,16 @@ test "filtered keeps or drops the named parameters, sorted or not, the query unt
     try testing.expectEqualStrings("utm_sourcex=1&utm%5source=2", try filtered(&buf, "utm_sourcex=1&utm%5source=2", false, false, utm));
     var small: [4]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, filtered(&small, "a=12345", true, false, Names{ .names = "a" }));
+}
+
+test "filtered: escaped names in the rule, as in the request" {
+    var buf: [128]u8 = undefined;
+    // "a b" and "a&b", as a rule names them.
+    const names: Names = .{ .names = "a%20b&a%26b" };
+    const q = "a%20b=1&a b=2&a+b=3&a%26b=4&a%2520b=5&c=6";
+    // '+' is not a space in a name, and a double escape decodes once.
+    try testing.expectEqualStrings("a+b=3&a%2520b=5&c=6", try filtered(&buf, q, false, false, names));
+    try testing.expectEqualStrings("a%20b=1&a b=2&a%26b=4", try filtered(&buf, q, true, false, names));
 }
 
 test "filtered: a picker's error ends it" {

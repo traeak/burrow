@@ -3424,6 +3424,36 @@ test "query filters pick parameters for a value, the request's query untouched" 
     }
 }
 
+test "query filters take escaped names, decoded on both sides" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Without", req.query().without(.{ "first%20name", "utm%5Fsource" }));
+        \\    req.setHeader("X-Only", req.sortedQuery().only("first%20name"));
+        \\    req.setHeader("X-Only-Matching", req.query().onlyMatching("^first name$"));
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const q = "first%20name=Ann&utm_source=x&first+name=Bo&id=7&first%2520name=Cy";
+    host.messages[@backingInt(Target.client_request)].query = q;
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    // '+' is not a space in a name, and "%2520" decodes once, to "%20".
+    try expectHeader(&host, .client_request, "X-Without", &.{"first+name=Bo&id=7&first%2520name=Cy"});
+    try expectHeader(&host, .client_request, "X-Only", &.{"first%20name=Ann"});
+    try expectHeader(&host, .client_request, "X-Only-Matching", &.{"first%20name=Ann"});
+    try testing.expectEqualStrings(q, host.messages[@backingInt(Target.client_request)].query);
+    // Control: a '%' that is no escape is refused when the rules load.
+    try expectRejected(
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X", req.query().without("first%2name"));
+        \\}
+    , 3, "use '%' only in escapes");
+}
+
 test "a pattern filter that reaches a bound fails the op, as a matches() test does" {
     const source =
         \\const burrow = @import("burrow");
