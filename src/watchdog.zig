@@ -169,10 +169,13 @@ pub const Watchdog = struct {
     mutex: Io.Mutex = .init,
     list: std.DoublyLinkedList = .{},
     tick_ms: u32 = 100,
-    /// Shutting down: connections waiting for a request (`idle`, `first`)
-    /// are closed at the next tick, whatever their deadline (RFC 9112
-    /// §9.5: a connection may be closed at any time; a request racing the
-    /// close is the client's to retry).
+    /// Shutting down: connections waiting between requests (`idle`) are
+    /// closed at the next tick, whatever their deadline (RFC 9112 §9.5: a
+    /// connection may be closed at any time; a request racing the close is
+    /// the client's to retry). One waiting for its first request
+    /// (`first`, a TLS handshake included) keeps its deadline: its client
+    /// connected to this burrow, and with a passed socket or a hand-over
+    /// another burrow serves the port meanwhile, so it is served here.
     draining: std.atomic.Value(bool) = .init(false),
 
     pub fn register(w: *Watchdog, d: *Deadline) void {
@@ -231,7 +234,7 @@ pub const Watchdog = struct {
                 d.seen_state = s;
                 d.acked = bytesAcked(sock) orelse 0;
             };
-            const close_idle = draining and (waiting == .idle or waiting == .first);
+            const close_idle = draining and waiting == .idle;
             if (now < s >> 3 and !close_idle) continue;
             if (waiting == .write and d.write_ms != 0) if (socket) |sock| {
                 if (bytesAcked(sock)) |acked| if (acked > d.acked) {
@@ -309,6 +312,34 @@ test "draining closes a connection waiting for a request, even with no idle limi
     var r = conn.reader(io, &buf);
     try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
     try std.testing.expectEqual(Phase.idle, d.fired().?);
+}
+
+test "draining leaves a connection waiting for its first request to its deadline" {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const conn = try listener.accept(io);
+    defer conn.close(io);
+
+    var w: Watchdog = .{ .io = io, .tick_ms = 10 };
+    var future = try io.concurrent(Watchdog.run, .{&w});
+    defer future.cancel(io);
+    var d: Deadline = .init(io, conn);
+    w.register(&d);
+    defer w.unregister(&d);
+
+    const t0 = nowMs(io);
+    d.arm(.first, 200);
+    w.draining.store(true, .release);
+    var buf: [64]u8 = undefined;
+    var r = conn.reader(io, &buf);
+    try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
+    // Not at the drain's first tick: at the deadline.
+    try std.testing.expect(150 <= nowMs(io) - t0);
+    try std.testing.expectEqual(Phase.first, d.fired().?);
 }
 
 test "a deadline with a wake calls it, not a shutdown; a write's is not extended" {

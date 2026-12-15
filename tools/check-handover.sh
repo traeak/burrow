@@ -153,7 +153,11 @@ load_pid=$!
 python3 -u "$here/restart-load.py" "$port" 4096 2000 0.9 4 "$T/stop-load" fresh > "$T/load-handover-fresh.out" 2>&1 &
 fresh_pid=$!
 sleep 2
-sockets_of() { for f in /proc/"$1"/fd/*; do readlink "$f"; done 2>/dev/null | grep '^socket:' | sort -u; }
+# Read three times: under load, with descriptors opened and closed on
+# every thread, one read of /proc/PID/fd can come back with only some of
+# them (seen on the threaded backend: 3 of 22, the listening socket not
+# among them).
+sockets_of() { for _ in 1 2 3; do for f in /proc/"$1"/fd/*; do readlink "$f"; done; done 2>/dev/null | grep '^socket:' | sort -u; }
 sockets_of "$old" > "$T/sockets-old"
 kill -USR2 "$old"
 i=0
@@ -177,7 +181,7 @@ echo "hand-over: kept-alive $reqs answered, $fail failed, $retried retried; a co
 # Under load, the old burrow had client and parent connections: the
 # successor shares only the listening socket with it.
 shared=$(comm -12 "$T/sockets-old" "$T/sockets-new" | wc -l)
-[ "$shared" = 1 ] && ok "the successor shares only the listening socket with the old burrow ($(wc -l < "$T/sockets-old") socket(s) open there)" || problem "the successor shares $shared socket(s) with the old burrow"
+[ "$shared" = 1 ] && ok "the successor shares only the listening socket with the old burrow ($(wc -l < "$T/sockets-old") socket(s) open there)" || problem "the successor shares $shared socket(s) with the old burrow ($(wc -l < "$T/sockets-old") open there, $(wc -l < "$T/sockets-new") in the successor)"
 kill -0 "$new" 2>/dev/null && ok "the successor ($new) serves" || problem "the successor is gone"
 # The successor's output goes where the old one's did.
 [ 2 -le "$(grep -c 'disk: open after' "$T/b1.out")" ] && ok "the successor's disk tier opened" || problem "the successor's disk tier did not open: $(tail -3 "$T/b1.out")"
@@ -325,7 +329,7 @@ each() { # NAME CURL-ARGS URL-BASE: a connection a request until stop-load
     n=0
     while [ ! -e "$T/stop-load" ]; do
         n=$((n % 500 + 1))
-        curl -s -o /dev/null -w '%{http_code} %{http_version}\n' --max-time 10 $2 "$3/obj/4096/$n" >> "$T/tls-$1.txt" || echo "000 fail" >> "$T/tls-$1.txt"
+        curl -s -o /dev/null -w '%{http_code} %{http_version}\n' --max-time 10 $2 "$3/obj/4096/$n" >> "$T/tls-$1.txt" || echo "000 curl-exit-$?" >> "$T/tls-$1.txt"
     done
 }
 : > "$T/tls-https.txt"; : > "$T/tls-h2.txt"; : > "$T/tls-h2c.txt"
@@ -354,13 +358,38 @@ for c in https h2 h2c; do
     bad=$(grep -vc '^200 ' "$T/tls-$c.txt" || true)
     want=1.1; [ "$c" = https ] || want=2
     wrong=$(grep '^200 ' "$T/tls-$c.txt" | grep -vc " $want\$" || true)
-    [ "$bad" = 0 ] && [ "$wrong" = 0 ] && [ 0 -lt "$n" ] && ok "$c across a hand-over: $n request(s), each on its own connection, none failed" || problem "$c across a hand-over: $bad of $n failed, $wrong not HTTP/$want"
+    [ "$bad" = 0 ] && [ "$wrong" = 0 ] && [ 0 -lt "$n" ] && ok "$c across a hand-over: $n request(s), each on its own connection, none failed" || problem "$c across a hand-over: $bad of $n failed, $wrong not HTTP/$want: $(grep -v "^200 $want\$" "$T/tls-$c.txt" | sort | uniq -c | head -3 | tr '\n' ' ')"
 done
 kn=$(wc -l < "$T/tls-kept.txt")
 kbad=$(grep -vc '^200 2 ' "$T/tls-kept.txt" || true)
 kconns=$(awk '{ s += $3 } END { print s + 0 }' "$T/tls-kept.txt")
 [ "$kn" = 300 ] && [ "$kbad" = 0 ] && ok "one kept h2 connection across a hand-over: 300 requests, none failed, on $kconns connection(s)" || problem "kept h2 across a hand-over: $kbad of $kn failed: $(grep -v '^200 2 ' "$T/tls-kept.txt" | head -3 | tr '\n' ' ')"
 [ 2 -le "$kconns" ] && ok "the kept h2 connection moved to the successor" || problem "the kept h2 connection never moved ($kconns connection(s)): the hand-over did not reach it"
+cur=$next
+
+# Connections the old burrow accepted before the hand-over, their first
+# request (and TLS handshake) sent only once it drains: each is served
+# there, not closed.
+rm -f "$T/go"
+python3 -I "$here/preconnect.py" "$port" "$sport" "$T/go" /obj/4096/7 > "$T/pre.txt" 2>&1 &
+pre=$!
+pids="$pids $pre"
+i=0
+until grep -q '^connected' "$T/pre.txt"; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+sleep 0.2
+was=$(handed_over "$T/t.out")
+usr2 "$cur"
+i=0
+until [ "$was" -lt "$(handed_over "$T/t.out")" ]; do i=$((i + 1)); [ $i -lt 3000 ] || break; sleep 0.01; done
+sleep 0.2
+touch "$T/go"
+wait "$pre" || true
+gone "$cur"
+next=$(successor_of "$T/t.out")
+echo "$next" >> "$T/pids"
+for c in plain https h2; do
+    grep -q "^$c 200\$" "$T/pre.txt" && ok "a $c connection accepted before the hand-over, its first request sent during the drain, was served" || problem "a $c connection accepted before the hand-over was not served: $(grep "^$c " "$T/pre.txt")"
+done
 cur=$next
 
 # --- systemd's notifications (sd_notify) --------------------------------

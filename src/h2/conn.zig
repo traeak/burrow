@@ -63,6 +63,10 @@ pub const Options = struct {
     /// When the preface and first SETTINGS must have come (awake clock,
     /// ms), if ever.
     first_by: ?i64 = null,
+    /// GOAWAY (NO_ERROR, last stream 0) right after the SETTINGS: a
+    /// server going away as the connection opens, every stream refused
+    /// for the client to retry elsewhere (§6.8). For tests of a client.
+    go_away_at_start: bool = false,
 };
 
 /// Each stream's receive window: SETTINGS_INITIAL_WINDOW_SIZE's initial
@@ -203,6 +207,7 @@ pub const Conn = struct {
                 frame.writeWindowUpdate(c.out, 0, c.options.connection_window - 65535) catch return c.failOut();
             c.out.flush() catch return c.failOut();
         }
+        if (c.options.go_away_at_start) try c.goAway(.no_error);
         c.recv_window = c.options.connection_window;
         const preface = try c.in.takeArray(frame.preface.len);
         if (!std.mem.eql(u8, preface, frame.preface)) return c.goAway(.protocol_error);
@@ -489,7 +494,10 @@ pub const Conn = struct {
 
         c.mutex.lockUncancelable(c.io);
         c.last_stream = id;
-        const refuse = c.going_away or c.draining.load(.acquire) or c.active >= c.options.max_concurrent_streams;
+        // A shutdown: this stream is served, and GOAWAY names it the last
+        // one; those after it are refused, for the client to retry
+        // (RFC 9113 §6.8, §8.7).
+        const refuse = c.going_away or c.options.max_concurrent_streams <= c.active;
         const draining = c.draining.load(.acquire) and !c.goaway_sent;
         c.mutex.unlock(c.io);
         if (draining) try c.goAway(.no_error);

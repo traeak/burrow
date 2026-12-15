@@ -208,9 +208,8 @@ pub const Server = struct {
         s.watchdog.register(&deadline);
         // Before the close, so a reused descriptor is never shut down.
         defer s.watchdog.unregister(&deadline);
-        // Not before registering: a shutdown that started meanwhile would
-        // not see this connection.
-        if (s.handler.isDraining()) return;
+        // Served even if a shutdown started meanwhile: it was accepted, so
+        // its first request is answered (with Connection: close).
         serveConnection(s.handler, io, stream, secure, &deadline, if (header_ms == 0) null else accepted + header_ms);
     }
 };
