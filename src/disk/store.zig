@@ -357,6 +357,11 @@ pub const OpenOptions = struct {
     /// and replay at start checks bodies either way.
     verify_bodies: bool = true,
     hooks: Hooks = .{},
+    /// For a store a burrow handing over passed, which it still reads
+    /// (docs/fast-restart.md, step 4): the write limit (`oldest_live`) is
+    /// published here, in memory it shares, before a byte is written
+    /// over a record; it checks its reads against it (`setPeerLimit`).
+    publish_limit: ?*std.atomic.Value(u64) = null,
 };
 
 pub const Store = struct {
@@ -387,6 +392,12 @@ pub const Store = struct {
     oldest_live: std.atomic.Value(u64) = .init(1),
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
+    /// `OpenOptions.publish_limit`.
+    publish_limit: ?*std.atomic.Value(u64) = null,
+    /// Another burrow's write limit for this store, which it writes now
+    /// (this one handed it over, and reads it until it ends): records
+    /// below it may be overwritten.
+    peer_limit: std.atomic.Value(?*const std.atomic.Value(u64)) = .init(null),
     /// Checkpoints the writer wrote before passing the last one's head.
     forced_checkpoints: std.atomic.Value(u64) = .init(0),
 
@@ -416,15 +427,22 @@ pub const Store = struct {
     /// holds it locked until `close`. Refuses anything that is not a store,
     /// or is shorter than one.
     pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, path: []const u8, opts: OpenOptions) OpenError!Store {
-        const file = try openLocked(io, dir, path, false);
+        return openFile(gpa, io, try openLocked(io, dir, path, false), opts);
+    }
+
+    /// As `open`, over `file`, opened and locked already (a burrow handing
+    /// over passed it), which the store owns from here, closing it on
+    /// failure too.
+    pub fn openFile(gpa: std.mem.Allocator, io: Io, file: Io.File, opts: OpenOptions) OpenError!Store {
         errdefer file.close(io);
         var b: [block]u8 = undefined;
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
         if (try storeLength(io, file) < sb.size) return error.Truncated;
-        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b) };
+        var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit };
         errdefer s.freeMemory();
         try s.recover();
+        s.publish(s.oldest_live.load(.acquire));
         return s;
     }
 
@@ -759,6 +777,18 @@ pub const Store = struct {
         }
         const oldest = if (s.front < s.order.items.len) s.order.items[s.front].seq else seq;
         s.oldest_live.store(oldest, .release);
+        s.publish(oldest);
+    }
+
+    /// `limit` for the burrow that handed the store over (`publish_limit`).
+    fn publish(s: *Store, oldest: u64) void {
+        if (s.publish_limit) |p| _ = p.fetchMax(oldest, .acq_rel);
+    }
+
+    /// Reads are checked against `limit` too, from now on (null: no
+    /// more): another burrow writes the store.
+    pub fn setPeerLimit(s: *Store, limit_: ?*const std.atomic.Value(u64)) void {
+        s.peer_limit.store(limit_, .release);
     }
 
     /// The end of the log: a `pad` record says the rest is skipped (none
@@ -1087,6 +1117,9 @@ pub const Store = struct {
     /// Neither checkpoint checks: the store starts over, empty, under a new
     /// store id, so that nothing in its log is taken for its own again.
     fn startOver(s: *Store) !void {
+        // Seqs start again: to the burrow that handed it over, every
+        // record it reads may be overwritten.
+        s.publish(std.math.maxInt(u64));
         s.io.random(&s.sb.store_id);
         try writeFirstCheckpoint(s.io, s.file, s.sb);
         var b: [block]u8 align(block) = @splat(0);
@@ -1103,7 +1136,8 @@ pub const Store = struct {
     /// reached it. Checked after every read.
     pub fn stillValid(s: *const Store, seq: u64) bool {
         if (s.hooks.skip_recheck) return true;
-        return seq >= s.oldest_live.load(.acquire);
+        if (s.peer_limit.load(.acquire)) |p| if (seq < p.load(.acquire)) return false;
+        return s.oldest_live.load(.acquire) <= seq;
     }
 
     pub const Found = struct {
@@ -1464,6 +1498,84 @@ test "a read the writer laps is cut short, never other bytes" {
     // bytes are read as the object's.
     const control = try lapWhileReading(.{ .skip_recheck = true });
     try testing.expect(control == .other_bytes);
+}
+
+/// `lapWhileReading` across a hand-over: the store, checkpointed, opened
+/// a second time from its file (`openFile`, as a successor does), which
+/// publishes its write limit; the first reads behind it (`setPeerLimit`,
+/// unless `peer` is false) and writes nothing more.
+fn lapFromSuccessor(peer: bool) !union(enum) { overwritten, other_bytes: usize, same } {
+    var t = try T.init(2 << 20, 4096);
+    defer t.deinit();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const big = try gpa.alloc(u8, 300 * 1024);
+    defer gpa.free(big);
+    @memset(big, 'A');
+    _ = try t.store.put("GET http://big", testMeta(200), big);
+    // Frozen: the last checkpoint, then only reads.
+    try t.store.checkpoint();
+    var limit: std.atomic.Value(u64) = .init(0);
+    if (peer) t.store.setPeerLimit(&limit);
+    const f = (try t.store.get(arena_state.allocator(), "GET http://big")).?;
+    var r = t.store.bodyReader(f);
+    var chunk: [4096]u8 = undefined;
+    _ = try r.read(&chunk);
+
+    const fd = std.os.linux.dup(t.store.file.handle);
+    try testing.expect(std.os.linux.errno(fd) == .SUCCESS);
+    var next = try Store.openFile(gpa, testing.io, .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limit });
+    defer next.close();
+    try testing.expect(try next.get(arena_state.allocator(), "GET http://big") != null);
+    // The successor stores until it is past the whole object, and a
+    // little more.
+    const filler = try gpa.alloc(u8, 100 * 1024);
+    defer gpa.free(filler);
+    @memset(filler, 'B');
+    var i: usize = 0;
+    while (next.get(arena_state.allocator(), "GET http://big") catch null) |_| : (i += 1) {
+        var key_buf: [32]u8 = undefined;
+        _ = try next.put(try std.fmt.bufPrint(&key_buf, "GET http://f/{d}", .{i}), testMeta(200), filler);
+    }
+    for (0..6) |j| {
+        var key_buf: [32]u8 = undefined;
+        _ = try next.put(try std.fmt.bufPrint(&key_buf, "GET http://g/{d}", .{j}), testMeta(200), filler);
+    }
+    // A find in the first store now is a miss, not the successor's bytes.
+    if (peer) try testing.expect(try t.store.get(arena_state.allocator(), "GET http://big") == null);
+    var other: usize = 0;
+    while (true) {
+        const n = r.read(&chunk) catch |err| switch (err) {
+            error.Overwritten => return .overwritten,
+            error.BodyCorrupt => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        other += std.mem.count(u8, chunk[0..n], "B");
+    }
+    return if (other != 0) .{ .other_bytes = other } else .same;
+}
+
+test "across a hand-over, a read the successor laps is cut short, never other bytes" {
+    try testing.expectEqual(.overwritten, try lapFromSuccessor(true));
+    // Negative control: without the successor's limit, its bytes are read
+    // as the object's.
+    const control = try lapFromSuccessor(false);
+    try testing.expect(control == .other_bytes);
+}
+
+test "a successor that starts a store over: every record the first reads is stale" {
+    var t = try T.init(2 << 20, 4096);
+    defer t.deinit();
+    const seq = try t.store.put("GET http://a", testMeta(200), "body");
+    var limit: std.atomic.Value(u64) = .init(0);
+    t.store.setPeerLimit(&limit);
+    try testing.expect(t.store.stillValid(seq));
+    var next: Store = .{ .gpa = testing.allocator, .io = testing.io, .file = t.store.file, .sb = t.store.sb, .head = t.store.sb.log_start, .publish_limit = &limit };
+    try next.startOver();
+    try testing.expect(!t.store.stillValid(seq));
+    try testing.expect(!t.store.stillValid(std.math.maxInt(u64) - 1));
 }
 
 /// A reader reads during the write that overwrites its record (from the

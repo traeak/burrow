@@ -158,6 +158,13 @@ pub const NamedCache = struct {
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
         }
         defer if (disk) |d| d.awaitTombstone(tombstone);
+        // Handing over: this burrow's stores are frozen (or soon), so
+        // neither the keep nor the drop reaches them; the successor drops
+        // its copy (the stores' older one, which it may have opened), and
+        // fetches the key again.
+        if (handing_over.load(.acquire)) |succ| {
+            if (!succ.forwardDrop(c.name, key)) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
+        }
         try c.mem.add(key, obj);
     }
 

@@ -143,6 +143,15 @@ pub fn main(init: std.process.Init) !void {
     // the parents.
     const disk_cfgs = burrow.config.diskTiers(&cfg) catch fatal("config: .disk and .disks both given; use one", .{});
     checkDiskTiers(disk_cfgs);
+    // Stores a burrow handing over passed (docs/fast-restart.md, step 4):
+    // opened from what it passed once it froze them. Those the config
+    // does not name are closed (it holds them until it ends).
+    var passed_stores_v = burrow.handover.PassedStores.fromEnv(arena, init.environ_map) catch |err|
+        fatal("hand-over: the stores passed: {s}", .{@errorName(err)});
+    if (passed_stores_v) |*ps| {
+        ps.closeOthers(disk_cfgs, configNamesStore);
+        passed_stores = ps;
+    }
     var disk_slots: std.ArrayList(*burrow.disk_slot.DiskSlot) = .empty;
     var disk_mems: std.ArrayList(*burrow.memcache.MemCache) = .empty;
     defer for (disk_mems.items) |m| m.deinit();
@@ -282,6 +291,11 @@ pub fn main(init: std.process.Init) !void {
     var predecessor = burrow.handover.Predecessor.fromEnv(io, init.environ_map);
     var predecessor_future: ?Io.Future(void) = null;
     defer if (predecessor_future) |*f| f.cancel(io);
+    // Told when the stores passed are frozen; with no channel, never: so
+    // at once (whoever passed them is not writing them).
+    if (passed_stores) |ps| if (predecessor) |*p| {
+        p.stores = ps;
+    } else ps.frozen.set(io);
     if (predecessor) |*p| {
         predecessor_future = io.concurrent(burrow.handover.Predecessor.serve, .{ p, @as(*anyopaque, &handler), burrow.handler.Handler.dropFromPredecessor }) catch
             fatal("hand-over: cannot read the channel", .{});
@@ -333,10 +347,20 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("burrow: hand-over refused: a disk tier is still opening (send SIGUSR2 again once it is open)\n", .{});
                 break :handover;
             };
+            // The burrow that handed over to this one still reads the
+            // stores, behind this one's write limits: a successor's would
+            // be in a page it does not see.
+            if (predecessor) |*p| if (!p.ended.load(.acquire)) {
+                std.debug.print("burrow: hand-over refused: the burrow that handed over to this one is still draining (send SIGUSR2 again once it has ended)\n", .{});
+                break :handover;
+            };
             // Tests (the control of tools/check-handover.sh): invalidations
             // not sent.
             const forward = init.environ_map.get("BURROW_TEST_HANDOVER_NO_FORWARD") == null;
-            if (handOver(&successor, io, arena, self_path, args, init.environ_map, listener, tls_listener, if (management) |*m| m.listener else null, forward)) {
+            // Tests: no store passed (the successor waits for them, as
+            // when they cannot be).
+            const pass: []const *burrow.disk_slot.DiskSlot = if (init.environ_map.get("BURROW_TEST_HANDOVER_NO_STORES") == null) disk_slots.items else &.{};
+            if (handOver(&successor, io, arena, self_path, args, init.environ_map, listener, tls_listener, if (management) |*m| m.listener else null, pass, forward)) {
                 // A tier still opening gives up: the stores are the
                 // successor's.
                 tiers_given_up.store(true, .release);
@@ -355,6 +379,17 @@ pub fn main(init: std.process.Init) !void {
         burrow.sd_notify.notify(init.environ_map, std.fmt.bufPrint(&mb, "MAINPID={d}\nSTATUS=handed over to {d}", .{ successor.pid, successor.pid }) catch unreachable);
         std.debug.print("burrow: handed over to {d}: draining\n", .{successor.pid});
     }
+    // The stores frozen and the successor told, beside the drain: what
+    // this burrow still reads of them is checked against the successor's
+    // writes.
+    // Tests (tools/check-handover.sh): the freeze delayed, so that the
+    // successor's tier waits.
+    const freeze_delay_ms = std.fmt.parseInt(u32, init.environ_map.get("BURROW_TEST_FREEZE_DELAY_MS") orelse "0", 10) catch 0;
+    var freezer: ?Io.Future(void) = null;
+    if (handed) freezer = io.concurrent(freezeStores, .{ io, disk_slots.items, &successor, freeze_delay_ms }) catch blk: {
+        freezeStores(io, disk_slots.items, &successor, freeze_delay_ms);
+        break :blk null;
+    };
     const timeout_ms = handler.live.cfg.shutdown_timeout_ms;
     std.debug.print("burrow: shutting down: {d} connection(s) open; waiting up to {d} ms for requests in progress\n", .{ server.activeConnections(), timeout_ms });
     const drained = server.drain(io, timeout_ms, burrow.signals.stopAgain);
@@ -367,6 +402,7 @@ pub fn main(init: std.process.Init) !void {
             io.sleep(.fromMilliseconds(20), .awake) catch break;
     }
     if (handed) {
+        if (freezer) |*f| f.await(io);
         burrow.handler.handing_over.store(null, .release);
         successor.finish();
     }
@@ -452,6 +488,14 @@ fn diskPaths(dc: *const burrow.config.Disk, where: []const u8) []const []const u
 /// that it never takes a store from under the successor.
 var tiers_given_up: std.atomic.Value(bool) = .init(false);
 
+/// The stores a burrow handing over to this one passed, if any.
+var passed_stores: ?*burrow.handover.PassedStores = null;
+
+fn configNamesStore(cfgs: []const burrow.config.Disk, path: []const u8) bool {
+    for (cfgs) |*dc| for (storePaths(dc)) |p| if (std.mem.eql(u8, p, path)) return true;
+    return false;
+}
+
 /// Opens a disk tier in the background and makes it `slot`'s. A store
 /// another process holds (a burrow handing over to this one, which lets
 /// it go as it ends) is waited for: opening the set without it would
@@ -463,6 +507,15 @@ fn openTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burro
     var said = false;
     var said_stopping = false;
     var held_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const paths = diskPaths(dc, where);
+    // Stores the burrow handing over passed: opened from what it passed,
+    // once it froze them (it writes nothing more to them, and reads them
+    // behind this one's write limit).
+    const ps = passed_stores;
+    const any_passed = if (ps) |x| for (paths) |p| {
+        if (x.has(p)) break true;
+    } else false else false;
+    var said_frozen = false;
     const set = while (true) {
         if (tiers_given_up.load(.acquire)) return slot.fail();
         if (burrow.signals.stops() != 0) {
@@ -478,15 +531,29 @@ fn openTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burro
             if (!said_stopping) std.debug.print("burrow: {s}: stopping: waiting for the tier to open, to drop the keys changed meanwhile (stop again not to)\n", .{where});
             said_stopping = true;
         }
+        if (any_passed and !ps.?.frozen.isSet()) {
+            if (!said_frozen) std.debug.print("burrow: {s}: serving without the tier until the burrow handing over freezes its stores\n", .{where});
+            said_frozen = true;
+            io.sleep(.fromMilliseconds(5), .awake) catch return slot.fail();
+            continue;
+        }
         var why: []const u8 = "";
         // First a look at the locks, which costs nothing: the open
         // recovers each store before it gets to one in use, then throws
-        // that away.
-        const held = for (diskPaths(dc, where)) |p| {
+        // that away. Those passed are locked by this burrow too.
+        const held = for (paths) |p| {
+            if (ps) |x| if (x.has(p)) continue;
             if (burrow.disk.store.lockHeld(io, Io.Dir.cwd(), p)) break p;
         } else null;
         if (held) |p| why = std.fmt.bufPrint(&held_buf, "disk '{s}': in use", .{p}) catch "disk: a store in use";
-        break (if (held != null) error.InUse else burrow.disk_set.DiskSet.openOrInUse(gpa, io, arena, diskPaths(dc, where), diskState(dc), tierOptions(cfg, dc, name), false, &why)) catch |err| switch (err) {
+        const opened = if (held != null) error.InUse else if (any_passed) passed: {
+            // Taken once: an open that fails closes them, and then the
+            // stores are waited for by path, as the old burrow ends.
+            const passed = arena.alloc(?burrow.disk_set.DiskSet.Passed, paths.len) catch return slot.fail();
+            for (paths, passed) |p, *f| f.* = if (ps.?.take(p)) |t| .{ .file = t.file, .limit = t.limit } else null;
+            break :passed burrow.disk_set.DiskSet.openPassed(gpa, io, arena, paths, passed, diskState(dc), tierOptions(cfg, dc, name), false, &why);
+        } else burrow.disk_set.DiskSet.openOrInUse(gpa, io, arena, paths, diskState(dc), tierOptions(cfg, dc, name), false, &why);
+        break opened catch |err| switch (err) {
             error.InUse => {
                 if (!said) std.debug.print("burrow: {s} (by the burrow handing over?): serving without the tier until it is free\n", .{why});
                 said = true;
@@ -503,14 +570,12 @@ fn openTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burro
         .published => {},
         .off => return set.stop(),
         .must_empty => {
-            // Too much changed meanwhile to drop key by key: open again,
-            // every store emptied (they are this burrow's now).
-            set.stop();
-            var why: []const u8 = "";
-            const empty = burrow.disk_set.DiskSet.openOrInUse(gpa, io, arena, diskPaths(dc, where), diskState(dc), tierOptions(cfg, dc, name), true, &why) catch |err|
-                fatal("{s}: emptying the tier: {s}", .{ where, if (why.len != 0) why else @errorName(err) });
-            sayOpened(empty, dc);
-            if (!slot.publishEmptied(empty)) return empty.stop();
+            // Too much changed meanwhile to drop key by key: every store
+            // emptied, in place (a store passed in could not be opened
+            // again while the burrow handing over has it).
+            if (!set.emptyAll()) fatal("{s}: emptying the tier: a checkpoint failed", .{where});
+            std.debug.print("burrow: {s}: emptied\n", .{where});
+            if (!slot.publishEmptied(set)) return set.stop();
         },
     }
     std.debug.print("burrow: {s}: open after {d} ms\n", .{ where, t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds() });
@@ -644,10 +709,22 @@ fn reload(ctl: *burrow.control.Control) void {
     std.debug.print("burrow: reloaded: {d} remap rule(s)\n", .{o.rules});
 }
 
+/// The hand-over's stores frozen (what is queued written, a checkpoint,
+/// nothing more), then the successor told it may open them.
+fn freezeStores(io: Io, slots: []const *burrow.disk_slot.DiskSlot, succ: *burrow.handover.Successor, delay_ms: u32) void {
+    if (delay_ms != 0) io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
+    var ok = true;
+    for (slots) |sl| if (sl.get()) |set| {
+        ok = set.freeze() and ok;
+    };
+    if (!ok) std.debug.print("burrow: hand-over: a store's checkpoint failed: the successor recovers it as after a crash\n", .{});
+    _ = succ.sayStores();
+}
+
 /// Starts a successor and waits for it to serve (SIGUSR2): true once it
 /// does, and this burrow should stop accepting and drain. Else it is
 /// killed, and this burrow goes on.
-fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, self_path: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listener: Io.net.Server, tls_listener: ?Io.net.Server, management: ?Io.net.Server, forward: bool) bool {
+fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, self_path: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listener: Io.net.Server, tls_listener: ?Io.net.Server, management: ?Io.net.Server, slots: []const *burrow.disk_slot.DiskSlot, forward: bool) bool {
     if (self_path.len == 0) {
         std.debug.print("burrow: hand-over: this binary's path is unknown\n", .{});
         return false;
@@ -664,8 +741,26 @@ fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, 
         fds[n] = l.socket.handle;
         n += 1;
     }
+    // The stores, passed with a page for their write limits: each read
+    // here is checked against the successor's from now on (nothing yet:
+    // it writes them only once they are frozen).
+    var stores: std.ArrayList(burrow.handover.StoreFd) = .empty;
+    const limits: ?burrow.handover.Limits = burrow.handover.Limits.create() catch |err| no: {
+        std.debug.print("burrow: hand-over: no page for the stores' limits ({s}): the successor opens them as this burrow ends\n", .{@errorName(err)});
+        break :no null;
+    };
+    // Closed once passed; the page stays mapped.
+    defer if (limits) |l| {
+        _ = std.os.linux.close(l.fd);
+    };
+    if (limits) |l| for (slots) |sl| if (sl.get()) |set| for (set.tiers, set.paths) |t, p| {
+        // More open when this burrow ends (they are few).
+        if (stores.items.len == burrow.handover.max_stores) break;
+        t.store.setPeerLimit(&l.slots[stores.items.len]);
+        stores.append(arena, .{ .fd = t.store.file.handle, .path = p }) catch break;
+    };
     std.debug.print("burrow: hand-over: starting {s}\n", .{self_path});
-    succ.start(io, arena, self_path, args, env, fds[0..n]) catch |err| {
+    succ.start(io, arena, self_path, args, env, fds[0..n], stores.items, limits) catch |err| {
         std.debug.print("burrow: hand-over: cannot start the successor: {s}\n", .{@errorName(err)});
         return false;
     };

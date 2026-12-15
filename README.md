@@ -404,11 +404,16 @@ sockets. Once the new one accepts, the old one stops accepting and
 drains as above, and no connection is refused. Invalidations made by
 requests still running on the old one reach the new one before they
 are answered. The new burrow serves at once, from memory and the
-parents; each disk tier opens in the background once the old burrow
-has let its stores go, and keys changed meanwhile are dropped from it
-first. If the new burrow cannot start (a config that no longer parses,
+parents. The old burrow passes it its stores too: once the new one
+accepts, the old one writes what it has queued and a checkpoint, then
+writes nothing more, and the new one's disk tiers open them while the
+old one still drains (its hits from them are checked against what the
+new one writes over, and are misses where it did). Keys changed
+meanwhile are dropped from a tier before it serves. If the new burrow cannot start (a config that no longer parses,
 a store of another set), it is stopped, the old one goes on, and the
-log says why. While a disk tier is still opening, `SIGUSR2` is refused.
+log says why. While a disk tier is still opening, or while the burrow
+that handed over to this one still drains, `SIGUSR2` is refused (the
+log says so; send it again).
 
 Sockets may also be passed in, as systemd's socket activation does
 (`LISTEN_FDS`, `LISTEN_PID`): a listening TCP socket on the port of

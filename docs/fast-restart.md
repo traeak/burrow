@@ -1,4 +1,4 @@
-# Fast restart (steps 1 and 2 built; the rest planned)
+# Fast restart (steps 1, 2 and 4 built; the rest planned)
 
 A restart should refuse no connections and lose no disk hits, whether it
 is planned (a new binary, or a config key a reload cannot change) or a
@@ -99,12 +99,13 @@ restarts; 6 is for crashes.
   3. the successor accepts and says `serving`; the old burrow tells
      systemd the successor is the main process now (`MAINPID=`), stops
      accepting (cancelling its accept, never `shutdown()` on the shared
-     socket), drains and exits. Its stores then free, the successor's
-     tiers open (step 2).
+     socket) and drains; meanwhile it freezes its stores and says
+     `stores`, and the successor's tiers open them (step 4).
 
   A successor that cannot start, or does not get to `serving` within
-  30 s, is killed, and the old burrow goes on. The successor starts
-  with no file but those passed (store files are close-on-exec).
+  30 s, is killed, and the old burrow goes on: it has frozen nothing
+  yet. The successor starts with no file but those passed: the
+  listening sockets, the channel, and the stores (step 4).
   "By hand" is `kill -USR2 PID`; there is no `-take-over` option.
 - **Under systemd:** `Type=notify` (burrow sends `READY=1` as it
   serves), `ExecReload=/bin/kill -USR2 $MAINPID` for a planned restart
@@ -149,10 +150,10 @@ Built (src/disk_slot.zig, `openTier` in src/main.zig):
   and set, the state file's set) is checked before burrow serves, so a
   successor whose stores would be refused fails while the old burrow
   still serves. A store that fails later, as it opens, is fatal, as at
-  any start: that happens after the old burrow has gone.
-- A store another process holds (the burrow handing over) is waited
-  for, not left out: leaving it out would move its keys to the others
-  and empty it when it came back.
+  any start: that happens after the old burrow stopped accepting.
+- A store another process holds (a burrow handing over that could not
+  pass it, step 4) is waited for, not left out: leaving it out would
+  move its keys to the others and empty it when it came back.
 - Stopped while a tier waits with keys noted, burrow waits for it to
   open and drop them before it ends; a second stop gives up, saying so.
 - A hand-over (SIGUSR2) while a tier is still opening is refused: the
@@ -191,7 +192,57 @@ From the breakdown above, at 16 million entries:
   its sequential read rate. Only if a replay from the device measures
   slow.
 
-### Step 4: a planned restart passes the stores
+### Step 4: a planned restart passes the stores (built)
+
+Built (src/handover.zig, `freeze` in src/disk_tier.zig and
+src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
+
+- At SIGUSR2 the old burrow passes its stores' files to the successor
+  as it starts it (inherited, as the listening sockets are; up to 64,
+  the rest opened by path once it ends), with a page of memory both
+  map (a memfd): one slot a store, the successor's write limit for it.
+  A file passed keeps its lock and, for a device, its exclusive open:
+  both belong to the open file description, which both now hold.
+- The freeze comes **after** the successor says `serving`, not before
+  it starts: from `serving` on the hand-over cannot fail back, so the
+  old burrow never has to resume writing stores the successor may have
+  written. The freeze runs beside the drain: what is queued is written,
+  a checkpoint, then nothing (no periodic checkpoint, none at exit).
+  Then it says `stores`, and the successor's tiers open them (until
+  then they serve from memory and the parents, as in step 2).
+- The successor publishes each store's write limit (`oldest_live`: the
+  seq below which records may be overwritten) in the page before it
+  writes over a record, as the writer moves it before writing within
+  one burrow. The old burrow's `stillValid` checks its own limit and
+  the successor's: a read the successor reaches is a miss (a find) or
+  `Overwritten` (a body being read), never the successor's bytes. A
+  successor that starts a store over (no checkpoint checks) publishes
+  "everything", as its seqs start again.
+- A disk hit is read whole and checked before it is sent, so what the
+  old burrow sends from its stores is never cut midway by this: a read
+  overwritten is a miss, fetched from the parent.
+- From `ready` on, what the old burrow stores (a keep, or the drop of
+  an object no longer storable) is sent to the successor as a drop, as
+  its invalidations are (step 1): after the freeze it no longer reaches
+  the stores, and the successor would serve their older copy. The
+  successor drops it and fetches the key again.
+- A burrow refuses SIGUSR2 while the one that handed over to it still
+  drains (its channel open): that one reads the stores behind this
+  one's limits, in a page a further successor would not write.
+- Test switches, read from the environment (and so passed on to
+  successors): `BURROW_TEST_HANDOVER_NO_FORWARD` (nothing forwarded),
+  `BURROW_TEST_HANDOVER_NO_STORES` (no store passed: the successor
+  waits for them by path, as when there are more than 64) and
+  `BURROW_TEST_FREEZE_DELAY_MS` (the freeze delayed).
+- Changed from the plan: the successor publishes its write limit, not
+  its head. The limit is what readers within one burrow already check
+  against, so the old burrow's check is the same one.
+
+Measured on this machine: the successor's tier opened 70 to 85 ms after
+it started, with the old burrow still draining; before, it waited for
+the old burrow to end (its drain and its closing checkpoint).
+
+The plan, as written before it was built:
 
 The successor (step 1) also takes the stores, so it opens nothing from
 cold. As in step 9 of the shared cache (87e074f), the old process
@@ -301,9 +352,19 @@ Built so far: tools/check-socket-activation.sh (passed sockets across
 a kill -9 and a SIGTERM, kept-alive and a connection a request) and
 tools/check-handover.sh (a hand-over under load on kept-alive and new
 connections, HTTPS, h2 over TLS and cleartext, a kept h2 connection;
-invalidations forwarded; a failed successor; the successor's files; a
-successor stopped while its tier waits; several stores and tiers; the
-notifications to systemd), each with its controls, on both backends.
+connections the old burrow accepted whose first request (and TLS
+handshake) comes only as it drains; invalidations forwarded; a failed
+successor; the successor's files; a successor stopped while its tier
+waits, its stores passed and not; several stores and tiers; the
+notifications to systemd; the old burrow's hits from its frozen store
+while the successor writes over part of it; a hand-over refused while
+the burrow before still drains; a keep on the old burrow after the
+freeze), each with its controls
+where one can fail, on both backends. Unit tests: a read the successor
+laps is cut short (control: without its limit, the successor's bytes
+are read); a successor starting a store over makes every record stale;
+a frozen tier writes nothing more, its stop included (control: an
+unfrozen one does).
 
 - Under load (tools/bench-restart.sh), a restart of each kind (by
   hand, SIGUSR2 under systemd, a crash under systemd socket

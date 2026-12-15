@@ -131,6 +131,42 @@ pub const DiskSet = struct {
         return openWith(gpa, io, arena, paths, state_path, opts, .{ .in_use_fails = true, .empty = empty }, why);
     }
 
+    /// A store a burrow handing over passed (docs/fast-restart.md, step
+    /// 4): its file, opened and locked, and where to publish the write
+    /// limit for it, which it reads until it ends.
+    pub const Passed = struct {
+        file: Io.File,
+        limit: ?*std.atomic.Value(u64),
+    };
+
+    /// As `openOrInUse`, the stores `passed` holds (`passed[i]` for
+    /// `paths[i]`, null where it has none) opened from it; the set owns
+    /// them from here, closing them on failure too. The others are opened
+    /// by path.
+    pub fn openPassed(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, passed: []const ?Passed, state_path: ?[]const u8, opts: disk_tier.Options, empty: bool, why: *[]const u8) OpenError!*DiskSet {
+        return openWith(gpa, io, arena, paths, state_path, opts, .{ .in_use_fails = true, .empty = empty, .passed = passed }, why);
+    }
+
+    /// Every store emptied in place (a set opened, not yet serving): its
+    /// entries dropped, then a checkpoint each. Whether every checkpoint
+    /// was written; if not, the set must not serve (a crash would bring
+    /// the entries back).
+    pub fn emptyAll(set: *DiskSet) bool {
+        for (set.tiers) |t| {
+            _ = t.store.retain(null) catch return false;
+            t.store.checkpoint() catch return false;
+        }
+        return true;
+    }
+
+    /// Every store frozen (`DiskTier.freeze`): nothing written from here
+    /// on, finds go on. Whether every checkpoint was written.
+    pub fn freeze(set: *DiskSet) bool {
+        var ok = true;
+        for (set.tiers) |t| ok = t.freeze() and ok;
+        return ok;
+    }
+
     /// What `open` checks that needs no store opened (and so no store's
     /// lock): each readable store's cache and set, and the state file's
     /// set. An error here would refuse the open.
@@ -195,6 +231,8 @@ pub const DiskSet = struct {
         /// the new generation, the next is checkpointed but its generation
         /// not written, and the open fails (`error.Crashed`).
         crash_after: ?usize = null,
+        /// `openPassed`.
+        passed: []const ?Passed = &.{},
     };
 
     fn openWith(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, ctl: Controls, why: *[]const u8) OpenError!*DiskSet {
@@ -205,13 +243,29 @@ pub const DiskSet = struct {
         @memset(stores, null);
         errdefer for (stores) |*s| if (s.*) |*st| st.close();
 
+        // Passed files not taken by a store are closed.
+        const passed = try arena.alloc(?Passed, paths.len);
+        @memset(passed, null);
+        for (passed, 0..) |*f, i| {
+            if (i < ctl.passed.len) f.* = ctl.passed[i];
+        }
+        defer for (passed) |f| if (f) |x| x.file.close(io);
+
         var set_id: ?format.StoreId = null;
-        for (paths, members, stores) |p, *m, *slot| {
+        for (paths, members, stores, passed) |p, *m, *slot, *pf| {
             const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
                 m.failed = @errorName(err);
                 continue;
             };
             try checkSuperblock(arena, p, sb, opts, &set_id, why);
+            if (pf.*) |f| {
+                pf.* = null; // the store owns it now, and closes it on failure.
+                slot.* = DiskTier.openStoreFile(gpa, io, f.file, f.limit, opts) catch |err| {
+                    m.failed = @errorName(err);
+                    continue;
+                };
+                continue;
+            }
             slot.* = DiskTier.openStore(gpa, io, p, opts) catch |err| {
                 if (ctl.in_use_fails and err == error.InUse) {
                     why.* = std.fmt.allocPrint(arena, "disk '{s}': in use", .{p}) catch "disk: a store in use";

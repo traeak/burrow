@@ -39,8 +39,15 @@ oport=$(free_port) port=$(free_port)
 # The origin: /obj/SIZE/N as bench-origin.py; POST answered after 2 s;
 # GETs of /p/N logged.
 cat > "$T/origin.py" <<'PY'
-import http.server, sys, time
+import hashlib, http.server, sys, time
 log = open(sys.argv[2], "a", buffering=1)
+def rnd(size, n):
+    out = bytearray()
+    h = hashlib.sha256(n.encode()).digest()
+    while len(out) < size:
+        h = hashlib.sha256(h).digest()
+        out += h
+    return bytes(out[:size])
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -54,9 +61,14 @@ class H(http.server.BaseHTTPRequestHandler):
         p = self.path.split("?")[0]
         if p.startswith("/p/"):
             log.write("GET %s\n" % p)
+        if "/sg/" in p:
+            time.sleep(2)
         if p.startswith("/obj/"):
             size = int(p.split("/")[2])
             return self.body(b"x" * size)
+        if p.startswith("/rnd/"):
+            _, _, size, n = p.split("/")
+            return self.body(rnd(int(size), n))
         self.body(("object %s at %f" % (p, time.time())).encode())
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
@@ -293,14 +305,24 @@ stopped_waiting() { # MODE (1: stop once; 0: twice) KEY
     [ "$mode" = 0 ] && { sleep 0.1; kill -TERM "$next"; }
     wait "$post" || true
     gone "$cur"; gone "$next"
-    start_burrow "$T/d-$2.out"
+    start_burrow "$T/d-$2.out" $hook
     cur=$first log="$T/d-$2.out"
     before=$(gets "$key")
     curl -sf -o /dev/null "http://127.0.0.1:$port$key"
     [ "$before" -lt "$(gets "$key")" ]
 }
-if stopped_waiting 1 4; then ok "a successor stopped while its tier waited dropped the key changed meanwhile from it"; else problem "a successor stopped while its tier waited left the store's older copy to be served"; fi
-if stopped_waiting 0 5; then problem "control: stopped twice, the key was still dropped: the check does not see it"; else ok "control: stopped twice, the store's older copy is served"; fi
+# Twice: the stores passed, their freeze delayed (the successor's tier
+# waits for it); and not passed (it waits for the old burrow to end).
+k=4
+for hook in BURROW_TEST_FREEZE_DELAY_MS=3000 BURROW_TEST_HANDOVER_NO_STORES=1; do
+    how="stores passed"; [ "$hook" = BURROW_TEST_HANDOVER_NO_STORES=1 ] && how="stores not passed"
+    kill -TERM "$cur"; gone "$cur"
+    start_burrow "$T/d-$k.out" $hook
+    cur=$first log="$T/d-$k.out"
+    if stopped_waiting 1 $((k + 1)); then ok "$how: a successor stopped while its tier waited dropped the key changed meanwhile from it"; else problem "$how: a successor stopped while its tier waited left the store's older copy to be served"; fi
+    if stopped_waiting 0 $((k + 2)); then problem "$how: control: stopped twice, the key was still dropped: the check does not see it"; else ok "$how: control: stopped twice, the store's older copy is served"; fi
+    k=$((k + 3))
+done
 
 # --- HTTPS and HTTP/2 across a hand-over --------------------------------
 # Clients: HTTPS (HTTP/1.1) and h2 over TLS a connection each; h2 with
@@ -477,6 +499,112 @@ o2=$(stat_of objects) l2=$(stat_of objects live)
 noted=$(echo "$after" | sed -n 's/.* \([0-9]*\) key(s) changed while the tier opened.*/\1/p' | awk '{ s += $1 } END { print s + 0 }')
 [ "$objs" -le $((o2 + noted)) ] && [ "$live_objs" -le "$l2" ] && ok "several tiers: the successor has every object but the $noted changed while its tiers opened ($objs then $o2; live $live_objs then $l2)" || problem "several tiers: objects lost ($objs then $o2, $noted changed while opening; live $live_objs then $l2)"
 cur=$next
+
+# --- the old burrow reads its frozen stores as the successor writes ----
+# A 16 MiB store of 48 objects of 256 KiB, each its own bytes; a memory
+# cache of 1 MiB (so the old burrow's hits come from disk), and bodies
+# not checked by their CRC: only the successor's write limit keeps the
+# old burrow from serving what the successor wrote over them. Connections
+# to the old burrow opened before the hand-over; the successor writes 8
+# MiB, past the store's end and over the oldest objects; then each of the
+# 48 is asked of the old burrow on one of those connections.
+kill -TERM "$cur"; gone "$cur"
+"$burrow" -format-disk "$T/lap" 16M -avg-object 64K > /dev/null
+cat > "$T/remap.zon" <<ZON
+.{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
+   .rules = .{ .{ .name = "o", .from = "http://127.0.0.1:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} } } }
+ZON
+cat > "$T/burrow.zon" <<ZON
+.{ .port = $port, .https_port = 0, .management_port = 0, .stats_path = "/_stats",
+   .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 1048576,
+   .disk = .{ .path = "$T/lap", .checkpoint_interval_s = 1, .verify_bodies = false, .rewrite_window_pct = 0 } }
+ZON
+start_burrow "$T/lap.out"
+cur=$first
+for n in $(seq 1 48); do curl -sf -o /dev/null "http://127.0.0.1:$port/rnd/262144/$n"; done
+sleep 2
+lap_objs=$(stat_of objects)
+rm -f "$T/go"
+python3 -I "$here/overlap-reads.py" "$port" 262144 48 "$T/go" "$T/lap-stats.json" > "$T/lap-reads.txt" 2>&1 &
+reads=$!
+pids="$pids $reads"
+i=0
+until grep -q '^connected' "$T/lap-reads.txt"; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+h0=$(stat_of hits) m0=$(stat_of misses)
+opened=$(grep -c 'open after' "$T/lap.out")
+usr2 "$cur"
+i=0
+until [ "$opened" -lt "$(grep -c 'open after' "$T/lap.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+next=$(successor_of "$T/lap.out")
+echo "$next" >> "$T/pids"
+kill -0 "$cur" 2>/dev/null && ok "overlap: the successor's tier opened while the old burrow still ran" || problem "overlap: the old burrow was gone before the successor's tier opened"
+for n in $(seq 101 132); do curl -sf -o /dev/null "http://127.0.0.1:$port/rnd/262144/$n"; done
+sleep 2
+# The old burrow still drains (it reads behind the successor's limits):
+# the successor does not hand over in turn.
+refused=$(grep -c 'is still draining' "$T/lap.out" || true)
+kill -USR2 "$next"
+sleep 0.3
+[ "$refused" -lt "$(grep -c 'is still draining' "$T/lap.out" || true)" ] && ok "a successor refuses a hand-over while the burrow before it still drains" || problem "a successor handed over while the burrow before it still drained"
+touch "$T/go"
+wait "$reads" || true
+gone "$cur"
+lok=$(grep -c ' ok$' "$T/lap-reads.txt" || true)
+lwrong=$(grep -c ' wrong$' "$T/lap-reads.txt" || true)
+lfail=$(grep -c ' fail' "$T/lap-reads.txt" || true)
+lap_stats=$(python3 -I -c '
+import json, sys
+d = [c for c in json.load(open(sys.argv[1]))["caches"] if c["name"] == ""][0]["disk"]
+print(d["hits"] - int(sys.argv[2]), d["misses"] - int(sys.argv[3]))' "$T/lap-stats.json" "$h0" "$m0" 2>/dev/null || echo "0 0")
+dh=${lap_stats% *} dm=${lap_stats#* }
+echo "overlap: $lap_objs objects; the old burrow answered $lok right, $lwrong wrong, $lfail failed; $dh from its disk, $dm disk misses"
+[ "$lwrong" = 0 ] && [ "$lfail" = 0 ] && [ "$lok" = 48 ] && ok "overlap: every object the old burrow served as the successor wrote its store was its own bytes ($lok)" || problem "overlap: $lwrong wrong and $lfail failed of 48: $(grep -v ' ok$' "$T/lap-reads.txt" | head -3 | tr '\n' ' ')"
+[ 1 -le "$dh" ] && [ 1 -le "$dm" ] && ok "overlap: the old burrow served hits from its frozen store ($dh), and missed those the successor wrote over ($dm)" || problem "overlap: the check did not exercise both: $dh disk hits, $dm disk misses in the old burrow"
+cur=$next
+# Once it has ended, the successor hands over.
+sleep 0.2
+was=$(handed_over "$T/lap.out")
+usr2 "$cur"
+i=0
+until [ "$was" -lt "$(handed_over "$T/lap.out")" ]; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+[ "$was" -lt "$(handed_over "$T/lap.out")" ] && ok "once the burrow before it ended, the successor hands over" || problem "the successor did not hand over once the burrow before it ended"
+next=$(successor_of "$T/lap.out")
+echo "$next" >> "$T/pids"
+gone "$cur"
+cur=$next
+
+# --- a keep on the old burrow after it froze its stores -----------------
+# An object stored; then fetched again on the old burrow (no-cache), its
+# answer slow enough to come after the freeze, when the old burrow's keep
+# no longer reaches its stores. The successor must not serve the stores'
+# older copy: a GET through it goes to the origin. Control: forwarding
+# off, the successor serves the stores' copy.
+keep_after_freeze() { # KEY [ENV]: 0 if the successor went to the origin
+    kill -TERM "$cur"; gone "$cur"
+    start_burrow "$T/k-$1.out" ${2:-}
+    cur=$first
+    key=/p/sg/$1
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    sleep 1.5
+    curl -sf -o /dev/null -H 'Cache-Control: no-cache' "http://127.0.0.1:$port$key" &
+    get=$!
+    sleep 0.3
+    was=$(handed_over "$T/k-$1.out") opened=$(grep -c 'open after' "$T/k-$1.out")
+    usr2 "$cur"
+    i=0
+    until [ "$opened" -lt "$(grep -c 'open after' "$T/k-$1.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+    next=$(successor_of "$T/k-$1.out")
+    echo "$next" >> "$T/pids"
+    wait "$get" || true
+    before=$(gets "$key")
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    after=$(gets "$key")
+    gone "$cur"
+    cur=$next
+    [ "$before" -lt "$after" ]
+}
+if keep_after_freeze 1; then ok "a keep on the old burrow after the freeze: the successor fetched the key again"; else problem "a keep on the old burrow after the freeze: the successor served the stores' older copy"; fi
+if keep_after_freeze 2 BURROW_TEST_HANDOVER_NO_FORWARD=1; then problem "control: without forwarding, the successor still fetched the key again: the check does not see it"; else ok "control: without forwarding, the successor served the stores' older copy"; fi
 
 # Every burrow that ended checked its memory (a debug build).
 if grep -l 'leaked' "$T"/*.out; then problem "a burrow leaked memory: $(grep -h -m1 -A3 leaked "$T"/*.out | grep src/ | head -3)"; else ok "no burrow leaked memory"; fi

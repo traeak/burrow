@@ -155,6 +155,9 @@ pub const DiskTier = struct {
     /// Each key's newest job, queued or being written.
     pending: std.AutoHashMapUnmanaged(KeyHash, *Job) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
+    /// `freeze` called: nothing is written from then on, by the stop
+    /// either.
+    frozen: bool = false,
     writer: ?Io.Future(void) = null,
     checkpointer: ?Io.Future(void) = null,
     counters: Counters = .{},
@@ -175,6 +178,13 @@ pub const DiskTier = struct {
     /// before `start`.
     pub fn openStore(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: Options) !Store {
         return Store.open(gpa, io, Io.Dir.cwd(), path, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies });
+    }
+
+    /// As `openStore`, over `file` (opened and locked: a burrow handing
+    /// over passed it), publishing the write limit at `limit`
+    /// (`OpenOptions.publish_limit`).
+    pub fn openStoreFile(gpa: std.mem.Allocator, io: Io, file: Io.File, limit: ?*std.atomic.Value(u64), opts: Options) !Store {
+        return Store.openFile(gpa, io, file, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .publish_limit = limit });
     }
 
     /// Starts the writer and the checkpoints over `store` (opened), which
@@ -201,6 +211,20 @@ pub const DiskTier = struct {
     /// Writes what is queued, checkpoints, and closes the store. Call once
     /// nothing calls `keep` any more.
     pub fn stop(t: *DiskTier) void {
+        t.quiesce();
+        // Frozen, the store is another burrow's now.
+        if (!t.opts.no_stop_checkpoint and !t.frozen) t.store.checkpoint() catch |err| {
+            _ = t.counters.checkpoint_errors.fetchAdd(1, .monotonic);
+            std.debug.print("burrow: disk: checkpoint at shutdown: {s}\n", .{@errorName(err)});
+        };
+        t.pending.deinit(t.gpa);
+        t.store.close();
+        t.gpa.destroy(t);
+    }
+
+    /// Nothing more queued; what is queued is written, and the writer
+    /// and the checkpoints end.
+    fn quiesce(t: *DiskTier) void {
         t.stopping.store(true, .release);
         {
             t.mutex.lockUncancelable(t.io);
@@ -208,14 +232,26 @@ pub const DiskTier = struct {
             t.cond.broadcast(t.io);
         }
         if (t.writer) |*f| f.await(t.io);
+        t.writer = null;
         if (t.checkpointer) |*f| f.await(t.io);
-        if (!t.opts.no_stop_checkpoint) t.store.checkpoint() catch |err| {
+        t.checkpointer = null;
+    }
+
+    /// For a burrow handing its stores over (docs/fast-restart.md, step
+    /// 4): what is queued is written, then a checkpoint, and nothing more
+    /// is ever written, by `stop` either; finds go on until `stop`.
+    /// Whether the checkpoint was written (if not, the successor recovers
+    /// the store as after a crash).
+    pub fn freeze(t: *DiskTier) bool {
+        if (t.frozen) return true;
+        t.quiesce();
+        t.frozen = true;
+        t.store.checkpoint() catch |err| {
             _ = t.counters.checkpoint_errors.fetchAdd(1, .monotonic);
-            std.debug.print("burrow: disk: checkpoint at shutdown: {s}\n", .{@errorName(err)});
+            std.debug.print("burrow: disk: checkpoint handing over: {s}\n", .{@errorName(err)});
+            return false;
         };
-        t.pending.deinit(t.gpa);
-        t.store.close();
-        t.gpa.destroy(t);
+        return true;
     }
 
     /// Queues `obj` (a whole object the memory cache kept) to be written
@@ -822,6 +858,46 @@ test "objects kept are written, and read back after a restart" {
     try testing.expectEqual(1, got.req_fields.len);
     try testing.expectEqualStrings("gzip", got.req_fields[0].value);
     try testing.expectEqual(null, try t.lookup("GET:http://a/2"));
+}
+
+test "frozen: what was queued is written and checkpointed, then nothing, by the stop either" {
+    for ([_]bool{ true, false }) |frozen| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var gen: u64 = 0;
+        {
+            const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+            defer t.stop();
+            const o1 = try testObj("one", 200);
+            defer o1.release();
+            t.keep("GET:http://a/1", o1);
+            if (frozen) try testing.expect(t.freeze());
+            gen = t.store.ckpt_gen;
+            const o2 = try testObj("two", 200);
+            defer o2.release();
+            t.keep("GET:http://a/2", o2);
+            // Still read: in memory, but for what the queue held.
+            const got = (try t.lookup("GET:http://a/1")).?;
+            got.release();
+        }
+        const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+        defer t.stop();
+        const one = try t.lookup("GET:http://a/1");
+        defer if (one) |o| o.release();
+        try testing.expect(one != null);
+        const two = try t.lookup("GET:http://a/2");
+        defer if (two) |o| o.release();
+        if (frozen) {
+            // The freeze's checkpoint is the last; nothing after it.
+            try testing.expectEqual(gen, t.store.recovery.gen);
+            try testing.expectEqual(0, t.store.recovery.replayed);
+            try testing.expect(two == null);
+        } else {
+            // Control: a stop writes what is queued and checkpoints.
+            try testing.expect(gen < t.store.recovery.gen);
+            try testing.expect(two != null);
+        }
+    }
 }
 
 test "never an older version: a store dropped for a full queue drops the old one" {

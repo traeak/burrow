@@ -11,14 +11,22 @@
 //! otherwise the successor's memory or disk could serve what was
 //! invalidated (RFC 9111 §4.4). It then says `go`; the successor accepts
 //! on the passed sockets and says `serving`. Only then does the old
-//! burrow stop accepting and drain, as at a stop; the port never closes. Its disk tier stopped,
-//! the stores are free, and the successor's tier opens (`DiskSlot`, which
-//! waits for them).
+//! burrow stop accepting and drain, as at a stop; the port never closes.
+//!
+//! The stores (step 4) are passed too: their files, opened and locked
+//! (`BURROW_HANDOVER_STORES`), and a page of memory both share
+//! (`Limits`, `BURROW_HANDOVER_LIMITS`). Once the successor serves, the
+//! old burrow freezes them (what is queued is written, a checkpoint, then
+//! nothing more) and says `stores`; the successor's tier opens them then
+//! (`DiskSlot`), as the old burrow drains. The successor publishes each
+//! store's write limit in the page before it writes over a record, and
+//! the old burrow checks its reads against it: a record overwritten is a
+//! miss, or a response cut short, as within one burrow.
 //!
 //! A successor that ends, or does not say `serving` in time, is killed,
-//! and the old burrow goes on as before.
+//! and the old burrow goes on as before: it froze nothing yet.
 //!
-//! The channel carries lines: `ready`, `go`, `serving`,
+//! The channel carries lines: `ready`, `go`, `serving`, `stores`,
 //! `drop\tCACHE\tKEY` and `ok`.
 //! Neither a cache name nor a key holds a tab or a newline (a key is a
 //! method and a URL, which cannot).
@@ -28,6 +36,111 @@ const Io = std.Io;
 const linux = std.os.linux;
 
 pub const env_fd = "BURROW_HANDOVER_FD";
+/// The stores passed: a line each, `FD\tSLOT\tPATH` (`PassedStores`).
+pub const env_stores = "BURROW_HANDOVER_STORES";
+/// The memfd of the write limits (`Limits`).
+pub const env_limits = "BURROW_HANDOVER_LIMITS";
+
+/// A page of memory two burrows share across a hand-over: a store's write
+/// limit in each slot, published by the successor, which writes the
+/// store, and read by the burrow handing over, which still reads it. Never
+/// unmapped: a reader may hold a slot to the end.
+pub const Limits = struct {
+    fd: linux.fd_t,
+    slots: []std.atomic.Value(u64),
+
+    pub const len = 4096;
+    pub const max_slots = len / 8;
+
+    /// A new page (the burrow handing over), zeroed: no limit.
+    pub fn create() error{SystemResources}!Limits {
+        const rc = linux.memfd_create("burrow-limits", linux.MFD.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+        const fd: linux.fd_t = @intCast(rc);
+        errdefer _ = linux.close(fd);
+        if (linux.errno(linux.ftruncate(fd, len)) != .SUCCESS) return error.SystemResources;
+        return .{ .fd = fd, .slots = try map(fd) };
+    }
+
+    fn map(fd: linux.fd_t) error{SystemResources}![]std.atomic.Value(u64) {
+        const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(addr) != .SUCCESS) return error.SystemResources;
+        const p: [*]std.atomic.Value(u64) = @ptrFromInt(addr);
+        return p[0..max_slots];
+    }
+};
+
+/// The most stores passed: the child moves what it is passed from 100 on
+/// down to 3 on, which must not reach 100.
+pub const max_stores = 64;
+
+/// A store to pass: its file's descriptor and its path in the config.
+pub const StoreFd = struct { fd: linux.fd_t, path: []const u8 };
+
+/// The successor's side: the stores the burrow handing over passed.
+pub const PassedStores = struct {
+    entries: []Entry,
+    slots: []std.atomic.Value(u64),
+    /// The burrow handing over froze them (said `stores`), or ended: they
+    /// may be opened.
+    frozen: Io.Event = .unset,
+
+    pub const Entry = struct {
+        path: []const u8,
+        fd: ?linux.fd_t,
+        slot: u32,
+    };
+
+    /// What `env` passes, if anything.
+    pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map) !?PassedStores {
+        const text = env.get(env_stores) orelse return null;
+        const lfd = std.fmt.parseInt(linux.fd_t, env.get(env_limits) orelse return error.NoLimits, 10) catch return error.NoLimits;
+        _ = linux.fcntl(lfd, linux.F.SETFD, linux.FD_CLOEXEC);
+        const slots = Limits.map(lfd) catch |err| {
+            _ = linux.close(lfd);
+            return err;
+        };
+        // The mapping stays.
+        _ = linux.close(lfd);
+        var entries: std.ArrayList(Entry) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var parts = std.mem.splitScalar(u8, line, '\t');
+            const fd = std.fmt.parseInt(linux.fd_t, parts.first(), 10) catch return error.BadStores;
+            const slot = std.fmt.parseInt(u32, parts.next() orelse return error.BadStores, 10) catch return error.BadStores;
+            if (Limits.max_slots <= slot) return error.BadStores;
+            _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
+            try entries.append(arena, .{ .path = try arena.dupe(u8, parts.rest()), .fd = fd, .slot = slot });
+        }
+        return .{ .entries = entries.items, .slots = slots };
+    }
+
+    /// The store passed for `path`, taken (once): its file and the slot
+    /// to publish its write limit in.
+    pub fn take(ps: *PassedStores, path: []const u8) ?struct { file: Io.File, limit: *std.atomic.Value(u64) } {
+        for (ps.entries) |*e| if (e.fd != null and std.mem.eql(u8, e.path, path)) {
+            const fd = e.fd.?;
+            e.fd = null;
+            return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .limit = &ps.slots[e.slot] };
+        };
+        return null;
+    }
+
+    /// Whether a store was passed for `path` (taken or not).
+    pub fn has(ps: *const PassedStores, path: []const u8) bool {
+        for (ps.entries) |e| if (std.mem.eql(u8, e.path, path)) return true;
+        return false;
+    }
+
+    /// Closes the stores passed whose path `keep` does not return true
+    /// for (the config has no such store).
+    pub fn closeOthers(ps: *PassedStores, ctx: anytype, keep: fn (@TypeOf(ctx), []const u8) bool) void {
+        for (ps.entries) |*e| if (e.fd) |fd| if (!keep(ctx, e.path)) {
+            _ = linux.close(fd);
+            e.fd = null;
+        };
+    }
+};
 
 /// The path this process was started by (`argv0`), made absolute
 /// without following links: a successor started from it runs what is
@@ -68,22 +181,39 @@ pub const Successor = struct {
     pub const StartError = error{ SystemResources, TooManySockets, OutOfMemory };
 
     /// Starts the successor: `exe` with `args`, the environment `env`
-    /// plus the listening sockets `listeners` and the channel.
-    pub fn start(s: *Successor, io: Io, arena: std.mem.Allocator, exe: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listeners: []const linux.fd_t) StartError!void {
-        if (16 < listeners.len) return error.TooManySockets;
+    /// plus the listening sockets `listeners`, the channel, and the
+    /// stores `stores` with the page `limits` (slot i for `stores[i]`).
+    pub fn start(s: *Successor, io: Io, arena: std.mem.Allocator, exe: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listeners: []const linux.fd_t, stores: []const StoreFd, limits: ?Limits) StartError!void {
+        if (16 < listeners.len or max_stores < stores.len) return error.TooManySockets;
         var pair: [2]linux.fd_t = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.SystemResources;
         errdefer for (pair) |fd| {
             _ = linux.close(fd);
         };
-        // Out of the way of 3, 4, ..., where the child puts them.
-        var high: [17]linux.fd_t = undefined;
+        // Out of the way of 3, 4, ..., where the child puts them: the
+        // listeners, the channel, then the page and the stores.
         const n = listeners.len;
-        for (listeners, 0..) |fd, i| high[i] = try dupHigh(fd);
-        high[n] = try dupHigh(pair[1]);
-        defer for (high[0 .. n + 1]) |fd| {
+        const with_stores = limits != null and 0 < stores.len;
+        const total = n + 1 + if (with_stores) 1 + stores.len else 0;
+        const high = try arena.alloc(linux.fd_t, total);
+        var made: usize = 0;
+        defer for (high[0..made]) |fd| {
             _ = linux.close(fd);
         };
+        for (listeners) |fd| {
+            high[made] = try dupHigh(fd);
+            made += 1;
+        }
+        high[made] = try dupHigh(pair[1]);
+        made += 1;
+        if (with_stores) {
+            high[made] = try dupHigh(limits.?.fd);
+            made += 1;
+            for (stores) |st| {
+                high[made] = try dupHigh(st.fd);
+                made += 1;
+            }
+        }
 
         const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
         for (args, argv) |a, *p| p.* = a.ptr;
@@ -92,11 +222,18 @@ pub const Successor = struct {
         var it = env.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*;
-            if (std.mem.eql(u8, k, "LISTEN_FDS") or std.mem.eql(u8, k, "LISTEN_PID") or std.mem.eql(u8, k, "LISTEN_FDNAMES") or std.mem.eql(u8, k, env_fd)) continue;
+            if (std.mem.eql(u8, k, "LISTEN_FDS") or std.mem.eql(u8, k, "LISTEN_PID") or std.mem.eql(u8, k, "LISTEN_FDNAMES") or std.mem.eql(u8, k, env_fd) or std.mem.eql(u8, k, env_stores) or std.mem.eql(u8, k, env_limits)) continue;
             try envs.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ k, e.value_ptr.* }, 0));
         }
         try envs.append(arena, try std.fmt.allocPrintSentinel(arena, "LISTEN_FDS={d}", .{n}, 0));
         try envs.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ env_fd, 3 + n }, 0));
+        if (with_stores) {
+            try envs.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ env_limits, 3 + n + 1 }, 0));
+            var text: std.Io.Writer.Allocating = .init(arena);
+            text.writer.print("{s}=", .{env_stores}) catch return error.OutOfMemory;
+            for (stores, 0..) |st, i| text.writer.print("{d}\t{d}\t{s}\n", .{ 3 + n + 2 + i, i, st.path }) catch return error.OutOfMemory;
+            try envs.append(arena, try arena.dupeSentinel(u8, text.written(), 0));
+        }
         // Filled in by the child, with its own id.
         const pid_var = try arena.allocSentinel(u8, "LISTEN_PID=".len + 20, 0);
         @memcpy(pid_var[0.."LISTEN_PID=".len], "LISTEN_PID=");
@@ -108,7 +245,7 @@ pub const Successor = struct {
         if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
         if (rc == 0) {
             // The child: only system calls until the exec.
-            for (high[0 .. n + 1], 0..) |fd, i| _ = linux.dup2(fd, @intCast(3 + i));
+            for (high, 0..) |fd, i| _ = linux.dup2(fd, @intCast(3 + i));
             const digits = std.fmt.bufPrint(pid_var["LISTEN_PID=".len..], "{d}", .{linux.getpid()}) catch unreachable;
             pid_var["LISTEN_PID=".len + digits.len] = 0;
             _ = linux.execve(exe.ptr, argv.ptr, envp);
@@ -157,6 +294,18 @@ pub const Successor = struct {
         if (s.ended or s.closed) return false;
         var w = s.file.writerStreaming(s.io, &s.wbuf);
         w.interface.writeAll("go\n") catch return false;
+        w.interface.flush() catch return false;
+        return true;
+    }
+
+    /// Tells the successor the stores are frozen: its tier may open them.
+    /// False if it is gone.
+    pub fn sayStores(s: *Successor) bool {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (s.ended or s.closed) return false;
+        var w = s.file.writerStreaming(s.io, &s.wbuf);
+        w.interface.writeAll("stores\n") catch return false;
         w.interface.flush() catch return false;
         return true;
     }
@@ -229,6 +378,12 @@ pub const Predecessor = struct {
     wbuf: [256]u8 = undefined,
     /// The old burrow said `go`, or ended.
     go: Io.Event = .unset,
+    /// The stores it passed, told when they are frozen (`stores`).
+    stores: ?*PassedStores = null,
+    /// The old burrow closed the channel: it has drained. Until then this
+    /// one does not hand over in turn (the old one reads the stores
+    /// behind this one's write limits, in the page it shares with it).
+    ended: std.atomic.Value(bool) = .init(false),
 
     /// The channel `env` names, if this burrow was started by one handing
     /// over to it.
@@ -272,6 +427,10 @@ pub const Predecessor = struct {
                 p.go.set(p.io);
                 continue;
             }
+            if (std.mem.eql(u8, line, "stores")) {
+                if (p.stores) |ps| ps.frozen.set(p.io);
+                continue;
+            }
             var parts = std.mem.splitScalar(u8, line, '\t');
             if (!std.mem.eql(u8, parts.first(), "drop")) continue;
             const cache = parts.next() orelse continue;
@@ -280,6 +439,8 @@ pub const Predecessor = struct {
             p.say("ok\n");
         }
         p.go.set(p.io);
+        if (p.stores) |ps| ps.frozen.set(p.io);
         p.file.close(p.io);
+        p.ended.store(true, .release);
     }
 };
