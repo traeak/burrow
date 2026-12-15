@@ -207,6 +207,10 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
         const p = maybe_plan orelse continue;
         for (p.ops, 0..) |op, i| {
             const at: Position = if (i < positions.len) positions[i] else .{};
+            if (burrowReadRefusal(p, op)) |why| {
+                diag.set(at.line, at.column, "{s}", .{why});
+                return error.InvalidRules;
+            }
             switch (op) {
                 .replace_url, .set_port => {
                     diag.set(at.line, at.column, "a rule's requests go to its parents in remap.zon, so only the path and query can change", .{});
@@ -275,6 +279,67 @@ pub fn checkBurrow(rules: *const Rules, diag: *Diagnostic) error{InvalidRules}!v
             }
         }
     }
+}
+
+/// Why burrow can't give op a value it reads, or null if it can: a test's
+/// subject or number, or a part of the value it builds.
+fn burrowReadRefusal(p: plan.Plan, op: Op) ?[]const u8 {
+    switch (op) {
+        .cond => |c| switch (c.subject) {
+            .ip => |which| return addrRefusal(which),
+            .txn_text => |which| return txnTextRefusal(which, p.hook),
+            else => {},
+        },
+        .number_in => |n| return numberRefusal(n.number, p.hook),
+        else => {},
+    }
+    const value = plan.opValue(op) orelse return null;
+    const end = @as(usize, value.start) + value.len;
+    if (p.parts.len < end) return null;
+    for (p.parts[value.start..end]) |part| {
+        const why = switch (part) {
+            .ip => |which| addrRefusal(which),
+            .txn_text => |which| txnTextRefusal(which, p.hook),
+            .number => |n| numberRefusal(n, p.hook),
+            else => null,
+        };
+        if (why) |w| return w;
+    }
+    return null;
+}
+
+/// burrow has the client's address, and none of its own or the parent's.
+fn addrRefusal(which: plan.Addr) ?[]const u8 {
+    return switch (which) {
+        .client => null,
+        .local => "burrow doesn't give rules its own address; use the remap rule's URL",
+        .server, .outbound => "burrow doesn't give rules the addresses of its connections to parents",
+    };
+}
+
+/// burrow knows the parent a request goes to only while it sends to it.
+fn txnTextRefusal(which: plan.TxnText, hook: Hook) ?[]const u8 {
+    return switch (which) {
+        .protocol_stack => "burrow doesn't give rules the client's protocols",
+        .next_hop_strategy => "burrow has no next-hop strategies; a rule's parents are in remap.zon",
+        .next_hop_host => if (hook == .send_request) null else "burrow knows the parent only while sending to it, so burrow.nextHopHost() is only in send_request",
+        else => null,
+    };
+}
+
+fn numberRefusal(number: plan.Number, hook: Hook) ?[]const u8 {
+    return switch (number) {
+        .txn => |t| switch (t) {
+            .local_port => "burrow doesn't give rules its own port; use the remap rule's URL",
+            .next_hop_port => if (hook == .send_request) null else "burrow knows the parent only while sending to it, so burrow.nextHopPort() is only in send_request",
+            else => null,
+        },
+        .http_cntl => |c| switch (c) {
+            .logging, .txn_debug, .server_no_store => null,
+            else => "burrow keeps only the .logging, .txn_debug and .server_no_store controls",
+        },
+        else => null,
+    };
 }
 
 fn checkField(p: plan.Plan, target: Target, name_id: plan.StrId, at: Position, diag: *Diagnostic) error{InvalidRules}!void {
@@ -536,7 +601,8 @@ const Accessor = union(enum) {
     method,
     url: plan.UrlPart,
     status,
-    client_ip,
+    ip: plan.Addr,
+    txn_text: plan.TxnText,
     cookie: struct { target: Target, name: plan.StrId },
     query_param: plan.StrId,
     query_suffix,
@@ -1057,9 +1123,9 @@ const Lowerer = struct {
         return self.tokenText(self.tree.nodeMainToken(node));
     }
 
-    /// A control for setHttpCntl, as an enum literal.
-    fn httpCntl(self: *Lowerer, node: Node.Index) Error!plan.HttpCntl {
-        const expected = "setHttpCntl takes a control: .logging, .intercept_retry, .resp_cacheable, .req_cacheable, .server_no_store, .txn_debug or .skip_remap";
+    /// A control for setHttpCntl or httpCntl, named what, as an enum literal.
+    fn httpCntl(self: *Lowerer, node: Node.Index, comptime what: []const u8) Error!plan.HttpCntl {
+        const expected = what ++ " takes a control: .logging, .intercept_retry, .resp_cacheable, .req_cacheable, .server_no_store, .txn_debug or .skip_remap";
         if (self.tree.nodeTag(node) != .enum_literal) {
             return self.failNode(node, expected, .{});
         }
@@ -1442,6 +1508,9 @@ const Lowerer = struct {
         const args = call.ast.params;
         const subject_node, const method_token = try self.methodCall(call.ast.fn_expr);
         const method = self.tokenText(method_token);
+        if (try self.lowerDslFlag(call.ast.fn_expr, method_token, args)) |number| {
+            return .{ .number_in = .{ .number = number, .lo = 1, .hi = 1 } };
+        }
         // req.header("A") alone reads a value but tests nothing.
         if (self.tree.nodeTag(subject_node) == .identifier and self.stateRef(subject_node) == null and self.sessionRef(subject_node) == null) {
             return self.failNode(node, "a condition is a test such as req.header(\"X\").exists(), not a value", .{});
@@ -1483,7 +1552,8 @@ const Lowerer = struct {
             .header => |h| if (decode) .{ .header_decoded = .{ .target = h.target, .name = h.name } } else .{ .header = .{ .target = h.target, .name = h.name } },
             .method => .method,
             .url => |u| if (decode) .{ .url_decoded = u } else .{ .url = u },
-            .client_ip => .client_ip,
+            .ip => |which| .{ .ip = which },
+            .txn_text => |which| .{ .txn_text = which },
             .cookie => |c| .{ .cookie = .{ .target = c.target, .name = c.name } },
             .query_param => |name| if (decode) .{ .query_param_decoded = name } else .{ .query_param = name },
             .query_suffix => return self.fail(method_token, "querySuffix() is part of a value; test query() instead", .{}),
@@ -1503,8 +1573,8 @@ const Lowerer = struct {
             return self.fail(method_token, "{s}() tests a value that decoded() doesn't change; drop decoded()", .{method});
         }
         if (std.mem.eql(u8, method, "inCidr")) {
-            if (accessor != .client_ip) {
-                return self.fail(method_token, "inCidr() applies to clientIp()", .{});
+            if (accessor != .ip) {
+                return self.fail(method_token, "inCidr() applies to an address: req.clientIp(), req.localIp(), burrow.serverIp() or burrow.outboundIp()", .{});
             }
             try self.expectArgs(method_token, args, 1);
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .cidr, .value = try self.lowerCidrList(args[0]) } } };
@@ -1515,8 +1585,8 @@ const Lowerer = struct {
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .exists } } };
         }
         if (std.mem.eql(u8, method, "exists")) {
-            if (accessor != .header and accessor != .cookie and accessor != .query_param and accessor != .state) {
-                return self.fail(method_token, "exists() applies to header(...), cookie(...), queryParam(...) and states", .{});
+            if (accessor != .header and accessor != .cookie and accessor != .query_param and accessor != .state and accessor != .txn_text) {
+                return self.fail(method_token, "exists() applies to header(...), cookie(...), queryParam(...), states, req.protocolStack(), burrow.nextHopHost(), burrow.nextHopStrategy(), burrow.fromUrl(...) and burrow.toUrl(...)", .{});
             }
             try self.expectArgs(method_token, args, 0);
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .exists } } };
@@ -1648,26 +1718,72 @@ const Lowerer = struct {
         return self.fail(method_token, "a time supports in(lo, hi) and eql(n)", .{});
     }
 
-    /// Lowers burrow.txnId(), burrow.sessionId(), burrow.processId(), burrow.uniqueId(),
-    /// burrow.txnCount(), burrow.serverTxnCount() and burrow.random(n); null for any
-    /// other call.
-    fn lowerDslNumber(self: *Lowerer, fn_expr: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!?Accessor {
+    /// Lowers burrow.isInternal() and burrow.httpCntl(.control), tests on their
+    /// own, to the number that is 1 when they hold; null for any other call.
+    fn lowerDslFlag(self: *Lowerer, fn_expr: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!?plan.Number {
+        if (self.isDslMember(fn_expr, "isInternal")) {
+            try self.expectArgs(method_token, args, 0);
+            return .{ .txn = .internal };
+        }
+        if (self.isDslMember(fn_expr, "httpCntl")) {
+            try self.expectArgs(method_token, args, 1);
+            return .{ .http_cntl = try self.httpCntl(args[0], "httpCntl") };
+        }
+        return null;
+    }
+
+    /// Lowers the ats calls that read a value: the transaction's ids,
+    /// counts and random numbers, the origin's addresses, the next hop and
+    /// the remap rule's URLs; null for any other call.
+    fn lowerDslRead(self: *Lowerer, fn_expr: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!?Accessor {
         const ids = [_]struct { []const u8, Accessor }{
             .{ "txnId", .{ .number = .{ .txn = .txn_id } } },
             .{ "sessionId", .{ .number = .{ .txn = .session_id } } },
             .{ "txnCount", .{ .number = .{ .txn = .txn_count } } },
             .{ "serverTxnCount", .{ .number = .{ .txn = .server_txn_count } } },
+            .{ "nextHopPort", .{ .number = .{ .txn = .next_hop_port } } },
             .{ "processId", .process_id },
             .{ "uniqueId", .unique_id },
+            .{ "serverIp", .{ .ip = .server } },
+            .{ "outboundIp", .{ .ip = .outbound } },
+            .{ "nextHopHost", .{ .txn_text = .next_hop_host } },
+            .{ "nextHopStrategy", .{ .txn_text = .next_hop_strategy } },
         };
         for (ids) |id| {
             if (self.isDslMember(fn_expr, id[0])) {
                 try self.expectArgs(method_token, args, 0);
-                if (id[1] == .number and !plan.numberAvailable(self.hook, id[1].number)) {
-                    return self.fail(method_token, "burrow.serverTxnCount() counts the origin connection's transactions, which only send_request and read_response have", .{});
+                const available = switch (id[1]) {
+                    .number => |n| plan.numberAvailable(self.hook, n),
+                    .ip => |which| plan.addrAvailable(which, self.hook),
+                    .txn_text => |which| plan.txnTextAvailable(which, self.hook),
+                    else => true,
+                };
+                if (!available) {
+                    if (id[1] == .number and id[1].number.txn == .server_txn_count) {
+                        return self.fail(method_token, "burrow.serverTxnCount() counts the origin connection's transactions, which only send_request and read_response have", .{});
+                    }
+                    if (id[1] == .ip) if (addrRefusal(id[1].ip)) |why| return self.fail(method_token, "{s}", .{why});
+                    return self.fail(method_token, "burrow.{s}() is about the parent, which burrow knows only while sending to it; use it in send_request", .{id[0]});
                 }
                 return id[1];
             }
+        }
+        const remap_urls = [_]struct { []const u8, bool }{ .{ "fromUrl", false }, .{ "toUrl", true } };
+        for (remap_urls) |u| {
+            if (self.isDslMember(fn_expr, u[0])) {
+                try self.expectArgs(method_token, args, 1);
+                if (self.hook != .remap) {
+                    return self.fail(method_token, "burrow.{s}() is the remap rule's URL, which only remap has", .{u[0]});
+                }
+                const expected = "takes a URL part: .scheme, .host, .port, .path or .query";
+                const part = std.meta.stringToEnum(plan.UrlPart, try self.enumArg(args[0], "burrow.fromUrl and burrow.toUrl " ++ expected)) orelse
+                    return self.failNode(args[0], "burrow.{s} {s}", .{ u[0], expected });
+                return .{ .txn_text = plan.TxnText.remapUrl(u[1], part) };
+            }
+        }
+        if (self.isDslMember(fn_expr, "isInternal") or self.isDslMember(fn_expr, "httpCntl")) {
+            const name = self.tokenText(method_token);
+            return self.fail(method_token, "burrow.{s}() is a test on its own, as in if (burrow.{s}(...)), not a value", .{ name, name });
         }
         if (self.isDslMember(fn_expr, "random")) {
             try self.expectArgs(method_token, args, 1);
@@ -1748,6 +1864,7 @@ const Lowerer = struct {
             const max: u16 = switch (number) {
                 .session => |f| f.max(),
                 .random => |limit| limit - 1,
+                .http_cntl => 1,
                 .txn, .state => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
             };
             if (max <= n) {
@@ -1982,7 +2099,7 @@ const Lowerer = struct {
             }
             return .cache_key;
         }
-        if (try self.lowerDslNumber(call.ast.fn_expr, method_token, args)) |accessor| {
+        if (try self.lowerDslRead(call.ast.fn_expr, method_token, args)) |accessor| {
             return accessor;
         }
         const target = try self.message(recv);
@@ -2016,7 +2133,15 @@ const Lowerer = struct {
         const kind: Accessor = if (std.mem.eql(u8, method, "method"))
             .method
         else if (std.mem.eql(u8, method, "clientIp"))
-            .client_ip
+            .{ .ip = .client }
+        else if (std.mem.eql(u8, method, "localIp"))
+            .{ .ip = .local }
+        else if (std.mem.eql(u8, method, "clientPort"))
+            .{ .number = .{ .txn = .client_port } }
+        else if (std.mem.eql(u8, method, "localPort"))
+            .{ .number = .{ .txn = .local_port } }
+        else if (std.mem.eql(u8, method, "protocolStack"))
+            .{ .txn_text = .protocol_stack }
         else if (std.mem.eql(u8, method, "querySuffix"))
             .query_suffix
         else if (std.mem.eql(u8, method, "sortedQuery"))
@@ -2024,7 +2149,7 @@ const Lowerer = struct {
         else if (std.meta.stringToEnum(plan.UrlPart, method)) |part|
             .{ .url = part }
         else
-            return self.fail(method_token, "unknown accessor '{s}'; accessors are header, cookie, method, host, path, query, queryParam, querySuffix, sortedQuery, scheme, port, clientIp and status", .{method});
+            return self.fail(method_token, "unknown accessor '{s}'; accessors are header, cookie, method, host, path, query, queryParam, querySuffix, sortedQuery, scheme, port, clientIp, clientPort, localIp, localPort, protocolStack and status", .{method});
         try self.expectArgs(method_token, args, 0);
         if (target != .client_request) {
             return self.fail(method_token, "{s}() is only available on the client request", .{method});
@@ -2051,7 +2176,7 @@ const Lowerer = struct {
         }
         if (self.isDslMember(call.ast.fn_expr, "setHttpCntl")) {
             try self.expectArgs(method_token, args, 2);
-            const cntl = try self.httpCntl(args[0]);
+            const cntl = try self.httpCntl(args[0], "setHttpCntl");
             const on = try self.boolLiteral(args[1], "setHttpCntl");
             if (!plan.httpCntlAvailable(cntl, self.hook)) {
                 return self.failNode(args[0], ".{s} {s}", .{ @tagName(cntl), httpCntlTooLate(cntl) });
@@ -2621,7 +2746,8 @@ const Lowerer = struct {
             .header => |h| if (decode) .{ .header_decoded = .{ .target = h.target, .name = h.name } } else .{ .header = .{ .target = h.target, .name = h.name } },
             .method => .method,
             .url => |u| if (decode) .{ .url_decoded = u } else .{ .url = u },
-            .client_ip => .client_ip,
+            .ip => |which| .{ .ip = which },
+            .txn_text => |which| .{ .txn_text = which },
             .cookie => |c| .{ .cookie = .{ .target = c.target, .name = c.name } },
             .query_param => |name| if (decode) .{ .query_param_decoded = name } else .{ .query_param = name },
             .query_suffix => if (self.query_suffix_ok) .query_suffix else self.failNode(node, "querySuffix() is for whole URLs, in redirect, setUrl, setCacheKey and header values such as Location", .{}),
@@ -2790,7 +2916,9 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidNumberRange => "number range is empty or outside burrow.random(n)'s values or a session field's",
         error.InvalidSessionField => "no such session field",
         error.InvalidSessionValue => "a session field holds a plain decimal number from 0 to its max: 1 for a flag, 255 for an int8, 65535 for the int16",
-        error.NumberNotAvailable => "burrow.serverTxnCount() is only available in send_request and read_response",
+        error.NumberNotAvailable => "burrow.serverTxnCount() is only available in send_request and read_response, and burrow.nextHopPort() in send_request",
+        error.AddrNotAvailable => "burrow doesn't give rules the addresses of its connections to parents",
+        error.TxnTextNotAvailable => "burrow.fromUrl() and burrow.toUrl() are only available in remap, and burrow.nextHopHost() in send_request",
         error.InvalidStatus => "status code is outside 100-599",
         error.ConfigOutOfRange => "internal error: setting out of range",
         error.ConfigTypeMismatch => "the value does not match the setting's type",

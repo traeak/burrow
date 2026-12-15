@@ -86,11 +86,21 @@ plugin_adds: ?struct { name: []const u8, value: []const u8 } = null,
 /// Copies of values URL setters stored, freed with the host.
 url_values: std.ArrayList([]u8) = .empty,
 
-/// What clientAddr returns, by setIpSource's source: the connection's
+/// What addr(.client) returns, by setIpSource's source: the connection's
 /// address, the PROXY protocol header's and a plugin's verified one.
-client_addr: ?interp.ClientAddr = null,
-proxy_addr: ?interp.ClientAddr = null,
-plugin_addr: ?interp.ClientAddr = null,
+client_addr: ?interp.ConnAddr = null,
+proxy_addr: ?interp.ConnAddr = null,
+plugin_addr: ?interp.ConnAddr = null,
+/// What addr returns for the other addresses.
+local_addr: ?interp.ConnAddr = null,
+server_addr: ?interp.ConnAddr = null,
+outbound_addr: ?interp.ConnAddr = null,
+/// What txnText() returns, by plan.TxnText; null for text the
+/// transaction lacks.
+txn_texts: [@typeInfo(plan.TxnText).@"enum".field_names.len]?[]const u8 = @splat(null),
+/// Whether each control is on, by plan.HttpCntl, as httpCntl() reads it
+/// and setHttpCntl changes it.
+http_cntl_on: [@typeInfo(plan.HttpCntl).@"enum".field_names.len]bool = @splat(false),
 ip_source: plan.IpSource = .peer,
 /// Backs plugin_addr's text after setEffectiveAddress.
 effective_text: [64]u8 = undefined,
@@ -128,7 +138,7 @@ congestion_controls: std.ArrayList([]const u8) = .empty,
 lookup_key: ?[]const u8 = null,
 /// What txnNumber() returns, by plan.TxnNumber; null for one the
 /// transaction lacks.
-txn_numbers: [4]?u64 = .{ 7, 3, 1, 0 },
+txn_numbers: [@typeInfo(plan.TxnNumber).@"enum".field_names.len]?u64 = .{ 7, 3, 1, 0, 51234, 443, null, 0 },
 /// The client session's word of session fields, which a test can carry
 /// from one transaction's host to the next.
 session_word: u64 = 0,
@@ -428,28 +438,43 @@ pub fn urlSet(self: *MockHost, hdr: Hdr, url: Url, part: plan.UrlPart, value: []
     }
 }
 
-pub fn clientAddr(self: *MockHost) Error!?interp.ClientAddr {
+pub fn addr(self: *MockHost, which: plan.Addr) Error!?interp.ConnAddr {
     try self.tick();
-    return switch (self.ip_source) {
-        .peer => self.client_addr,
-        .proxy => self.proxy_addr,
-        .plugin => self.plugin_addr,
+    return switch (which) {
+        .client => switch (self.ip_source) {
+            .peer => self.client_addr,
+            .proxy => self.proxy_addr,
+            .plugin => self.plugin_addr,
+        },
+        .local => self.local_addr,
+        .server => self.server_addr,
+        .outbound => self.outbound_addr,
     };
 }
 
-pub fn setEffectiveAddress(self: *MockHost, addr: plan.Address) Error!void {
+pub fn txnText(self: *MockHost, which: plan.TxnText) Error!?[]const u8 {
+    try self.tick();
+    return self.txn_texts[@backingInt(which)];
+}
+
+pub fn httpCntl(self: *MockHost, cntl: plan.HttpCntl) Error!bool {
+    try self.tick();
+    return self.http_cntl_on[@backingInt(cntl)];
+}
+
+pub fn setEffectiveAddress(self: *MockHost, address: plan.Address) Error!void {
     try self.tick();
     var text: std.Io.Writer = .fixed(&self.effective_text);
-    if (addr.v4) {
-        text.print("{d}.{d}.{d}.{d}", .{ addr.bytes[0], addr.bytes[1], addr.bytes[2], addr.bytes[3] }) catch return error.HostFailure;
+    if (address.v4) {
+        text.print("{d}.{d}.{d}.{d}", .{ address.bytes[0], address.bytes[1], address.bytes[2], address.bytes[3] }) catch return error.HostFailure;
     } else {
-        const a: std.Io.net.Ip6Address = .{ .bytes = addr.bytes, .port = 0 };
+        const a: std.Io.net.Ip6Address = .{ .bytes = address.bytes, .port = 0 };
         text.print("{f}", .{a}) catch return error.HostFailure;
     }
     // Ip6Address formats as [address]:port.
     const written = text.buffered();
-    const shown = if (addr.v4) written else written[1 .. std.mem.lastIndexOfScalar(u8, written, ']') orelse written.len];
-    self.plugin_addr = .{ .v4 = addr.v4, .bytes = addr.bytes, .text = shown };
+    const shown = if (address.v4) written else written[1 .. std.mem.lastIndexOfScalar(u8, written, ']') orelse written.len];
+    self.plugin_addr = .{ .v4 = address.v4, .bytes = address.bytes, .text = shown };
     self.ip_source = .plugin;
 }
 
@@ -653,6 +678,7 @@ pub fn setOriginTimeout(self: *MockHost, kind: plan.OriginTimeout, ms: u32) Erro
 pub fn setHttpCntl(self: *MockHost, cntl: plan.HttpCntl, on: bool) Error!void {
     try self.tick();
     self.http_cntls.append(self.gpa, .{ cntl, on }) catch return error.HostFailure;
+    self.http_cntl_on[@backingInt(cntl)] = on;
 }
 
 pub fn setDebug(self: *MockHost) Error!void {

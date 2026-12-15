@@ -41,7 +41,8 @@
 //!   setBodyFrom(url, ?content_type) Error!void
 //!     (fetches url once the hook's rules finish, for the response's body;
 //!     a later call replaces an earlier one)
-//!   clientAddr() Error!?ClientAddr
+//!   addr(plan.Addr) Error!?ConnAddr          (null when the transaction has none)
+//!   txnText(plan.TxnText) Error!?[]const u8  (null when the transaction has none)
 //!   now() Error!i64                          (seconds since 1970, UTC)
 //!   cacheStatus() Error![]const u8           (one of plan.cache_statuses)
 //!   increment(index) Error!void              (adds 1 to the indexth counter)
@@ -51,9 +52,10 @@
 //!   setMark(u32) Error!void                  (sets SO_MARK on the client connection)
 //!   setCongestionControl([]const u8) Error!void (sets TCP_CONGESTION on the client connection)
 //!   setDebug() Error!void                    (turns on the transaction's debug flag)
-//!   setIpSource(plan.IpSource) Error!void   (where clientAddr takes the address from, from then on)
-//!   setEffectiveAddress(plan.Address) Error!void  (the verified address, and clientAddr's source)
+//!   setIpSource(plan.IpSource) Error!void   (where addr(.client) takes the address from, from then on)
+//!   setEffectiveAddress(plan.Address) Error!void  (the verified address, and addr(.client)'s source)
 //!   setHttpCntl(plan.HttpCntl, bool) Error!void
+//!   httpCntl(plan.HttpCntl) Error!bool       (whether the control is on)
 //!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
@@ -104,9 +106,9 @@ pub const RemapStatus = enum(c_int) {
     did_remap_stop = 3,
 };
 
-/// The address of the client's connection. An IPv4 client reached over IPv6
+/// One of the transaction's addresses. An IPv4 address reached over IPv6
 /// (::ffff:a.b.c.d) is given as IPv4, so IPv4 ranges match it.
-pub const ClientAddr = struct {
+pub const ConnAddr = struct {
     v4: bool,
     /// Network byte order; IPv4 uses the first 4 bytes.
     bytes: [16]u8,
@@ -341,10 +343,10 @@ fn Context(comptime Host: type) type {
                         // Literal tests are most conditions; one compare keeps
                         // them on the fast path.
                         const hit = if (@backingInt(c.match.kind) < @backingInt(plan_mod.MatchKind.regex) and
-                            @backingInt(std.meta.activeTag(c.subject)) < @backingInt(std.meta.Tag(Subject).client_ip))
+                            @backingInt(std.meta.activeTag(c.subject)) < @backingInt(std.meta.Tag(Subject).ip))
                             try self.evalCond(c.subject, c.match)
-                        else if (c.subject == .client_ip)
-                            try self.evalClientIp(c.match, c.capture)
+                        else if (c.subject == .ip)
+                            try self.evalIp(c.subject.ip, c.match, c.capture)
                         else
                             try self.evalSlow(c.subject, c.match, c.capture);
                         self.flag = hit != c.negate;
@@ -668,15 +670,16 @@ fn Context(comptime Host: type) type {
                     }
                     return matches(match, try self.host.method(try self.hdr(.client_request)), expected);
                 },
-                // execute sends these to evalClientIp and evalSlow.
-                .client_ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state => return error.InvalidPlan,
+                // execute sends these to evalIp and evalSlow.
+                .ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state, .txn_text => return error.InvalidPlan,
             }
         }
 
-        /// A test of the client address, apart from evalCond for the same
-        /// reason as evalSlow. A client with no address matches nothing.
-        noinline fn evalClientIp(self: *Self, match: Match, capture: plan_mod.CaptureId) Error!bool {
-            const addr = (try self.host.clientAddr()) orelse return false;
+        /// A test of one of the transaction's addresses, apart from
+        /// evalCond for the same reason as evalSlow. An address the
+        /// transaction lacks matches nothing.
+        noinline fn evalIp(self: *Self, which: plan_mod.Addr, match: Match, capture: plan_mod.CaptureId) Error!bool {
+            const addr = (try self.host.addr(which)) orelse return false;
             switch (match.kind) {
                 .cidr => {
                     if (self.plan.cidr_lists.len <= match.value) {
@@ -730,7 +733,14 @@ fn Context(comptime Host: type) type {
                     }
                     return self.testText(match, capture, false, value);
                 },
-                .client_ip => return error.InvalidPlan,
+                .txn_text => |which| {
+                    const value = (try self.host.txnText(which)) orelse return false;
+                    if (match.kind == .exists) {
+                        return true;
+                    }
+                    return self.testText(match, capture, false, value);
+                },
+                .ip => return error.InvalidPlan,
             }
         }
 
@@ -901,8 +911,11 @@ fn Context(comptime Host: type) type {
                         }
                         len += n;
                     },
-                    .client_ip => if (try self.host.clientAddr()) |addr| {
+                    .ip => |which| if (try self.host.addr(which)) |addr| {
                         try self.appendFromMessage(&len, addr.text);
+                    },
+                    .txn_text => |which| if (try self.host.txnText(which)) |text| {
+                        try self.appendFromMessage(&len, text);
                     },
                     .state => |i| if (try self.host.stateGet(i)) |stored| {
                         try self.appendFromMessage(&len, stored);
@@ -928,6 +941,7 @@ fn Context(comptime Host: type) type {
                 .random => |limit| if (limit == 0) error.InvalidPlan else try self.host.random(limit),
                 .session => |f| try self.host.sessionGet(f),
                 .state => |i| stateNumber(try self.host.stateGet(i)),
+                .http_cntl => |c| @intFromBool(try self.host.httpCntl(c)),
             };
         }
 
@@ -1249,7 +1263,7 @@ fn matches(match: Match, subject: []const u8, expected: []const u8) bool {
         .prefix => if (match.nocase) std.ascii.startsWithIgnoreCase(subject, expected) else std.mem.startsWith(u8, subject, expected),
         .suffix => if (match.nocase) std.ascii.endsWithIgnoreCase(subject, expected) else std.mem.endsWith(u8, subject, expected),
         .contains => if (match.nocase) contains(subject, expected, true) else contains(subject, expected, false),
-        // testSubject, evalClientIp and inSet handle these and never get here.
+        // testSubject, evalIp and inSet handle these and never get here.
         .regex, .cidr, .one_of => false,
     };
 }

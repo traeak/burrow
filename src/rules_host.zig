@@ -335,6 +335,14 @@ pub const Host = struct {
     url: ?*ClientUrl = null,
     request_method: []const u8 = "",
     client_ip: ?remap.Ip = null,
+    /// The client connection's port.
+    client_port: ?u16 = null,
+    /// The remap rule's source and target URLs (its `from` and its first
+    /// parent), for `fromUrl` and `toUrl`.
+    from_url: ?ClientUrl = null,
+    to_url: ?ClientUrl = null,
+    /// The parent a `send_request` sends to.
+    next_hop: ?struct { host: []const u8, port: u16 } = null,
     /// Seconds since 1970.
     now_s: i64,
     /// One of `plan.cache_statuses`.
@@ -391,6 +399,8 @@ pub const Host = struct {
     file: ?*const File = null,
     positions: []const loader.Position = &.{},
     client_text: [64]u8 = undefined,
+    /// A remap URL's port, in decimal, for `txnText`.
+    port_text: [5]u8 = undefined,
 
     pub const Error = error{HostFailure};
     pub const Hdr = Target;
@@ -542,20 +552,22 @@ pub const Host = struct {
 
     /// `clientIp()` gives it from here on, in this hook and the request's
     /// later ones.
-    pub fn setEffectiveAddress(h: *Host, addr: plan.Address) Error!void {
-        const ip: remap.Ip = if (addr.v4) .fromV4(addr.bytes[0..4].*) else .{ .bytes = addr.bytes };
+    pub fn setEffectiveAddress(h: *Host, address: plan.Address) Error!void {
+        const ip: remap.Ip = if (address.v4) .fromV4(address.bytes[0..4].*) else .{ .bytes = address.bytes };
         h.client_ip = ip;
         if (h.effective_ip) |e| e.* = ip;
     }
 
-    pub fn clientAddr(h: *Host) Error!?interp.ClientAddr {
+    /// Only the client's: `checkBurrow` refuses the others.
+    pub fn addr(h: *Host, which: plan.Addr) Error!?interp.ConnAddr {
+        if (which != .client) return null;
         const ip = h.client_ip orelse return null;
-        var addr: interp.ClientAddr = .{ .v4 = false, .bytes = ip.bytes, .text = "" };
+        var got: interp.ConnAddr = .{ .v4 = false, .bytes = ip.bytes, .text = "" };
         const mapped = std.mem.eql(u8, ip.bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
         var w: std.Io.Writer = .fixed(&h.client_text);
         if (mapped) {
-            addr.v4 = true;
-            @memcpy(addr.bytes[0..4], ip.bytes[12..16]);
+            got.v4 = true;
+            @memcpy(got.bytes[0..4], ip.bytes[12..16]);
             const a = std.Io.net.Ip4Address{ .bytes = ip.bytes[12..16].*, .port = 0 };
             w.print("{f}", .{a}) catch return error.HostFailure;
             // Ip4Address formats with its port.
@@ -571,8 +583,8 @@ pub const Host = struct {
                 w.end = close - 1;
             }
         }
-        addr.text = w.buffered();
-        return addr;
+        got.text = w.buffered();
+        return got;
     }
 
     pub fn now(h: *Host) Error!i64 {
@@ -595,6 +607,33 @@ pub const Host = struct {
             .session_id => h.session_id,
             .txn_count => h.txn_count,
             .server_txn_count => h.server_txn_count,
+            .client_port => if (h.client_port) |p| p else null,
+            .next_hop_port => if (h.next_hop) |n| n.port else null,
+            // Every request burrow runs rules on is a client's: a
+            // `setBodyFrom` fetch runs none.
+            .internal => 0,
+            // `checkBurrow` refuses it.
+            .local_port => null,
+        };
+    }
+
+    /// The remap rule's URLs and the parent `send_request` sends to;
+    /// `checkBurrow` refuses the rest.
+    pub fn txnText(h: *Host, which: plan.TxnText) Error!?[]const u8 {
+        if (which == .next_hop_host) return if (h.next_hop) |n| n.host else null;
+        if (!which.isRemapUrl()) return null;
+        const to = @backingInt(plan.TxnText.to_scheme) <= @backingInt(which);
+        const u = (if (to) h.to_url else h.from_url) orelse return null;
+        const first = if (to) plan.TxnText.to_scheme else plan.TxnText.from_scheme;
+        return switch (@backingInt(which) - @backingInt(first)) {
+            0 => u.scheme,
+            1 => u.host,
+            2 => blk: {
+                const port: u16 = if (u.port != 0) u.port else if (std.ascii.eqlIgnoreCase(u.scheme, "https")) 443 else 80;
+                break :blk std.fmt.bufPrint(&h.port_text, "{d}", .{port}) catch return error.HostFailure;
+            },
+            3 => u.path,
+            else => u.query,
         };
     }
 
@@ -672,6 +711,17 @@ pub const Host = struct {
     }
 
     /// Only the controls `checkBurrow` lets a rules file have.
+    /// The controls burrow keeps; `checkBurrow` refuses the others.
+    pub fn httpCntl(h: *Host, cntl: plan.HttpCntl) Error!bool {
+        const flag = switch (cntl) {
+            .logging => h.logging,
+            .txn_debug => h.debug,
+            .server_no_store => h.no_store,
+            .intercept_retry, .resp_cacheable, .req_cacheable, .skip_remap => return error.HostFailure,
+        };
+        return if (flag) |f| f.* else error.HostFailure;
+    }
+
     pub fn setHttpCntl(h: *Host, cntl: plan.HttpCntl, on: bool) Error!void {
         const flag = switch (cntl) {
             .logging => h.logging,
@@ -1064,12 +1114,12 @@ test "setEffectiveAddress becomes clientIp, and is kept for the request" {
     defer arena_state.deinit();
     var effective: ?remap.Ip = null;
     var host: Host = .{ .arena = arena_state.allocator(), .now_s = 0, .client_ip = .fromV4(.{ 192, 0, 2, 7 }), .effective_ip = &effective };
-    try std.testing.expectEqualStrings("192.0.2.7", (try host.clientAddr()).?.text);
+    try std.testing.expectEqualStrings("192.0.2.7", (try host.addr(.client)).?.text);
     try host.setEffectiveAddress(plan.parseAddress("198.51.100.9").?);
-    try std.testing.expectEqualStrings("198.51.100.9", (try host.clientAddr()).?.text);
+    try std.testing.expectEqualStrings("198.51.100.9", (try host.addr(.client)).?.text);
     try std.testing.expectEqual(remap.Ip.fromV4(.{ 198, 51, 100, 9 }), effective.?);
     try host.setEffectiveAddress(plan.parseAddress("2001:db8::9").?);
-    try std.testing.expectEqualStrings("2001:db8::9", (try host.clientAddr()).?.text);
+    try std.testing.expectEqualStrings("2001:db8::9", (try host.addr(.client)).?.text);
 }
 
 test "setOriginTimeout keeps each timeout the rules set" {
@@ -1117,6 +1167,61 @@ test "setHttpCntl sets the request's flags burrow has" {
     try std.testing.expectError(error.HostFailure, host.setHttpCntl(.req_cacheable, true));
 }
 
+test "rules read the client's port, the remap rule's URLs, the parent and the controls" {
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, "conn.zig",
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Conn", .{ req.clientIp(), "|", req.clientPort() });
+        \\    req.setHeader("X-From", .{ burrow.fromUrl(.scheme), "://", burrow.fromUrl(.host), ":", burrow.fromUrl(.port), "/", burrow.fromUrl(.path) });
+        \\    req.setHeader("X-To", .{ burrow.toUrl(.host), ":", burrow.toUrl(.port), "/", burrow.toUrl(.path), "?", burrow.toUrl(.query) });
+        \\    if (burrow.httpCntl(.logging) and !burrow.isInternal()) {
+        \\        req.setHeader("X-Logged", "1");
+        \\    }
+        \\}
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    sreq.setHeader("X-Next-Hop", .{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer f.destroy(a);
+    const set: Set = .{ .steps = &.{.{ .file = f }} };
+
+    const LOGGED = true;
+    const UNLOGGED = false;
+    for ([_]struct { logging: bool, logged: bool }{ .{ .logging = LOGGED, .logged = true }, .{ .logging = UNLOGGED, .logged = false } }) |case| {
+        var logging = case.logging;
+        var req = try Msg.init(arena, &.{}, 0);
+        var host: Host = .{
+            .arena = arena,
+            .now_s = 0,
+            .client_ip = .fromV4(.{ 192, 0, 2, 7 }),
+            .client_port = 51234,
+            .from_url = ClientUrl.parse("http://www.example.com/app/"),
+            .to_url = ClientUrl.parse("https://origin.example.com/base?k=v"),
+            .logging = &logging,
+        };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        try std.testing.expectEqual(Outcome.done, run(set, .remap, &host));
+        const out = try req.fields(arena);
+        try std.testing.expectEqualStrings("192.0.2.7|51234", out[0].value);
+        try std.testing.expectEqualStrings("http://www.example.com:80/app/", out[1].value);
+        try std.testing.expectEqualStrings("origin.example.com:443/base?k=v", out[2].value);
+        try std.testing.expectEqual(case.logged, out.len == 4);
+    }
+
+    var sreq = try Msg.init(arena, &.{}, 0);
+    var host: Host = .{ .arena = arena, .now_s = 0, .next_hop = .{ .host = "10.0.0.5", .port = 8080 } };
+    host.msgs[@backingInt(Target.server_request)] = &sreq;
+    try std.testing.expectEqual(Outcome.done, run(set, .send_request, &host));
+    try std.testing.expectEqualStrings("10.0.0.5:8080", (try sreq.fields(arena))[0].value);
+}
+
 test "burrow refuses what it cannot run" {
     const a = std.testing.allocator;
     var registry: stats.RuleCounters = .init(a);
@@ -1142,6 +1247,16 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setPluginCntl(.inbound_ip_source, .proxy);\n}", .msg = "reads no PROXY protocol header" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    burrow.setPluginCntl(.inbound_ip_source, .plugin);\n}", .msg = "no plugin can verify" },
         .{ .src = "pub fn send_request(sreq: burrow.ServerRequest) void {\n    burrow.setOriginTimeout(.inactive, 100);\n}", .msg = "set it in remap" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", req.localIp());\n}", .msg = "its own address" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.localIp().inCidr(\"10.0.0.0/8\")) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", .msg = "its own address" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", req.localPort());\n}", .msg = "its own port" },
+        .{ .src = "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setHeader(\"X\", burrow.serverIp());\n}", .msg = "connections to parents" },
+        .{ .src = "pub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setHeader(\"X\", burrow.outboundIp());\n}", .msg = "connections to parents" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", req.protocolStack());\n}", .msg = "client's protocols" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", burrow.nextHopStrategy());\n}", .msg = "no next-hop strategies" },
+        .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setHeader(\"X\", burrow.nextHopHost());\n}", .msg = "only in send_request" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    if (burrow.nextHopPort().eql(80)) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", .msg = "only in send_request" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    if (burrow.httpCntl(.skip_remap)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", .msg = "keeps only the .logging" },
     };
     for (cases) |c| {
         var diag: loader.Diagnostic = .{};

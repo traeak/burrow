@@ -44,6 +44,7 @@ tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
 tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
+tools/check-rules-conn.sh          # rules' reads of connections and the remap rule
 ```
 
 The checks run burrow as it would run (io_uring); `BURROW_IO=threaded`

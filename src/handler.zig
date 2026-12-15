@@ -305,6 +305,7 @@ pub const Handler = struct {
             .txn_id = h.next_txn_id.fetchAdd(1, .monotonic),
             .session_id = client.session_id,
             .txn_count = client.requests,
+            .client_port = client.address.getPort(),
         };
         // Every request with a response, early refusals (400, 408, 413)
         // included.
@@ -455,6 +456,8 @@ const Request = struct {
     /// run on it.
     rules_failed: bool = false,
     client_ip: ?remap.Ip = null,
+    /// The client connection's port, for the rules.
+    client_port: ?u16 = null,
     /// The client request and its URL as the rules see them, made at the
     /// first hook that runs.
     rules_req: ?*rules_host.Msg = null,
@@ -1725,6 +1728,7 @@ const Request = struct {
             .arena = r.arena,
             .request_method = r.method,
             .client_ip = r.effective_ip orelse r.client_ip,
+            .client_port = r.client_port,
             .effective_ip = &r.effective_ip,
             .now_s = r.now,
             .cache_status = r.cache_status,
@@ -1759,6 +1763,9 @@ const Request = struct {
     /// for, and the cache key), set the cache key, or answer it.
     fn remapHook(r: *Request, rule: *const remap.Rule) !RemapOutcome {
         var host = try r.rulesHost();
+        // Only remap may read them.
+        host.from_url = rules_host.ClientUrl.parse(rule.from);
+        host.to_url = rules_host.ClientUrl.parse(rule.to[0].url);
         const req = r.rules_req.?;
         const url = r.rules_url.?;
         if (rules_host.run(r.rule_set, .remap, &host) == .failed) {
@@ -1816,6 +1823,9 @@ const Request = struct {
     fn sendRequestHook(r: *Request, uri: []const u8, fields: []const Field, conn_uses: u32) !SendRequest {
         var host = try r.rulesHost();
         host.server_txn_count = conn_uses;
+        if (rules_host.ClientUrl.parse(uri)) |u| {
+            host.next_hop = .{ .host = u.host, .port = if (u.port != 0) u.port else if (std.ascii.eqlIgnoreCase(u.scheme, "https")) 443 else 80 };
+        }
         const authority = authorityOf(uri);
         var with_host: std.ArrayList(Field) = try .initCapacity(r.arena, fields.len + 1);
         with_host.appendAssumeCapacity(.{ .name = "Host", .value = authority });

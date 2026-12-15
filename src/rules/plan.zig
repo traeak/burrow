@@ -484,8 +484,10 @@ pub const Part = union(enum) {
     method,
     /// A group a regex condition captured into slot.
     capture: struct { slot: u8, group: u8 },
-    /// The client's address as text, or "" when it has none.
-    client_ip,
+    /// One of the transaction's addresses as text, or "" when it has none.
+    ip: Addr,
+    /// Text about the transaction, or "" when it has none; see TxnText.
+    txn_text: TxnText,
     /// The client request URL's query appended as header_rewrite's [QSA]
     /// does: "?" and the query, or "&" and the query when the value built
     /// so far has a '?', or nothing when there is no query.
@@ -536,13 +538,13 @@ pub const ConfigSet = struct {
 /// What a condition reads. Conditions only read; the result goes to the
 /// interpreter's condition flag, which jump_if_true/jump_if_false test.
 /// What a condition tests. The interpreter's fast path takes the subjects
-/// before client_ip, so they must stay first.
+/// before ip, so they must stay first.
 pub const Subject = union(enum) {
     header: FieldRef,
     url: UrlPart,
     method,
-    /// The address of the client's connection; every hook can read it.
-    client_ip,
+    /// One of the transaction's addresses; one it lacks matches nothing.
+    ip: Addr,
     /// A header or URL part percent-decoded once; see percentDecode. Not for
     /// exists, which decoding doesn't change.
     header_decoded: FieldRef,
@@ -558,6 +560,8 @@ pub const Subject = union(enum) {
     /// The nth state the rule set declared; one the request hasn't set
     /// doesn't exist.
     state: u16,
+    /// Text about the transaction; text it lacks matches nothing.
+    txn_text: TxnText,
 };
 
 /// What cacheStatus() reads, as header_rewrite's CACHE names it: the cache
@@ -580,8 +584,8 @@ pub fn cacheStatusAvailable(hook: Hook) bool {
     return hook == .send_request or hook == .read_response or hook == .send_response;
 }
 
-/// A count or id about the transaction and its connections, which core
-/// keeps.
+/// A number about the transaction and its connections that core keeps:
+/// an id, a count, a port, or 0 or 1 for whether something holds.
 pub const TxnNumber = enum(u8) {
     /// Core's id for the transaction, unique while traffic_server runs.
     txn_id,
@@ -594,6 +598,16 @@ pub const TxnNumber = enum(u8) {
     /// this one: 0 on a new connection. Only send_request and
     /// read_response have one.
     server_txn_count,
+    /// The client's port, from the source IpSource chose, as the client
+    /// address is.
+    client_port,
+    /// Traffic Server's port that the client connected to.
+    local_port,
+    /// The next hop's port, once Traffic Server picks it.
+    next_hop_port,
+    /// 1 for a request Traffic Server or a plugin made itself
+    /// (TSHttpTxnIsInternal), 0 for a client's.
+    internal,
 };
 
 /// A field of the client session's word, a number every transaction on the
@@ -658,14 +672,20 @@ pub const Number = union(enum) {
     /// STATE-INT8 is tested: 0 while unset, and no number, so no range
     /// holds it, when the text isn't one.
     state: u16,
+    /// 1 while the control is on, 0 while it is off.
+    http_cntl: HttpCntl,
 };
 
 /// Whether a hook can read number: the origin connection's count only
 /// where the transaction has one.
 pub fn numberAvailable(hook: Hook, number: Number) bool {
     return switch (number) {
-        .txn => |t| t != .server_txn_count or hook == .send_request or hook == .read_response,
-        .random, .session, .state => true,
+        .txn => |t| switch (t) {
+            .server_txn_count => hook == .send_request or hook == .read_response,
+            .next_hop_port => originAvailable(hook),
+            else => true,
+        },
+        .random, .session, .state, .http_cntl => true,
     };
 }
 
@@ -931,7 +951,7 @@ pub fn subjectRead(subject: Subject) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |part| if (part == .port) null else .{ .url = part },
         .query_param, .query_param_decoded => .{ .url = .query },
-        .method, .client_ip, .cookie, .cache_status, .state => null,
+        .method, .ip, .cookie, .cache_status, .state, .txn_text => null,
     };
 }
 
@@ -941,7 +961,7 @@ pub fn partRead(part: Part) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
         .query_param, .query_param_decoded, .query_suffix, .sorted_query => .{ .url = .query },
-        .literal, .cookie, .method, .capture, .client_ip, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
+        .literal, .cookie, .method, .capture, .ip, .txn_text, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
     };
 }
 
@@ -1168,6 +1188,8 @@ pub const ValidationError = error{
     InvalidTimeRange,
     InvalidNumberRange,
     NumberNotAvailable,
+    AddrNotAvailable,
+    TxnTextNotAvailable,
     InvalidStatus,
     ConfigOutOfRange,
     ConfigTypeMismatch,
@@ -1231,6 +1253,87 @@ pub const IpSource = enum(u8) {
     /// (TSHttpTxnVerifiedAddrSet).
     plugin = 2,
 };
+
+/// One of the transaction's addresses, as header_rewrite's IP names them.
+pub const Addr = enum(u8) {
+    /// The client's, from the source IpSource chose.
+    client = 0,
+    /// Traffic Server's address that the client connected to.
+    local = 1,
+    /// The origin's, or the parent's when one is used.
+    server = 2,
+    /// Traffic Server's address on its connection to the origin.
+    outbound = 3,
+};
+
+/// Whether hook comes after Traffic Server picks the origin, so the
+/// transaction can have an origin address and a next hop.
+pub fn originAvailable(hook: Hook) bool {
+    return hook == .send_request or hook == .read_response or hook == .send_response;
+}
+
+/// Whether hook can read addr: the origin's side only once it is picked.
+pub fn addrAvailable(addr: Addr, hook: Hook) bool {
+    return switch (addr) {
+        .client, .local => true,
+        .server, .outbound => originAvailable(hook),
+    };
+}
+
+/// Text about the transaction that core keeps, as header_rewrite's INBOUND,
+/// NEXT-HOP, FROM-URL and TO-URL give it.
+pub const TxnText = enum(u8) {
+    /// The client connection's protocol tags, the HTTP version first,
+    /// joined by ',', as "h2,tls/1.3,tcp,ipv4".
+    protocol_stack = 0,
+    /// The name of the next hop: the parent or origin Traffic Server picked.
+    next_hop_host = 1,
+    /// The name of the transaction's next-hop strategy; none without one.
+    next_hop_strategy = 2,
+    /// Parts of the remap rule's source URL, as its from URL gives them;
+    /// the port in decimal.
+    from_scheme = 3,
+    from_host = 4,
+    from_port = 5,
+    from_path = 6,
+    from_query = 7,
+    /// The same parts of the remap rule's target URL.
+    to_scheme = 8,
+    to_host = 9,
+    to_port = 10,
+    to_path = 11,
+    to_query = 12,
+
+    /// The remap rule's URL part, from its source URL or its target.
+    pub fn remapUrl(to: bool, part: UrlPart) TxnText {
+        const first: u8 = if (to) @backingInt(TxnText.to_scheme) else @backingInt(TxnText.from_scheme);
+        const offset: u8 = switch (part) {
+            .scheme => 0,
+            .host => 1,
+            .port => 2,
+            .path => 3,
+            .query => 4,
+        };
+        return @fromBackingInt(@intCast(first + offset));
+    }
+
+    /// Whether the text is one of the remap rule's URLs'.
+    pub fn isRemapUrl(text: TxnText) bool {
+        return @backingInt(TxnText.from_scheme) <= @backingInt(text);
+    }
+};
+
+/// Whether hook can read text: the remap rule's URLs only in remap, and
+/// the next hop once it is picked.
+pub fn txnTextAvailable(text: TxnText, hook: Hook) bool {
+    if (text.isRemapUrl()) {
+        return hook == .remap;
+    }
+    return switch (text) {
+        .next_hop_host => originAvailable(hook),
+        else => true,
+    };
+}
 
 /// A transaction control core keeps for plugins (TSHttpCntlType), named as
 /// header_rewrite's set-http-cntl names it. The values are core's.
@@ -1361,7 +1464,7 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                     }
                 },
                 .cidr => {
-                    if (c.subject != .client_ip or plan.cidr_lists.len <= c.match.value) {
+                    if (c.subject != .ip or plan.cidr_lists.len <= c.match.value) {
                         return error.InvalidCidr;
                     }
                     for (plan.cidr_lists[c.match.value]) |range| {
@@ -1763,7 +1866,13 @@ fn validateSubject(plan: Plan, subject: Subject) ValidationError!void {
             }
             try validateHeaderName(try string(plan, h.name));
         },
-        .url, .url_decoded, .method, .client_ip => {},
+        .url, .url_decoded, .method => {},
+        .ip => |addr| if (!addrAvailable(addr, plan.hook)) {
+            return error.AddrNotAvailable;
+        },
+        .txn_text => |text| if (!txnTextAvailable(text, plan.hook)) {
+            return error.TxnTextNotAvailable;
+        },
         .cookie => |c| try validateCookieRef(plan, c.target, c.name),
         .query_param, .query_param_decoded => |name| try validateQueryName(plan, name),
         .cache_status => if (!cacheStatusAvailable(plan.hook)) {
@@ -1839,7 +1948,13 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         },
         .cookie => |c| try validateCookieRef(plan, c.target, c.name),
         .query_param, .query_param_decoded => |name| try validateQueryName(plan, name),
-        .url, .url_decoded, .method, .client_ip, .query_suffix, .sorted_query => {},
+        .url, .url_decoded, .method, .query_suffix, .sorted_query => {},
+        .ip => |addr| if (!addrAvailable(addr, plan.hook)) {
+            return error.AddrNotAvailable;
+        },
+        .txn_text => |text| if (!txnTextAvailable(text, plan.hook)) {
+            return error.TxnTextNotAvailable;
+        },
         .capture => |c| try validateCapturePart(c.slot, c.group),
         .cache_status, .cache_key => if (!cacheStatusAvailable(plan.hook)) {
             return error.CacheStatusNotAvailable;
@@ -2346,6 +2461,67 @@ test "validate checks number ranges and where the origin count is read" {
     const state = [_]Op{.{ .number_in = .{ .number = .{ .state = 1 }, .lo = 0, .hi = 3 } }};
     try validate(.{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 2 }, &diag);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 1 }, 0);
+}
+
+test "validate reads the origin's side only once it is picked, and the remap rule's URLs only in remap" {
+    const Case = struct {
+        description: []const u8,
+        subject: Subject,
+        hook: Hook,
+        expected: ?ValidationError,
+    };
+    const cases = [_]Case{
+        .{ .description = "client address in remap", .subject = .{ .ip = .client }, .hook = .remap, .expected = null },
+        .{ .description = "local address in send_response", .subject = .{ .ip = .local }, .hook = .send_response, .expected = null },
+        .{ .description = "origin address in send_request", .subject = .{ .ip = .server }, .hook = .send_request, .expected = null },
+        .{ .description = "origin address in remap", .subject = .{ .ip = .server }, .hook = .remap, .expected = error.AddrNotAvailable },
+        .{ .description = "outbound address in read_request", .subject = .{ .ip = .outbound }, .hook = .read_request, .expected = error.AddrNotAvailable },
+        .{ .description = "protocol stack in read_request", .subject = .{ .txn_text = .protocol_stack }, .hook = .read_request, .expected = null },
+        .{ .description = "strategy in remap", .subject = .{ .txn_text = .next_hop_strategy }, .hook = .remap, .expected = null },
+        .{ .description = "next hop in send_response", .subject = .{ .txn_text = .next_hop_host }, .hook = .send_response, .expected = null },
+        .{ .description = "next hop in remap", .subject = .{ .txn_text = .next_hop_host }, .hook = .remap, .expected = error.TxnTextNotAvailable },
+        .{ .description = "from URL in remap", .subject = .{ .txn_text = .from_host }, .hook = .remap, .expected = null },
+        .{ .description = "to URL in send_request", .subject = .{ .txn_text = .to_path }, .hook = .send_request, .expected = error.TxnTextNotAvailable },
+    };
+    const strings = [_][]const u8{"v"};
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        const cond = [_]Op{.{ .cond = .{ .subject = c.subject, .match = .{ .kind = .equals, .value = 0 } } }};
+        const parts = [_]Part{switch (c.subject) {
+            .ip => |which| .{ .ip = which },
+            .txn_text => |which| .{ .txn_text = which },
+            else => unreachable,
+        }};
+        const set = [_]Op{.{ .set_header = .{ .target = .client_request, .name = 0, .value = .{ .start = 0, .len = 1 } } }};
+        if (c.expected) |err| {
+            try expectInvalid(err, .{ .hook = c.hook, .ops = &cond, .strings = &strings, .parts = &.{} }, 0);
+        } else {
+            var diag: Diagnostic = .{};
+            try validate(.{ .hook = c.hook, .ops = &cond, .strings = &strings, .parts = &.{} }, &diag);
+        }
+        // In a value only remap and read_request can set the client
+        // request's headers, which the check needs.
+        if (c.hook == .remap or c.hook == .read_request) {
+            if (c.expected) |err| {
+                try expectInvalid(err, .{ .hook = c.hook, .ops = &set, .strings = &strings, .parts = &parts }, 0);
+            } else {
+                var diag: Diagnostic = .{};
+                try validate(.{ .hook = c.hook, .ops = &set, .strings = &strings, .parts = &parts }, &diag);
+            }
+        }
+    }
+
+    // A range of addresses is only for an address.
+    const cidrs = [_][]const Cidr{&.{.{ .v4 = true, .bytes = @splat(0), .prefix = 8 }}};
+    const local_cidr = [_]Op{.{ .cond = .{ .subject = .{ .ip = .local }, .match = .{ .kind = .cidr, .value = 0 } } }};
+    var diag: Diagnostic = .{};
+    try validate(.{ .hook = .remap, .ops = &local_cidr, .strings = &.{}, .parts = &.{}, .cidr_lists = &cidrs }, &diag);
+    const stack_cidr = [_]Op{.{ .cond = .{ .subject = .{ .txn_text = .protocol_stack }, .match = .{ .kind = .cidr, .value = 0 } } }};
+    try expectInvalid(error.InvalidCidr, .{ .hook = .remap, .ops = &stack_cidr, .strings = &.{}, .parts = &.{}, .cidr_lists = &cidrs }, 0);
+
+    const next_hop_port = [_]Op{.{ .number_in = .{ .number = .{ .txn = .next_hop_port }, .lo = 80, .hi = 80 } }};
+    try validate(.{ .hook = .send_response, .ops = &next_hop_port, .strings = &.{}, .parts = &.{} }, &diag);
+    try expectInvalid(error.NumberNotAvailable, .{ .hook = .remap, .ops = &next_hop_port, .strings = &.{}, .parts = &.{} }, 0);
 }
 
 test "validate bounds states by the states declared, in any hook" {

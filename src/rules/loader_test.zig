@@ -578,13 +578,13 @@ test "repeating any allowed token pattern in any position cannot overflow the st
     // case, nesting .{ to the limit, needs up to 256 KiB in ReleaseSafe
     // and 384-512 KiB in Debug, against ATS's 1 MiB thread stacks.
     const units = [_][]const u8{
-        "(",               ")",               "{",                 "}",          "!",                               ".",                               ",",                                             ";",
-        ":",               "=",               "a ",                "\"s\"",      "1 ",                              "@import",                         "and ",                                          "or ",
-        "if ",             "else ",           "const ",            "pub ",       "fn ",                             "/// d\n",                         "//! d\n",                                       "a.",
-        ".{",              "a(",              "a.b(",              "x: ",        "a = ",                            "!(",                              "(!",                                            "a and ",
-        "a or ",           ".{.",             "@import(",          "a: {",       "{a: ",                            "x = .{",                          ".a = ",                                         "a.b.c",
-        "a()(",            "a()",             ".a",                "= =",        "a!",                              "!a",                              "a.b().c(",                                      "if (a) ",
-        "else {",          "fn () ",          "a: ",               "({",         "{(",                              ".{ .{",                           "a(.{",                                          "if (a) {",
+        "(",               ")",               "{",                 "}",          "!",                               ".",                               ",",                                                ";",
+        ":",               "=",               "a ",                "\"s\"",      "1 ",                              "@import",                         "and ",                                             "or ",
+        "if ",             "else ",           "const ",            "pub ",       "fn ",                             "/// d\n",                         "//! d\n",                                          "a.",
+        ".{",              "a(",              "a.b(",              "x: ",        "a = ",                            "!(",                              "(!",                                               "a and ",
+        "a or ",           ".{.",             "@import(",          "a: {",       "{a: ",                            "x = .{",                          ".a = ",                                            "a.b.c",
+        "a()(",            "a()",             ".a",                "= =",        "a!",                              "!a",                              "a.b().c(",                                         "if (a) ",
+        "else {",          "fn () ",          "a: ",               "({",         "{(",                              ".{ .{",                           "a(.{",                                             "if (a) {",
         "else if (a) {} ", "if (a) {} else ", "pub fn x() void {", "const a = ", "req.header(\"A\").exists() and ", "!req.header(\"A\").exists() or ", "pub fn remap(req: burrow.ClientRequest) void {} ",
     };
     const hdr = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
@@ -1068,8 +1068,8 @@ test "patterns and captures are checked when the rules load" {
     }
 }
 
-fn v4Client(a: u8, b: u8, c: u8, d: u8, text: []const u8) interp.ClientAddr {
-    var addr: interp.ClientAddr = .{ .v4 = true, .bytes = @splat(0), .text = text };
+fn v4Client(a: u8, b: u8, c: u8, d: u8, text: []const u8) interp.ConnAddr {
+    var addr: interp.ConnAddr = .{ .v4 = true, .bytes = @splat(0), .text = text };
     addr.bytes[0..4].* = .{ a, b, c, d };
     return addr;
 }
@@ -1101,8 +1101,8 @@ test "clientIp: ranges, text tests and values" {
     defer rules.deinit();
     var buf: [2][]const u8 = undefined;
 
-    const Case = struct { addr: ?interp.ClientAddr, internal: bool, private: bool, ten: bool, client: []const u8 };
-    var v6: interp.ClientAddr = .{ .v4 = false, .bytes = @splat(0), .text = "2001:db8::1" };
+    const Case = struct { addr: ?interp.ConnAddr, internal: bool, private: bool, ten: bool, client: []const u8 };
+    var v6: interp.ConnAddr = .{ .v4 = false, .bytes = @splat(0), .text = "2001:db8::1" };
     v6.bytes[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
     v6.bytes[15] = 1;
     var v6_out = v6;
@@ -1270,10 +1270,318 @@ test "clientIp and inCidr are checked when the rules load" {
         .{ head ++ "if (req.clientIp().inCidr(\"fe80::1%eth0\")) {}\n}", 3, "is not an address range" },
         .{ head ++ "if (req.clientIp().inCidr(.{})) {}\n}", 3, "inCidr needs at least one range" },
         .{ head ++ "if (req.clientIp().inCidr(.{ \"10.0.0.0/8\", req.path() })) {}\n}", 3, "a range is a string literal" },
-        .{ head ++ "if (req.path().inCidr(\"10.0.0.0/8\")) {}\n}", 3, "inCidr() applies to clientIp()" },
+        .{ head ++ "if (req.path().inCidr(\"10.0.0.0/8\")) {}\n}", 3, "inCidr() applies to an address" },
         .{ head ++ "if (req.clientIp().exists()) {}\n}", 3, "exists() applies to header(...)" },
         .{ head ++ "if (req.clientIp(\"x\").eql(\"1\")) {}\n}", 3, "takes 0 argument(s)" },
         .{ "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"X\", resp.clientIp());\n}", 3, "clientIp() is only available on the client request" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "localIp, serverIp and outboundIp: ranges and values, and nothing when the transaction lacks one" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.localIp().inCidr("10.0.0.0/8")) {
+        \\        req.setHeader("X-Local-Ten", "1");
+        \\    }
+        \\    req.setHeader("X-Local", .{ "ip=", req.localIp() });
+        \\}
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    if (burrow.serverIp().inCidr("192.0.2.0/24")) {
+        \\        sreq.setHeader("X-Doc-Origin", "1");
+        \\    }
+        \\    sreq.setHeader("X-Addrs", .{ burrow.serverIp(), "/", burrow.outboundIp() });
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (burrow.serverIp().startsWith("192.0.2.")) {
+        \\        resp.setHeader("X-From-Origin", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const Case = struct {
+        description: []const u8,
+        local: ?interp.ConnAddr,
+        server: ?interp.ConnAddr,
+        outbound: ?interp.ConnAddr,
+        local_header: []const u8,
+        local_ten: bool,
+        addrs_header: []const u8,
+        doc_origin: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .description = "every address",
+            .local = v4Client(10, 0, 0, 5, "10.0.0.5"),
+            .server = v4Client(192, 0, 2, 9, "192.0.2.9"),
+            .outbound = v4Client(10, 9, 9, 9, "10.9.9.9"),
+            .local_header = "ip=10.0.0.5",
+            .local_ten = true,
+            .addrs_header = "192.0.2.9/10.9.9.9",
+            .doc_origin = true,
+        },
+        .{
+            .description = "addresses outside the ranges",
+            .local = v4Client(172, 16, 0, 5, "172.16.0.5"),
+            .server = v4Client(198, 51, 100, 1, "198.51.100.1"),
+            .outbound = v4Client(172, 16, 0, 6, "172.16.0.6"),
+            .local_header = "ip=172.16.0.5",
+            .local_ten = false,
+            .addrs_header = "198.51.100.1/172.16.0.6",
+            .doc_origin = false,
+        },
+        .{
+            .description = "no addresses, as for an internal request",
+            .local = null,
+            .server = null,
+            .outbound = null,
+            .local_header = "ip=",
+            .local_ten = false,
+            .addrs_header = "/",
+            .doc_origin = false,
+        },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.local_addr = c.local;
+        host.server_addr = c.server;
+        host.outbound_addr = c.outbound;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqualStrings(c.local_header, host.values(.client_request, "X-Local", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.local_ten)), host.values(.client_request, "X-Local-Ten", &buf).len);
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+        try testing.expectEqualStrings(c.addrs_header, host.values(.server_request, "X-Addrs", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.doc_origin)), host.values(.server_request, "X-Doc-Origin", &buf).len);
+        // A cache hit never picks an origin, so send_response has none.
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.doc_origin)), host.values(.client_response, "X-From-Origin", &buf).len);
+    }
+}
+
+test "clientPort, localPort, nextHopPort, isInternal and httpCntl" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.clientPort().gt(1023)) {
+        \\        req.setHeader("X-High-Port", "1");
+        \\    }
+        \\    if (req.localPort().eql(443)) {
+        \\        req.setHeader("X-Tls-Port", "1");
+        \\    }
+        \\    req.setHeader("X-Ports", .{ req.clientPort(), "-", req.localPort() });
+        \\    if (burrow.isInternal()) {
+        \\        req.setHeader("X-Internal", "1");
+        \\    }
+        \\    if (!burrow.isInternal() and burrow.httpCntl(.logging)) {
+        \\        req.setHeader("X-Logged", "1");
+        \\    }
+        \\    burrow.setHttpCntl(.logging, false);
+        \\    if (!burrow.httpCntl(.logging)) {
+        \\        req.setHeader("X-Quiet", "1");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    if (burrow.nextHopPort().in(8000, 8999)) {
+        \\        sreq.setHeader("X-Alt-Port", "1");
+        \\    }
+        \\    sreq.setHeader("X-Hop", .{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const client_port = @backingInt(plan.TxnNumber.client_port);
+    const local_port = @backingInt(plan.TxnNumber.local_port);
+    const next_hop_port = @backingInt(plan.TxnNumber.next_hop_port);
+    const internal = @backingInt(plan.TxnNumber.internal);
+    const Case = struct {
+        description: []const u8,
+        client_port: ?u64,
+        local_port: ?u64,
+        next_hop_port: ?u64,
+        next_hop_host: ?[]const u8,
+        internal: u64,
+        logging: bool,
+        ports: []const u8,
+        high_port: bool,
+        tls_port: bool,
+        logged: bool,
+        hop: []const u8,
+        alt_port: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .description = "a client on a high port, to 443, logged",
+            .client_port = 51234,
+            .local_port = 443,
+            .next_hop_port = 8080,
+            .next_hop_host = "origin.example",
+            .internal = 0,
+            .logging = true,
+            .ports = "51234-443",
+            .high_port = true,
+            .tls_port = true,
+            .logged = true,
+            .hop = "origin.example:8080",
+            .alt_port = true,
+        },
+        .{
+            .description = "a low client port, to 80, not logged",
+            .client_port = 1023,
+            .local_port = 80,
+            .next_hop_port = 80,
+            .next_hop_host = "origin.example",
+            .internal = 0,
+            .logging = false,
+            .ports = "1023-80",
+            .high_port = false,
+            .tls_port = false,
+            .logged = false,
+            .hop = "origin.example:80",
+            .alt_port = false,
+        },
+        .{
+            .description = "an internal request with no ports and no next hop",
+            .client_port = null,
+            .local_port = null,
+            .next_hop_port = null,
+            .next_hop_host = null,
+            .internal = 1,
+            .logging = true,
+            .ports = "-",
+            .high_port = false,
+            .tls_port = false,
+            .logged = false,
+            .hop = ":",
+            .alt_port = false,
+        },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.txn_numbers[client_port] = c.client_port;
+        host.txn_numbers[local_port] = c.local_port;
+        host.txn_numbers[next_hop_port] = c.next_hop_port;
+        host.txn_numbers[internal] = c.internal;
+        host.txn_texts[@backingInt(plan.TxnText.next_hop_host)] = c.next_hop_host;
+        host.http_cntl_on[@backingInt(plan.HttpCntl.logging)] = c.logging;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqualStrings(c.ports, host.values(.client_request, "X-Ports", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.high_port)), host.values(.client_request, "X-High-Port", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.tls_port)), host.values(.client_request, "X-Tls-Port", &buf).len);
+        try testing.expectEqual(@as(usize, c.internal), host.values(.client_request, "X-Internal", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.logged)), host.values(.client_request, "X-Logged", &buf).len);
+        // httpCntl reads the control as setHttpCntl just left it.
+        try testing.expectEqual(@as(usize, 1), host.values(.client_request, "X-Quiet", &buf).len);
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+        try testing.expectEqualStrings(c.hop, host.values(.server_request, "X-Hop", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.alt_port)), host.values(.server_request, "X-Alt-Port", &buf).len);
+    }
+}
+
+test "protocolStack, nextHopStrategy, fromUrl and toUrl" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.protocolStack().contains("tls/")) {
+        \\        req.setHeader("X-Tls", "1");
+        \\    }
+        \\    req.setHeader("X-Stack", req.protocolStack());
+        \\    if (burrow.fromUrl(.host).eql("www.example.com") and burrow.fromUrl(.path).startsWith("api/")) {
+        \\        req.setHeader("X-Api-Rule", "1");
+        \\    }
+        \\    req.setHeader("X-To", .{ burrow.toUrl(.scheme), "://", burrow.toUrl(.host), ":", burrow.toUrl(.port), "/", burrow.toUrl(.path), "?", burrow.toUrl(.query) });
+        \\    if (burrow.nextHopStrategy().exists()) {
+        \\        req.setHeader("X-Strategy", burrow.nextHopStrategy());
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    const Case = struct {
+        description: []const u8,
+        stack: ?[]const u8,
+        from_host: []const u8,
+        from_path: []const u8,
+        strategy: ?[]const u8,
+        tls: bool,
+        api_rule: bool,
+    };
+    const cases = [_]Case{
+        .{ .description = "TLS, the API rule, a strategy", .stack = "h2,tls/1.3,tcp,ipv4", .from_host = "www.example.com", .from_path = "api/", .strategy = "video", .tls = true, .api_rule = true },
+        .{ .description = "plain HTTP, another rule, no strategy", .stack = "http/1.1,tcp,ipv6", .from_host = "static.example.com", .from_path = "api/", .strategy = null, .tls = false, .api_rule = false },
+        .{ .description = "no stack, the rule's root", .stack = null, .from_host = "www.example.com", .from_path = "", .strategy = null, .tls = false, .api_rule = false },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.txn_texts[@backingInt(plan.TxnText.protocol_stack)] = c.stack;
+        host.txn_texts[@backingInt(plan.TxnText.from_host)] = c.from_host;
+        host.txn_texts[@backingInt(plan.TxnText.from_path)] = c.from_path;
+        host.txn_texts[@backingInt(plan.TxnText.next_hop_strategy)] = c.strategy;
+        host.txn_texts[@backingInt(plan.TxnText.to_scheme)] = "https";
+        host.txn_texts[@backingInt(plan.TxnText.to_host)] = "origin.example";
+        host.txn_texts[@backingInt(plan.TxnText.to_port)] = "8443";
+        host.txn_texts[@backingInt(plan.TxnText.to_path)] = "v2/";
+        host.txn_texts[@backingInt(plan.TxnText.to_query)] = "";
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.tls)), host.values(.client_request, "X-Tls", &buf).len);
+        try testing.expectEqualStrings(c.stack orelse "", host.values(.client_request, "X-Stack", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.api_rule)), host.values(.client_request, "X-Api-Rule", &buf).len);
+        try testing.expectEqualStrings("https://origin.example:8443/v2/?", host.values(.client_request, "X-To", &buf)[0]);
+        const strategy = host.values(.client_request, "X-Strategy", &buf);
+        if (c.strategy) |name| {
+            try testing.expectEqualStrings(name, strategy[0]);
+        } else {
+            try testing.expectEqual(@as(usize, 0), strategy.len);
+        }
+    }
+}
+
+test "the connection, next hop and remap URL reads are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
+    const send_response = "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "if (burrow.serverIp().eql(\"192.0.2.1\")) {}\n}", 3, "addresses of its connections to parents" },
+        .{ head ++ "req.setHeader(\"X\", burrow.outboundIp());\n}", 3, "addresses of its connections to parents" },
+        .{ head ++ "if (burrow.nextHopHost().exists()) {}\n}", 3, "burrow.nextHopHost() is about the parent" },
+        .{ head ++ "if (burrow.nextHopPort().eql(80)) {}\n}", 3, "burrow.nextHopPort() is about the parent" },
+        .{ send_response ++ "resp.setHeader(\"X\", burrow.fromUrl(.host));\n}", 3, "burrow.fromUrl() is the remap rule's URL" },
+        .{ head ++ "if (burrow.toUrl(.fragment).eql(\"a\")) {}\n}", 3, "burrow.toUrl takes a URL part" },
+        .{ head ++ "if (burrow.fromUrl(\"host\").eql(\"a\")) {}\n}", 3, "takes a URL part" },
+        .{ head ++ "if (burrow.isInternal(1)) {}\n}", 3, "takes 0 argument(s)" },
+        .{ head ++ "if (burrow.isInternal().eql(1)) {}\n}", 3, "burrow.isInternal() is a test on its own" },
+        .{ head ++ "req.setHeader(\"X\", burrow.isInternal());\n}", 3, "burrow.isInternal() is a test on its own" },
+        .{ head ++ "if (burrow.httpCntl(.nope)) {}\n}", 3, "httpCntl takes a control" },
+        .{ head ++ "if (burrow.httpCntl()) {}\n}", 3, "takes 1 argument(s)" },
+        .{ head ++ "req.setHeader(\"X\", burrow.httpCntl(.logging));\n}", 3, "burrow.httpCntl() is a test on its own" },
+        .{ head ++ "if (req.protocolStack().inCidr(\"10.0.0.0/8\")) {}\n}", 3, "inCidr() applies to an address" },
+        .{ head ++ "if (req.localPort().exists()) {}\n}", 3, "a number supports in(lo, hi)" },
+        .{ head ++ "if (req.protocolStack().decoded().eql(\"h2\")) {}\n}", 3, "decoded() applies to header(...)" },
+        .{ head ++ "if (burrow.fromUrl(.path).decoded().eql(\"a\")) {}\n}", 3, "decoded() applies to header(...)" },
+        .{ head ++ "if (burrow.serverTxnCount().eql(0)) {}\n}", 3, "burrow.serverTxnCount() counts the origin connection's transactions" },
+        .{ send_response ++ "resp.setHeader(\"X\", resp.localIp());\n}", 3, "localIp() is only available on the client request" },
     };
     for (cases) |c| {
         try expectRejected(c[0], c[1], c[2]);
@@ -2335,7 +2643,7 @@ test "transaction ids and counts are used in values" {
     defer rules.deinit();
     var host = MockHost.init(testing.allocator);
     defer host.deinit();
-    host.txn_numbers = .{ 18446744073709551615, 42, 3, null };
+    host.txn_numbers[0..4].* = .{ 18446744073709551615, 42, 3, null };
     host.random_values = &.{9};
     try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
     try expectHeader(&host, .client_request, "X-Txn", &.{"18446744073709551615"});

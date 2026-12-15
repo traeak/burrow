@@ -467,7 +467,7 @@ fn urlSet(txn: *abi.Handle, part: abi.UrlPart, value: abi.Str) callconv(.c) abi.
 
 fn clientAddr(txn: *abi.Handle, out: *abi.Str) callconv(.c) abi.Rc {
     const h = hostOf(txn);
-    const a = (h.clientAddr() catch return .failed) orelse return .absent;
+    const a = (h.addr(.client) catch return .failed) orelse return .absent;
     // In the host's own buffer, which the next call reuses: the request's.
     out.* = .of(h.arena.dupe(u8, a.text) catch return .failed);
     return .ok;

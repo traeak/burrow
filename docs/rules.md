@@ -140,7 +140,11 @@ but `zig ast-check` reports them as errors.
 | `req.port()` | The URL port in decimal, or the scheme's default port when the URL names none. |
 | `req.cookie("name")` | The value of the cookie `name` in the request's `Cookie` header. See [Cookies](#cookies). |
 | `req.clientIp()` | The address of the client's connection, such as `192.0.2.7` or `2001:db8::1`. An IPv4 client on an IPv6 socket (`::ffff:192.0.2.7`) is given as IPv4. Behind a load balancer it is the load balancer's, unless the rules give it another (see [Client address](#client-address)). |
+| `req.clientPort()` | The port of the client's connection. `setEffectiveAddress` gives no port, so it doesn't change this. A number: values, `in` and `eql`. |
 | `resp.status()` | The status of the response the hook is processing. Only in `read_response` and `send_response`. Usable only in conditions. |
+
+The remap rule's URLs and the parent a request goes to have functions of
+their own; see [Connections and the remap rule](#connections-and-the-remap-rule).
 
 `method()`, `clientIp()` and the URL parts are only available on the
 client request. `clientIp()` is the same in every hook, until
@@ -582,6 +586,34 @@ req.setPath(.{ "v3/", req.path() });
 - **Where a request goes** is the rule's parents in `remap.zon`: `setUrl`,
   `setHost`, `setScheme` and `setPort` are rejected when the rules load.
   To send some requests elsewhere, write another rule.
+
+## Connections and the remap rule
+
+These read the rule that matched the request and the parent it goes to.
+
+| Function | Value | Hooks |
+|----|----|----|
+| `burrow.fromUrl(.part)` | A part of the rule's `from`: `.scheme`, `.host`, `.port`, `.path` or `.query`. `.port` is the scheme's default when the URL names none; `.path` has no leading slash, as `req.path()`. | `remap` |
+| `burrow.toUrl(.part)` | The same part of the rule's first parent (its first `to`). | `remap` |
+| `burrow.nextHopHost()` | The host of the parent this attempt sends to, as `remap.zon` names it. A retry to another parent reads that one. | `send_request` |
+| `burrow.nextHopPort()` | That parent's port, the scheme's default when its URL names none. A number: values, `in` and `eql`. | `send_request` |
+| `burrow.isInternal()` | A test, as `if (burrow.isInternal())`: whether burrow made the request itself. Rules run only on clients' requests (a `setBodyFrom` fetch runs none), so it never holds. | any |
+
+```zig
+const parent = burrow.state("parent");
+
+pub fn send_request(sreq: burrow.ServerRequest) void {
+    parent.set(.{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
+}
+
+pub fn send_response(resp: burrow.ClientResponse) void {
+    resp.setHeader("X-Parent", parent);
+}
+```
+
+Using one in a hook the table leaves out is an error when the rules load.
+burrow gives no other addresses; see
+[What burrow leaves out](#what-burrow-leaves-out).
 
 ## Client address
 
@@ -1030,6 +1062,10 @@ pub fn read_response(resp: burrow.ServerResponse) void {
 | `.txn_debug` | any | As `setDebug()` (see [Debugging a request](#debugging-a-request)); `false` turns it off again. |
 | `.server_no_store` | `remap`, `send_request`, `read_response` | The parent's response is treated as one marked `Cache-Control: no-store`: it isn't stored, and if it answers a revalidation, the stored copy is dropped. Traffic Server leaves that copy. |
 
+`burrow.httpCntl(control)` tests whether one is on, as in
+`if (!burrow.httpCntl(.logging))`, in any hook: it reads what the rules
+set so far, or the default.
+
 A control used in a hook after the one where it still matters is an error
 when the rules load. So are the language's others, which burrow has no
 use for (see [What burrow leaves out](#what-burrow-leaves-out)).
@@ -1149,6 +1185,15 @@ rejected when it loads:
   config string, so `overview.zig`'s two-argument `cachekey.so` is
   refused.
 - **`read_request`**: use `remap`.
+- **Addresses other than the client's**: `req.localIp()`,
+  `req.localPort()`, `burrow.serverIp()` and `burrow.outboundIp()`.
+  burrow doesn't give rules its own address or those of its connections
+  to parents; `burrow.toUrl` and `burrow.nextHopHost` name the parent.
+- **`req.protocolStack()`**: burrow doesn't give rules the client's
+  protocols.
+- **`burrow.nextHopStrategy()`**: burrow has no next-hop strategies.
+- **`burrow.nextHopHost()` and `burrow.nextHopPort()` past
+  `send_request`**: burrow knows the parent only while it sends to it.
 
 ## Examples
 
