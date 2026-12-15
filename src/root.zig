@@ -4,6 +4,7 @@
 pub const http = @import("http.zig");
 pub const rfc = @import("rfc.zig");
 pub const chash = @import("chash.zig");
+pub const rendezvous = @import("rendezvous.zig");
 pub const config = @import("config.zig");
 pub const remap = @import("remap.zig");
 pub const cacheobj = @import("cacheobj.zig");

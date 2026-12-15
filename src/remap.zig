@@ -8,8 +8,13 @@ const std = @import("std");
 const chash = @import("chash.zig");
 const config = @import("config.zig");
 const parent = @import("parent.zig");
+const rendezvous = @import("rendezvous.zig");
 
-pub const ParentSelection = enum { consistent_hash, round_robin };
+/// How a rule picks a request's parent: by hashing its URL on ATS's ring
+/// (`consistent_hash`: the parent ATS would pick) or by rendezvous
+/// hashing (`rendezvous`: even by weight, not ATS's choice), or each
+/// request the next in turn (`round_robin`).
+pub const ParentSelection = enum { consistent_hash, round_robin, rendezvous };
 
 /// What a Range request does when nothing is stored for it.
 pub const RangeMiss = enum {
@@ -69,6 +74,8 @@ pub const Rule = struct {
     retry_codes: []const u16,
     /// For `.consistent_hash` parent selection.
     ring: ?chash.Ring = null,
+    /// For `.rendezvous` parent selection.
+    hrw: ?rendezvous.Rendezvous = null,
     /// Round robin's next turn, shared by every request of the rule.
     rr_next: ?*std.atomic.Value(usize) = null,
     /// Which cache stores this rule's objects; "" is the default.
@@ -113,7 +120,7 @@ pub const Rule = struct {
     /// `firstParent`'s.
     pub fn parent(r: *const Rule, path: []const u8, query: []const u8, failures: usize, start: usize) *const To {
         switch (r.parent_selection) {
-            .consistent_hash => {
+            .consistent_hash, .rendezvous => {
                 // Hashed on the decoded path (Go's `r.URL.Path`), and the
                 // raw query if it is passed on.
                 var buf: [4096]u8 = undefined;
@@ -126,7 +133,7 @@ pub const Rule = struct {
                 return r.parentByKey(name, failures, start);
             },
             // Each request the next parent in turn, each retry the one
-            // after; weights are for consistent hashing.
+            // after; weights are for the hashing ones.
             .round_robin => return &r.to[(start +% failures) % r.to.len],
         }
     }
@@ -138,6 +145,7 @@ pub const Rule = struct {
             .consistent_hash => if (r.ring) |ring| {
                 if (ring.parent(key, failures)) |i| return &r.to[i];
             },
+            .rendezvous => if (r.hrw) |h| return &r.to[h.pick(key, failures)],
             .round_robin => return &r.to[(start +% failures) % r.to.len],
         }
         return &r.to[0];
@@ -420,6 +428,18 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             const nodes = try arena.alloc(chash.Ring.Node, tos.len);
             for (tos, nodes) |t, *n| n.* = .{ .name = t.url, .proxy_host = if (t.proxy_url) |p| proxyHost(p) else null, .weight = t.weight };
             r.ring = try chash.Ring.init(gpa, nodes, chash.default_replicas);
+        }
+        if (ps == .rendezvous) {
+            const names = try arena.alloc([]const u8, tos.len);
+            const weights = try arena.alloc(f64, tos.len);
+            // Named by all that makes it another parent: its URL, and the
+            // proxy it is asked through. (The ring, as Go grove, names it by
+            // the proxy's host alone.)
+            for (tos, names, weights) |t, *n, *w| {
+                n.* = if (t.proxy_url) |p| try std.mem.concat(arena, u8, &.{ t.url, " via ", p }) else t.url;
+                w.* = t.weight;
+            }
+            r.hrw = try rendezvous.Rendezvous.init(arena, names, weights);
         }
         built += 1;
     }
@@ -781,6 +801,68 @@ test "a parent key picks one parent for every path that shares it; round robin i
     // Round robin: the key changes nothing.
     const rr = &rs.rules[1];
     for (0..3) |start| try testing.expectEqual(rr.parent("/x", "", 0, start), rr.parentByKey("video/abc", 0, start));
+}
+
+test "rendezvous: from ZON or JSON alike, retries to other parents, not always the ring's choice" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var zon = try parseAs(testing.allocator, a.allocator(), .zon,
+        \\.{ .retry_num = 2, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .rendezvous, .rules = .{
+        \\    .{ .from = "http://a", .to = .{ .{ .url = "http://p1", .weight = 2.0 }, .{ .url = "http://p2" }, .{ .url = "http://p3" } } },
+        \\    .{ .from = "http://b", .parent_selection = .consistent_hash, .to = .{ .{ .url = "http://p1", .weight = 2.0 }, .{ .url = "http://p2" }, .{ .url = "http://p3" } } },
+        \\} }
+    , &diag);
+    defer zon.deinit(testing.allocator);
+    var json = try parseAs(testing.allocator, a.allocator(), .json,
+        \\{ "retry_num": 2, "timeout_ms": 1, "retry_codes": [], "parent_selection": "rendezvous", "rules": [
+        \\    { "from": "http://a", "to": [ { "url": "http://p1", "weight": 2.0 }, { "url": "http://p2" }, { "url": "http://p3" } ] }
+        \\] }
+    , &diag);
+    defer json.deinit(testing.allocator);
+    const r = &zon.rules[0];
+    const j = &json.rules[0];
+    const ring = &zon.rules[1];
+    try testing.expectEqual(ParentSelection.rendezvous, r.parent_selection);
+    var counts: [3]usize = @splat(0);
+    var differs: usize = 0;
+    for (0..3000) |i| {
+        var buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "/obj/{d}", .{i});
+        const first = r.parent(path, "", 0, 0) - &r.to[0];
+        counts[first] += 1;
+        try testing.expectEqual(first, j.parent(path, "", 0, 0) - &j.to[0]);
+        // Each retry another parent.
+        const second = r.parent(path, "", 1, 0) - &r.to[0];
+        const third = r.parent(path, "", 2, 0) - &r.to[0];
+        try testing.expect(first != second and first != third and second != third);
+        differs += @intFromBool(first != ring.parent(path, "", 0, 0) - &ring.to[0]);
+    }
+    // p1 weighs twice the others: about half.
+    try testing.expect(1350 < counts[0] and counts[0] < 1650);
+    // Not ATS's ring: independent choices agree for 3/8 of paths here
+    // (the sum of the squared shares), so about 1,900 differ.
+    try testing.expect(500 < differs);
+}
+
+test "rendezvous: one URL through two proxies is two parents" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\.{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .rendezvous, .rules = .{
+        \\    .{ .from = "http://a", .to = .{ .{ .url = "http://o", .proxy_url = "http://px1:3128" }, .{ .url = "http://o", .proxy_url = "http://px2:3128" } } },
+        \\} }
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    const r = &rs.rules[0];
+    var counts: [2]usize = @splat(0);
+    for (0..1000) |i| {
+        var buf: [32]u8 = undefined;
+        counts[r.parent(try std.fmt.bufPrint(&buf, "/obj/{d}", .{i}), "", 0, 0) - &r.to[0]] += 1;
+    }
+    // Named by the URL alone, both would score alike, and the first win all.
+    try testing.expect(400 < counts[0] and 400 < counts[1]);
 }
 
 test "parent hashing decodes the path" {

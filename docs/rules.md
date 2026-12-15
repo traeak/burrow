@@ -798,8 +798,9 @@ req.setCacheKey(.{ "http://www.example.com/", req.path(), "?", req.query().only(
 
 ## Parent key
 
-With `.parent_selection = .consistent_hash`, burrow picks a request's
-parent by hashing its decoded path (and its query, if passed on). In
+With `.parent_selection = .consistent_hash` or `.rendezvous`, burrow
+picks a request's parent by hashing its decoded path (and its query, if
+passed on). In
 `remap`, `req.setParentKey(value)` gives it another key to hash, so that
 requests for different URLs go to the same parent:
 
@@ -814,7 +815,7 @@ if (req.path().matches("^video/([^/]+)/")) |m| {
 - **Hashed as it is:** not decoded, and no query added.
 - **Retries** go to the key's next parent, and a background revalidation
   uses the key too.
-- **Only with consistent hashing.** Under `.round_robin` it changes
+- **Only when parents are hashed.** Under `.round_robin` it changes
   nothing.
 - **The key only picks.** The parent is asked for the request's path and
   query, and the cache key is unchanged.

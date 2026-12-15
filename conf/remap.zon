@@ -8,7 +8,10 @@
     .retry_codes = .{ 500, 502, 503, 504 }, // parent statuses that count as failures
     .timeout_ms = 5000, // one parent request
     .header_timeout_ms = 2000, // connection in hand to the whole response head
-    .parent_selection = .consistent_hash, // or .round_robin (each request the next parent)
+    // .consistent_hash: by the URL, on ATS's ring (the parent ATS picks);
+    // .rendezvous: by the URL, even by weight (not ATS's pick);
+    // .round_robin: each request the next parent.
+    .parent_selection = .consistent_hash,
     .range_miss = .full, // or .forward: pass a Range miss straight to the parent
 
     // burrow rules every rule runs first (docs/rules.md).

@@ -7,7 +7,8 @@
 #    query. Control: the key with the whole sorted query.
 #  - A parent key (`setParentKey`): with three parents chosen by
 #    consistent hashing, requests for different paths that share a key go
-#    to one parent. Control: hashed by path, they spread.
+#    to one parent. Control: hashed by path, they spread. The same under
+#    rendezvous hashing.
 #
 # usage: tools/check-rules-keys.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -89,6 +90,8 @@ cat > "$T/remap.zon" <<ZON
           .query_string = .{ .remap = true, .cache = true } },
        .{ .name = "c", .from = "http://c.test", .to = .{ $parents }, .rules_file = "$T/control.zig",
           .query_string = .{ .remap = true, .cache = true } },
+       .{ .name = "h", .from = "http://h.test", .to = .{ $parents }, .rules_file = "$T/keys.zig",
+          .parent_selection = .rendezvous, .query_string = .{ .remap = true, .cache = true } },
    } }
 ZON
 cat > "$T/burrow.zon" <<ZON
@@ -127,5 +130,12 @@ c_parents=$(grep " /v/abc/.*?r=c\$" "$T/origins.log" | cut -d' ' -f1 | sort -u |
 [ "$k_parents" = 1 ] && ok "24 paths with one parent key went to one parent" || problem "parent key: 24 paths went to $k_parents parents"
 [ 2 -le "$c_parents" ] && ok "control: hashed by path, they went to $c_parents parents" || problem "control: hashed by path, all went to one parent: the check does not see the key"
 
+# --- the same under rendezvous hashing ----------------------------------
+# Keyed apart from the others by a query of their own.
+for n in $(seq 1 24); do get h.test "/v/abc/seg-$n.ts?r=hk" > /dev/null; get h.test "/w/abc/seg-$n.ts?r=hp" > /dev/null; done
+hk=$(grep " /v/abc/.*?r=hk\$" "$T/origins.log" | cut -d' ' -f1 | sort -u | wc -l)
+hp=$(grep " /w/abc/.*?r=hp\$" "$T/origins.log" | cut -d' ' -f1 | sort -u | wc -l)
+[ "$hk" = 1 ] && ok "rendezvous: 24 paths with one parent key went to one parent" || problem "rendezvous: 24 paths with one parent key went to $hk parents"
+[ 2 -le "$hp" ] && ok "rendezvous, control: hashed by path, they went to $hp parents" || problem "rendezvous, control: hashed by path, all went to one parent"
 
 if [ "$problems" = 0 ]; then echo "check-rules-keys: all passed"; else echo "check-rules-keys: $problems problem(s)"; exit 1; fi

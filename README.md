@@ -1025,12 +1025,18 @@ The response is `no-store`; other methods get 405.
   first choice is unchanged (checked against Go's own chash).
 - **`round_robin` takes turns.** Each request of a rule goes to the next
   of its parents, and a retry to the one after; Go grove always asked the
-  first. Weights are for `consistent_hash` only.
+  first. Weights are for the hashing policies only.
+- **`rendezvous` hashes without the ring.** `.parent_selection =
+  .rendezvous` picks the parent whose score for the URL is highest
+  (weighted rendezvous hashing over Wyhash), a retry the next highest.
+  Keys spread by weight with no points to tune, and a parent added or
+  removed moves only its own share. It is not ATS's choice:
+  `consistent_hash` stays for running beside ATS, or to compare with it.
 - **Config is ZON or JSON**, not grove's JSON layout. `rfc_compliant` is now `request_cache_control`;
   remap keys with hyphens use underscores (`query_string`,
   `certificate_file`, `certificate_key_file`, `connection_close`), and
   `parent_selection` and `range_miss` are enum literals
-  (`.consistent_hash`, `.round_robin`; `.full`, `.forward`). Unknown keys
+  (`.consistent_hash`, `.rendezvous`, `.round_robin`; `.full`, `.forward`). Unknown keys
   are errors.
 - Memory eviction happens as objects are added, not in a background task.
 - **HTTPS without a matching name gets the default certificate**
