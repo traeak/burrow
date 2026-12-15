@@ -1787,8 +1787,12 @@ const Lowerer = struct {
                 if (u[1] != .server and self.hook != .remap) {
                     return self.fail(method_token, "burrow.{s}() is the remap rule's URL, which only remap has", .{u[0]});
                 }
-                const expected = "takes a URL part: .scheme, .host, .port, .path or .query";
-                const part = std.meta.stringToEnum(plan.UrlPart, try self.enumArg(args[0], "burrow.fromUrl, burrow.toUrl and burrow.serverUrl " ++ expected)) orelse
+                const expected = "takes a URL part: .scheme, .host, .port, .path or .query, or .url for the whole URL";
+                const name = try self.enumArg(args[0], "burrow.fromUrl, burrow.toUrl and burrow.serverUrl " ++ expected);
+                if (std.mem.eql(u8, name, "url")) {
+                    return .{ .txn_text = plan.TxnText.wholeUrl(u[1]) };
+                }
+                const part = std.meta.stringToEnum(plan.UrlPart, name) orelse
                     return self.failNode(args[0], "burrow.{s} {s}", .{ u[0], expected });
                 return .{ .txn_text = plan.TxnText.urlPart(u[1], part) };
             }

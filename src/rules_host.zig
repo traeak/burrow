@@ -624,11 +624,12 @@ pub const Host = struct {
     /// the URL it sends; `checkBurrow` refuses the rest.
     pub fn txnText(h: *Host, which: plan.TxnText) Error!?[]const u8 {
         if (which == .next_hop_host) return if (h.next_hop) |n| n.host else null;
+        const whole = which == .from_url or which == .to_url or which == .server_url;
         const url: plan.TxnText.Url = if (which.isServerUrl())
             .server
         else if (!which.isRemapUrl())
             return null
-        else if (@backingInt(plan.TxnText.to_scheme) <= @backingInt(which))
+        else if (which == .to_url or (!whole and @backingInt(plan.TxnText.to_scheme) <= @backingInt(which)))
             .to
         else
             .from;
@@ -637,6 +638,14 @@ pub const Host = struct {
             .to => h.to_url,
             .server => h.server_url,
         } orelse return null;
+        if (whole) {
+            // Written out from its parts, as Traffic Server's TSUrlStringGet
+            // does: the port only when the URL names one.
+            var port_buf: [6]u8 = undefined;
+            const port = if (u.port == 0) "" else std.fmt.bufPrint(&port_buf, ":{d}", .{u.port}) catch unreachable;
+            const query_sep = if (u.query.len == 0) "" else "?";
+            return std.mem.concat(h.arena, u8, &.{ u.scheme, "://", u.host, port, "/", u.path, query_sep, u.query }) catch error.HostFailure;
+        }
         const first = plan.TxnText.urlPart(url, .scheme);
         return switch (@backingInt(which) - @backingInt(first)) {
             0 => u.scheme,
@@ -1194,6 +1203,7 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
         \\    req.setHeader("X-Conn", .{ req.clientIp(), "|", req.clientPort() });
         \\    req.setHeader("X-From", .{ burrow.fromUrl(.scheme), "://", burrow.fromUrl(.host), ":", burrow.fromUrl(.port), "/", burrow.fromUrl(.path) });
         \\    req.setHeader("X-To", .{ burrow.toUrl(.host), ":", burrow.toUrl(.port), "/", burrow.toUrl(.path), "?", burrow.toUrl(.query) });
+        \\    req.setHeader("X-Whole", .{ burrow.fromUrl(.url), " -> ", burrow.toUrl(.url) });
         \\    if (burrow.httpCntl(.logging) and !burrow.isInternal()) {
         \\        req.setHeader("X-Logged", "1");
         \\    }
@@ -1201,6 +1211,7 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
         \\pub fn send_request(sreq: burrow.ServerRequest) void {
         \\    sreq.setHeader("X-Next-Hop", .{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
         \\    sreq.setHeader("X-Server-Url", .{ burrow.serverUrl(.scheme), "://", burrow.serverUrl(.host), ":", burrow.serverUrl(.port), "/", burrow.serverUrl(.path), "?", burrow.serverUrl(.query) });
+        \\    sreq.setHeader("X-Sent", burrow.serverUrl(.url));
         \\}
     , std.testing.io, &registry, &diag);
     defer f.destroy(a);
@@ -1216,7 +1227,7 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
             .now_s = 0,
             .client_ip = .fromV4(.{ 192, 0, 2, 7 }),
             .client_port = 51234,
-            .from_url = ClientUrl.parse("http://www.example.com/app/"),
+            .from_url = ClientUrl.parse("http://www.example.com:8080/app/"),
             .to_url = ClientUrl.parse("https://origin.example.com/base?k=v"),
             .logging = &logging,
         };
@@ -1224,9 +1235,11 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
         try std.testing.expectEqual(Outcome.done, run(set, .remap, &host));
         const out = try req.fields(arena);
         try std.testing.expectEqualStrings("192.0.2.7|51234", out[0].value);
-        try std.testing.expectEqualStrings("http://www.example.com:80/app/", out[1].value);
+        try std.testing.expectEqualStrings("http://www.example.com:8080/app/", out[1].value);
         try std.testing.expectEqualStrings("origin.example.com:443/base?k=v", out[2].value);
-        try std.testing.expectEqual(case.logged, out.len == 4);
+        // A whole URL names a port only when it has one of its own.
+        try std.testing.expectEqualStrings("http://www.example.com:8080/app/ -> https://origin.example.com/base?k=v", out[3].value);
+        try std.testing.expectEqual(case.logged, out.len == 5);
     }
 
     var sreq = try Msg.init(arena, &.{}, 0);
@@ -1242,6 +1255,7 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
     try std.testing.expectEqualStrings("10.0.0.5:8080", sent[0].value);
     // The URL's own port is the scheme's when it names none.
     try std.testing.expectEqualStrings("https://10.0.0.5:443/app/items?id=7", sent[1].value);
+    try std.testing.expectEqualStrings("https://10.0.0.5/app/items?id=7", sent[2].value);
 }
 
 test "burrow refuses what it cannot run" {

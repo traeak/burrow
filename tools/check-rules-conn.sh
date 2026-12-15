@@ -5,7 +5,7 @@
 # are the rule's from and first parent, with the scheme's port when the
 # URL has none; burrow.nextHopHost() and burrow.nextHopPort() in
 # send_request are the parent the request goes to, and burrow.serverUrl
-# the URL sent there; burrow.httpCntl
+# the URL sent there; .url is each URL whole; burrow.httpCntl
 # reads the logging control a rule turned off; and burrow.isInternal()
 # never holds for a client's request.
 #
@@ -18,7 +18,6 @@ burrow=${BURROW:-$here/../zig-out/bin/burrow}
 tmp=$(mktemp -d)
 port=18910
 oport=18911
-cport=18912
 problems=0
 bpid=
 opid=
@@ -67,11 +66,14 @@ const from = burrow.state("from");
 const to = burrow.state("to");
 const hop = burrow.state("hop");
 const sent = burrow.state("sent");
+const whole = burrow.state("whole");
+const sent_whole = burrow.state("sent_whole");
 const quiet = burrow.state("quiet");
 
 pub fn remap(req: burrow.ClientRequest) void {
     from.set(.{ burrow.fromUrl(.scheme), "://", burrow.fromUrl(.host), ":", burrow.fromUrl(.port) });
     to.set(.{ burrow.toUrl(.host), ":", burrow.toUrl(.port), "/", burrow.toUrl(.path) });
+    whole.set(.{ burrow.fromUrl(.url), " -> ", burrow.toUrl(.url) });
     if (req.header("X-Quiet").exists()) {
         burrow.setHttpCntl(.logging, false);
     }
@@ -83,6 +85,7 @@ pub fn remap(req: burrow.ClientRequest) void {
 pub fn send_request(sreq: burrow.ServerRequest) void {
     hop.set(.{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
     sent.set(.{ burrow.serverUrl(.scheme), "://", burrow.serverUrl(.host), ":", burrow.serverUrl(.port), "/", burrow.serverUrl(.path), "?", burrow.serverUrl(.query) });
+    sent_whole.set(burrow.serverUrl(.url));
 }
 
 pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
@@ -91,6 +94,8 @@ pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) voi
     resp.setHeader("X-To", to);
     resp.setHeader("X-Hop", hop);
     resp.setHeader("X-Sent", sent);
+    resp.setHeader("X-Whole", whole);
+    resp.setHeader("X-Sent-Whole", sent_whole);
     if (quiet.isSet()) {
         resp.setHeader("X-Quiet-Seen", "1");
     }
@@ -106,20 +111,23 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
-# A range, since a port the last run used may still be in TIME_WAIT; curl
-# says which it took.
-head=$(curl -s -m 5 -D - -o /dev/null -w 'local-port: %{local_port}\n' --local-port $cport-$((cport + 7)) \
-  -H 'Host: conn.test' "http://127.0.0.1:$port/count?n=1")
+# The system picks curl's port, which curl reports; a port of the check's
+# own could still be in TIME_WAIT from the last run.
+head=$(curl -s -m 5 -D - -o /dev/null -w 'local-port: %{local_port}\n' \
+  -H 'Host: conn.test' "http://127.0.0.1:$port/count?n=1") || problem "curl failed: $?"
 [ -n "$(field "$head" local-port)" ] || problem "curl gave no local port"
 expect "clientPort() is the client's port" "$(field "$head" x-client-port)" "$(field "$head" local-port)"
 expect "fromUrl() is the rule's from, with the scheme's port" "$(field "$head" x-from)" "http://conn.test:80"
 expect "toUrl() is the rule's first parent" "$(field "$head" x-to)" "127.0.0.1:$oport/"
 expect "nextHopHost() and nextHopPort() are the parent sent to" "$(field "$head" x-hop)" "127.0.0.1:$oport"
 expect "serverUrl() is the URL sent there" "$(field "$head" x-sent)" "http://127.0.0.1:$oport/count?n=1"
+expect "fromUrl(.url) and toUrl(.url) are the rule's whole URLs" "$(field "$head" x-whole)" "http://conn.test/ -> http://127.0.0.1:$oport/"
+expect "serverUrl(.url) is the whole URL sent" "$(field "$head" x-sent-whole)" "http://127.0.0.1:$oport/count?n=1"
 expect "httpCntl(.logging) is on by default" "$(field "$head" x-quiet-seen)" ""
 expect "isInternal() does not hold for a client's request" "$(field "$head" x-internal)" ""
 
-head=$(curl -s -m 5 -D - -o /dev/null -H 'Host: conn.test' -H 'X-Quiet: 1' "http://127.0.0.1:$port/count")
+head=$(curl -s -m 5 -D - -o /dev/null -H 'Host: conn.test' -H 'X-Quiet: 1' "http://127.0.0.1:$port/count") ||
+  problem "curl failed: $?"
 expect "httpCntl(.logging) reads the control a rule turned off" "$(field "$head" x-quiet-seen)" 1
 
 if [ "$problems" -ne 0 ]; then

@@ -596,11 +596,11 @@ These read the rule that matched the request and the parent it goes to.
 
 | Function | Value | Hooks |
 |----|----|----|
-| `burrow.fromUrl(.part)` | A part of the rule's `from`: `.scheme`, `.host`, `.port`, `.path` or `.query`. `.port` is the scheme's default when the URL names none; `.path` has no leading slash, as `req.path()`. | `remap` |
+| `burrow.fromUrl(.part)` | A part of the rule's `from`: `.scheme`, `.host`, `.port`, `.path` or `.query`. `.port` is the scheme's default when the URL names none; `.path` has no leading slash, as `req.path()`. `.url` is the whole URL, written out from its parts: a port only when the URL names one, and a `/` after the host, so `http://a.test` reads `http://a.test/`. | `remap` |
 | `burrow.toUrl(.part)` | The same part of the rule's first parent (its first `to`). | `remap` |
 | `burrow.nextHopHost()` | The host of the parent this attempt sends to, as `remap.zon` names it. A retry to another parent reads that one. | `send_request` |
 | `burrow.nextHopPort()` | That parent's port, the scheme's default when its URL names none. A number: values, `in` and `eql`. | `send_request` |
-| `burrow.serverUrl(.part)` | A part of the URL this attempt sends to the parent: its URL with the request's path, and its query when the rule passes the query on (`query_string.remap`). The parts are `fromUrl`'s. Traffic Server sends an origin the path alone, so there `.host` is empty; burrow gives the parent's. | `send_request` |
+| `burrow.serverUrl(.part)` | A part of the URL this attempt sends to the parent: its URL with the request's path, and its query when the rule passes the query on (`query_string.remap`). The parts are `fromUrl`'s. Traffic Server sends an origin the path alone, so there `.host` is empty and `.url` is the path and query; burrow gives the parent's host and the whole URL. | `send_request` |
 | `burrow.isInternal()` | A test, as `if (burrow.isInternal())`: whether burrow made the request itself. Rules run only on clients' requests (a `setBodyFrom` fetch runs none), so it never holds. | any |
 
 ```zig

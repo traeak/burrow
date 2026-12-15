@@ -1339,9 +1339,24 @@ pub const TxnText = enum(u8) {
     local_cert_san_ip = 39,
     local_cert_san_email = 40,
     local_cert_san_uri = 41,
+    /// The whole of the remap rule's source URL, its target, and the URL of
+    /// the request to the origin, as header_rewrite's FROM-URL:URL,
+    /// TO-URL:URL and SERVER-URL:URL give them.
+    from_url = 42,
+    to_url = 43,
+    server_url = 44,
 
     /// Whose URL a URL part comes from.
     pub const Url = enum { from, to, server };
+
+    /// The whole of a URL.
+    pub fn wholeUrl(url: Url) TxnText {
+        return switch (url) {
+            .from => .from_url,
+            .to => .to_url,
+            .server => .server_url,
+        };
+    }
 
     /// A part of the remap rule's source URL or target, or of the request
     /// to the origin.
@@ -1363,11 +1378,17 @@ pub const TxnText = enum(u8) {
 
     /// Whether the text is one of the remap rule's URLs'.
     pub fn isRemapUrl(text: TxnText) bool {
+        if (text == .from_url or text == .to_url) {
+            return true;
+        }
         return @backingInt(TxnText.from_scheme) <= @backingInt(text) and @backingInt(text) < @backingInt(TxnText.server_scheme);
     }
 
     /// Whether the text is the request to the origin's URL's.
     pub fn isServerUrl(text: TxnText) bool {
+        if (text == .server_url) {
+            return true;
+        }
         return @backingInt(TxnText.server_scheme) <= @backingInt(text) and @backingInt(text) < @backingInt(TxnText.client_cert_pem);
     }
 
@@ -2576,6 +2597,11 @@ test "TxnText.cert and certField number each certificate's fields in CertField's
     try testing.expectEqual(@as(?CertField, null), TxnText.server_query.certField());
     try testing.expect(!TxnText.client_cert_pem.isServerUrl());
     try testing.expect(!TxnText.local_cert_pem.isRemapUrl());
+    try testing.expect(TxnText.wholeUrl(.from).isRemapUrl());
+    try testing.expect(TxnText.wholeUrl(.to).isRemapUrl());
+    try testing.expect(!TxnText.wholeUrl(.server).isRemapUrl());
+    try testing.expect(TxnText.wholeUrl(.server).isServerUrl());
+    try testing.expectEqual(@as(?CertField, null), TxnText.server_url.certField());
 }
 
 test "validate reads the origin's side only once it is picked, and the remap rule's URLs only in remap" {
@@ -2600,6 +2626,9 @@ test "validate reads the origin's side only once it is picked, and the remap rul
         .{ .description = "server URL in send_request", .subject = .{ .txn_text = .server_path }, .hook = .send_request, .expected = null },
         .{ .description = "server URL in send_response", .subject = .{ .txn_text = .server_query }, .hook = .send_response, .expected = null },
         .{ .description = "server URL in remap", .subject = .{ .txn_text = .server_host }, .hook = .remap, .expected = error.TxnTextNotAvailable },
+        .{ .description = "whole server URL in remap", .subject = .{ .txn_text = .server_url }, .hook = .remap, .expected = error.TxnTextNotAvailable },
+        .{ .description = "whole from URL in send_request", .subject = .{ .txn_text = .from_url }, .hook = .send_request, .expected = error.TxnTextNotAvailable },
+        .{ .description = "whole to URL in remap", .subject = .{ .txn_text = .to_url }, .hook = .remap, .expected = null },
         .{ .description = "client certificate in read_request", .subject = .{ .txn_text = .client_cert_subject }, .hook = .read_request, .expected = null },
         .{ .description = "local certificate in send_response", .subject = .{ .txn_text = .local_cert_san_uri }, .hook = .send_response, .expected = null },
     };

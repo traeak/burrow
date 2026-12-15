@@ -1666,6 +1666,42 @@ test "serverUrl reads the request to the origin, which a cache hit has none of" 
     }
 }
 
+test "fromUrl, toUrl and serverUrl read the whole URL with .url" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Rule", .{ burrow.fromUrl(.url), " -> ", burrow.toUrl(.url) });
+        \\}
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    if (burrow.serverUrl(.url).exists()) {
+        \\        sreq.setHeader("X-Sent", burrow.serverUrl(.url));
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.txn_texts[@backingInt(plan.TxnText.from_url)] = "http://www.example.com/api/";
+    host.txn_texts[@backingInt(plan.TxnText.to_url)] = "https://origin.example:8443/v2/";
+    host.txn_texts[@backingInt(plan.TxnText.server_url)] = "/v2/items?id=7";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqualStrings("http://www.example.com/api/ -> https://origin.example:8443/v2/", host.values(.client_request, "X-Rule", &buf)[0]);
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+    try testing.expectEqualStrings("/v2/items?id=7", host.values(.server_request, "X-Sent", &buf)[0]);
+
+    // No request to the origin yet: the test is false and nothing is set.
+    var none = MockHost.init(testing.allocator);
+    defer none.deinit();
+    try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &none, rules.planFor(.send_request).?, &scratch).outcome);
+    try testing.expectEqual(@as(usize, 0), none.values(.server_request, "X-Sent", &buf).len);
+}
+
 test "the connection, next hop and remap URL reads are checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
     const send_response = "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n";
@@ -1678,6 +1714,9 @@ test "the connection, next hop and remap URL reads are checked when the rules lo
         .{ head ++ "if (burrow.toUrl(.fragment).eql(\"a\")) {}\n}", 3, "burrow.toUrl takes a URL part" },
         .{ head ++ "req.setHeader(\"X\", burrow.serverUrl(.path));\n}", 3, "burrow.serverUrl() is the request to the parent, which burrow knows only while sending to it" },
         .{ send_response ++ "if (burrow.serverUrl(.fragment).exists()) {}\n}", 3, "burrow.serverUrl takes a URL part" },
+        .{ head ++ "req.setHeader(\"X\", burrow.serverUrl(.url));\n}", 3, "burrow.serverUrl() is the request to the parent" },
+        .{ send_response ++ "resp.setHeader(\"X\", burrow.toUrl(.url));\n}", 3, "burrow.toUrl() is the remap rule's URL" },
+        .{ head ++ "if (burrow.fromUrl(.uri).exists()) {}\n}", 3, "or .url for the whole URL" },
         .{ head ++ "if (req.clientCert(.cn).exists()) {}\n}", 3, "clientCert takes a field: .pem, .signature" },
         .{ head ++ "if (req.localCert().exists()) {}\n}", 3, "localCert takes 1 argument(s)" },
         .{ head ++ "req.setHeader(\"X\", req.clientCert(.subject).decoded());\n}", 3, "decoded()" },
