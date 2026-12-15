@@ -138,7 +138,7 @@ print([c for c in s["caches"] if c["name"] == sys.argv[2]][0]["disk"][sys.argv[1
 # one a line, sorted: what a successor must have as a burrow started
 # anew does (an fd inherited and not closed shows here).
 files_of() {
-    for f in /proc/"$1"/fd/*; do readlink "$f"; done 2>/dev/null | grep -v -e '^socket:' -e '\.out$' | sed 's/\[[0-9]*\]$//' | sort
+    for f in /proc/"$1"/fd/*; do readlink "$f" || true; done 2>/dev/null | grep -v -e '^socket:' -e '\.out$' | sed 's/\[[0-9]*\]$//' | sort
 }
 
 # --- control: a stop and start under load -----------------------------
@@ -165,11 +165,11 @@ load_pid=$!
 python3 -u "$here/restart-load.py" "$port" 4096 2000 0.9 4 "$T/stop-load" fresh > "$T/load-handover-fresh.out" 2>&1 &
 fresh_pid=$!
 sleep 2
-# Read three times: under load, with descriptors opened and closed on
-# every thread, one read of /proc/PID/fd can come back with only some of
-# them (seen on the threaded backend: 3 of 22, the listening socket not
-# among them).
-sockets_of() { for _ in 1 2 3; do for f in /proc/"$1"/fd/*; do readlink "$f"; done; done 2>/dev/null | grep '^socket:' | sort -u; }
+# Under load descriptors close between the listing and their readlink:
+# that one is skipped (under set -e, its failure had ended the loop, and
+# every descriptor after it in name order was missed, the listening
+# socket's too).
+sockets_of() { for f in /proc/"$1"/fd/*; do readlink "$f" || true; done 2>/dev/null | grep '^socket:' | sort -u; }
 sockets_of "$old" > "$T/sockets-old"
 kill -USR2 "$old"
 i=0
