@@ -57,6 +57,8 @@
 //!   setHttpCntl(plan.HttpCntl, bool) Error!void
 //!   httpCntl(plan.HttpCntl) Error!bool       (whether the control is on)
 //!   fileReadable(index) Error!bool           (whether the indexth checked file is readable)
+//!   geoText(plan.GeoRead) Error!?[]const u8  (null when the database has no such field for the client)
+//!   geoAsn(db) Error!?u64                    (null when the database has no ASN for the client)
 //!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
@@ -672,7 +674,7 @@ fn Context(comptime Host: type) type {
                     return matches(match, try self.host.method(try self.hdr(.client_request)), expected);
                 },
                 // execute sends these to evalIp and evalSlow.
-                .ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state, .txn_text => return error.InvalidPlan,
+                .ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state, .txn_text, .geo => return error.InvalidPlan,
             }
         }
 
@@ -736,6 +738,13 @@ fn Context(comptime Host: type) type {
                 },
                 .txn_text => |which| {
                     const value = (try self.host.txnText(which)) orelse return false;
+                    if (match.kind == .exists) {
+                        return true;
+                    }
+                    return self.testText(match, capture, false, value);
+                },
+                .geo => |g| {
+                    const value = (try self.host.geoText(g)) orelse return false;
                     if (match.kind == .exists) {
                         return true;
                     }
@@ -918,6 +927,9 @@ fn Context(comptime Host: type) type {
                     .txn_text => |which| if (try self.host.txnText(which)) |text| {
                         try self.appendFromMessage(&len, text);
                     },
+                    .geo => |g| if (try self.host.geoText(g)) |text| {
+                        try self.appendFromMessage(&len, text);
+                    },
                     .state => |i| if (try self.host.stateGet(i)) |stored| {
                         try self.appendFromMessage(&len, stored);
                     },
@@ -944,6 +956,7 @@ fn Context(comptime Host: type) type {
                 .state => |i| stateNumber(try self.host.stateGet(i)),
                 .http_cntl => |c| @intFromBool(try self.host.httpCntl(c)),
                 .file_readable => |i| @intFromBool(try self.host.fileReadable(i)),
+                .geo_asn => |db| try self.host.geoAsn(db),
             };
         }
 

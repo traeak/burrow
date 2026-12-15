@@ -104,6 +104,9 @@ pub const Rules = struct {
     /// The files burrow.fileReadable checks, each path once, which every
     /// plan's file_readable numbers index.
     checks: []const CheckDecl,
+    /// The geolocation databases the rules declare, which every plan's geo
+    /// reads index.
+    geo_dbs: []const GeoDecl,
     /// The strings every plan indexes, which setFile writes.
     strings: [][]const u8,
 
@@ -151,6 +154,11 @@ pub const FileDecl = struct { path: [:0]const u8, string: plan.StrId, line: usiz
 /// A path burrow.fileReadable checks, as the rules give it, and where it is
 /// first named, 1-based.
 pub const CheckDecl = struct { path: [:0]const u8, line: usize, column: usize };
+
+/// A burrow.geoDb("path") declaration: the database's path as the rules
+/// give it, decl_name the constant the rules read it through, and the
+/// declaration's position, 1-based.
+pub const GeoDecl = struct { decl_name: []const u8, path: []const u8, line: usize, column: usize };
 
 /// A strategy name setNextHopStrategy uses, and the position, 1-based, of
 /// its first use.
@@ -467,6 +475,7 @@ pub fn load(gpa: Allocator, source: []const u8, diag: *Diagnostic) Error!Rules {
         .op_positions = op_positions,
         .files = lowerer.files.items,
         .checks = lowerer.checks.items,
+        .geo_dbs = lowerer.geo_dbs.items,
         .strings = lowerer.strings.items,
     };
 }
@@ -620,6 +629,7 @@ const Accessor = union(enum) {
     status,
     ip: plan.Addr,
     txn_text: plan.TxnText,
+    geo: plan.GeoRead,
     cookie: struct { target: Target, name: plan.StrId },
     query_param: plan.StrId,
     query_suffix,
@@ -661,6 +671,7 @@ const Lowerer = struct {
     strategies: std.ArrayList(StrategyDecl) = .empty,
     files: std.ArrayList(FileDecl) = .empty,
     checks: std.ArrayList(CheckDecl) = .empty,
+    geo_dbs: std.ArrayList(GeoDecl) = .empty,
     regexes: std.ArrayList(plan.Regex) = .empty,
     captures: std.ArrayList(plan.Capture) = .empty,
     cidr_lists: std.ArrayList([]const plan.Cidr) = .empty,
@@ -761,6 +772,7 @@ const Lowerer = struct {
                 p.counter_count = @intCast(self.counters.items.len);
                 p.state_count = @intCast(self.states.items.len);
                 p.check_count = @intCast(self.checks.items.len);
+                p.geo_count = @intCast(self.geo_dbs.items.len);
                 p.strategy_count = @intCast(self.strategies.items.len);
                 p.on_error = self.on_error;
                 p.regexes = self.regexes.items;
@@ -827,6 +839,9 @@ const Lowerer = struct {
             if (self.isDslMember(call.ast.fn_expr, "state")) {
                 return self.lowerStateDecl(name, name_token, init, call.ast.params);
             }
+            if (self.isDslMember(call.ast.fn_expr, "geoDb")) {
+                return self.lowerGeoDecl(name, name_token, init, call.ast.params);
+            }
             const kinds = [_]struct { []const u8, plan.SessionField.Kind }{ .{ "sessionFlag", .flag }, .{ "sessionInt8", .int8 }, .{ "sessionInt16", .int16 } };
             for (kinds) |k| {
                 if (self.isDslMember(call.ast.fn_expr, k[0])) {
@@ -834,7 +849,7 @@ const Lowerer = struct {
                 }
             }
         }
-        return self.failNode(init, "a declaration must be @import(\"burrow\"), burrow.plugin(...), burrow.counter(...), burrow.state(...), burrow.sessionFlag(n), burrow.sessionInt8(n), burrow.sessionInt16() or on_error", .{});
+        return self.failNode(init, "a declaration must be @import(\"burrow\"), burrow.plugin(...), burrow.counter(...), burrow.state(...), burrow.geoDb(...), burrow.sessionFlag(n), burrow.sessionInt8(n), burrow.sessionInt16() or on_error", .{});
     }
 
     fn isNameTaken(self: *const Lowerer, name: []const u8) bool {
@@ -843,7 +858,60 @@ const Lowerer = struct {
                 return true;
             }
         }
-        return self.pluginIndex(name) != null or self.counterIndex(name) != null or self.stateIndex(name) != null or self.sessionIndex(name) != null;
+        return self.pluginIndex(name) != null or self.counterIndex(name) != null or self.stateIndex(name) != null or self.sessionIndex(name) != null or self.geoIndex(name) != null;
+    }
+
+    fn geoIndex(self: *const Lowerer, name: []const u8) ?u8 {
+        for (self.geo_dbs.items, 0..) |g, i| {
+            if (std.mem.eql(u8, g.decl_name, name)) {
+                return @intCast(i);
+            }
+        }
+        return null;
+    }
+
+    /// The geolocation database an identifier names, if it names one.
+    fn geoRef(self: *const Lowerer, node: Node.Index) ?u8 {
+        if (self.tree.nodeTag(node) != .identifier) {
+            return null;
+        }
+        return self.geoIndex(self.tokenText(self.tree.nodeMainToken(node)));
+    }
+
+    fn lowerGeoDecl(self: *Lowerer, name: []const u8, name_token: TokenIndex, call: Node.Index, args: []const Node.Index) Error!void {
+        const usage = "burrow.geoDb takes the path of a MaxMind database, relative to the rules file's directory, as a string literal";
+        if (args.len != 1 or self.tree.nodeTag(args[0]) != .string_literal) {
+            return self.failNode(call, usage, .{});
+        }
+        const path = try self.stringLiteral(args[0]);
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+            return self.failNode(args[0], usage, .{});
+        }
+        for (self.geo_dbs.items) |g| {
+            if (std.mem.eql(u8, g.path, path)) {
+                return self.failNode(args[0], "database \"{s}\" is already declared, as {s}", .{ path, g.decl_name });
+            }
+        }
+        if (plan.max_geo_dbs <= self.geo_dbs.items.len) {
+            return self.fail(name_token, "a rules file may declare at most {d} geolocation databases", .{plan.max_geo_dbs});
+        }
+        const loc = self.tree.tokenLocation(0, name_token);
+        try self.geo_dbs.append(self.a, .{ .decl_name = name, .path = path, .line = loc.line + 1, .column = loc.column + 1 });
+    }
+
+    /// Lowers a read of a geolocation database, such as geo.country(), for
+    /// the client's address.
+    fn geoRead(self: *Lowerer, db: u8, method_token: TokenIndex, args: []const Node.Index) Error!Accessor {
+        const method = self.tokenText(method_token);
+        const fields = [_]struct { []const u8, ?plan.GeoText }{ .{ "country", .country }, .{ "continent", .continent }, .{ "asnName", .asn_name }, .{ "asn", null } };
+        for (fields) |f| {
+            if (std.mem.eql(u8, method, f[0])) {
+                try self.expectArgs(method_token, args, 0);
+                const field = f[1] orelse return .{ .number = .{ .geo_asn = db } };
+                return .{ .geo = .{ .db = db, .field = field } };
+            }
+        }
+        return self.fail(method_token, "a geolocation database has country(), continent(), asn() and asnName()", .{});
     }
 
     fn sessionIndex(self: *const Lowerer, name: []const u8) ?usize {
@@ -873,7 +941,7 @@ const Lowerer = struct {
                 if (args.len != 1) {
                     return self.failNode(call, "{s} takes which one, 0-{d}", .{ what, count - 1 });
                 }
-                const n = try self.numberBound(args[0], what);
+                const n = try self.numberBound(args[0], what, u16);
                 if (count <= n) {
                     return self.failNode(args[0], "{s} takes which one, 0-{d}", .{ what, count - 1 });
                 }
@@ -1573,6 +1641,7 @@ const Lowerer = struct {
             .url => |u| if (decode) .{ .url_decoded = u } else .{ .url = u },
             .ip => |which| .{ .ip = which },
             .txn_text => |which| .{ .txn_text = which },
+            .geo => |g| .{ .geo = g },
             .cookie => |c| .{ .cookie = .{ .target = c.target, .name = c.name } },
             .query_param => |name| if (decode) .{ .query_param_decoded = name } else .{ .query_param = name },
             .query_suffix => return self.fail(method_token, "querySuffix() is part of a value; test query() instead", .{}),
@@ -1604,8 +1673,8 @@ const Lowerer = struct {
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .exists } } };
         }
         if (std.mem.eql(u8, method, "exists")) {
-            if (accessor != .header and accessor != .cookie and accessor != .query_param and accessor != .state and accessor != .txn_text) {
-                return self.fail(method_token, "exists() applies to header(...), cookie(...), queryParam(...), states, req.protocolStack(), burrow.nextHopHost(), burrow.nextHopStrategy(), burrow.fromUrl(...), burrow.toUrl(...), burrow.serverUrl(...), req.clientCert(...) and req.localCert(...)", .{});
+            if (accessor != .header and accessor != .cookie and accessor != .query_param and accessor != .state and accessor != .txn_text and accessor != .geo) {
+                return self.fail(method_token, "exists() applies to header(...), cookie(...), queryParam(...), states, req.protocolStack(), burrow.nextHopHost(), burrow.nextHopStrategy(), burrow.fromUrl(...), burrow.toUrl(...), burrow.serverUrl(...), req.clientCert(...), req.localCert(...) and a geolocation database's text", .{});
             }
             try self.expectArgs(method_token, args, 0);
             return .{ .cond = .{ .subject = subject, .match = .{ .kind = .exists } } };
@@ -1842,7 +1911,7 @@ const Lowerer = struct {
         }
         if (self.isDslMember(fn_expr, "random")) {
             try self.expectArgs(method_token, args, 1);
-            const n = try self.numberBound(args[0], "burrow.random(n)");
+            const n = try self.numberBound(args[0], "burrow.random(n)", u16);
             if (n == 0) {
                 return self.failNode(args[0], "burrow.random(n) draws from 0 to n - 1, so n is at least 1", .{});
             }
@@ -1857,7 +1926,7 @@ const Lowerer = struct {
         const text: []const u8 = if (field.kind == .flag)
             (if (try self.boolLiteral(node, "a session flag's set")) "1" else "0")
         else if (self.tree.nodeTag(node) == .number_literal) blk: {
-            const n = try self.numberBound(node, "a session field's set");
+            const n = try self.numberBound(node, "a session field's set", u16);
             if (field.max() < n) {
                 return self.failNode(node, "this session field holds 0-{d}", .{field.max()});
             }
@@ -1892,22 +1961,22 @@ const Lowerer = struct {
             try self.expectArgs(method_token, args, 0);
             return .{ .number_in = .{ .number = number, .lo = 1, .hi = 1 } };
         }
-        var lo: u16 = undefined;
-        var hi: u16 = undefined;
+        var lo: u32 = undefined;
+        var hi: u32 = undefined;
         if (std.mem.eql(u8, method, "eql")) {
             try self.expectArgs(method_token, args, 1);
-            lo = try self.numberBound(args[0], "a number");
+            lo = try self.numberBound(args[0], "a number", u32);
             hi = lo;
         } else if (std.mem.eql(u8, method, "in")) {
             try self.expectArgs(method_token, args, 2);
-            lo = try self.numberBound(args[0], "a number");
-            hi = try self.numberBound(args[1], "a number");
+            lo = try self.numberBound(args[0], "a number", u32);
+            hi = try self.numberBound(args[1], "a number", u32);
             if (hi < lo) {
                 return self.failNode(args[0], "range {d}-{d} is empty", .{ lo, hi });
             }
         } else if (std.mem.eql(u8, method, "lt")) {
             try self.expectArgs(method_token, args, 1);
-            const n = try self.numberBound(args[0], "a number");
+            const n = try self.numberBound(args[0], "a number", u32);
             if (n == 0) {
                 return self.failNode(args[0], "no number is less than 0", .{});
             }
@@ -1915,12 +1984,12 @@ const Lowerer = struct {
             hi = n - 1;
         } else if (std.mem.eql(u8, method, "gt")) {
             try self.expectArgs(method_token, args, 1);
-            const n = try self.numberBound(args[0], "a number");
+            const n = try self.numberBound(args[0], "a number", u32);
             const max: u16 = switch (number) {
                 .session => |f| f.max(),
                 .random => |limit| limit - 1,
                 .http_cntl, .file_readable => 1,
-                .txn, .state => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
+                .txn, .state, .geo_asn => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
             };
             if (max <= n) {
                 return self.failNode(args[0], "{s} is at most {d}, so nothing is greater than {d}", .{ if (number == .random) "burrow.random(n)" else "this session field", max, n });
@@ -1939,8 +2008,8 @@ const Lowerer = struct {
         return .{ .number_in = .{ .number = number, .lo = lo, .hi = hi } };
     }
 
-    /// A plain decimal literal of 0-65535, for what.
-    fn numberBound(self: *Lowerer, node: Node.Index, what: []const u8) Error!u16 {
+    /// A plain decimal literal that fits T, for what.
+    fn numberBound(self: *Lowerer, node: Node.Index, what: []const u8, comptime T: type) Error!T {
         if (self.tree.nodeTag(node) != .number_literal) {
             return self.failNode(node, "{s} takes a plain decimal number", .{what});
         }
@@ -1950,7 +2019,7 @@ const Lowerer = struct {
                 return self.failNode(node, "{s} takes a plain decimal number", .{what});
             }
         }
-        return std.fmt.parseInt(u16, text, 10) catch self.failNode(node, "{s} is at most 65535, not {s}", .{ what, text });
+        return std.fmt.parseInt(T, text, 10) catch self.failNode(node, "{s} is at most {d}, not {s}", .{ what, std.math.maxInt(T), text });
     }
 
     /// A value a time field can hold, as a plain decimal literal.
@@ -2157,6 +2226,9 @@ const Lowerer = struct {
         if (try self.lowerDslRead(call.ast.fn_expr, method_token, args)) |accessor| {
             return accessor;
         }
+        if (self.geoRef(recv)) |db| {
+            return self.geoRead(db, method_token, args);
+        }
         const target = try self.message(recv);
         const method = self.tokenText(method_token);
 
@@ -2177,6 +2249,16 @@ const Lowerer = struct {
                 return self.fail(method_token, "queryParam() is only available on the client request", .{});
             }
             return .{ .query_param = try self.queryParamName(args[0]) };
+        }
+        if (std.mem.eql(u8, method, "tcpInfo")) {
+            try self.expectArgs(method_token, args, 1);
+            if (target != .client_request) {
+                return self.fail(method_token, "tcpInfo() is the client connection's, so only available on the client request", .{});
+            }
+            const expected = "tcpInfo takes a field: .rtt, .rto, .snd_cwnd or .retrans";
+            const field = std.meta.stringToEnum(plan.TcpInfo, try self.enumArg(args[0], expected)) orelse
+                return self.failNode(args[0], "{s}", .{expected});
+            return .{ .number = .{ .txn = plan.TxnNumber.tcpInfo(field) } };
         }
         if (std.mem.eql(u8, method, "clientCert") or std.mem.eql(u8, method, "localCert")) {
             try self.expectArgs(method_token, args, 1);
@@ -2214,7 +2296,7 @@ const Lowerer = struct {
         else if (std.meta.stringToEnum(plan.UrlPart, method)) |part|
             .{ .url = part }
         else
-            return self.fail(method_token, "unknown accessor '{s}'; accessors are header, cookie, method, host, path, query, queryParam, querySuffix, sortedQuery, scheme, port, clientIp, clientPort, localIp, localPort, protocolStack, clientCert, localCert and status", .{method});
+            return self.fail(method_token, "unknown accessor '{s}'; accessors are header, cookie, method, host, path, query, queryParam, querySuffix, sortedQuery, scheme, port, clientIp, clientPort, localIp, localPort, protocolStack, tcpInfo, clientCert, localCert and status", .{method});
         try self.expectArgs(method_token, args, 0);
         if (target != .client_request) {
             return self.fail(method_token, "{s}() is only available on the client request", .{method});
@@ -2276,7 +2358,7 @@ const Lowerer = struct {
             return;
         }
         if (self.isDslMember(call.ast.fn_expr, self.tokenText(method_token))) {
-            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl, and burrow.plugin, burrow.counter, burrow.state and the session fields such as burrow.sessionFlag(n) are declared at the top level, as const name = burrow.counter(\"...\");", .{self.tokenText(method_token)});
+            return self.fail(method_token, "unknown function 'burrow.{s}'; in a hook burrow has setConfig, setDebug, setHttpCntl, setOriginTimeout and setPluginCntl; burrow.plugin, .counter, .state, .geoDb and the session fields such as burrow.sessionFlag(n) are declared at the top level", .{self.tokenText(method_token)});
         }
         if (self.tree.nodeTag(recv) == .identifier) {
             if (self.counterIndex(self.tokenText(self.tree.nodeMainToken(recv)))) |i| {
@@ -2813,6 +2895,7 @@ const Lowerer = struct {
             .url => |u| if (decode) .{ .url_decoded = u } else .{ .url = u },
             .ip => |which| .{ .ip = which },
             .txn_text => |which| .{ .txn_text = which },
+            .geo => |g| .{ .geo = g },
             .cookie => |c| .{ .cookie = .{ .target = c.target, .name = c.name } },
             .query_param => |name| if (decode) .{ .query_param_decoded = name } else .{ .query_param = name },
             .query_suffix => if (self.query_suffix_ok) .query_suffix else self.failNode(node, "querySuffix() is for whole URLs, in redirect, setUrl, setCacheKey and header values such as Location", .{}),
@@ -2955,7 +3038,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
     return switch (err) {
         error.TooManyOps => "too many operations",
         error.JumpNotForward => "internal error: backward jump",
-        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.CheckOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
+        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.CheckOutOfRange, error.GeoOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",

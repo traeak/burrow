@@ -103,6 +103,10 @@ txn_texts: [@typeInfo(plan.TxnText).@"enum".field_names.len]?[]const u8 = @splat
 http_cntl_on: [@typeInfo(plan.HttpCntl).@"enum".field_names.len]bool = @splat(false),
 /// Whether each checked file is readable, by index.
 files_readable: [plan.max_checks]bool = @splat(false),
+/// Each geolocation database's text fields for the client, indexed by
+/// plan.GeoText, and its ASN; null where the entry lacks one.
+geo_text: [plan.max_geo_dbs][@typeInfo(plan.GeoText).@"enum".field_names.len]?[]const u8 = @splat(@splat(null)),
+geo_asn: [plan.max_geo_dbs]?u64 = @splat(null),
 ip_source: plan.IpSource = .peer,
 /// Backs plugin_addr's text after setEffectiveAddress.
 effective_text: [64]u8 = undefined,
@@ -140,7 +144,7 @@ congestion_controls: std.ArrayList([]const u8) = .empty,
 lookup_key: ?[]const u8 = null,
 /// What txnNumber() returns, by plan.TxnNumber; null for one the
 /// transaction lacks.
-txn_numbers: [@typeInfo(plan.TxnNumber).@"enum".field_names.len]?u64 = .{ 7, 3, 1, 0, 51234, 443, null, 0 },
+txn_numbers: [@typeInfo(plan.TxnNumber).@"enum".field_names.len]?u64 = .{ 7, 3, 1, 0, 51234, 443, null, 0, null, null, null, null },
 /// The client session's word of session fields, which a test can carry
 /// from one transaction's host to the next.
 session_word: u64 = 0,
@@ -467,6 +471,16 @@ pub fn httpCntl(self: *MockHost, cntl: plan.HttpCntl) Error!bool {
 pub fn fileReadable(self: *MockHost, index: u16) Error!bool {
     try self.tick();
     return self.files_readable[index];
+}
+
+pub fn geoText(self: *MockHost, read: plan.GeoRead) Error!?[]const u8 {
+    try self.tick();
+    return self.geo_text[read.db][@backingInt(read.field)];
+}
+
+pub fn geoAsn(self: *MockHost, db: u8) Error!?u64 {
+    try self.tick();
+    return self.geo_asn[db];
 }
 
 pub fn setEffectiveAddress(self: *MockHost, address: plan.Address) Error!void {

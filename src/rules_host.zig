@@ -21,6 +21,7 @@ const plan = engine.plan;
 const interp = engine.interp;
 const loader = engine.loader;
 const file_check = engine.file_check;
+const mmdb = @import("mmdb.zig");
 pub const Hook = plan.Hook;
 pub const Target = plan.Target;
 
@@ -44,6 +45,9 @@ pub const File = struct {
     /// The check of each file `burrow.fileReadable` names, which every
     /// request shares.
     checks: []file_check.FileCheck,
+    /// Each geolocation database the rules declare (`burrow.geoDb`), in
+    /// declaration order, mapped while the file is loaded.
+    geo_dbs: []mmdb.Db,
 
     /// Loads and checks the rules file at `path` (`source` is its text).
     /// On error.InvalidRules, `diag` says where and why.
@@ -64,8 +68,22 @@ pub const File = struct {
             const full = if (std.fs.path.isAbsolute(decl.path)) decl.path else try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, decl.path }, 0);
             c.* = .init(full, now_s, file_check.canRead);
         }
+        const geo_dbs = try a.alloc(mmdb.Db, rules.geo_dbs.len);
+        var opened: usize = 0;
+        errdefer for (geo_dbs[0..opened]) |*db| db.close();
+        for (rules.geo_dbs, geo_dbs) |decl, *db| {
+            const full = if (std.fs.path.isAbsolute(decl.path))
+                try std.fmt.allocPrintSentinel(a, "{s}", .{decl.path}, 0)
+            else
+                try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, decl.path }, 0);
+            db.* = mmdb.Db.open(full) catch |err| return refuseFmt(diag, decl.line, decl.column, "cannot open {s}: {s}", .{ full, switch (err) {
+                error.CannotOpen => "no such readable file",
+                error.InvalidDatabase => "not a MaxMind DB file",
+            } });
+            opened += 1;
+        }
         const f = try gpa.create(File);
-        f.* = .{ .path = try a.dupe(u8, path), .rules = rules, .counters = counters, .checks = checks };
+        f.* = .{ .path = try a.dupe(u8, path), .rules = rules, .counters = counters, .checks = checks, .geo_dbs = geo_dbs };
         return f;
     }
 
@@ -116,6 +134,7 @@ pub const File = struct {
     }
 
     pub fn destroy(f: *File, gpa: std.mem.Allocator) void {
+        for (f.geo_dbs) |*db| db.close();
         f.rules.deinit();
         gpa.destroy(f);
     }
@@ -636,7 +655,55 @@ pub const Host = struct {
             .internal => 0,
             // `checkBurrow` refuses it.
             .local_port => null,
+            .tcp_rtt, .tcp_rto, .tcp_snd_cwnd, .tcp_retrans => tcpInfo(h, which),
         };
+    }
+
+    /// A field of the client connection's TCP_INFO (Linux's struct
+    /// tcp_info), or null when there is no socket or the kernel says
+    /// nothing.
+    fn tcpInfo(h: *Host, which: plan.TxnNumber) ?u64 {
+        const m = h.mark orelse return null;
+        const fd = m.handle orelse return null;
+        // After eight one-byte fields, u32s: rto is the first, retrans the
+        // eighth, rtt the sixteenth and snd_cwnd the nineteenth.
+        const offset: usize = switch (which) {
+            .tcp_rto => 8,
+            .tcp_retrans => 36,
+            .tcp_rtt => 68,
+            .tcp_snd_cwnd => 80,
+            else => return null,
+        };
+        var info: [104]u8 align(4) = @splat(0);
+        var len: std.posix.socklen_t = info.len;
+        const rc = std.os.linux.getsockopt(fd, std.posix.IPPROTO.TCP, std.os.linux.TCP.INFO, &info, &len);
+        if (std.os.linux.errno(rc) != .SUCCESS or len < offset + 4) return null;
+        return std.mem.readInt(u32, info[offset..][0..4], .native);
+    }
+
+    /// A text field from the `db`th geolocation database's entry for the
+    /// client's address: MaxMind's nested layout first, then the flat one
+    /// some other databases use.
+    pub fn geoText(h: *Host, read: plan.GeoRead) Error!?[]const u8 {
+        const db, const at = try h.geoEntry(read.db) orelse return null;
+        return switch (read.field) {
+            .country => db.text(at, &.{ "country", "iso_code" }) orelse db.text(at, &.{"country_code"}),
+            .continent => db.text(at, &.{ "continent", "code" }) orelse db.text(at, &.{"continent"}),
+            .asn_name => db.text(at, &.{"autonomous_system_organization"}),
+        };
+    }
+
+    pub fn geoAsn(h: *Host, index: u8) Error!?u64 {
+        const db, const at = try h.geoEntry(index) orelse return null;
+        return db.uint(at, &.{"autonomous_system_number"});
+    }
+
+    fn geoEntry(h: *Host, index: u8) Error!?struct { *const mmdb.Db, mmdb.Entry } {
+        const f = h.file orelse return error.HostFailure;
+        if (f.geo_dbs.len <= index) return error.HostFailure;
+        const ip = h.client_ip orelse return null;
+        const db = &f.geo_dbs[index];
+        return .{ db, db.lookup(ip.bytes) orelse return null };
     }
 
     /// The remap rule's URLs, and the parent `send_request` sends to and
@@ -1018,6 +1085,145 @@ test "burrow.fileReadable reads a file beside the rules file, and sees it go" {
         const out = try req.fields(arena);
         try std.testing.expectEqual(@as(usize, if (healthy) 2 else 1), out.len);
         try std.testing.expectEqualStrings(if (healthy) "X-Healthy" else "X-Not-Draining", out[0].name);
+    }
+}
+
+test "burrow.geoDb reads databases beside the rules file, by the client's address" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rules/geo");
+
+    // MaxMind's nested layout, for 127/8 and 2001:db8::/32, and a flat
+    // one with an ASN, for 127/8.
+    const T = mmdb.testing;
+    var nested: std.ArrayList(u8) = .empty;
+    defer nested.deinit(a);
+    try T.control(&nested, a, 7, 2);
+    try T.string(&nested, a, "country");
+    try T.control(&nested, a, 7, 1);
+    try T.string(&nested, a, "iso_code");
+    try T.string(&nested, a, "US");
+    try T.string(&nested, a, "continent");
+    try T.control(&nested, a, 7, 1);
+    try T.string(&nested, a, "code");
+    try T.string(&nested, a, "NA");
+    var flat: std.ArrayList(u8) = .empty;
+    defer flat.deinit(a);
+    try T.control(&flat, a, 7, 4);
+    try T.string(&flat, a, "country_code");
+    try T.string(&flat, a, "DE");
+    try T.string(&flat, a, "continent");
+    try T.string(&flat, a, "EU");
+    try T.string(&flat, a, "autonomous_system_number");
+    try T.uint(&flat, a, 6, 64500);
+    try T.string(&flat, a, "autonomous_system_organization");
+    try T.string(&flat, a, "Example Net");
+    var loopback = T.addr("127.0.0.0");
+    // An IPv6 tree's IPv4 networks are under ::/96.
+    @memset(loopback[10..12], 0);
+    const nested_db = try T.build(a, &.{
+        .{ .addr = loopback, .prefix = 96 + 8, .entry = 0 },
+        .{ .addr = T.addr("2001:db8::"), .prefix = 32, .entry = 0 },
+    }, nested.items, 28, 6);
+    defer a.free(nested_db);
+    const flat_db = try T.build(a, &.{.{ .addr = T.addr("127.0.0.0"), .prefix = 96 + 8, .entry = 0 }}, flat.items, 24, 4);
+    defer a.free(flat_db);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/geo/city.mmdb", .data = nested_db });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/asn.mmdb", .data = flat_db });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/text.mmdb", .data = "not a database" });
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/rules/t.zig", .{tmp.sub_path});
+    const source =
+        \\const burrow = @import("burrow");
+        \\const city = burrow.geoDb("geo/city.mmdb");
+        \\const asn = burrow.geoDb("asn.mmdb");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-City", .{ city.country(), "|", city.continent() });
+        \\    req.setHeader("X-Asn", .{ asn.country(), "|", asn.continent(), "|", asn.asn(), "|", asn.asnName() });
+        \\    if (asn.asn().in(64496, 64511)) {
+        \\        req.setHeader("X-Private-Asn", "1");
+        \\    }
+        \\}
+    ;
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, path, source, io, &registry, &diag);
+    defer f.destroy(a);
+
+    const Case = struct { description: []const u8, client: ?[]const u8, city: []const u8, asn: []const u8, is_private: bool };
+    const cases = [_]Case{
+        .{ .description = "IPv4 in both", .client = "127.0.0.1", .city = "US|NA", .asn = "DE|EU|64500|Example Net", .is_private = true },
+        .{ .description = "IPv6 in the nested one", .client = "2001:db8::7", .city = "US|NA", .asn = "|||", .is_private = false },
+        .{ .description = "in neither", .client = "192.0.2.9", .city = "|", .asn = "|||", .is_private = false },
+        .{ .description = "no client address", .client = null, .city = "|", .asn = "|||", .is_private = false },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var req = try Msg.init(arena, &.{}, 0);
+        var host: Host = .{ .arena = arena, .now_s = 0, .client_ip = if (c.client) |ip| .{ .bytes = T.addr(ip) } else null };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .remap, &host));
+        const out = try req.fields(arena);
+        try std.testing.expectEqual(@as(usize, if (c.is_private) 3 else 2), out.len);
+        try std.testing.expectEqualStrings(c.city, out[0].value);
+        try std.testing.expectEqualStrings(c.asn, out[1].value);
+    }
+
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "missing.mmdb", "/rules/missing.mmdb: no such readable file" },
+        .{ "text.mmdb", "/rules/text.mmdb: not a MaxMind DB file" },
+    }) |bad| {
+        errdefer std.debug.print("database: {s}\n", .{bad[0]});
+        const bad_source = try std.fmt.allocPrint(arena, "const burrow = @import(\"burrow\");\nconst ok = burrow.geoDb(\"asn.mmdb\");\nconst db = burrow.geoDb(\"{s}\");\npub fn remap(req: burrow.ClientRequest) void {{\n    req.setHeader(\"X\", .{{ ok.country(), db.country() }});\n}}", .{bad[0]});
+        try std.testing.expectError(error.InvalidRules, File.load(a, path, bad_source, io, &registry, &diag));
+        try std.testing.expectEqual(@as(usize, 3), diag.line);
+        try std.testing.expect(std.mem.endsWith(u8, diag.message(), bad[1]));
+    }
+}
+
+test "tcpInfo reads the client socket's TCP_INFO, and nothing without one" {
+    const linux = std.os.linux;
+    const a = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, "tcp.zig",
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Tcp", .{ req.tcpInfo(.rtt), "|", req.tcpInfo(.rto), "|", req.tcpInfo(.snd_cwnd), "|", req.tcpInfo(.retrans) });
+        \\}
+    , std.testing.io, &registry, &diag);
+    defer f.destroy(a);
+
+    const rc = linux.socket(linux.AF.INET6, linux.SOCK.STREAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fd: std.posix.socket_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var socket: dscp.Mark = .{ .handle = fd };
+    var no_socket: dscp.Mark = .{ .handle = null };
+
+    // A socket not yet connected has measured no round trip and resent
+    // nothing, with the kernel's initial timeout (1 s) and window (10).
+    const Case = struct { description: []const u8, mark: ?*dscp.Mark, tcp: []const u8 };
+    for ([_]Case{
+        .{ .description = "a new socket", .mark = &socket, .tcp = "0|1000000|10|0" },
+        .{ .description = "no socket", .mark = &no_socket, .tcp = "|||" },
+        .{ .description = "no connection", .mark = null, .tcp = "|||" },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var req = try Msg.init(arena, &.{}, 0);
+        var host: Host = .{ .arena = arena, .now_s = 0, .mark = c.mark };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .remap, &host));
+        try std.testing.expectEqualStrings(c.tcp, (try req.fields(arena))[0].value);
     }
 }
 

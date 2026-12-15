@@ -1370,6 +1370,42 @@ test "localIp, serverIp and outboundIp: ranges and values, and nothing when the 
     }
 }
 
+test "tcpInfo reads the client connection's TCP_INFO, missing where there is none" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    resp.setHeader("X-Tcp", .{ req.tcpInfo(.rtt), ";", req.tcpInfo(.rto), ";", req.tcpInfo(.snd_cwnd), ";", req.tcpInfo(.retrans) });
+        \\    if (req.tcpInfo(.rtt).gt(100000)) {
+        \\        resp.setHeader("X-Slow", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const Case = struct { description: []const u8, info: ?[4]u64, text: []const u8, slow: bool };
+    for ([_]Case{
+        .{ .description = "a near client", .info = .{ 850, 201000, 10, 0 }, .text = "850;201000;10;0", .slow = false },
+        .{ .description = "a far client, resending", .info = .{ 180000, 600000, 4, 2 }, .text = "180000;600000;4;2", .slow = true },
+        .{ .description = "no TCP_INFO", .info = null, .text = ";;;", .slow = false },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        if (c.info) |info| {
+            for (info, 0..) |v, i| {
+                host.txn_numbers[@backingInt(plan.TxnNumber.tcpInfo(@fromBackingInt(@intCast(i))))] = v;
+            }
+        }
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try testing.expectEqualStrings(c.text, host.values(.client_response, "X-Tcp", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.slow)), host.values(.client_response, "X-Slow", &buf).len);
+    }
+}
+
 test "clientPort, localPort, nextHopPort, isInternal and httpCntl" {
     const source =
         \\const burrow = @import("burrow");
@@ -1785,6 +1821,9 @@ test "the connection, next hop and remap URL reads are checked when the rules lo
         .{ head ++ "if (burrow.httpCntl()) {}\n}", 3, "takes 1 argument(s)" },
         .{ head ++ "req.setHeader(\"X\", burrow.httpCntl(.logging));\n}", 3, "burrow.httpCntl() is a test on its own" },
         .{ head ++ "req.setHeader(\"X\", burrow.fileReadable(\"up\"));\n}", 3, "burrow.fileReadable() is a test on its own" },
+        .{ head ++ "if (req.tcpInfo(.mss).gt(0)) {}\n}", 3, "tcpInfo takes a field: .rtt, .rto, .snd_cwnd or .retrans" },
+        .{ head ++ "if (req.tcpInfo().gt(0)) {}\n}", 3, "takes 1 argument(s)" },
+        .{ send_response ++ "resp.setHeader(\"X\", resp.tcpInfo(.rtt));\n}", 3, "tcpInfo() is the client connection's" },
         .{ head ++ "if (burrow.fileReadable()) {}\n}", 3, "takes 1 argument(s)" },
         .{ head ++ "if (burrow.fileReadable(\"\")) {}\n}", 3, "burrow.fileReadable takes the path of a file" },
         .{ head ++ "if (burrow.fileReadable(req.path())) {}\n}", 3, "burrow.fileReadable takes the path of a file" },
@@ -2956,6 +2995,7 @@ test "ids, counts and random numbers are checked when the rules load" {
         .{ head ++ "    if (burrow.random(10).in(0, 10)) {}" ++ tail, 3, "burrow.random(10) is 0-9, so 10 is outside it" },
         .{ head ++ "    if (burrow.random(10).eql(10)) {}" ++ tail, 3, "burrow.random(10) is 0-9" },
         .{ head ++ "    if (burrow.random(70000).in(0, 1)) {}" ++ tail, 3, "at most 65535" },
+        .{ head ++ "    if (burrow.txnCount().in(0, 4294967296)) {}" ++ tail, 3, "a number is at most 4294967295" },
         .{ head ++ "    if (burrow.random(\"10\").in(0, 1)) {}" ++ tail, 3, "takes a plain decimal number" },
         .{ head ++ "    if (burrow.random().in(0, 1)) {}" ++ tail, 3, "takes 1 argument(s), not 0" },
         .{ head ++ "    if (burrow.txnCount().in(3, 1)) {}" ++ tail, 3, "range 3-1 is empty" },
@@ -2971,6 +3011,82 @@ test "ids, counts and random numbers are checked when the rules load" {
     for (cases) |c| {
         try expectRejected(c[0], c[1], c[2]);
     }
+}
+
+test "geoDb reads the client's entry, missing where the database has none" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\const country = burrow.geoDb("GeoLite2-Country.mmdb");
+        \\const asn = burrow.geoDb("/var/db/GeoLite2-ASN.mmdb");
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    resp.setHeader("X-Geo", .{ country.country(), "|", country.continent(), "|", asn.asn(), "|", asn.asnName() });
+        \\    if (!country.country().exists()) {
+        \\        resp.setHeader("X-Unplaced", "1");
+        \\    } else if (country.continent().eql("EU") or asn.asn().in(64496, 64511)) {
+        \\        resp.setHeader("X-Near", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 2), rules.geo_dbs.len);
+    try testing.expectEqualStrings("GeoLite2-Country.mmdb", rules.geo_dbs[0].path);
+    try testing.expectEqualStrings("/var/db/GeoLite2-ASN.mmdb", rules.geo_dbs[1].path);
+    try testing.expectEqual(@as(usize, 3), rules.geo_dbs[1].line);
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const Case = struct { description: []const u8, country: ?[]const u8, continent: ?[]const u8, asn: ?u64, asn_name: ?[]const u8, geo: []const u8, unplaced: bool, near: bool };
+    for ([_]Case{
+        .{ .description = "placed in both", .country = "DE", .continent = "EU", .asn = 3320, .asn_name = "Deutsche Telekom AG", .geo = "DE|EU|3320|Deutsche Telekom AG", .unplaced = false, .near = true },
+        .{ .description = "a private ASN", .country = "US", .continent = "NA", .asn = 64500, .asn_name = null, .geo = "US|NA|64500|", .unplaced = false, .near = true },
+        .{ .description = "far away", .country = "JP", .continent = "AS", .asn = 2497, .asn_name = "IIJ", .geo = "JP|AS|2497|IIJ", .unplaced = false, .near = false },
+        .{ .description = "in neither", .country = null, .continent = null, .asn = null, .asn_name = null, .geo = "|||", .unplaced = true, .near = false },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.geo_text[0][@backingInt(plan.GeoText.country)] = c.country;
+        host.geo_text[0][@backingInt(plan.GeoText.continent)] = c.continent;
+        host.geo_text[1][@backingInt(plan.GeoText.asn_name)] = c.asn_name;
+        host.geo_asn[1] = c.asn;
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try testing.expectEqualStrings(c.geo, host.values(.client_response, "X-Geo", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.unplaced)), host.values(.client_response, "X-Unplaced", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.near)), host.values(.client_response, "X-Near", &buf).len);
+    }
+}
+
+test "geolocation databases are checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\n";
+    const geo = "const geo = burrow.geoDb(\"geo.mmdb\");\n";
+    const remap = "pub fn remap(req: burrow.ClientRequest) void {\n";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "const geo = burrow.geoDb(\"\");\n", 2, "burrow.geoDb takes the path of a MaxMind database" },
+        .{ head ++ "const geo = burrow.geoDb(\"a\", \"b\");\n", 2, "burrow.geoDb takes the path of a MaxMind database" },
+        .{ head ++ "const name = \"geo.mmdb\";\nconst geo = burrow.geoDb(name);\n", 2, "a declaration must be" },
+        .{ head ++ "const geo = burrow.geoDb(\"x\\x00y\");\n", 2, "burrow.geoDb takes the path of a MaxMind database" },
+        .{ head ++ geo ++ "const other = burrow.geoDb(\"geo.mmdb\");\n", 3, "database \"geo.mmdb\" is already declared, as geo" },
+        .{ head ++ geo ++ "const geo = burrow.counter(\"plugin.x\");\n", 3, "'geo' is already declared" },
+        .{ head ++ geo ++ remap ++ "    req.setHeader(\"X\", geo.city());\n}", 4, "a geolocation database has country(), continent(), asn() and asnName()" },
+        .{ head ++ geo ++ remap ++ "    req.setHeader(\"X\", geo.country(1));\n}", 4, "takes 0 argument(s), not 1" },
+        .{ head ++ geo ++ remap ++ "    if (geo.asn().exists()) {}\n}", 4, "a number supports in(lo, hi), eql(n), lt(n) and gt(n)" },
+        .{ head ++ geo ++ remap ++ "    if (geo.country()) {}\n}", 4, "a condition is a test" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
+test "a rules file declares at most max_geo_dbs geolocation databases" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "const burrow = @import(\"burrow\");\n");
+    for (0..plan.max_geo_dbs + 1) |i| {
+        try source.print(testing.allocator, "const g{d} = burrow.geoDb(\"g{d}.mmdb\");\n", .{ i, i });
+    }
+    try expectRejected(source.items, plan.max_geo_dbs + 2, "at most 8 geolocation databases");
 }
 
 test "a rules file declares at most max_states states" {
@@ -3585,7 +3701,8 @@ test "lt and gt are checked when the rules load" {
         .{ "tries.gt(255)", "this session field is at most 255, so nothing is greater than 255" },
         .{ "vip.gt(1)", "this session field is at most 1, so nothing is greater than 1" },
         .{ "burrow.random(10).gt(9)", "burrow.random(n) is at most 9, so nothing is greater than 9" },
-        .{ "tries.lt(65536)", "at most 65535" },
+        .{ "tries.lt(65536)", "this session field holds 0-255" },
+        .{ "tries.lt(4294967296)", "at most 4294967295" },
         .{ "tries.gt()", "takes 1 argument(s), not 0" },
         .{ "level.lt(0)", "no number is less than 0" },
         .{ "level.in(5, 2)", "range 5-2 is empty" },

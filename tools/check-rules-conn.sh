@@ -7,8 +7,10 @@
 # send_request are the parent the request goes to, and burrow.serverUrl
 # the URL sent there; .url is each URL whole; burrow.fileReadable reads a
 # file beside the rules and sees it go; burrow.httpCntl
-# reads the logging control a rule turned off; and burrow.isInternal()
-# never holds for a client's request.
+# reads the logging control a rule turned off; burrow.isInternal()
+# never holds for a client's request; req.tcpInfo reads the client
+# socket's TCP_INFO; and a burrow.geoDb database beside the rules places
+# the client's address.
 #
 # usage: tools/check-rules-conn.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -70,6 +72,7 @@ const sent = burrow.state("sent");
 const whole = burrow.state("whole");
 const sent_whole = burrow.state("sent_whole");
 const quiet = burrow.state("quiet");
+const geo = burrow.geoDb("geo.mmdb");
 
 pub fn remap(req: burrow.ClientRequest) void {
     from.set(.{ burrow.fromUrl(.scheme), "://", burrow.fromUrl(.host), ":", burrow.fromUrl(.port) });
@@ -106,9 +109,70 @@ pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) voi
     if (burrow.fileReadable("healthy")) {
         resp.setHeader("X-Healthy", "1");
     }
+    if (req.tcpInfo(.rtt).gt(0) and req.tcpInfo(.rto).gt(0) and req.tcpInfo(.snd_cwnd).gt(0)) {
+        resp.setHeader("X-Tcp-Measured", "1");
+    }
+    resp.setHeader("X-Tcp-Retrans", req.tcpInfo(.retrans));
+    resp.setHeader("X-Geo", .{ geo.country(), "|", geo.continent(), "|", geo.asn(), "|", geo.asnName() });
 }
 RULES
 : > "$tmp/healthy"
+# A MaxMind DB (https://maxmind.github.io/MaxMind-DB/) placing 127/8, in
+# MaxMind's nested layout: an IPv4 tree of 24-bit records, one node a bit
+# of the prefix, then the data section and the metadata.
+python3 -I - "$tmp/geo.mmdb" <<'PY'
+import sys
+
+
+def ctl(kind: int, size: int) -> bytes:
+    # Sizes from 29 to 284 take a byte after the kind.
+    lead, extra = (size, b"") if size < 29 else (29, bytes([size - 29]))
+    head = bytes([kind << 5 | lead]) if kind <= 7 else bytes([lead, kind - 7])
+    return head + extra
+
+
+def text(s: str) -> bytes:
+    return ctl(2, len(s)) + s.encode()
+
+
+def uint(kind: int, v: int) -> bytes:
+    b = v.to_bytes(8, "big").lstrip(b"\0")
+    return ctl(kind, len(b)) + b
+
+
+def amap(d: dict[str, bytes]) -> bytes:
+    return ctl(7, len(d)) + b"".join(text(k) + v for k, v in d.items())
+
+
+data = amap({
+    "country": amap({"iso_code": text("US")}),
+    "continent": amap({"code": text("NA")}),
+    "autonomous_system_number": uint(6, 64500),
+    "autonomous_system_organization": text("Example Net"),
+})
+bits = [0, 1, 1, 1, 1, 1, 1, 1]
+nodes = len(bits)
+empty = nodes
+tree = b""
+for i, bit in enumerate(bits):
+    nxt = i + 1 if i + 1 < nodes else nodes + 16
+    pair = [empty, empty]
+    pair[bit] = nxt
+    tree += b"".join(r.to_bytes(3, "big") for r in pair)
+meta = amap({
+    "binary_format_major_version": uint(5, 2),
+    "binary_format_minor_version": uint(5, 0),
+    "build_epoch": uint(9, 1700000000),
+    "node_count": uint(6, nodes),
+    "record_size": uint(5, 24),
+    "ip_version": uint(5, 4),
+    "database_type": text("check"),
+    "languages": ctl(11, 1) + text("en"),
+    "description": amap({"en": text("check")}),
+})
+with open(sys.argv[1], "wb") as f:
+    f.write(tree + bytes(16) + data + b"\xab\xcd\xefMaxMind.com" + meta)
+PY
 "$burrow" -cfg "$tmp/burrow.zon" >> "$tmp/log" 2>&1 &
 bpid=$!
 for _ in $(seq 50); do
@@ -130,6 +194,9 @@ expect "fromUrl(.url) and toUrl(.url) are the rule's whole URLs" "$(field "$head
 expect "serverUrl(.url) is the whole URL sent" "$(field "$head" x-sent-whole)" "http://127.0.0.1:$oport/count?n=1"
 expect "httpCntl(.logging) is on by default" "$(field "$head" x-quiet-seen)" ""
 expect "isInternal() does not hold for a client's request" "$(field "$head" x-internal)" ""
+expect "tcpInfo() has measured the client connection" "$(field "$head" x-tcp-measured)" 1
+expect "tcpInfo(.retrans) is the segments resent, none on loopback" "$(field "$head" x-tcp-retrans)" 0
+expect "geoDb() places the client's address" "$(field "$head" x-geo)" "US|NA|64500|Example Net"
 
 head=$(curl -s -m 5 -D - -o /dev/null -H 'Host: conn.test' -H 'X-Quiet: 1' "http://127.0.0.1:$port/count") ||
   problem "curl failed: $?"

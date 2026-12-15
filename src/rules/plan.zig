@@ -488,6 +488,9 @@ pub const Part = union(enum) {
     ip: Addr,
     /// Text about the transaction, or "" when it has none; see TxnText.
     txn_text: TxnText,
+    /// A field of a geolocation database's entry for the client's address,
+    /// or "" when it has none.
+    geo: GeoRead,
     /// The client request URL's query appended as header_rewrite's [QSA]
     /// does: "?" and the query, or "&" and the query when the value built
     /// so far has a '?', or nothing when there is no query.
@@ -562,6 +565,9 @@ pub const Subject = union(enum) {
     state: u16,
     /// Text about the transaction; text it lacks matches nothing.
     txn_text: TxnText,
+    /// A field of a geolocation database's entry for the client's address;
+    /// a field the entry lacks matches nothing.
+    geo: GeoRead,
 };
 
 /// What cacheStatus() reads, as header_rewrite's CACHE names it: the cache
@@ -608,6 +614,30 @@ pub const TxnNumber = enum(u8) {
     /// 1 for a request Traffic Server or a plugin made itself
     /// (TSHttpTxnIsInternal), 0 for a client's.
     internal,
+    /// The kernel's view of the client's TCP connection, in TcpInfo's
+    /// order, as header_rewrite's TCP-INFO gives it. None for an internal
+    /// request, a client not on TCP, or a system without TCP_INFO.
+    tcp_rtt,
+    tcp_rto,
+    tcp_snd_cwnd,
+    tcp_retrans,
+
+    /// A field of the client connection's TCP_INFO.
+    pub fn tcpInfo(field: TcpInfo) TxnNumber {
+        return @fromBackingInt(@backingInt(TxnNumber.tcp_rtt) + @backingInt(field));
+    }
+};
+
+/// The fields of TCP_INFO header_rewrite's TCP-INFO reads.
+pub const TcpInfo = enum(u8) {
+    /// The smoothed round-trip time, in microseconds.
+    rtt,
+    /// The retransmission timeout, in microseconds.
+    rto,
+    /// The congestion window, in segments.
+    snd_cwnd,
+    /// The segments sent again and not yet acknowledged.
+    retrans,
 };
 
 /// A field of the client session's word, a number every transaction on the
@@ -677,6 +707,9 @@ pub const Number = union(enum) {
     /// 1 while the nth file the rule set checks is readable, as
     /// header_rewrite's ACCESS; n < Plan.check_count.
     file_readable: u16,
+    /// The autonomous system number in the nth geolocation database's entry
+    /// for the client's address; n < Plan.geo_count.
+    geo_asn: u8,
 };
 
 /// Whether a hook can read number: the origin connection's count only
@@ -688,7 +721,7 @@ pub fn numberAvailable(hook: Hook, number: Number) bool {
             .next_hop_port => originAvailable(hook),
             else => true,
         },
-        .random, .session, .state, .http_cntl, .file_readable => true,
+        .random, .session, .state, .http_cntl, .file_readable, .geo_asn => true,
     };
 }
 
@@ -703,8 +736,10 @@ pub const Op = union(enum) {
     /// flag = (lo <= number <= hi) != negate. A number the transaction
     /// lacks is in no range.
     /// With greater, the range is every number above hi, and lo is 0: a
-    /// count or a state has no largest value for a 16-bit hi to reach.
-    number_in: struct { number: Number, lo: u16, hi: u16, negate: bool = false, greater: bool = false },
+    /// count or a state has no largest value for hi to reach. The bounds
+    /// are 32 bits, since TCP_INFO's times are microseconds; aligned to 2,
+    /// they make this op 14 bytes and every op 16.
+    number_in: struct { number: Number, lo: u32 align(2), hi: u32 align(2), negate: bool = false, greater: bool = false },
     jump: u16,
     jump_if_true: u16,
     jump_if_false: u16,
@@ -777,7 +812,7 @@ pub const Op = union(enum) {
     /// Sets one of the transaction's timeouts to the origin, in
     /// milliseconds, 1 to max_timeout_ms, in a hook where
     /// originTimeoutAvailable says it still matters. Aligned to 2 so that
-    /// Op stays 14 bytes.
+    /// Op stays 2-aligned and 16 bytes.
     set_origin_timeout: struct { kind: OriginTimeout, ms: u32 align(2) },
     /// Turns on the transaction's debug flag, so burrow writes its access
     /// log line to stderr as well. It stays on for the rest of the
@@ -806,7 +841,8 @@ pub const Op = union(enum) {
     set_dscp: u6,
     /// Sets the Linux socket mark (SO_MARK) of the connection to the
     /// client, which routing and netfilter rules can match, in remap and
-    /// send_response only. Aligned to 2 so that Op stays 14 bytes.
+    /// send_response only. Aligned to 2 so that Op stays 2-aligned and 16
+    /// bytes.
     set_mark: u32 align(2),
     /// Sets the TCP congestion control algorithm (TCP_CONGESTION) of the
     /// connection to the client, by name, in remap and send_response only.
@@ -864,6 +900,26 @@ pub const max_states = 64;
 /// The most files one rules file may check with burrow.fileReadable.
 pub const max_checks = 64;
 
+/// The most geolocation databases one rules file may declare.
+pub const max_geo_dbs = 8;
+
+/// A text field of a geolocation database's entry, as header_rewrite's GEO
+/// names it. Databases lay their entries out in one of two ways, MaxMind's
+/// nested one (country.iso_code) or a flat one (country_code); a host tries
+/// both.
+pub const GeoText = enum(u8) {
+    /// The country's ISO 3166-1 alpha-2 code, such as "US".
+    country,
+    /// The continent's two-letter code, such as "NA".
+    continent,
+    /// The name of the autonomous system's organization.
+    asn_name,
+};
+
+/// A text field of the nth geolocation database's entry for the client's
+/// address; db < Plan.geo_count.
+pub const GeoRead = struct { db: u8, field: GeoText };
+
 /// Whether name may be a state's name, which the rules files of a request
 /// share it by: letters, digits and "._-", at most 64 of them.
 pub fn stateNameAllowed(name: []const u8) bool {
@@ -913,6 +969,8 @@ pub const Plan = struct {
     state_count: u16 = 0,
     /// How many files the rule set checks with burrow.fileReadable.
     check_count: u16 = 0,
+    /// How many geolocation databases the rule set declares.
+    geo_count: u8 = 0,
     strategy_count: u16 = 0,
     regexes: []const Regex = &.{},
     captures: []const Capture = &.{},
@@ -959,7 +1017,7 @@ pub fn subjectRead(subject: Subject) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |part| if (part == .port) null else .{ .url = part },
         .query_param, .query_param_decoded => .{ .url = .query },
-        .method, .ip, .cookie, .cache_status, .state, .txn_text => null,
+        .method, .ip, .cookie, .cache_status, .state, .txn_text, .geo => null,
     };
 }
 
@@ -969,7 +1027,7 @@ pub fn partRead(part: Part) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
         .query_param, .query_param_decoded, .query_suffix, .sorted_query => .{ .url = .query },
-        .literal, .cookie, .method, .capture, .ip, .txn_text, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
+        .literal, .cookie, .method, .capture, .ip, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
     };
 }
 
@@ -1171,6 +1229,7 @@ pub const ValidationError = error{
     CounterOutOfRange,
     StateOutOfRange,
     CheckOutOfRange,
+    GeoOutOfRange,
     StrategyOutOfRange,
     StrategyNotAllowed,
     CacheKeyNotAllowed,
@@ -2008,6 +2067,9 @@ fn validateSubject(plan: Plan, subject: Subject) ValidationError!void {
         .txn_text => |text| if (!txnTextAvailable(text, plan.hook)) {
             return error.TxnTextNotAvailable;
         },
+        .geo => |g| if (plan.geo_count <= g.db) {
+            return error.GeoOutOfRange;
+        },
         .cookie => |c| try validateCookieRef(plan, c.target, c.name),
         .query_param, .query_param_decoded => |name| try validateQueryName(plan, name),
         .cache_status => if (!cacheStatusAvailable(plan.hook)) {
@@ -2035,6 +2097,9 @@ fn validateNumber(plan: Plan, number: Number) ValidationError!void {
     }
     if (number == .file_readable and plan.check_count <= number.file_readable) {
         return error.CheckOutOfRange;
+    }
+    if (number == .geo_asn and plan.geo_count <= number.geo_asn) {
+        return error.GeoOutOfRange;
     }
 }
 
@@ -2092,6 +2157,9 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         },
         .txn_text => |text| if (!txnTextAvailable(text, plan.hook)) {
             return error.TxnTextNotAvailable;
+        },
+        .geo => |g| if (plan.geo_count <= g.db) {
+            return error.GeoOutOfRange;
         },
         .capture => |c| try validateCapturePart(c.slot, c.group),
         .cache_status, .cache_key => if (!cacheStatusAvailable(plan.hook)) {
@@ -2602,6 +2670,12 @@ test "validate checks number ranges and where the origin count is read" {
     const check = [_]Op{.{ .number_in = .{ .number = .{ .file_readable = 1 }, .lo = 1, .hi = 1 } }};
     try validate(.{ .hook = .send_response, .ops = &check, .strings = &.{}, .parts = &.{}, .check_count = 2 }, &diag);
     try expectInvalid(error.CheckOutOfRange, .{ .hook = .remap, .ops = &check, .strings = &.{}, .parts = &.{}, .check_count = 1 }, 0);
+    const asn = [_]Op{.{ .number_in = .{ .number = .{ .geo_asn = 1 }, .lo = 15169, .hi = 15169 } }};
+    try validate(.{ .hook = .read_response, .ops = &asn, .strings = &.{}, .parts = &.{}, .geo_count = 2 }, &diag);
+    try expectInvalid(error.GeoOutOfRange, .{ .hook = .remap, .ops = &asn, .strings = &.{}, .parts = &.{}, .geo_count = 1 }, 0);
+    const country = [_]Op{.{ .cond = .{ .subject = .{ .geo = .{ .db = 0, .field = .country } }, .match = .{ .kind = .exists } } }};
+    try validate(.{ .hook = .send_response, .ops = &country, .strings = &.{}, .parts = &.{}, .geo_count = 1 }, &diag);
+    try expectInvalid(error.GeoOutOfRange, .{ .hook = .remap, .ops = &country, .strings = &.{}, .parts = &.{} }, 0);
 }
 
 test "TxnText.cert and certField number each certificate's fields in CertField's order" {

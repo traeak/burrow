@@ -141,6 +141,7 @@ but `zig ast-check` reports them as errors.
 | `req.cookie("name")` | The value of the cookie `name` in the request's `Cookie` header. See [Cookies](#cookies). |
 | `req.clientIp()` | The address of the client's connection, such as `192.0.2.7` or `2001:db8::1`. An IPv4 client on an IPv6 socket (`::ffff:192.0.2.7`) is given as IPv4. Behind a load balancer it is the load balancer's, unless the rules give it another (see [Client address](#client-address)). |
 | `req.clientPort()` | The port of the client's connection. `setEffectiveAddress` gives no port, so it doesn't change this. A number: values, `in` and `eql`. |
+| `req.tcpInfo(.rtt)` | A field of the kernel's `TCP_INFO` for the client's connection, as header_rewrite's `%{TCP-INFO}`: `.rtt`, the smoothed round-trip time, and `.rto`, the retransmission timeout, both in microseconds; `.snd_cwnd`, the congestion window in segments; and `.retrans`, the segments sent again and not yet acknowledged. Read when the rules ask, so `send_response` sees more of the connection than `remap`. A number: see [Request ids, counts and random numbers](#request-ids-counts-and-random-numbers) for its tests. |
 | `resp.status()` | The status of the response the hook is processing. Only in `read_response` and `send_response`. Usable only in conditions. |
 
 The remap rule's URLs and the parent a request goes to have functions of
@@ -419,7 +420,7 @@ pub fn send_request(sreq: burrow.ServerRequest) void {
 ```
 
 - **Ranges** are `in(lo, hi)`, both ends included, `eql(n)`, `lt(n)` and
-  `gt(n)`, with plain decimal numbers of at most 65535. A range
+  `gt(n)`, with plain decimal numbers of at most 4294967295. A range
   `burrow.random(n)` can't reach, such as `burrow.random(10).in(0, 10)`, is
   an error when the rules load. So is `serverTxnCount()` in `remap` or
   `send_response`.
@@ -468,6 +469,53 @@ pub fn remap(req: burrow.ClientRequest) void {
 - **Any hook.** Each path is checked once however often the rules name it,
   and every request shares the answer. A rules file may check up to 64
   files. It is a test, not a value.
+
+### Geolocation
+
+`burrow.geoDb("path")` declares a MaxMind database at the top level, as
+header_rewrite's `--geo-db-path` names one. Its reads place the client:
+
+```zig
+const burrow = @import("burrow");
+const country = burrow.geoDb("GeoLite2-Country.mmdb");
+const asn = burrow.geoDb("/var/db/GeoLite2-ASN.mmdb");
+
+pub fn remap(req: burrow.ClientRequest) void {
+    if (country.country().eql("KP")) {
+        req.respond(451, "unavailable here", "text/plain");
+    }
+    req.setHeader("X-Client-Geo", .{ country.country(), "/", country.continent(), "/", asn.asn() });
+}
+```
+
+| Function | Value |
+|----|----|
+| `country()` | The country's ISO 3166-1 code, such as `US`. |
+| `continent()` | The continent's two-letter code, such as `NA`. |
+| `asnName()` | The name of the autonomous system's organization. |
+| `asn()` | The autonomous system's number: a number, with the tests of [Request ids, counts and random numbers](#request-ids-counts-and-random-numbers), such as `asn.asn().eql(15169)`. |
+
+- **The address** is the one `req.clientIp()` gives, so after
+  `setEffectiveAddress` it is that one (see [Client address](#client-address)).
+  An IPv4 client is looked up as IPv4, in an IPv4 database or under
+  `::/96` in an IPv6 one, as MaxMind lays them out.
+- **Missing, not "unknown".** A field the database has no entry or value
+  for is missing: empty in a value, and matching no test, so
+  `!country.country().exists()` finds a client the database can't place.
+  header_rewrite gives `(unknown)` and `-1`.
+- **Either layout.** Each text field is read as MaxMind lays it out
+  (`country.iso_code`, `continent.code`) and then as flat databases do
+  (`country_code`, `continent`). The ASN fields are
+  `autonomous_system_number` and `autonomous_system_organization` in both.
+  GeoLite2 has the country and the ASN in separate databases, so a rules
+  file may declare up to 8.
+- **The path** is a string literal. A relative one is from the rules
+  file's directory, as for `burrow.file`.
+- **Opened when the rules load.** A database that won't open, or isn't a
+  MaxMind DB (format 2), rejects the rules file, with its line. Each rules
+  file maps its own read-only, so a reload reads a file replaced by
+  renaming a new one over it; don't rewrite one in place while burrow
+  runs. burrow reads the files itself, with no libmaxminddb.
 
 ### Regular expressions
 
