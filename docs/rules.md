@@ -228,11 +228,14 @@ req.setQueryParam("lang", req.header("X-Lang"));
 
 - **Parameters** are separated by `&`. A parameter without `=`, such as
   `debug` in `?debug&v=2`, exists and has an empty value.
-- **Names** are case sensitive. A request's name is compared once
-  percent-decoded, so `%64ebug` is `debug`; a client can't escape a
-  character to get past a test or a removal. A name in the rules can't
-  contain `%`, spaces, controls, `&`, `=` or `#`, so a parameter
-  whose name decodes to one of those can't be named.
+- **Names** are case sensitive, and are written as in a URL: a name
+  holding a space or one of `&`, `=`, `#` and `%` escapes it, as
+  `req.queryParam("first%20name")` or `"100%25"`. A request's name and
+  the rule's are compared once both are percent-decoded, so `%64ebug` is
+  `debug` and a client can't escape a character to get past a test or a
+  removal. `+` is not a space, and a name is decoded once: `%2541` is
+  `%41`, not `A`. A `%` that doesn't start an escape is an error when
+  the rules load. `setQueryParam` writes the name as the rule gives it.
 - **Values** are as the client sent them; add `.decoded()` to decode one,
   as in `req.queryParam("next").decoded()`.
 - **Duplicates.** A read gives the first parameter of a name, and
@@ -597,6 +600,7 @@ These read the rule that matched the request and the parent it goes to.
 | `burrow.toUrl(.part)` | The same part of the rule's first parent (its first `to`). | `remap` |
 | `burrow.nextHopHost()` | The host of the parent this attempt sends to, as `remap.zon` names it. A retry to another parent reads that one. | `send_request` |
 | `burrow.nextHopPort()` | That parent's port, the scheme's default when its URL names none. A number: values, `in` and `eql`. | `send_request` |
+| `burrow.serverUrl(.part)` | A part of the URL this attempt sends to the parent: its URL with the request's path, and its query when the rule passes the query on (`query_string.remap`). The parts are `fromUrl`'s. Traffic Server sends an origin the path alone, so there `.host` is empty; burrow gives the parent's. | `send_request` |
 | `burrow.isInternal()` | A test, as `if (burrow.isInternal())`: whether burrow made the request itself. Rules run only on clients' requests (a `setBodyFrom` fetch runs none), so it never holds. | any |
 
 ```zig
@@ -1192,8 +1196,11 @@ rejected when it loads:
 - **`req.protocolStack()`**: burrow doesn't give rules the client's
   protocols.
 - **`burrow.nextHopStrategy()`**: burrow has no next-hop strategies.
-- **`burrow.nextHopHost()` and `burrow.nextHopPort()` past
-  `send_request`**: burrow knows the parent only while it sends to it.
+- **`burrow.nextHopHost()`, `burrow.nextHopPort()` and
+  `burrow.serverUrl()` past `send_request`**: burrow knows the parent
+  only while it sends to it.
+- **Certificates** (`req.clientCert()`, `req.localCert()`): burrow asks
+  clients for no certificate, and doesn't give rules its own.
 
 ## Examples
 

@@ -343,6 +343,9 @@ pub const Host = struct {
     to_url: ?ClientUrl = null,
     /// The parent a `send_request` sends to.
     next_hop: ?struct { host: []const u8, port: u16 } = null,
+    /// The URL a `send_request` sends to: the parent's, with the request's
+    /// path and query, for `serverUrl`.
+    server_url: ?ClientUrl = null,
     /// Seconds since 1970.
     now_s: i64,
     /// One of `plan.cache_statuses`.
@@ -617,14 +620,24 @@ pub const Host = struct {
         };
     }
 
-    /// The remap rule's URLs and the parent `send_request` sends to;
-    /// `checkBurrow` refuses the rest.
+    /// The remap rule's URLs, and the parent `send_request` sends to and
+    /// the URL it sends; `checkBurrow` refuses the rest.
     pub fn txnText(h: *Host, which: plan.TxnText) Error!?[]const u8 {
         if (which == .next_hop_host) return if (h.next_hop) |n| n.host else null;
-        if (!which.isRemapUrl()) return null;
-        const to = @backingInt(plan.TxnText.to_scheme) <= @backingInt(which);
-        const u = (if (to) h.to_url else h.from_url) orelse return null;
-        const first = if (to) plan.TxnText.to_scheme else plan.TxnText.from_scheme;
+        const url: plan.TxnText.Url = if (which.isServerUrl())
+            .server
+        else if (!which.isRemapUrl())
+            return null
+        else if (@backingInt(plan.TxnText.to_scheme) <= @backingInt(which))
+            .to
+        else
+            .from;
+        const u = switch (url) {
+            .from => h.from_url,
+            .to => h.to_url,
+            .server => h.server_url,
+        } orelse return null;
+        const first = plan.TxnText.urlPart(url, .scheme);
         return switch (@backingInt(which) - @backingInt(first)) {
             0 => u.scheme,
             1 => u.host,
@@ -1187,6 +1200,7 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
         \\}
         \\pub fn send_request(sreq: burrow.ServerRequest) void {
         \\    sreq.setHeader("X-Next-Hop", .{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
+        \\    sreq.setHeader("X-Server-Url", .{ burrow.serverUrl(.scheme), "://", burrow.serverUrl(.host), ":", burrow.serverUrl(.port), "/", burrow.serverUrl(.path), "?", burrow.serverUrl(.query) });
         \\}
     , std.testing.io, &registry, &diag);
     defer f.destroy(a);
@@ -1216,10 +1230,18 @@ test "rules read the client's port, the remap rule's URLs, the parent and the co
     }
 
     var sreq = try Msg.init(arena, &.{}, 0);
-    var host: Host = .{ .arena = arena, .now_s = 0, .next_hop = .{ .host = "10.0.0.5", .port = 8080 } };
+    var host: Host = .{
+        .arena = arena,
+        .now_s = 0,
+        .next_hop = .{ .host = "10.0.0.5", .port = 8080 },
+        .server_url = ClientUrl.parse("https://10.0.0.5/app/items?id=7"),
+    };
     host.msgs[@backingInt(Target.server_request)] = &sreq;
     try std.testing.expectEqual(Outcome.done, run(set, .send_request, &host));
-    try std.testing.expectEqualStrings("10.0.0.5:8080", (try sreq.fields(arena))[0].value);
+    const sent = try sreq.fields(arena);
+    try std.testing.expectEqualStrings("10.0.0.5:8080", sent[0].value);
+    // The URL's own port is the scheme's when it names none.
+    try std.testing.expectEqualStrings("https://10.0.0.5:443/app/items?id=7", sent[1].value);
 }
 
 test "burrow refuses what it cannot run" {
@@ -1257,6 +1279,9 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn read_response(resp: burrow.ServerResponse) void {\n    resp.setHeader(\"X\", burrow.nextHopHost());\n}", .msg = "only in send_request" },
         .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    if (burrow.nextHopPort().eql(80)) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", .msg = "only in send_request" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    if (burrow.httpCntl(.skip_remap)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", .msg = "keeps only the .logging" },
+        .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"X\", burrow.serverUrl(.path));\n}", .msg = "burrow.serverUrl() is only in send_request" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.clientCert(.subject).exists()) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", .msg = "asks clients for no certificate" },
+        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", req.localCert(.pem));\n}", .msg = "its own certificate" },
     };
     for (cases) |c| {
         var diag: loader.Diagnostic = .{};

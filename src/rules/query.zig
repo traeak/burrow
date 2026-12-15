@@ -19,9 +19,9 @@
 //! query is a list of parameters separated by '&', each a name, or a name,
 //! '=' and a value.
 //!
-//! A request's parameter name matches a rule's name once percent-decoded,
-//! so a client can't get "%64ebug=1" past a rule about "debug"; rule names
-//! hold no '%', so decoding is the only way the two can differ. Values are
+//! A request's parameter name matches a rule's name once both are
+//! percent-decoded, so a client can't get "%64ebug=1" past a rule about
+//! "debug", and a rule names "a b" as "a%20b", as a URL would. Values are
 //! as the request sent them. Names compare with case, and the first of
 //! several parameters of one name is the one read, as in header_rewrite's
 //! documentation; origins differ on which duplicate they use.
@@ -49,18 +49,49 @@ const Params = struct {
     }
 };
 
-/// Whether a rule may name a parameter name: printable, and without the
-/// query's separators or the '%' that would make it compare encoded.
+/// Whether a rule may give name as a parameter name: printable, without
+/// the query's separators, and with each '%' starting an escape, which is
+/// how a name holds a space or a separator ("a%20b", "a%26b"). A bare '%'
+/// would compare as itself in a request and as an escape here, so it is
+/// refused rather than matched two ways.
 pub fn nameAllowed(name: []const u8) bool {
     if (name.len == 0) {
         return false;
     }
-    for (name) |ch| {
-        if (ch <= ' ' or ch == 0x7f or std.mem.indexOfScalar(u8, "&=#%", ch) != null) {
+    for (name, 0..) |ch, i| {
+        if (ch <= ' ' or ch == 0x7f or std.mem.indexOfScalar(u8, "&=#", ch) != null) {
+            return false;
+        }
+        if (ch == '%' and escapeAt(name, i + 1) == null) {
             return false;
         }
     }
     return true;
+}
+
+/// The byte a "%XX" escape whose hex digits start at i stands for, or null
+/// if s has no escape there.
+fn escapeAt(s: []const u8, i: usize) ?u8 {
+    if (s.len < i + 2) {
+        return null;
+    }
+    const hi = std.fmt.charToDigit(s[i], 16) catch return null;
+    const lo = std.fmt.charToDigit(s[i + 1], 16) catch return null;
+    return hi * 16 + lo;
+}
+
+/// The next byte of s from i once percent-decoded, moving i past it. A
+/// malformed escape is the '%' itself.
+fn decodedByte(s: []const u8, i: *usize) u8 {
+    const ch = s[i.*];
+    i.* += 1;
+    if (ch == '%') {
+        if (escapeAt(s, i.*)) |b| {
+            i.* += 2;
+            return b;
+        }
+    }
+    return ch;
 }
 
 /// Whether value may be a parameter's value: one that can't end the
@@ -74,29 +105,17 @@ pub fn valueAllowed(value: []const u8) bool {
     return true;
 }
 
-/// Whether a request's raw parameter name, percent-decoded, is name.
+/// Whether a request's raw parameter name and a rule's name are the same
+/// once both are percent-decoded.
 fn nameMatches(raw: []const u8, name: []const u8) bool {
     var i: usize = 0;
     var j: usize = 0;
-    while (i < raw.len) : (j += 1) {
-        if (j == name.len) {
-            return false;
-        }
-        var ch = raw[i];
-        i += 1;
-        if (ch == '%' and 2 <= raw.len - i) {
-            const hi = std.fmt.charToDigit(raw[i], 16) catch 0xff;
-            const lo = std.fmt.charToDigit(raw[i + 1], 16) catch 0xff;
-            if (hi != 0xff and lo != 0xff) {
-                ch = hi * 16 + lo;
-                i += 2;
-            }
-        }
-        if (ch != name[j]) {
+    while (i < raw.len and j < name.len) {
+        if (decodedByte(raw, &i) != decodedByte(name, &j)) {
             return false;
         }
     }
-    return j == name.len;
+    return i == raw.len and j == name.len;
 }
 
 /// Whether raw matches one of names, which are joined by '&'.
@@ -226,6 +245,13 @@ test "find reads the first parameter of a name, decoding request names" {
     try testing.expect(find("", "a") == null);
     // A malformed escape compares as it is.
     try testing.expect(find("a%2=1", "a") == null);
+    // A rule's escapes decode too, once: '+' is no space, and "%2541" is
+    // "%41", not "A".
+    try testing.expectEqualStrings("1", find("a%20b=1", "a%20b").?);
+    try testing.expectEqualStrings("2", find("a+b=1&a b=2", "a%20b").?);
+    try testing.expectEqualStrings("3", find("%41=3", "A").?);
+    try testing.expect(find("%2541=1", "%41") == null);
+    try testing.expectEqualStrings("1", find("%2541=1", "%2541").?);
 }
 
 test "edit sets, removes and keeps parameters" {
@@ -236,6 +262,9 @@ test "edit sets, removes and keeps parameters" {
         .{ "", .{ .set = .{ .name = "a", .value = "1" } }, "a=1" },
         .{ "a=1&b=2", .{ .set = .{ .name = "a", .value = "1" } }, null },
         .{ "%61=1", .{ .set = .{ .name = "a", .value = "2" } }, "a=2" },
+        .{ "a+b=1&a b=2&a%20b=3&c=4", .{ .remove = "a%20b" }, "a+b=1&c=4" },
+        .{ "x=1&50%25=2", .{ .set = .{ .name = "50%25", .value = "3" } }, "x=1&50%25=3" },
+        .{ "a%26b=1&a=2", .{ .keep = "a%26b" }, "a%26b=1" },
         .{ "utm_source=x&id=7&utm_medium=y&%75tm_source=z", .{ .remove = "utm_source&utm_medium" }, "id=7" },
         .{ "a=1&b=2", .{ .remove = "c" }, null },
         .{ "a=1&b=2", .{ .remove = "a&b" }, "" },
@@ -260,7 +289,9 @@ test "edit sets, removes and keeps parameters" {
 test "names and values a rule may give" {
     try testing.expect(nameAllowed("utm_source"));
     try testing.expect(nameAllowed("ids[]"));
-    for ([_][]const u8{ "", "a b", "a&b", "a=b", "a#", "a%20b", "a\x7f" }) |bad| {
+    try testing.expect(nameAllowed("a%20b"));
+    try testing.expect(nameAllowed("50%25"));
+    for ([_][]const u8{ "", "a b", "a&b", "a=b", "a#", "a%", "a%2", "a%zz", "a\x7f" }) |bad| {
         try testing.expect(!nameAllowed(bad));
     }
     try testing.expect(valueAllowed(""));

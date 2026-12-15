@@ -1825,6 +1825,7 @@ const Request = struct {
         host.server_txn_count = conn_uses;
         if (rules_host.ClientUrl.parse(uri)) |u| {
             host.next_hop = .{ .host = u.host, .port = if (u.port != 0) u.port else if (std.ascii.eqlIgnoreCase(u.scheme, "https")) 443 else 80 };
+            host.server_url = u;
         }
         const authority = authorityOf(uri);
         var with_host: std.ArrayList(Field) = try .initCapacity(r.arena, fields.len + 1);

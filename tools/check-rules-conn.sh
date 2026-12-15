@@ -4,7 +4,8 @@
 # req.clientPort() is the client's port; burrow.fromUrl and burrow.toUrl
 # are the rule's from and first parent, with the scheme's port when the
 # URL has none; burrow.nextHopHost() and burrow.nextHopPort() in
-# send_request are the parent the request goes to; burrow.httpCntl
+# send_request are the parent the request goes to, and burrow.serverUrl
+# the URL sent there; burrow.httpCntl
 # reads the logging control a rule turned off; and burrow.isInternal()
 # never holds for a client's request.
 #
@@ -55,8 +56,8 @@ cat > "$tmp/remap.zon" <<EOF
     .timeout_ms = 5000,
     .retry_codes = .{},
     .rules = .{
-        .{ .name = "conn", .from = "http://conn.test", .to = .{.{ .url = "http://127.0.0.1:$oport/" }},
-           .rules_file = "$tmp/conn.zig" },
+        .{ .name = "conn", .from = "http://conn.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }},
+           .query_string = .{ .remap = true }, .rules_file = "$tmp/conn.zig" },
     },
 }
 EOF
@@ -65,6 +66,7 @@ const burrow = @import("burrow");
 const from = burrow.state("from");
 const to = burrow.state("to");
 const hop = burrow.state("hop");
+const sent = burrow.state("sent");
 const quiet = burrow.state("quiet");
 
 pub fn remap(req: burrow.ClientRequest) void {
@@ -80,6 +82,7 @@ pub fn remap(req: burrow.ClientRequest) void {
 
 pub fn send_request(sreq: burrow.ServerRequest) void {
     hop.set(.{ burrow.nextHopHost(), ":", burrow.nextHopPort() });
+    sent.set(.{ burrow.serverUrl(.scheme), "://", burrow.serverUrl(.host), ":", burrow.serverUrl(.port), "/", burrow.serverUrl(.path), "?", burrow.serverUrl(.query) });
 }
 
 pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
@@ -87,6 +90,7 @@ pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) voi
     resp.setHeader("X-From", from);
     resp.setHeader("X-To", to);
     resp.setHeader("X-Hop", hop);
+    resp.setHeader("X-Sent", sent);
     if (quiet.isSet()) {
         resp.setHeader("X-Quiet-Seen", "1");
     }
@@ -105,12 +109,13 @@ done
 # A range, since a port the last run used may still be in TIME_WAIT; curl
 # says which it took.
 head=$(curl -s -m 5 -D - -o /dev/null -w 'local-port: %{local_port}\n' --local-port $cport-$((cport + 7)) \
-  -H 'Host: conn.test' "http://127.0.0.1:$port/count")
+  -H 'Host: conn.test' "http://127.0.0.1:$port/count?n=1")
 [ -n "$(field "$head" local-port)" ] || problem "curl gave no local port"
 expect "clientPort() is the client's port" "$(field "$head" x-client-port)" "$(field "$head" local-port)"
 expect "fromUrl() is the rule's from, with the scheme's port" "$(field "$head" x-from)" "http://conn.test:80"
 expect "toUrl() is the rule's first parent" "$(field "$head" x-to)" "127.0.0.1:$oport/"
 expect "nextHopHost() and nextHopPort() are the parent sent to" "$(field "$head" x-hop)" "127.0.0.1:$oport"
+expect "serverUrl() is the URL sent there" "$(field "$head" x-sent)" "http://127.0.0.1:$oport/count?n=1"
 expect "httpCntl(.logging) is on by default" "$(field "$head" x-quiet-seen)" ""
 expect "isInternal() does not hold for a client's request" "$(field "$head" x-internal)" ""
 

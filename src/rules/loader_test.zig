@@ -1559,6 +1559,113 @@ test "protocolStack, nextHopStrategy, fromUrl and toUrl" {
     }
 }
 
+test "clientCert and localCert read the client connection's certificates" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+        \\    if (req.clientCert(.san_dns).matches("(^|;)api\\.example\\.com($|;)")) {
+        \\        resp.setHeader("X-Api-Client", .{ req.clientCert(.subject), " from ", req.clientCert(.issuer) });
+        \\    }
+        \\    if (!req.clientCert(.pem).exists()) {
+        \\        resp.setHeader("X-No-Client-Cert", "1");
+        \\    }
+        \\    resp.setHeader("X-Served-As", req.localCert(.subject));
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const Case = struct {
+        description: []const u8,
+        san_dns: ?[]const u8,
+        api_client: bool,
+    };
+    const cases = [_]Case{
+        .{ .description = "the API's client", .san_dns = "web.example.com;api.example.com", .api_client = true },
+        .{ .description = "another client", .san_dns = "web.example.com;api.example.com.evil", .api_client = false },
+        .{ .description = "no certificate", .san_dns = null, .api_client = false },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.txn_texts[@backingInt(plan.TxnText.local_cert_subject)] = "CN = proxy.example";
+        if (c.san_dns) |names| {
+            host.txn_texts[@backingInt(plan.TxnText.client_cert_pem)] = "-----BEGIN CERTIFICATE----- MIIB -----END CERTIFICATE----- ";
+            host.txn_texts[@backingInt(plan.TxnText.client_cert_subject)] = "CN = client";
+            host.txn_texts[@backingInt(plan.TxnText.client_cert_issuer)] = "CN = ca";
+            host.txn_texts[@backingInt(plan.TxnText.client_cert_san_dns)] = names;
+        }
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        const api = host.values(.client_response, "X-Api-Client", &buf);
+        try testing.expectEqual(@as(usize, @intFromBool(c.api_client)), api.len);
+        if (c.api_client) {
+            try testing.expectEqualStrings("CN = client from CN = ca", api[0]);
+        }
+        try testing.expectEqual(@as(usize, @intFromBool(c.san_dns == null)), host.values(.client_response, "X-No-Client-Cert", &buf).len);
+        try testing.expectEqualStrings("CN = proxy.example", host.values(.client_response, "X-Served-As", &buf)[0]);
+    }
+
+    // A certificate's names come from the client: one that would add a
+    // header line fails the op rather than reaching a header.
+    var hostile = MockHost.init(testing.allocator);
+    defer hostile.deinit();
+    hostile.txn_texts[@backingInt(plan.TxnText.client_cert_san_dns)] = "api.example.com";
+    hostile.txn_texts[@backingInt(plan.TxnText.client_cert_subject)] = "CN = a\r\nX-Admin: 1";
+    _ = interp.run(MockHost, &hostile, rules.planFor(.send_response).?, &scratch);
+    try testing.expectEqual(@as(?anyerror, error.InvalidHeaderValue), hostile.last_error);
+    try testing.expectEqual(@as(usize, 0), hostile.values(.client_response, "X-Admin", &buf).len);
+}
+
+test "serverUrl reads the request to the origin, which a cache hit has none of" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn send_request(sreq: burrow.ServerRequest) void {
+        \\    sreq.setHeader("X-Server-Url", .{ burrow.serverUrl(.scheme), "://", burrow.serverUrl(.host), ":", burrow.serverUrl(.port), "/", burrow.serverUrl(.path), "?", burrow.serverUrl(.query) });
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (burrow.serverUrl(.path).startsWith("v2/")) {
+        \\        resp.setHeader("X-V2", "1");
+        \\    }
+        \\    if (!burrow.serverUrl(.host).exists()) {
+        \\        resp.setHeader("X-From-Cache", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const SENT = true;
+    const CACHE_HIT = false;
+    for ([_]struct { description: []const u8, sent: bool }{
+        .{ .description = "a request went to the origin", .sent = SENT },
+        .{ .description = "a cache hit, with none", .sent = CACHE_HIT },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        if (c.sent) {
+            host.txn_texts[@backingInt(plan.TxnText.server_scheme)] = "http";
+            host.txn_texts[@backingInt(plan.TxnText.server_host)] = "origin.example";
+            host.txn_texts[@backingInt(plan.TxnText.server_port)] = "8080";
+            host.txn_texts[@backingInt(plan.TxnText.server_path)] = "v2/items";
+            host.txn_texts[@backingInt(plan.TxnText.server_query)] = "id=7";
+            try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
+            try testing.expectEqualStrings("http://origin.example:8080/v2/items?id=7", host.values(.server_request, "X-Server-Url", &buf)[0]);
+        }
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.sent)), host.values(.client_response, "X-V2", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(!c.sent)), host.values(.client_response, "X-From-Cache", &buf).len);
+    }
+}
+
 test "the connection, next hop and remap URL reads are checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n";
     const send_response = "const burrow = @import(\"burrow\");\npub fn send_response(resp: burrow.ClientResponse) void {\n";
@@ -1569,6 +1676,12 @@ test "the connection, next hop and remap URL reads are checked when the rules lo
         .{ head ++ "if (burrow.nextHopPort().eql(80)) {}\n}", 3, "burrow.nextHopPort() is about the parent" },
         .{ send_response ++ "resp.setHeader(\"X\", burrow.fromUrl(.host));\n}", 3, "burrow.fromUrl() is the remap rule's URL" },
         .{ head ++ "if (burrow.toUrl(.fragment).eql(\"a\")) {}\n}", 3, "burrow.toUrl takes a URL part" },
+        .{ head ++ "req.setHeader(\"X\", burrow.serverUrl(.path));\n}", 3, "burrow.serverUrl() is the request to the parent, which burrow knows only while sending to it" },
+        .{ send_response ++ "if (burrow.serverUrl(.fragment).exists()) {}\n}", 3, "burrow.serverUrl takes a URL part" },
+        .{ head ++ "if (req.clientCert(.cn).exists()) {}\n}", 3, "clientCert takes a field: .pem, .signature" },
+        .{ head ++ "if (req.localCert().exists()) {}\n}", 3, "localCert takes 1 argument(s)" },
+        .{ head ++ "req.setHeader(\"X\", req.clientCert(.subject).decoded());\n}", 3, "decoded()" },
+        .{ "const burrow = @import(\"burrow\");\npub fn send_request(sreq: burrow.ServerRequest) void {\n    sreq.setHeader(\"X\", sreq.clientCert(.subject));\n}", 3, "clientCert() is the client connection's, so only available on the client request" },
         .{ head ++ "if (burrow.fromUrl(\"host\").eql(\"a\")) {}\n}", 3, "takes a URL part" },
         .{ head ++ "if (burrow.isInternal(1)) {}\n}", 3, "takes 0 argument(s)" },
         .{ head ++ "if (burrow.isInternal().eql(1)) {}\n}", 3, "burrow.isInternal() is a test on its own" },
@@ -1933,6 +2046,32 @@ test "query parameters: read, decoded, set, removed and kept" {
     try testing.expectEqual(@as(?anyerror, error.InvalidQueryValue), inject.last_error);
 }
 
+test "a query parameter name holds escapes, and matches a request's once both are decoded" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.queryParam("first%20name").exists()) {
+        \\        req.setHeader("X-Name", req.queryParam("first%20name").decoded());
+        \\    }
+        \\    req.rmQueryParam(.{ "a%26b", "100%25" });
+        \\    req.setQueryParam("q%3Dx", "1");
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const req = &host.messages[@backingInt(Target.client_request)];
+    // "a+b" is no "a b", and "%2526" is a "%26", not an '&'.
+    req.query = "first%20name=Ann%20Lee&a%26b=1&a+b=2&%2526=3&100%25=4&q%3dx=0";
+    const result = runRemap(&rules, &host);
+    try testing.expectEqual(interp.Outcome.completed, result.outcome);
+    try expectHeader(&host, .client_request, "X-Name", &.{"Ann Lee"});
+    try testing.expectEqualStrings("first%20name=Ann%20Lee&a+b=2&%2526=3&q%3Dx=1", req.query);
+}
+
 test "keepQueryParams, and a query left as it was is not a remap" {
     const source =
         \\const burrow = @import("burrow");
@@ -2005,7 +2144,8 @@ test "query parameters are checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
     const cases = [_]struct { []const u8, usize, []const u8 }{
         .{ head ++ "if (req.queryParam(\"a b\").eql(\"1\")) {}\n}", 3, "'a b' is not a query parameter name" },
-        .{ head ++ "if (req.queryParam(\"a%20b\").eql(\"1\")) {}\n}", 3, "'a%20b' is not a query parameter name" },
+        .{ head ++ "if (req.queryParam(\"100%\").eql(\"1\")) {}\n}", 3, "'100%' is not a query parameter name; names are not empty, have no spaces, controls, '&', '=' or '#', and use '%' only in escapes such as %20" },
+        .{ head ++ "req.rmQueryParam(.{ \"a\", \"b%2g\" });\n}", 3, "'b%2g' is not a query parameter name" },
         .{ head ++ "if (req.queryParam(\"\").eql(\"1\")) {}\n}", 3, "'' is not a query parameter name" },
         .{ head ++ "if (req.queryParam(req.path()).eql(\"1\")) {}\n}", 3, "a query parameter name is a string literal" },
         .{ head ++ "if (req.queryParam(\"a\").decoded().exists()) {}\n}", 3, "exists() tests a value that decoded() doesn't change" },

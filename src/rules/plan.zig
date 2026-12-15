@@ -1303,10 +1303,54 @@ pub const TxnText = enum(u8) {
     to_port = 10,
     to_path = 11,
     to_query = 12,
+    /// The same parts of the URL of the request Traffic Server sends to the
+    /// origin, as header_rewrite's SERVER-URL gives them; none until it is
+    /// built, in send_request.
+    server_scheme = 13,
+    server_host = 14,
+    server_port = 15,
+    server_path = 16,
+    server_query = 17,
+    /// The fields of the certificate the client presented for mutual TLS,
+    /// in CertField's order; none when it sent none.
+    client_cert_pem = 18,
+    client_cert_signature = 19,
+    client_cert_subject = 20,
+    client_cert_issuer = 21,
+    client_cert_serial = 22,
+    client_cert_not_before = 23,
+    client_cert_not_after = 24,
+    client_cert_version = 25,
+    client_cert_san_dns = 26,
+    client_cert_san_ip = 27,
+    client_cert_san_email = 28,
+    client_cert_san_uri = 29,
+    /// The same fields of Traffic Server's own certificate on the client
+    /// connection, as header_rewrite's SERVER-CERT; none without TLS.
+    local_cert_pem = 30,
+    local_cert_signature = 31,
+    local_cert_subject = 32,
+    local_cert_issuer = 33,
+    local_cert_serial = 34,
+    local_cert_not_before = 35,
+    local_cert_not_after = 36,
+    local_cert_version = 37,
+    local_cert_san_dns = 38,
+    local_cert_san_ip = 39,
+    local_cert_san_email = 40,
+    local_cert_san_uri = 41,
 
-    /// The remap rule's URL part, from its source URL or its target.
-    pub fn remapUrl(to: bool, part: UrlPart) TxnText {
-        const first: u8 = if (to) @backingInt(TxnText.to_scheme) else @backingInt(TxnText.from_scheme);
+    /// Whose URL a URL part comes from.
+    pub const Url = enum { from, to, server };
+
+    /// A part of the remap rule's source URL or target, or of the request
+    /// to the origin.
+    pub fn urlPart(url: Url, part: UrlPart) TxnText {
+        const first: u8 = switch (url) {
+            .from => @backingInt(TxnText.from_scheme),
+            .to => @backingInt(TxnText.to_scheme),
+            .server => @backingInt(TxnText.server_scheme),
+        };
         const offset: u8 = switch (part) {
             .scheme => 0,
             .host => 1,
@@ -1319,15 +1363,76 @@ pub const TxnText = enum(u8) {
 
     /// Whether the text is one of the remap rule's URLs'.
     pub fn isRemapUrl(text: TxnText) bool {
-        return @backingInt(TxnText.from_scheme) <= @backingInt(text);
+        return @backingInt(TxnText.from_scheme) <= @backingInt(text) and @backingInt(text) < @backingInt(TxnText.server_scheme);
     }
+
+    /// Whether the text is the request to the origin's URL's.
+    pub fn isServerUrl(text: TxnText) bool {
+        return @backingInt(TxnText.server_scheme) <= @backingInt(text) and @backingInt(text) < @backingInt(TxnText.client_cert_pem);
+    }
+
+    /// A field of the client's certificate, or of Traffic Server's own.
+    pub fn cert(local: bool, field: CertField) TxnText {
+        const first = if (local) @backingInt(TxnText.local_cert_pem) else @backingInt(TxnText.client_cert_pem);
+        return @fromBackingInt(first + @backingInt(field));
+    }
+
+    /// The certificate field the text is, if it is one.
+    pub fn certField(text: TxnText) ?CertField {
+        const n = @backingInt(text);
+        if (n < @backingInt(TxnText.client_cert_pem) or cert_end <= n) {
+            return null;
+        }
+        return @fromBackingInt(@intCast((n - @backingInt(TxnText.client_cert_pem)) % cert_field_count));
+    }
+
+    const cert_field_count = @typeInfo(CertField).@"enum".field_names.len;
+    const cert_end = @backingInt(TxnText.local_cert_pem) + cert_field_count;
 };
+
+/// A field of an X.509 certificate, formatted as header_rewrite's
+/// CLIENT-CERT and SERVER-CERT give them.
+pub const CertField = enum(u8) {
+    /// The certificate in PEM, its newlines made spaces so it fits a header.
+    pem,
+    /// The signature in upper-case hex.
+    signature,
+    /// The subject and the issuer on one line, as "C = US, CN = a".
+    subject,
+    issuer,
+    /// The serial number in hex.
+    serial,
+    /// When it starts and stops being valid, as "Jun  3 22:37:00 2020 GMT".
+    not_before,
+    not_after,
+    /// X.509's version number, 0-based: 2 for a v3 certificate.
+    version,
+    /// The subject alternative names of each kind, joined by ';'.
+    san_dns,
+    san_ip,
+    san_email,
+    san_uri,
+};
+
+comptime {
+    // TxnText.cert adds a CertField to the first of each certificate's.
+    for (@typeInfo(CertField).@"enum".field_names, 0..) |name, i| {
+        if (@backingInt(@field(TxnText, "client_cert_" ++ name)) != @backingInt(TxnText.client_cert_pem) + i or
+            @backingInt(@field(TxnText, "local_cert_" ++ name)) != @backingInt(TxnText.local_cert_pem) + i)
+        {
+            @compileError("TxnText's certificate fields must follow CertField's order");
+        }
+    }
+}
 
 /// Whether hook can read text: the remap rule's URLs only in remap, and
 /// the next hop once it is picked.
 pub fn txnTextAvailable(text: TxnText, hook: Hook) bool {
     if (text.isRemapUrl()) {
         return hook == .remap;
+    }
+    if (text.isServerUrl()) {
+        return originAvailable(hook);
     }
     return switch (text) {
         .next_hop_host => originAvailable(hook),
@@ -2103,7 +2208,7 @@ fn expectInvalid(expected: ValidationError, plan: Plan, op_index: usize) !void {
 }
 
 test "validate checks query parameter names and values, and changes only in remap" {
-    const strings = [_][]const u8{ "v", "a&b", "1", "1&x=2", "id&page", "id&", "a%20b" };
+    const strings = [_][]const u8{ "v", "a&b", "1", "1&x=2", "id&page", "id&", "a%2g" };
     const parts = [_]Part{ .{ .literal = 2 }, .{ .literal = 3 }, .{ .query_param = 0 } };
     var diag: Diagnostic = .{};
     const ok = [_]Op{
@@ -2463,6 +2568,16 @@ test "validate checks number ranges and where the origin count is read" {
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 1 }, 0);
 }
 
+test "TxnText.cert and certField number each certificate's fields in CertField's order" {
+    try testing.expectEqual(TxnText.client_cert_pem, TxnText.cert(false, .pem));
+    try testing.expectEqual(TxnText.local_cert_san_uri, TxnText.cert(true, .san_uri));
+    try testing.expectEqual(TxnText.client_cert_not_after, TxnText.cert(false, .not_after));
+    try testing.expectEqual(@as(?CertField, .issuer), TxnText.local_cert_issuer.certField());
+    try testing.expectEqual(@as(?CertField, null), TxnText.server_query.certField());
+    try testing.expect(!TxnText.client_cert_pem.isServerUrl());
+    try testing.expect(!TxnText.local_cert_pem.isRemapUrl());
+}
+
 test "validate reads the origin's side only once it is picked, and the remap rule's URLs only in remap" {
     const Case = struct {
         description: []const u8,
@@ -2482,6 +2597,11 @@ test "validate reads the origin's side only once it is picked, and the remap rul
         .{ .description = "next hop in remap", .subject = .{ .txn_text = .next_hop_host }, .hook = .remap, .expected = error.TxnTextNotAvailable },
         .{ .description = "from URL in remap", .subject = .{ .txn_text = .from_host }, .hook = .remap, .expected = null },
         .{ .description = "to URL in send_request", .subject = .{ .txn_text = .to_path }, .hook = .send_request, .expected = error.TxnTextNotAvailable },
+        .{ .description = "server URL in send_request", .subject = .{ .txn_text = .server_path }, .hook = .send_request, .expected = null },
+        .{ .description = "server URL in send_response", .subject = .{ .txn_text = .server_query }, .hook = .send_response, .expected = null },
+        .{ .description = "server URL in remap", .subject = .{ .txn_text = .server_host }, .hook = .remap, .expected = error.TxnTextNotAvailable },
+        .{ .description = "client certificate in read_request", .subject = .{ .txn_text = .client_cert_subject }, .hook = .read_request, .expected = null },
+        .{ .description = "local certificate in send_response", .subject = .{ .txn_text = .local_cert_san_uri }, .hook = .send_response, .expected = null },
     };
     const strings = [_][]const u8{"v"};
     for (cases) |c| {
