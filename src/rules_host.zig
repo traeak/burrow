@@ -20,6 +20,7 @@ const Field = http.Field;
 const plan = engine.plan;
 const interp = engine.interp;
 const loader = engine.loader;
+const file_check = engine.file_check;
 pub const Hook = plan.Hook;
 pub const Target = plan.Target;
 
@@ -40,6 +41,9 @@ pub const File = struct {
     /// declaration order: set by whoever loads the plugins (`live`), and
     /// unloaded with them.
     plugins: []const *plugin.Instance = &.{},
+    /// The check of each file `burrow.fileReadable` names, which every
+    /// request shares.
+    checks: []file_check.FileCheck,
 
     /// Loads and checks the rules file at `path` (`source` is its text).
     /// On error.InvalidRules, `diag` says where and why.
@@ -51,8 +55,17 @@ pub const File = struct {
         const a = rules.arena.allocator();
         const counters = try a.alloc(*std.atomic.Value(u64), rules.counters.len);
         for (rules.counters, counters) |decl, *c| c.* = try registry.get(io, decl.name);
+        // From the rules file's directory unless absolute, as for burrow.file;
+        // each takes its first answer now.
+        const checks = try a.alloc(file_check.FileCheck, rules.checks.len);
+        const dir = std.fs.path.dirname(path) orelse ".";
+        const now_s = file_check.monotonicSeconds();
+        for (rules.checks, checks) |decl, *c| {
+            const full = if (std.fs.path.isAbsolute(decl.path)) decl.path else try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, decl.path }, 0);
+            c.* = .init(full, now_s, file_check.canRead);
+        }
         const f = try gpa.create(File);
-        f.* = .{ .path = try a.dupe(u8, path), .rules = rules, .counters = counters };
+        f.* = .{ .path = try a.dupe(u8, path), .rules = rules, .counters = counters, .checks = checks };
         return f;
     }
 
@@ -598,6 +611,12 @@ pub const Host = struct {
         return h.cache_status;
     }
 
+    pub fn fileReadable(h: *Host, index: u16) Error!bool {
+        const f = h.file orelse return error.HostFailure;
+        if (f.checks.len <= index) return error.HostFailure;
+        return f.checks[index].isReadable(file_check.monotonicSeconds());
+    }
+
     pub fn increment(h: *Host, index: u16) Error!void {
         const f = h.file orelse return error.HostFailure;
         if (index >= f.counters.len) return error.HostFailure;
@@ -953,6 +972,53 @@ test "burrow.file answers with a file read from the rules file's directory, and 
     defer missing.destroy(a);
     try std.testing.expectError(error.InvalidRules, missing.readBodies(a, io, big.len, &diag));
     try std.testing.expect(std.mem.endsWith(u8, diag.message(), "/rules/no.html: FileNotFound"));
+}
+
+test "burrow.fileReadable reads a file beside the rules file, and sees it go" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/healthy", .data = "" });
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/rules/t.zig", .{tmp.sub_path});
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (burrow.fileReadable("healthy")) {
+        \\        req.setHeader("X-Healthy", "1");
+        \\    }
+        \\    if (!burrow.fileReadable("draining")) {
+        \\        req.setHeader("X-Not-Draining", "1");
+        \\    }
+        \\}
+    ;
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, path, source, io, &registry, &diag);
+    defer f.destroy(a);
+    try std.testing.expectEqual(@as(usize, 2), f.checks.len);
+
+    const HEALTHY = true;
+    const GONE = false;
+    for ([_]bool{ HEALTHY, GONE }) |healthy| {
+        if (!healthy) {
+            try tmp.dir.deleteFile(io, "rules/healthy");
+            // Due now, rather than a second from now.
+            f.checks[0].next_s.store(0, .monotonic);
+        }
+        var req = try Msg.init(arena, &.{}, 0);
+        var host: Host = .{ .arena = arena, .now_s = 0 };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .remap, &host));
+        const out = try req.fields(arena);
+        try std.testing.expectEqual(@as(usize, if (healthy) 2 else 1), out.len);
+        try std.testing.expectEqualStrings(if (healthy) "X-Healthy" else "X-Not-Draining", out[0].name);
+    }
 }
 
 test "session fields last the connection's word, from one request to the next" {

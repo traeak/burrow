@@ -5,7 +5,8 @@
 # are the rule's from and first parent, with the scheme's port when the
 # URL has none; burrow.nextHopHost() and burrow.nextHopPort() in
 # send_request are the parent the request goes to, and burrow.serverUrl
-# the URL sent there; .url is each URL whole; burrow.httpCntl
+# the URL sent there; .url is each URL whole; burrow.fileReadable reads a
+# file beside the rules and sees it go; burrow.httpCntl
 # reads the logging control a rule turned off; and burrow.isInternal()
 # never holds for a client's request.
 #
@@ -102,8 +103,12 @@ pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) voi
     if (burrow.isInternal()) {
         resp.setHeader("X-Internal", "1");
     }
+    if (burrow.fileReadable("healthy")) {
+        resp.setHeader("X-Healthy", "1");
+    }
 }
 RULES
+: > "$tmp/healthy"
 "$burrow" -cfg "$tmp/burrow.zon" >> "$tmp/log" 2>&1 &
 bpid=$!
 for _ in $(seq 50); do
@@ -129,6 +134,20 @@ expect "isInternal() does not hold for a client's request" "$(field "$head" x-in
 head=$(curl -s -m 5 -D - -o /dev/null -H 'Host: conn.test' -H 'X-Quiet: 1' "http://127.0.0.1:$port/count") ||
   problem "curl failed: $?"
 expect "httpCntl(.logging) reads the control a rule turned off" "$(field "$head" x-quiet-seen)" 1
+expect "fileReadable() finds the file beside the rules" "$(field "$head" x-healthy)" 1
+
+# Gone while burrow runs: seen within the check's second, with no reload.
+rm "$tmp/healthy"
+seen=
+for _ in $(seq 50); do
+  head=$(curl -s -m 5 -D - -o /dev/null -H 'Host: conn.test' "http://127.0.0.1:$port/count") || problem "curl failed: $?"
+  if [ -z "$(field "$head" x-healthy)" ]; then
+    seen=1
+    break
+  fi
+  sleep 0.1
+done
+expect "fileReadable() sees the file go" "$seen" 1
 
 if [ "$problems" -ne 0 ]; then
   echo "$problems problem(s); burrow's log:"

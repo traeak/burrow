@@ -437,6 +437,38 @@ pub fn send_request(sreq: burrow.ServerRequest) void {
 - **Ids are for values.** Ranges of ids mean nothing, so testing
   `txnId()`, `sessionId()`, `processId()` or `uniqueId()` is an error.
 
+### Files on disk
+
+`burrow.fileReadable("path")` is a test on its own: true while burrow can
+read the file, as header_rewrite's `%{ACCESS:path}`. It takes a server out
+of rotation, or puts up a maintenance page, when an operator removes or
+adds a file, with no reload:
+
+```zig
+pub fn remap(req: burrow.ClientRequest) void {
+    // The load balancer's health check fails once the file is gone.
+    if (req.path().eql("health") and !burrow.fileReadable("/var/run/burrow/in-rotation")) {
+        req.respond(503, "out of rotation", "text/plain");
+    }
+    // Everyone else gets the page while the file is there.
+    if (burrow.fileReadable("maintenance")) {
+        req.respond(503, "down for maintenance", "text/plain");
+    }
+}
+```
+
+- **The path** is a string literal. A relative one is from the rules
+  file's directory, as for `burrow.file`.
+- **Checked once a second.** The file is looked at when the rules load,
+  then at most once a second, with the last answer in between, so a busy
+  burrow doesn't touch the disk on every request. A change shows within
+  about a second.
+- **Readable** means `access(path, R_OK)` succeeds for burrow's user: a
+  missing file, or one burrow may not read, is not readable.
+- **Any hook.** Each path is checked once however often the rules name it,
+  and every request shares the answer. A rules file may check up to 64
+  files. It is a test, not a value.
+
 ### Regular expressions
 
 `matches` takes a Perl-compatible regular expression, as header_rewrite

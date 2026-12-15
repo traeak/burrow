@@ -101,6 +101,8 @@ txn_texts: [@typeInfo(plan.TxnText).@"enum".field_names.len]?[]const u8 = @splat
 /// Whether each control is on, by plan.HttpCntl, as httpCntl() reads it
 /// and setHttpCntl changes it.
 http_cntl_on: [@typeInfo(plan.HttpCntl).@"enum".field_names.len]bool = @splat(false),
+/// Whether each checked file is readable, by index.
+files_readable: [plan.max_checks]bool = @splat(false),
 ip_source: plan.IpSource = .peer,
 /// Backs plugin_addr's text after setEffectiveAddress.
 effective_text: [64]u8 = undefined,
@@ -460,6 +462,11 @@ pub fn txnText(self: *MockHost, which: plan.TxnText) Error!?[]const u8 {
 pub fn httpCntl(self: *MockHost, cntl: plan.HttpCntl) Error!bool {
     try self.tick();
     return self.http_cntl_on[@backingInt(cntl)];
+}
+
+pub fn fileReadable(self: *MockHost, index: u16) Error!bool {
+    try self.tick();
+    return self.files_readable[index];
 }
 
 pub fn setEffectiveAddress(self: *MockHost, address: plan.Address) Error!void {

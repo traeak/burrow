@@ -56,6 +56,7 @@
 //!   setEffectiveAddress(plan.Address) Error!void  (the verified address, and addr(.client)'s source)
 //!   setHttpCntl(plan.HttpCntl, bool) Error!void
 //!   httpCntl(plan.HttpCntl) Error!bool       (whether the control is on)
+//!   fileReadable(index) Error!bool           (whether the indexth checked file is readable)
 //!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
@@ -942,6 +943,7 @@ fn Context(comptime Host: type) type {
                 .session => |f| try self.host.sessionGet(f),
                 .state => |i| stateNumber(try self.host.stateGet(i)),
                 .http_cntl => |c| @intFromBool(try self.host.httpCntl(c)),
+                .file_readable => |i| @intFromBool(try self.host.fileReadable(i)),
             };
         }
 

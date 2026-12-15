@@ -101,6 +101,9 @@ pub const Rules = struct {
     op_positions: [hook_count][]const Position = @splat(&.{}),
     /// The files burrow.file names, each path once.
     files: []const FileDecl,
+    /// The files burrow.fileReadable checks, each path once, which every
+    /// plan's file_readable numbers index.
+    checks: []const CheckDecl,
     /// The strings every plan indexes, which setFile writes.
     strings: [][]const u8,
 
@@ -144,6 +147,10 @@ pub const SessionDecl = struct { decl_name: []const u8, field: plan.SessionField
 /// file and calls Rules.setFile. A relative path is relative to the rules
 /// file's directory.
 pub const FileDecl = struct { path: [:0]const u8, string: plan.StrId, line: usize, column: usize };
+
+/// A path burrow.fileReadable checks, as the rules give it, and where it is
+/// first named, 1-based.
+pub const CheckDecl = struct { path: [:0]const u8, line: usize, column: usize };
 
 /// A strategy name setNextHopStrategy uses, and the position, 1-based, of
 /// its first use.
@@ -459,6 +466,7 @@ pub fn load(gpa: Allocator, source: []const u8, diag: *Diagnostic) Error!Rules {
         .regexes = lowerer.regexes.items,
         .op_positions = op_positions,
         .files = lowerer.files.items,
+        .checks = lowerer.checks.items,
         .strings = lowerer.strings.items,
     };
 }
@@ -652,6 +660,7 @@ const Lowerer = struct {
     sessions: std.ArrayList(SessionDecl) = .empty,
     strategies: std.ArrayList(StrategyDecl) = .empty,
     files: std.ArrayList(FileDecl) = .empty,
+    checks: std.ArrayList(CheckDecl) = .empty,
     regexes: std.ArrayList(plan.Regex) = .empty,
     captures: std.ArrayList(plan.Capture) = .empty,
     cidr_lists: std.ArrayList([]const plan.Cidr) = .empty,
@@ -751,6 +760,7 @@ const Lowerer = struct {
                 p.plugin_count = @intCast(self.plugins.items.len);
                 p.counter_count = @intCast(self.counters.items.len);
                 p.state_count = @intCast(self.states.items.len);
+                p.check_count = @intCast(self.checks.items.len);
                 p.strategy_count = @intCast(self.strategies.items.len);
                 p.on_error = self.on_error;
                 p.regexes = self.regexes.items;
@@ -1727,18 +1737,47 @@ const Lowerer = struct {
         return self.fail(method_token, "a time supports in(lo, hi) and eql(n)", .{});
     }
 
-    /// Lowers burrow.isInternal() and burrow.httpCntl(.control), tests on their
-    /// own, to the number that is 1 when they hold; null for any other call.
+    /// Lowers burrow.isInternal(), burrow.httpCntl(.control) and
+    /// burrow.fileReadable("path"), tests on their own, to the number that is
+    /// 1 when they hold; null for any other call.
     fn lowerDslFlag(self: *Lowerer, fn_expr: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!?plan.Number {
         if (self.isDslMember(fn_expr, "isInternal")) {
             try self.expectArgs(method_token, args, 0);
             return .{ .txn = .internal };
+        }
+        if (self.isDslMember(fn_expr, "fileReadable")) {
+            try self.expectArgs(method_token, args, 1);
+            return .{ .file_readable = try self.checkIndex(args[0]) };
         }
         if (self.isDslMember(fn_expr, "httpCntl")) {
             try self.expectArgs(method_token, args, 1);
             return .{ .http_cntl = try self.httpCntl(args[0], "httpCntl") };
         }
         return null;
+    }
+
+    /// The index of the file burrow.fileReadable checks at the path node
+    /// gives, adding it the first time it is named.
+    fn checkIndex(self: *Lowerer, node: Node.Index) Error!u16 {
+        const usage = "burrow.fileReadable takes the path of a file, relative to the rules file's directory, as a string literal";
+        if (self.tree.nodeTag(node) != .string_literal) {
+            return self.failNode(node, usage, .{});
+        }
+        const path = try self.stringLiteral(node);
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+            return self.failNode(node, usage, .{});
+        }
+        for (self.checks.items, 0..) |c, i| {
+            if (std.mem.eql(u8, c.path, path)) {
+                return @intCast(i);
+            }
+        }
+        if (plan.max_checks <= self.checks.items.len) {
+            return self.failNode(node, "a rules file may check at most {d} files with burrow.fileReadable", .{plan.max_checks});
+        }
+        const loc = self.tree.tokenLocation(0, self.tree.firstToken(node));
+        try self.checks.append(self.a, .{ .path = try self.a.dupeSentinel(u8, path, 0), .line = loc.line + 1, .column = loc.column + 1 });
+        return @intCast(self.checks.items.len - 1);
     }
 
     /// Lowers the ats calls that read a value: the transaction's ids,
@@ -1797,7 +1836,7 @@ const Lowerer = struct {
                 return .{ .txn_text = plan.TxnText.urlPart(u[1], part) };
             }
         }
-        if (self.isDslMember(fn_expr, "isInternal") or self.isDslMember(fn_expr, "httpCntl")) {
+        if (self.isDslMember(fn_expr, "isInternal") or self.isDslMember(fn_expr, "httpCntl") or self.isDslMember(fn_expr, "fileReadable")) {
             const name = self.tokenText(method_token);
             return self.fail(method_token, "burrow.{s}() is a test on its own, as in if (burrow.{s}(...)), not a value", .{ name, name });
         }
@@ -1880,7 +1919,7 @@ const Lowerer = struct {
             const max: u16 = switch (number) {
                 .session => |f| f.max(),
                 .random => |limit| limit - 1,
-                .http_cntl => 1,
+                .http_cntl, .file_readable => 1,
                 .txn, .state => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
             };
             if (max <= n) {
@@ -2916,7 +2955,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
     return switch (err) {
         error.TooManyOps => "too many operations",
         error.JumpNotForward => "internal error: backward jump",
-        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
+        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.CheckOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",

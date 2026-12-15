@@ -674,6 +674,9 @@ pub const Number = union(enum) {
     state: u16,
     /// 1 while the control is on, 0 while it is off.
     http_cntl: HttpCntl,
+    /// 1 while the nth file the rule set checks is readable, as
+    /// header_rewrite's ACCESS; n < Plan.check_count.
+    file_readable: u16,
 };
 
 /// Whether a hook can read number: the origin connection's count only
@@ -685,7 +688,7 @@ pub fn numberAvailable(hook: Hook, number: Number) bool {
             .next_hop_port => originAvailable(hook),
             else => true,
         },
-        .random, .session, .state, .http_cntl => true,
+        .random, .session, .state, .http_cntl, .file_readable => true,
     };
 }
 
@@ -858,6 +861,9 @@ pub const max_counters = 64;
 /// The most states one rules file may declare.
 pub const max_states = 64;
 
+/// The most files one rules file may check with burrow.fileReadable.
+pub const max_checks = 64;
+
 /// Whether name may be a state's name, which the rules files of a request
 /// share it by: letters, digits and "._-", at most 64 of them.
 pub fn stateNameAllowed(name: []const u8) bool {
@@ -905,6 +911,8 @@ pub const Plan = struct {
     plugin_count: u16 = 0,
     counter_count: u16 = 0,
     state_count: u16 = 0,
+    /// How many files the rule set checks with burrow.fileReadable.
+    check_count: u16 = 0,
     strategy_count: u16 = 0,
     regexes: []const Regex = &.{},
     captures: []const Capture = &.{},
@@ -1162,6 +1170,7 @@ pub const ValidationError = error{
     PluginOutOfRange,
     CounterOutOfRange,
     StateOutOfRange,
+    CheckOutOfRange,
     StrategyOutOfRange,
     StrategyNotAllowed,
     CacheKeyNotAllowed,
@@ -2024,6 +2033,9 @@ fn validateNumber(plan: Plan, number: Number) ValidationError!void {
     if (number == .state and plan.state_count <= number.state) {
         return error.StateOutOfRange;
     }
+    if (number == .file_readable and plan.check_count <= number.file_readable) {
+        return error.CheckOutOfRange;
+    }
 }
 
 /// The value text holds for field, a plain decimal number from 0 to its
@@ -2587,6 +2599,9 @@ test "validate checks number ranges and where the origin count is read" {
     const state = [_]Op{.{ .number_in = .{ .number = .{ .state = 1 }, .lo = 0, .hi = 3 } }};
     try validate(.{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 2 }, &diag);
     try expectInvalid(error.StateOutOfRange, .{ .hook = .remap, .ops = &state, .strings = &.{}, .parts = &.{}, .state_count = 1 }, 0);
+    const check = [_]Op{.{ .number_in = .{ .number = .{ .file_readable = 1 }, .lo = 1, .hi = 1 } }};
+    try validate(.{ .hook = .send_response, .ops = &check, .strings = &.{}, .parts = &.{}, .check_count = 2 }, &diag);
+    try expectInvalid(error.CheckOutOfRange, .{ .hook = .remap, .ops = &check, .strings = &.{}, .parts = &.{}, .check_count = 1 }, 0);
 }
 
 test "TxnText.cert and certField number each certificate's fields in CertField's order" {

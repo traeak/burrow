@@ -1666,6 +1666,62 @@ test "serverUrl reads the request to the origin, which a cache hit has none of" 
     }
 }
 
+test "fileReadable tests each file it names, kept once per path" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (!burrow.fileReadable("healthy")) {
+        \\        req.setHeader("X-Down", "1");
+        \\    }
+        \\}
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (burrow.fileReadable("/etc/trafficserver/drain") or !burrow.fileReadable("healthy")) {
+        \\        resp.setHeader("Connection", "close");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    try testing.expectEqual(@as(usize, 2), rules.checks.len);
+    try testing.expectEqualStrings("healthy", rules.checks[0].path);
+    try testing.expectEqual(@as(usize, 4), rules.checks[0].line);
+    try testing.expectEqualStrings("/etc/trafficserver/drain", rules.checks[1].path);
+    var buf: [2][]const u8 = undefined;
+    var scratch: [256]u8 = undefined;
+
+    const READABLE = true;
+    const MISSING = false;
+    const Case = struct { description: []const u8, healthy: bool, drain: bool, down: bool, close: bool };
+    for ([_]Case{
+        .{ .description = "healthy, not draining", .healthy = READABLE, .drain = MISSING, .down = false, .close = false },
+        .{ .description = "healthy and draining", .healthy = READABLE, .drain = READABLE, .down = false, .close = true },
+        .{ .description = "the health file gone", .healthy = MISSING, .drain = MISSING, .down = true, .close = true },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.files_readable[0] = c.healthy;
+        host.files_readable[1] = c.drain;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.down)), host.values(.client_request, "X-Down", &buf).len);
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        try testing.expectEqual(@as(usize, @intFromBool(c.close)), host.values(.client_response, "Connection", &buf).len);
+    }
+}
+
+test "a rules file checks at most max_checks files" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n");
+    for (0..plan.max_checks + 1) |i| {
+        try source.print(testing.allocator, "    if (burrow.fileReadable(\"f{d}\")) {{ req.setHeader(\"X\", \"1\"); }}\n", .{i});
+    }
+    try source.appendSlice(testing.allocator, "}\n");
+    try expectRejected(source.items, plan.max_checks + 3, "at most 64 files");
+}
+
 test "fromUrl, toUrl and serverUrl read the whole URL with .url" {
     const source =
         \\const burrow = @import("burrow");
@@ -1728,6 +1784,11 @@ test "the connection, next hop and remap URL reads are checked when the rules lo
         .{ head ++ "if (burrow.httpCntl(.nope)) {}\n}", 3, "httpCntl takes a control" },
         .{ head ++ "if (burrow.httpCntl()) {}\n}", 3, "takes 1 argument(s)" },
         .{ head ++ "req.setHeader(\"X\", burrow.httpCntl(.logging));\n}", 3, "burrow.httpCntl() is a test on its own" },
+        .{ head ++ "req.setHeader(\"X\", burrow.fileReadable(\"up\"));\n}", 3, "burrow.fileReadable() is a test on its own" },
+        .{ head ++ "if (burrow.fileReadable()) {}\n}", 3, "takes 1 argument(s)" },
+        .{ head ++ "if (burrow.fileReadable(\"\")) {}\n}", 3, "burrow.fileReadable takes the path of a file" },
+        .{ head ++ "if (burrow.fileReadable(req.path())) {}\n}", 3, "burrow.fileReadable takes the path of a file" },
+        .{ head ++ "if (burrow.fileReadable(\"a\\x00b\")) {}\n}", 3, "burrow.fileReadable takes the path of a file" },
         .{ head ++ "if (req.protocolStack().inCidr(\"10.0.0.0/8\")) {}\n}", 3, "inCidr() applies to an address" },
         .{ head ++ "if (req.localPort().exists()) {}\n}", 3, "a number supports in(lo, hi)" },
         .{ head ++ "if (req.protocolStack().decoded().eql(\"h2\")) {}\n}", 3, "decoded() applies to header(...)" },
