@@ -133,14 +133,13 @@ whole directory of a changed stripe.
 
 ### The checkpoint is the table
 
-- Format version 3: the checkpoint area holds the table as it is in
-  memory (12 B an entry, in table order), with the head, the next seq
-  and the head's position (version 2's `head_pos`, step 3) in its
-  header. No upgrade path: burrow has never been deployed. The
-  checkpoint area's size changes, so the superblock's version goes up
-  too, as in step 3: a store of an older format is refused at open
-  (`UnknownVersion`), and formatted again with `-format-disk ...
-  -force` (strix-agent's ~/restart-bench stores too).
+- The checkpoint area holds the table as it is in memory (12 B an
+  entry, in table order), with the head, the next seq and the head's
+  position (`head_pos`, step 3) in its header. No upgrade path and no
+  version numbers to move: burrow is in its first development and has
+  never been deployed, so stores of an older format (strix-agent's
+  ~/restart-bench ones too) are formatted again, `-format-disk ...
+  -force`.
 - Written a chunk at a time while the writer runs, not copied whole: a
   chunk is copied under the lock and written, then the next. Replay
   from the checkpoint's head restores everything written since it
@@ -243,11 +242,54 @@ and the end-to-end checks run with `BURROW_IO=uring` and
    records it holds 70,884 times as the successor writes a lap and a
    half over them: no mismatch (the control: 71,150). The step 2 test
    now keeps what it holds across its reopens.
-4. **The table** behind `Index`'s functions, with the sweep. Tests:
-   lookups stay fast under churn (as the churn tests now); a full bucket
-   gives up its oldest; a tag that matches a different key is a miss.
-   Controls: no sweep; the key comparison skipped.
-5. **Checkpoint version 3**, the table, a chunk at a time; the crash
+4. **The table**, in three parts. The checkpoint today writes each
+   entry's whole hash, seq and body, and `limit` and the checkpoint walk
+   go by the write order: the table can decide only once the checkpoint
+   is the table (step 5), so it is built alone, then run beside the
+   maps, then put in their place with step 5.
+   - **Alone** (built, src/disk/table.zig): buckets of 256 bytes, 21
+     entries each, sized for live entries at 4/5 of the slots (15 B an
+     object); a key's bucket from its hash's top 64 bits
+     (multiply-shift: any number of buckets), its tag the bottom 32. An
+     entry as in "A fixed table" above, its length rounded up to 8 bits
+     (at most a sixteenth more, up to 2 GiB); a position rebuilt from
+     the offset and the lap modulo 4, the latest before the head; dead
+     behind the write limit, its slot free. An insert takes the slot of
+     its tag, else an empty one, else a dead one, else the bucket's
+     oldest (given up). `sweepTo` clears the dead, the whole table once a
+     lap, so that none is old enough (four laps) to pass for live. The
+     table is mapped, not allocated: zero until written. A bucket keeps
+     the newest 21 of its keys, so what it misses at a time is what a
+     Poisson count over 21 would be:
+
+     | Bucket | Entries | Missed at load 0.7 | 0.8 | 0.9 | 1.0 |
+     | --- | --- | --- | --- | --- | --- |
+     | 64 B | 5 | 7.1% | 10.3% | 13.8% | 17.5% |
+     | 128 B | 10 | 2.9% | 5.3% | 8.6% | 12.5% |
+     | 256 B | 21 | 0.7% | 2.1% | 4.8% | 8.7% |
+     | 512 B | 42 | 0.1% | 0.7% | 2.5% | 6.1% |
+
+     The entries given up are more (about 13% at 0.8), each its bucket's
+     oldest, near the end of its lap: what the misses cost is the hits
+     an object would have had then. Both fall where objects are larger
+     than the store was formatted for. Tests: a length rounds up by at
+     most a sixteenth; entries come back as put over 40 laps; a full
+     bucket gives up its oldest (control: its newest); a dead entry's
+     slot is taken before a live one's; a shared tag is one entry, the
+     later key's; over 8 laps of churn no lookup gives a dead record as
+     live (control, no sweep: 22 do); churned at its load the table
+     misses 2.14% of the live records (control, a fifth fewer buckets:
+     8.69%).
+   - **Beside the maps**: the store updates the table where it updates
+     the maps, which still decide, and compares on every lookup: a miss
+     the maps have is a loss, counted; a hit the maps do not back, or at
+     another offset, is wrong, and fails a test's `close`. A key that
+     does not match its record becomes a miss, the entry left (today it
+     is dropped and counted damaged, which would let one key's lookup
+     drop another's). `disk_set.nodeOf` takes only bits every table
+     keeps (the tag's), which changes which store of a set owns a key.
+   - **In their place**, with step 5.
+5. **The checkpoint is the table**, written a chunk at a time; the crash
    tests allow for lost entries.
 6. **The table in a memfd**, passed at handover.
 7. **Streaming writes and fragments** for large objects.
