@@ -456,6 +456,12 @@ pub const Hooks = struct {
     /// `written_over` follows `oldest_live`: records evicted early, past
     /// `max_entries`, taken for written over (a negative control).
     over_as_written: bool = false,
+    /// An open starts positions at the head's place in the log, not at
+    /// the checkpoint's: laps before the open are not counted, as when
+    /// positions were each process's own, before docs/index-size.md step
+    /// 3 (a negative control for the positions two burrows of a hand-over
+    /// agree on).
+    pos_from_open: bool = false,
     /// Called after a record is written and before it is filed.
     after_write: ?Callback = null,
 
@@ -555,14 +561,33 @@ pub const OpenOptions = struct {
     verify_bodies: bool = true,
     hooks: Hooks = .{},
     /// For a store a burrow handing over passed, which it still reads
-    /// (docs/fast-restart.md, step 4): the write limit (`oldest_live`) is
-    /// published here, in memory it shares, before a byte is written
-    /// over a record; it checks its reads against it (`setPeerLimit`).
-    publish_limit: ?*std.atomic.Value(u64) = null,
+    /// (docs/fast-restart.md, step 4): the write limits are published
+    /// here, in memory it shares, before a byte is written over a record;
+    /// it checks its reads against them (`setPeerLimit`).
+    publish_limit: ?*WriteLimits = null,
     /// Threads the open decodes the checkpoint and builds the index on, this
     /// one among them (at most `max_open_threads`): plain threads, CPU
     /// work only.
     threads: u16 = 1,
+};
+
+/// A store's write limits, as one burrow publishes them to another across
+/// a hand-over (`OpenOptions.publish_limit`, `Store.setPeerLimit`): in a
+/// page both map, so plain atomics, zero for none. Stored in this order
+/// and loaded in the reverse, as within one burrow (`limit`, `checkPos`).
+pub const WriteLimits = extern struct {
+    /// `oldest_live`: records with a lower seq may have been written over.
+    oldest: std.atomic.Value(u64) = .init(0),
+    /// `pos_limit`, the same by position: positions are the store's, not
+    /// the process's (`Store.pos`), so both burrows' agree.
+    pos: std.atomic.Value(u64) = .init(0),
+    /// `written_over`: by seq, records written over only.
+    over: std.atomic.Value(u64) = .init(0),
+
+    comptime {
+        // Two builds map the page: its layout is fixed.
+        std.debug.assert(@sizeOf(WriteLimits) == 24 and @offsetOf(WriteLimits, "pos") == 8 and @offsetOf(WriteLimits, "over") == 16);
+    }
 };
 
 pub const Store = struct {
@@ -586,9 +611,11 @@ pub const Store = struct {
     /// Where the next record goes.
     head: u64,
     next_seq: u64 = 1,
-    /// How far the head has moved since the store was opened, the space a
-    /// pad skips included: a checkpoint's head is passed when `pos` is a
-    /// lap past where it was.
+    /// How far the head has moved since the store was formatted, the space
+    /// pads skip included: a checkpoint's head is passed when `pos` is a
+    /// lap past where it was. Kept in each checkpoint (`head_pos`), and
+    /// replay goes on from it, so it is the store's, not the process's:
+    /// two burrows of a hand-over agree on it.
     pos: u64 = 0,
     /// Records with a lower seq may have been overwritten: the write limit,
     /// moved before the writer overwrites them.
@@ -605,11 +632,11 @@ pub const Store = struct {
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
     /// `OpenOptions.publish_limit`.
-    publish_limit: ?*std.atomic.Value(u64) = null,
-    /// Another burrow's write limit for this store, which it writes now
+    publish_limit: ?*WriteLimits = null,
+    /// Another burrow's write limits for this store, which it writes now
     /// (this one handed it over, and reads it until it ends): records
-    /// below it may be overwritten.
-    peer_limit: std.atomic.Value(?*const std.atomic.Value(u64)) = .init(null),
+    /// below them may be overwritten.
+    peer_limit: std.atomic.Value(?*const WriteLimits) = .init(null),
     /// Checkpoints the writer wrote before passing the last one's head.
     forced_checkpoints: std.atomic.Value(u64) = .init(0),
 
@@ -654,7 +681,7 @@ pub const Store = struct {
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit, .threads = @max(1, opts.threads) };
         errdefer s.freeMemory();
         try s.recover();
-        s.publish(s.oldest_live.load(.acquire));
+        s.publish(s.oldest_live.load(.acquire), s.pos_limit.load(.acquire), s.written_over.load(.acquire));
         return s;
     }
 
@@ -1036,12 +1063,12 @@ pub const Store = struct {
         s.oldest_live.store(oldest, .release);
         if (!s.hooks.stale_pos_limit) _ = s.pos_limit.fetchMax(s.headPos() - s.sb.logLen() + (to - from), .acq_rel);
         _ = s.written_over.fetchMax(if (s.hooks.over_as_written) oldest else over_to, .acq_rel);
-        s.publish(oldest);
+        s.publish(oldest, s.pos_limit.load(.acquire), s.written_over.load(.acquire));
     }
 
     /// The head's position: `pos`, plus two laps so that a record a lap
-    /// behind is above zero. Positions are this process's own: the burrows
-    /// of a hand-over share seqs, not positions.
+    /// behind is above zero. The same in both burrows of a hand-over
+    /// (`pos`).
     fn headPos(s: *const Store) u64 {
         return s.pos + 2 * s.sb.logLen();
     }
@@ -1058,23 +1085,35 @@ pub const Store = struct {
     /// by its position, or by its position while live by its seq. Loads in
     /// the reverse of the order `limit` stores in, so a reader without
     /// `lock` sees no mismatch that is not there.
+    /// Against the limits of the burrow this one handed the store to too,
+    /// if any: its positions are this one's (`pos`).
     fn checkPos(s: *Store, seq: u64, pos: u64) void {
-        const over_seq = s.written_over.load(.acquire);
-        const pos_limit = s.pos_limit.load(.acquire);
-        const oldest = s.oldest_live.load(.acquire);
+        if (mismatch(seq, pos, s.written_over.load(.acquire), s.pos_limit.load(.acquire), s.oldest_live.load(.acquire)))
+            _ = s.pos_mismatches.fetchAdd(1, .monotonic);
+        if (s.peer_limit.load(.acquire)) |p| {
+            if (mismatch(seq, pos, p.over.load(.acquire), p.pos.load(.acquire), p.oldest.load(.acquire)))
+                _ = s.pos_mismatches.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn mismatch(seq: u64, pos: u64, over_seq: u64, pos_limit: u64, oldest: u64) bool {
         const by_pos = pos < pos_limit;
-        if ((seq < over_seq and !by_pos) or (by_pos and oldest <= seq)) _ = s.pos_mismatches.fetchAdd(1, .monotonic);
+        return (seq < over_seq and !by_pos) or (by_pos and oldest <= seq);
     }
 
-    /// `limit` for the burrow that handed the store over (`publish_limit`).
-    fn publish(s: *Store, oldest: u64) void {
-        if (s.publish_limit) |p| _ = p.fetchMax(oldest, .acq_rel);
+    /// `limit` for the burrow that handed the store over (`publish_limit`),
+    /// in the order `checkPos` loads the reverse of.
+    fn publish(s: *Store, oldest: u64, pos_limit: u64, over: u64) void {
+        const p = s.publish_limit orelse return;
+        _ = p.oldest.fetchMax(oldest, .acq_rel);
+        _ = p.pos.fetchMax(pos_limit, .acq_rel);
+        _ = p.over.fetchMax(over, .acq_rel);
     }
 
-    /// Reads are checked against `limit` too, from now on (null: no
+    /// Reads are checked against `limits` too, from now on (null: no
     /// more): another burrow writes the store.
-    pub fn setPeerLimit(s: *Store, limit_: ?*const std.atomic.Value(u64)) void {
-        s.peer_limit.store(limit_, .release);
+    pub fn setPeerLimit(s: *Store, limits: ?*const WriteLimits) void {
+        s.peer_limit.store(limits, .release);
     }
 
     /// The end of the log: a `pad` record says the rest is skipped (none
@@ -1148,8 +1187,11 @@ pub const Store = struct {
         {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
-            c = .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .count = 0, .entries_crc = 0 };
             pos = s.pos;
+            // The head sits where its position says (`loadCheckpoint`
+            // refuses one that does not).
+            if (builtin.is_test) std.debug.assert((s.head - s.sb.log_start) % s.sb.logLen() == pos % s.sb.logLen());
+            c = .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .count = 0, .entries_crc = 0, .head_pos = pos };
             s.walk = .{ .start_next = s.next_seq };
         }
         defer {
@@ -1247,6 +1289,9 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &c.store_id, &s.sb.store_id)) return null;
         if (c.count > s.sb.max_entries) return null;
         if (c.head < s.sb.log_start or c.head > s.sb.log_end or c.head % block != 0) return null;
+        // The head's position puts it where it is in the log (at the end
+        // of the log is at its start, a lap on).
+        if ((c.head - s.sb.log_start) % s.sb.logLen() != c.head_pos % s.sb.logLen()) return null;
         const used: usize = @intCast(format.Checkpoint.usedLen(c.count));
         const buf = try s.gpa.alloc(u8, used);
         defer s.gpa.free(buf);
@@ -1463,6 +1508,10 @@ pub const Store = struct {
         times.sort_us = sinceUs(s.io, &t);
         s.head = if (b.c.head == s.sb.log_end) s.sb.log_start else b.c.head;
         s.next_seq = b.c.next_seq;
+        // Positions go on from the checkpoint's: the store's, whichever
+        // burrow wrote it (unless the hook starts them where the open is).
+        s.pos = if (s.hooks.pos_from_open) s.head - s.sb.log_start else b.c.head_pos;
+        s.ckpt_pos = s.pos;
         s.oldest_live.store(if (s.order.items.len > 0) s.order.items[0].seq else s.next_seq, .release);
         // Every record loaded is at most a lap behind the head.
         s.pos_limit.store(s.headPos() - s.sb.logLen(), .release);
@@ -1581,9 +1630,11 @@ pub const Store = struct {
     /// Neither checkpoint checks: the store starts over, empty, under a new
     /// store id, so that nothing in its log is taken for its own again.
     fn startOver(s: *Store) !void {
-        // Seqs start again: to the burrow that handed it over, every
-        // record it reads may be overwritten.
-        s.publish(std.math.maxInt(u64));
+        // Seqs and positions start again: to the burrow that handed it
+        // over, every record it reads may be overwritten.
+        s.publish(std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64));
+        s.pos = 0;
+        s.ckpt_pos = 0;
         s.io.random(&s.sb.store_id);
         try writeFirstCheckpoint(s.io, s.file, s.sb);
         var b: [block]u8 align(block) = @splat(0);
@@ -1600,7 +1651,7 @@ pub const Store = struct {
     /// reached it. Checked after every read.
     pub fn stillValid(s: *const Store, seq: u64) bool {
         if (s.hooks.skip_recheck) return true;
-        if (s.peer_limit.load(.acquire)) |p| if (seq < p.load(.acquire)) return false;
+        if (s.peer_limit.load(.acquire)) |p| if (seq < p.oldest.load(.acquire)) return false;
         return s.oldest_live.load(.acquire) <= seq;
     }
 
@@ -1910,7 +1961,7 @@ test "the index's and the write order's memory is what they allocate" {
         try testing.expectEqual(!control, agrees);
         // Today's cost, 103-207 B an object (the maps 40-80% full, the
         // write order up to twice its records): about 131 here, maps 61%
-        // full. The table of docs/index-size.md, step 3, brings it down.
+        // full. The table of docs/index-size.md, step 4, brings it down.
         const per = (m.index_bytes + m.order_bytes) / n;
         try testing.expect(103 <= per and per <= 207);
     }
@@ -1967,11 +2018,11 @@ test "a record's position says it is written over when its seq does" {
                 }
                 for (held.items) |f| checked_over += @intFromBool(!t.store.liveAt(f.body_seq, f.body_pos));
             }
-            // Positions are this process's own: none is kept across.
-            held.clearRetainingCapacity();
+            // What is held is checked across the reopen too: positions
+            // are the store's (step 3).
             if (round == 0) try t.store.checkpoint();
             mismatches += t.store.pos_mismatches.load(.monotonic);
-            laps += t.store.pos / t.store.sb.logLen();
+            laps = t.store.pos / t.store.sb.logLen();
             // Closed without a checkpoint after round 1: replayed, as after a crash.
             t.store.close();
             t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .stale_pos_limit = control } });
@@ -1979,6 +2030,113 @@ test "a record's position says it is written over when its seq does" {
         }
         try testing.expect(4 <= laps and 0 < pads and 0 < lap_back_updates);
         try testing.expect(1000 < checked_over);
+        try testing.expectEqual(control, 0 < mismatches);
+    }
+}
+
+test "positions are the store's: a reopen goes on from them, after a checkpoint or by replay" {
+    // docs/index-size.md, step 3. Control: positions start again at each
+    // open (`pos_from_open`), as each process's own.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(1 << 20, 4096);
+        defer t.deinit();
+        const lap = t.store.sb.logLen();
+        var key_buf: [32]u8 = undefined;
+        var i: usize = 0;
+        // One-block records: the log ends at a record's end, with no pad.
+        // Past a lap, to the log's end exactly: a checkpoint whose head is
+        // the log's end.
+        const small: [1000]u8 = @splat('s');
+        while (t.store.pos < lap or t.store.head != t.store.sb.log_end) : (i += 1) {
+            _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://k/{d}", .{i}), testMeta(200), &small);
+        }
+        try t.store.checkpoint();
+        const at_end = t.store.pos;
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .pos_from_open = control } });
+        try testing.expectEqual(t.store.sb.log_start, t.store.head);
+        const reopened = t.store.pos;
+        // Records of one to three blocks: wraps that leave a pad. Closed
+        // without a checkpoint: replayed.
+        const big: [11000]u8 = @splat('b');
+        var r: std.Random.DefaultPrng = .init(5);
+        var pads: usize = 0;
+        while (pads < 2) : (i += 1) {
+            const head = t.store.head;
+            _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://k/{d}", .{i}), testMeta(200), big[0..r.random().uintLessThan(usize, big.len)]);
+            pads += @intFromBool(t.store.head < head and head < t.store.sb.log_end);
+        }
+        const before = t.store.pos;
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .pos_from_open = control } });
+        try testing.expect(0 < t.store.recovery.replayed);
+        const replayed = t.store.pos;
+        try testing.expect(lap <= at_end);
+        if (control) {
+            try testing.expect(reopened != at_end and replayed != before);
+        } else {
+            try testing.expect(at_end < before);
+            try testing.expectEqual(at_end, reopened);
+            try testing.expectEqual(before, replayed);
+        }
+    }
+}
+
+test "across a hand-over, the successor's positions are the first burrow's" {
+    // docs/index-size.md, step 3: the burrow handing over checks what it
+    // reads against the successor's position limit too, which holds only
+    // if both count positions from the same place. Control: the successor
+    // counts from its open (`pos_from_open`).
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        const lap = t.store.sb.logLen();
+        var key_buf: [32]u8 = undefined;
+        const body: [11000]u8 = @splat('b');
+        var r: std.Random.DefaultPrng = .init(7);
+        var i: usize = 0;
+        // The first burrow's store has laps behind it, some from before
+        // its own open: its count since that open is not the store's.
+        while (t.store.pos < 2 * lap) : (i += 1) {
+            _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://a/{d}", .{i}), testMeta(200), body[0..r.random().uintLessThan(usize, body.len)]);
+        }
+        try t.store.checkpoint();
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{});
+        while (t.store.pos < 3 * lap) : (i += 1) {
+            _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://a/{d}", .{i}), testMeta(200), body[0..r.random().uintLessThan(usize, body.len)]);
+        }
+        // Frozen: the last checkpoint, then only reads, behind the
+        // successor's limits.
+        try t.store.checkpoint();
+        var limits: WriteLimits = .{};
+        t.store.setPeerLimit(&limits);
+        var held: std.ArrayList(Placed) = .empty;
+        defer held.deinit(gpa);
+        for (0..i) |k| {
+            if (t.store.lookup(try std.fmt.bufPrint(&key_buf, "GET http://a/{d}", .{k}))) |p| try held.append(gpa, p);
+        }
+        try testing.expect(50 < held.items.len);
+
+        const fd = std.os.linux.dup(t.store.file.handle);
+        try testing.expect(std.os.linux.errno(fd) == .SUCCESS);
+        var next = try Store.openFile(gpa, testing.io, .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limits, .hooks = .{ .pos_from_open = control } });
+        defer next.close();
+        // The successor writes a lap and a half, over all of it; the first
+        // checks what it holds as it goes.
+        const start = next.pos;
+        var over: usize = 0;
+        while (next.pos < start + lap + lap / 2) : (i += 1) {
+            _ = try next.put(try std.fmt.bufPrint(&key_buf, "GET http://b/{d}", .{i}), testMeta(200), body[0..r.random().uintLessThan(usize, body.len)]);
+            for (held.items) |p| over += @intFromBool(!t.store.liveAt(p.entry.seq, p.body_pos));
+        }
+        // All of it written over, most found so on the way.
+        for (held.items) |p| try testing.expect(!t.store.liveAt(p.entry.seq, p.body_pos));
+        try testing.expect(held.items.len * 10 < over);
+        // Taken, so that the control's count does not fail the close.
+        const mismatches = t.store.pos_mismatches.swap(0, .monotonic);
         try testing.expectEqual(control, 0 < mismatches);
     }
 }
@@ -2163,7 +2321,7 @@ fn lapFromSuccessor(peer: bool) !union(enum) { overwritten, other_bytes: usize, 
     _ = try t.store.put("GET http://big", testMeta(200), big);
     // Frozen: the last checkpoint, then only reads.
     try t.store.checkpoint();
-    var limit: std.atomic.Value(u64) = .init(0);
+    var limit: WriteLimits = .{};
     if (peer) t.store.setPeerLimit(&limit);
     const f = (try t.store.get(arena_state.allocator(), "GET http://big")).?;
     var r = t.store.bodyReader(f);
@@ -2216,7 +2374,7 @@ test "a successor that starts a store over: every record the first reads is stal
     var t = try T.init(2 << 20, 4096);
     defer t.deinit();
     const seq = try t.store.put("GET http://a", testMeta(200), "body");
-    var limit: std.atomic.Value(u64) = .init(0);
+    var limit: WriteLimits = .{};
     t.store.setPeerLimit(&limit);
     try testing.expect(t.store.stillValid(seq));
     var next: Store = .{ .gpa = testing.allocator, .io = testing.io, .file = t.store.file, .sb = t.store.sb, .head = t.store.sb.log_start, .publish_limit = &limit };

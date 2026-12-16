@@ -14,7 +14,10 @@ pub const StoreId = [16]u8;
 // ---------------------------------------------------------------- superblock
 
 pub const super_magic = "BURROWD1";
-pub const super_version: u32 = 2;
+/// Version 3: checkpoints with a 128-byte header (version 2), so the
+/// layout `layout` gives changed. No version before is read: such a store
+/// is formatted again.
+pub const super_version: u32 = 3;
 const super_crc_at = 180;
 
 /// The longest label a store may have.
@@ -83,7 +86,7 @@ pub fn membersDigest(ids: []const StoreId) u64 {
 }
 
 /// Bytes a checkpoint spends on its header and on each index entry.
-pub const checkpoint_header_len = 64;
+pub const checkpoint_header_len = 128;
 pub const checkpoint_entry_len = 56;
 
 pub const Superblock = struct {
@@ -220,7 +223,10 @@ pub const Superblock = struct {
 // ---------------------------------------------------------------- checkpoints
 
 pub const checkpoint_magic = "BCkp";
-pub const checkpoint_version: u16 = 1;
+/// Version 2: the head's position (`head_pos`) in a 128-byte header.
+/// burrow has never been deployed, so there is no reading version 1: such
+/// a store starts over (docs/index-size.md).
+pub const checkpoint_version: u16 = 2;
 
 /// A checkpoint's header, at the start of its region (A or B); `count`
 /// entries follow it, in write order.
@@ -235,6 +241,11 @@ pub const Checkpoint = struct {
     count: u64,
     /// CRC-32C of the entries.
     entries_crc: u32,
+    /// How far the head had moved since the store was formatted, the
+    /// space pads skip included, when the index was copied: a record's
+    /// position (docs/index-size.md) goes on from it, in whichever burrow
+    /// opens the store next. The lap is `head_pos / logLen`.
+    head_pos: u64 = 0,
 
     pub const DecodeError = error{ NotACheckpoint, UnknownVersion, BadCheckpoint };
 
@@ -248,12 +259,18 @@ pub const Checkpoint = struct {
         put(u64, out, 40, c.next_seq);
         put(u64, out, 48, c.count);
         put(u32, out, 56, c.entries_crc);
-        put(u32, out, 60, Crc.hash(out[0..60]));
+        put(u64, out, 64, c.head_pos);
+        put(u32, out, checkpoint_header_len - 4, Crc.hash(out[0 .. checkpoint_header_len - 4]));
     }
 
     pub fn decode(b: *const [checkpoint_header_len]u8) DecodeError!Checkpoint {
         if (!std.mem.eql(u8, b[0..4], checkpoint_magic)) return error.NotACheckpoint;
-        if (get(u32, b, 60) != Crc.hash(b[0..60])) return error.BadCheckpoint;
+        if (get(u32, b, checkpoint_header_len - 4) != Crc.hash(b[0 .. checkpoint_header_len - 4])) {
+            // Version 1's CRC was at 60: name it, rather than a damaged
+            // checkpoint.
+            if (get(u16, b, 4) != checkpoint_version) return error.UnknownVersion;
+            return error.BadCheckpoint;
+        }
         if (get(u16, b, 4) != checkpoint_version) return error.UnknownVersion;
         return .{
             .store_id = b[8..24].*,
@@ -262,6 +279,7 @@ pub const Checkpoint = struct {
             .next_seq = get(u64, b, 40),
             .count = get(u64, b, 48),
             .entries_crc = get(u32, b, 56),
+            .head_pos = get(u64, b, 64),
         };
     }
 
@@ -509,10 +527,17 @@ test "superblock round trip, and what it refuses" {
 }
 
 test "checkpoint header and entries round trip" {
-    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .count = 3, .entries_crc = 0xabcd };
+    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .count = 3, .entries_crc = 0xabcd, .head_pos = 5 << 40 };
     var b: [checkpoint_header_len]u8 = undefined;
     c.encode(&b);
     try testing.expectEqual(c, try Checkpoint.decode(&b));
+    // A version 1 header (its CRC at 60) is named, not taken as damaged.
+    {
+        var v1 = b;
+        put(u16, &v1, 4, 1);
+        put(u32, &v1, 60, Crc.hash(v1[0..60]));
+        try testing.expectError(error.UnknownVersion, Checkpoint.decode(&v1));
+    }
     b[30] ^= 1;
     try testing.expectError(error.BadCheckpoint, Checkpoint.decode(&b));
     const e: CheckpointEntry = .{ .hash = 0x0123456789abcdef_fedcba9876543210, .seq = 3, .off = 8192, .len = 4096 };

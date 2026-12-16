@@ -133,12 +133,14 @@ whole directory of a changed stripe.
 
 ### The checkpoint is the table
 
-- Format version 2: the checkpoint area holds the table as it is in
+- Format version 3: the checkpoint area holds the table as it is in
   memory (12 B an entry, in table order), with the head, the next seq
-  and the lap in its header. No upgrade path: burrow has never been
-  deployed, so a store with version 1 checkpoints starts over, empty
-  (`recover`: neither loads), and test stores (strix-agent's
-  ~/restart-bench/st64 too) are formatted again.
+  and the head's position (version 2's `head_pos`, step 3) in its
+  header. No upgrade path: burrow has never been deployed. The
+  checkpoint area's size changes, so the superblock's version goes up
+  too, as in step 3: a store of an older format is refused at open
+  (`UnknownVersion`), and formatted again with `-format-disk ...
+  -force` (strix-agent's ~/restart-bench stores too).
 - Written a chunk at a time while the writer runs, not copied whole: a
   chunk is copied under the lock and written, then the next. Replay
   from the checkpoint's head restores everything written since it
@@ -215,18 +217,40 @@ and the end-to-end checks run with `BURROW_IO=uring` and
    store, 2 million new keys, then 500 thousand of the oldest kept asked
    again while 500 thousand new ones wrote over them): 250 thousand
    disk hits on each I/O backend, no mismatch.
-   Positions are each process's own: the two burrows of a hand-over
-   share seqs. Before step 3 drops the seq from entries, they need a
-   lap count both agree on (in the shared page, or the checkpoint's
-   header in step 4).
-3. **The table** behind `Index`'s functions, with the sweep. Tests:
+   Positions were each process's own then: the two burrows of a
+   hand-over shared seqs only.
+3. **Positions both burrows of a hand-over agree on** (built): `pos`
+   counts from the store's format, not its open, so a position (and
+   its lap, `pos / logLen`) is the store's. Each checkpoint keeps the
+   head's (`head_pos`, in a header grown to 128 bytes: checkpoint
+   version 2, superblock version 3: an older store is refused by name,
+   `UnknownVersion`, and formatted again with `-format-disk ... -force`;
+   burrow does not start on one, and a hand-over to this build from an
+   older one stops before the successor serves, the old burrow going
+   on), a checkpoint whose head does not sit
+   where its position says is not loaded, and an open goes on from it,
+   replay included. The successor of a hand-over opens the store from
+   the old burrow's last checkpoint, so it counts from where the old
+   one stopped; it publishes its position limit and `written_over`
+   beside `oldest_live` in the shared page (`WriteLimits`, a slot of
+   24 bytes), and the old burrow checks each record it reads against
+   them as against its own (`checkPos`). Tests, each with the control
+   `pos_from_open` (positions counted from each open, as before):
+   reopened after a checkpoint whose head is the log's end, and again
+   by replay after pads, the position goes on exactly (the control
+   starts again at 0); a first burrow whose store had two laps before
+   its own open and one after hands it over, and checks the 266
+   records it holds 70,884 times as the successor writes a lap and a
+   half over them: no mismatch (the control: 71,150). The step 2 test
+   now keeps what it holds across its reopens.
+4. **The table** behind `Index`'s functions, with the sweep. Tests:
    lookups stay fast under churn (as the churn tests now); a full bucket
    gives up its oldest; a tag that matches a different key is a miss.
    Controls: no sweep; the key comparison skipped.
-4. **Checkpoint version 2**, a chunk at a time; the crash tests allow
-   for lost entries.
-5. **The table in a memfd**, passed at handover.
-6. **Streaming writes and fragments** for large objects.
+5. **Checkpoint version 3**, the table, a chunk at a time; the crash
+   tests allow for lost entries.
+6. **The table in a memfd**, passed at handover.
+7. **Streaming writes and fragments** for large objects.
 
 Then docs/disk.md, "In memory", gets the new figures (it says 60 B an
 entry today, about half the real cost).

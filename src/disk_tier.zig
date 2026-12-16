@@ -203,7 +203,7 @@ pub const DiskTier = struct {
     /// As `openStore`, over `file` (opened and locked: a burrow handing
     /// over passed it), publishing the write limit at `limit`
     /// (`OpenOptions.publish_limit`).
-    pub fn openStoreFile(gpa: std.mem.Allocator, io: Io, file: Io.File, limit: ?*std.atomic.Value(u64), opts: Options) !Store {
+    pub fn openStoreFile(gpa: std.mem.Allocator, io: Io, file: Io.File, limit: ?*disk.store.WriteLimits, opts: Options) !Store {
         return Store.openFile(gpa, io, file, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .publish_limit = limit, .threads = opts.open_threads });
     }
 

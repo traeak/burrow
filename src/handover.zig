@@ -34,6 +34,7 @@
 const std = @import("std");
 const Io = std.Io;
 const linux = std.os.linux;
+const WriteLimits = @import("disk/store.zig").WriteLimits;
 
 pub const env_fd = "BURROW_HANDOVER_FD";
 /// The stores passed: a line each, `FD\tSLOT\tPATH` (`PassedStores`).
@@ -42,15 +43,20 @@ pub const env_stores = "BURROW_HANDOVER_STORES";
 pub const env_limits = "BURROW_HANDOVER_LIMITS";
 
 /// A page of memory two burrows share across a hand-over: a store's write
-/// limit in each slot, published by the successor, which writes the
-/// store, and read by the burrow handing over, which still reads it. Never
-/// unmapped: a reader may hold a slot to the end.
+/// limits in each slot (by seq and by position), published by the
+/// successor, which writes the store, and read by the burrow handing over,
+/// which still reads it. Never unmapped: a reader may hold a slot to the
+/// end.
 pub const Limits = struct {
     fd: linux.fd_t,
-    slots: []std.atomic.Value(u64),
+    slots: []WriteLimits,
 
     pub const len = 4096;
-    pub const max_slots = len / 8;
+    pub const max_slots = len / @sizeOf(WriteLimits);
+
+    comptime {
+        std.debug.assert(max_stores <= max_slots);
+    }
 
     /// A new page (the burrow handing over), zeroed: no limit.
     pub fn create() error{SystemResources}!Limits {
@@ -62,10 +68,10 @@ pub const Limits = struct {
         return .{ .fd = fd, .slots = try map(fd) };
     }
 
-    fn map(fd: linux.fd_t) error{SystemResources}![]std.atomic.Value(u64) {
+    fn map(fd: linux.fd_t) error{SystemResources}![]WriteLimits {
         const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (linux.errno(addr) != .SUCCESS) return error.SystemResources;
-        const p: [*]std.atomic.Value(u64) = @ptrFromInt(addr);
+        const p: [*]WriteLimits = @ptrFromInt(addr);
         return p[0..max_slots];
     }
 };
@@ -80,7 +86,7 @@ pub const StoreFd = struct { fd: linux.fd_t, path: []const u8 };
 /// The successor's side: the stores the burrow handing over passed.
 pub const PassedStores = struct {
     entries: []Entry,
-    slots: []std.atomic.Value(u64),
+    slots: []WriteLimits,
     /// The burrow handing over froze them (said `stores`), or ended: they
     /// may be opened.
     frozen: Io.Event = .unset,
@@ -117,7 +123,7 @@ pub const PassedStores = struct {
 
     /// The store passed for `path`, taken (once): its file and the slot
     /// to publish its write limit in.
-    pub fn take(ps: *PassedStores, path: []const u8) ?struct { file: Io.File, limit: *std.atomic.Value(u64) } {
+    pub fn take(ps: *PassedStores, path: []const u8) ?struct { file: Io.File, limit: *WriteLimits } {
         for (ps.entries) |*e| if (e.fd != null and std.mem.eql(u8, e.path, path)) {
             const fd = e.fd.?;
             e.fd = null;

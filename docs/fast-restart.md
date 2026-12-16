@@ -336,7 +336,10 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   the successor's: a read the successor reaches is a miss (a find) or
   `Overwritten` (a body being read), never the successor's bytes. A
   successor that starts a store over (no checkpoint checks) publishes
-  "everything", as its seqs start again.
+  "everything", as its seqs start again. Beside it, the successor
+  publishes the same limit by position, which the old burrow compares
+  (docs/index-size.md, step 3): a store's positions count from its
+  format, so both burrows agree on them.
 - A disk hit is read whole and checked before it is sent, so what the
   old burrow sends from its stores is never cut midway by this: a read
   overwritten is a miss, fetched from the parent.

@@ -136,7 +136,7 @@ pub const DiskSet = struct {
     /// limit for it, which it reads until it ends.
     pub const Passed = struct {
         file: Io.File,
-        limit: ?*std.atomic.Value(u64),
+        limit: ?*disk.store.WriteLimits,
     };
 
     /// As `openOrInUse`, the stores `passed` holds (`passed[i]` for
@@ -1127,7 +1127,6 @@ test "model: never an older or dropped version, whatever the members and crashes
         try testing.expect(stale > 0);
     }
 }
-
 
 test "a lost state file empties every store; one of another set refuses" {
     var ts = try TestStores.init();
