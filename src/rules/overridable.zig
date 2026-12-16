@@ -168,4 +168,7 @@ pub const settings = [_]Setting{
     .{ .name = "proxy.config.http.reject_head_with_content", .type = .int },
     .{ .name = "proxy.config.ssl.client.CA.rpk.filename", .type = .string },
     .{ .name = "proxy.config.http.cache.query_method", .type = .int },
+    .{ .name = "proxy.config.cache.enable_read_while_writer", .type = .int },
+    .{ .name = "proxy.config.cache.read_while_writer.max_retries", .type = .int },
+    .{ .name = "proxy.config.cache.read_while_writer_retry.delay", .type = .int },
 };
