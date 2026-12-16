@@ -227,6 +227,45 @@ checkpoint (0.24 s, from the page cache) stays on the open's thread.
 At 15.3 million entries the checkpoint at the end of the open is now
 1.4 s of 2.1.
 
+The same under load, across a SIGTERM restart, with a variant of
+`tools/bench-restart.sh` (kept on strix-agent as
+~/restart-bench/bench-restart-big.sh, not here): four origins, a 32 GiB
+store file formatted for 4 KiB objects, filled through burrow with 6
+million objects of 512 B (h2load, as `tools/fill-set.sh` does); then
+`restart-load.py` with a Zipf 0.9 spread over the same keys, 30 s, a
+stop and a start, 60 s. One run each on strix-agent, with its GPU model
+running, so only the larger differences count:
+
+| 6 million objects | Before | After |
+| --- | --- | --- |
+| exit (with the closing checkpoint) | 1931 ms | 1772 ms |
+| the new burrow answering | 14 ms | 19 ms |
+| open: load | 503 ms | 186 ms |
+| ... index | 369 ms | 74 ms |
+| ... checkpoint | 530 ms | 546 ms |
+| the disk open | 1531 ms | 909 ms |
+| disk hits, each second from the first answered | 0, 730, 1331 | 0, 298, 1062 |
+| connections refused across the restart | 2954 | 2795 |
+| from 10 s on, 51 s: disk hits / misses | 36.6k / 208k | 34.3k / 210k |
+
+The disk opens 0.6 s sooner, and the checkpoint at the end of the open
+is now most of what is left; counted by the second, the disk hits after
+the restart do not show the difference. The refused connections are
+the gap while the old burrow exits (1.8-1.9 s either way): it closes
+its listeners first, so a connect meets a reset from the kernel until
+the new one listens, and the load's 16 threads try again every 10 ms
+(about 1,400 a second). A planned restart that passes the listeners
+(step 1) is what closes that gap. Past the first seconds the two
+behave alike.
+
+Not yet explained: the fill ran at about 800 objects a second (about 2
+hours, about 40 ms a miss on each of its 32 connections), and the load
+before the restart at about 500 requests a second (again about 40 ms a
+miss); after the restart the same store and origins took near 10
+thousand a second, in both builds. Most requests miss even with every
+key filled: the origin gives its objects an hour (`max-age=3600`) and
+the fill took two, so most were stale by the time the load asked.
+
 Still planned, from the breakdown above, at 16 million entries:
 
 - **Skip the checkpoint at the end of an open**, 1.4 s of 2.1 now. It is
