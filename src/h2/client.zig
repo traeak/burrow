@@ -1677,6 +1677,11 @@ fn rawServe(listener: *Io.net.Server, scenario: Scenario) anyerror!void {
         .settings => {
             // One stream at a time; windows of 100 bytes.
             try r.handshake(&.{ .{ .id = .max_concurrent_streams, .value = 1 }, .{ .id = .initial_window_size, .value = 100 } });
+            const id, _ = try r.request();
+            try testing.expect(!try r.readData(id, 100));
+            // The PING once the request waits for the window: the client
+            // sends nothing else meanwhile, so no frame of the request is
+            // passed over looking for the answer.
             try r.write(frame.writePing, .{ "pingdata".*, false });
             while (true) {
                 const h, const p = try r.next();
@@ -1685,8 +1690,6 @@ fn rawServe(listener: *Io.net.Server, scenario: Scenario) anyerror!void {
                 try testing.expectEqualStrings("pingdata", p);
                 break;
             }
-            const id, _ = try r.request();
-            try testing.expect(!try r.readData(id, 100));
             // §6.9.2: a larger initial window gives the open stream the
             // difference at once.
             try r.write(frame.writeSettings, .{&[_]frame.Param{.{ .id = .initial_window_size, .value = 150 }}});

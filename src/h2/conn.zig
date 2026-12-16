@@ -1186,6 +1186,25 @@ const TestServer = struct {
     /// "/big" answers once `big_streams` have asked for it, all at once.
     big_arrived: std.atomic.Value(u32) = .init(0),
     big_go: Io.Event = .unset,
+    /// The connection, once it runs.
+    conn: ?*Conn = null,
+    /// Holds the writer until every "/big" waits for it (`holdWriter`).
+    holder: ?Io.Future(anyerror!void) = null,
+
+    /// Takes the connection's writer, lets the "/big" streams answer, and
+    /// gives the writer up once each waits for it: from then on its queue
+    /// decides the order, not which task the scheduler runs first.
+    fn holdWriter(t: *TestServer) anyerror!void {
+        const c = t.conn.?;
+        _ = try c.lockOut();
+        defer c.unlockOut();
+        t.big_go.set(testing.io);
+        for (0..5000) |_| {
+            if (big_streams <= writeWaiters(c)) return;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.TestStreamsNeverWaited;
+    }
 
     fn serve(context: *anyopaque, arena: std.mem.Allocator, ex: *Exchange, client: *const Client, deadline: *Deadline) anyerror!bool {
         _ = .{ client, deadline };
@@ -1199,10 +1218,10 @@ const TestServer = struct {
             t.go.set(io);
             try ex.respond(200, null, &.{}, "went", true);
         } else if (std.mem.eql(u8, target, "/big")) {
-            if (t.big_arrived.fetchAdd(1, .acq_rel) + 1 == big_streams) t.big_go.set(io);
-            try t.big_go.wait(io);
             const body = try arena.alloc(u8, big_body_len);
             @memset(body, 'b');
+            if (t.big_arrived.fetchAdd(1, .acq_rel) + 1 == big_streams) t.holder = try io.concurrent(holdWriter, .{t});
+            try t.big_go.wait(io);
             try ex.respond(200, null, &.{}, body, true);
         } else if (std.mem.eql(u8, target, "/echo")) {
             var body: Io.Writer.Allocating = .init(arena);
@@ -1250,9 +1269,21 @@ const TestServer = struct {
         var c: Conn = undefined;
         try c.init(testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = t, .call = serve }, &draining, &payload, .{});
         defer c.deinit();
+        t.conn = &c;
         c.run();
+        if (t.holder) |*h| try h.await(io);
     }
 };
+
+/// How many wait for the connection's writer (`lockOutFor`).
+fn writeWaiters(c: *Conn) usize {
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    var n: usize = 0;
+    var w = c.write_queue;
+    while (w) |x| : (w = x.next) n += 1;
+    return n;
+}
 
 const TestClient = struct {
     stream: Io.net.Stream,
