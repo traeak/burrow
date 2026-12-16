@@ -576,6 +576,15 @@ pub const DiskTier = struct {
         /// (`Store.memory`; docs/index-size.md).
         index_bytes: u64,
         order_bytes: u64,
+        /// docs/index-size.md, step 4: the table beside the maps, its
+        /// mapping's size, and what lookups found in it against the maps
+        /// (`Store.TableCounts`; `table_wrong` is 0).
+        table_bytes: u64,
+        table_agree: u64,
+        table_lost: u64,
+        table_extra: u64,
+        table_wrong: u64,
+        table_refused: u64,
         rewrites: u64,
         updates: u64,
         updates_whole: u64,
@@ -611,6 +620,12 @@ pub const DiskTier = struct {
             .pos_mismatches = t.store.pos_mismatches.load(.monotonic),
             .index_bytes = mem.index_bytes,
             .order_bytes = mem.order_bytes,
+            .table_bytes = mem.table_bytes,
+            .table_agree = t.store.table_counts.agree.load(.monotonic),
+            .table_lost = t.store.table_counts.lost.load(.monotonic),
+            .table_extra = t.store.table_counts.extra.load(.monotonic),
+            .table_wrong = t.store.table_counts.wrong.load(.monotonic),
+            .table_refused = t.store.table_counts.refused.load(.monotonic),
             .rewrites = c.rewrites.load(.monotonic),
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),

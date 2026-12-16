@@ -5,8 +5,10 @@
 # invalidation reaches the origin, and still does after a SIGKILL (its
 # tombstone replayed); a stale object from disk is revalidated with a
 # 304, written as an update, and read back after a restart; a store is
-# opened only for the cache its label names. Negative control:
-# restarted on an empty store, the same check fails.
+# opened only for the cache its label names; the index's table
+# (docs/index-size.md, step 4) agrees with it. Negative controls:
+# restarted on an empty store, the same check fails; the table's entries
+# a block off, it is counted wrong.
 #
 # BURROW_TEST_DEVICE=/dev/X puts the main store on that block device (its
 # first MiB zeroed and the store formatted over it, so all on it is lost).
@@ -219,6 +221,13 @@ fetch_all
 [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after a clean stop, the origin was asked again" >&2; exit 1; }
 echo "ok: after a clean stop, $n objects from disk"
 
+# The table beside the index (docs/index-size.md, step 4): it named the
+# record the index did at each lookup, and refused no entry.
+[ "$(stat table_wrong)" -eq 0 ] || { echo "FAIL: the table named another record than the index" >&2; exit 1; }
+[ "$(stat table_refused)" -eq 0 ] || { echo "FAIL: the table refused an entry" >&2; exit 1; }
+[ $n -le "$(stat table_agree)" ] || { echo "FAIL: fewer than $n lookups agreed with the table" >&2; exit 1; }
+echo "ok: the table agrees with the index ($(stat table_agree) lookups)"
+
 # Stale on disk: revalidated (a 304), and the freshened copy written back
 # (with only the Vary-named request fields) reads back after a restart.
 fetch_stale
@@ -238,6 +247,17 @@ fetch_stale
 [ "$(stat requests.disk_revalidated)" -eq 1 ] || { echo "FAIL: the freshened /s/1 was not read back from disk" >&2; exit 1; }
 [ "$(grep -c '^GET /s/1$' "$T/origin.log")" -eq 1 ] || { echo "FAIL: /s/1 was fetched whole again" >&2; exit 1; }
 echo "ok: a stale object from disk is revalidated, and its freshened copy read back"
+stop
+
+# Negative control: the table's entries put a block off, its lookups are
+# counted wrong.
+BURROW_TEST_TABLE_WRONG=1
+export BURROW_TEST_TABLE_WRONG
+start
+unset BURROW_TEST_TABLE_WRONG
+fetch_all
+[ 0 -lt "$(stat table_wrong)" ] || { echo "FAIL: control: a table a block off was not counted wrong" >&2; exit 1; }
+echo "ok: control: a table a block off, $(stat table_wrong) lookups wrong"
 stop
 
 # Negative control: on an empty store the origin is asked for every one.

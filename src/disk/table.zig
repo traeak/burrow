@@ -133,7 +133,9 @@ pub const Table = struct {
         no_sweep: bool = false,
     };
 
-    pub const Error = error{ OutOfMemory, TooLarge };
+    /// `BadEntry`: an offset that is no record's (outside the log, or
+    /// not on a block), or a position that does not put it there.
+    pub const Error = error{ OutOfMemory, TooLarge, BadEntry };
 
     /// Buckets for `entries` live at the load the table is sized for.
     pub fn bucketsFor(entries: u64) u64 {
@@ -192,7 +194,7 @@ pub const Table = struct {
     fn encode(t: *const Table, h: KeyHash, off: u64, len: u64, pos: u64, seq: u64) Error!Slot {
         const blocks = (len + block - 1) / block;
         const code = sizeCode(blocks) orelse return error.TooLarge;
-        std.debug.assert(off % block == 0 and t.log_start <= off and (off - t.log_start) % t.log_len == pos % t.log_len);
+        if (off % block != 0 or off < t.log_start or t.log_start + t.log_len <= off or (off - t.log_start) % t.log_len != pos % t.log_len) return error.BadEntry;
         const v: u96 = @as(u96, off / block) << f_block.shift |
             @as(u96, code) << f_size.shift |
             @as(u96, tagOf(h)) << f_tag.shift |

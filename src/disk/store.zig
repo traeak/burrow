@@ -15,6 +15,7 @@ const Meta = @import("meta.zig").Meta;
 
 const block = format.block;
 const Header = format.Header;
+const Table = @import("table.zig").Table;
 const Superblock = format.Superblock;
 
 /// Bytes at the start of a file or device that must be zero for burrow
@@ -462,6 +463,15 @@ pub const Hooks = struct {
     /// 3 (a negative control for the positions two burrows of a hand-over
     /// agree on).
     pos_from_open: bool = false,
+    /// The table is not compared at lookups (a test that sets the maps'
+    /// entries itself, which the table cannot follow).
+    no_table_check: bool = false,
+    /// An update is not put in the table (a negative control: the table
+    /// keeps the record before, at another offset).
+    table_skips_updates: bool = false,
+    /// Each entry put in the table a block past its record (a negative
+    /// control: every lookup of it is wrong).
+    table_wrong_off: bool = false,
     /// Called after a record is written and before it is filed.
     after_write: ?Callback = null,
 
@@ -629,6 +639,12 @@ pub const Store = struct {
     pos_limit: std.atomic.Value(u64) = .init(0),
     written_over: std.atomic.Value(u64) = .init(1),
     pos_mismatches: std.atomic.Value(u64) = .init(0),
+    /// docs/index-size.md, step 4: the table that will take the maps'
+    /// place, kept beside them (under `lock`) and compared at each
+    /// lookup (`tableCheck`); the maps decide. Null if it could not be
+    /// mapped, and in a store a test builds by hand.
+    table: ?Table = null,
+    table_counts: TableCounts = .{},
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
     /// `OpenOptions.publish_limit`.
@@ -680,6 +696,8 @@ pub const Store = struct {
         if (try storeLength(io, file) < sb.size) return error.Truncated;
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit, .threads = @max(1, opts.threads) };
         errdefer s.freeMemory();
+        // Mapped, not allocated: what it takes grows as it fills.
+        s.table = Table.init(sb.max_entries, sb.log_start, sb.logLen()) catch null;
         try s.recover();
         s.publish(s.oldest_live.load(.acquire), s.pos_limit.load(.acquire), s.written_over.load(.acquire));
         return s;
@@ -695,6 +713,13 @@ pub const Store = struct {
         // lap before as new, their seqs out of their positions' order.
         if (builtin.is_test and !s.hooks.stale_pos_limit and !s.hooks.over_as_written and !s.hooks.replay_skip_seq and s.pos_mismatches.load(.monotonic) != 0)
             @panic("disk store: a record's position and its seq disagree");
+        // And that the table never named another record than the maps.
+        if (builtin.is_test and !s.hooks.table_skips_updates and !s.hooks.table_wrong_off and s.table_counts.wrong.load(.monotonic) != 0)
+            @panic("disk store: the table and the maps name different records");
+        // Nor refused an entry the maps took (but from a checkpoint not
+        // checked, a negative control's).
+        if (builtin.is_test and !s.hooks.skip_checkpoint_check and s.table_counts.refused.load(.monotonic) != 0)
+            @panic("disk store: the table refused an entry");
         s.freeMemory();
         s.file.close(s.io);
     }
@@ -703,9 +728,71 @@ pub const Store = struct {
         if (s.walk) |*w| w.side.deinit(s.gpa);
         s.walk = null;
         s.index.deinit(s.gpa);
+        if (s.table) |*t| t.deinit();
+        s.table = null;
         s.order.deinit(s.gpa);
         if (s.ckpt_buf) |b| s.gpa.free(b);
         s.ckpt_buf = null;
+    }
+
+    /// What the lookups found in the table against the maps.
+    pub const TableCounts = struct {
+        /// Both had the key's entry, at the same record.
+        agree: std.atomic.Value(u64) = .init(0),
+        /// The maps had it, the table not: lost to a full bucket or a
+        /// shared tag.
+        lost: std.atomic.Value(u64) = .init(0),
+        /// The table had a record the maps dropped while it was still
+        /// there (evicted early, past `max_entries`, or an update whose
+        /// body was): the table's is the key's newest.
+        extra: std.atomic.Value(u64) = .init(0),
+        /// Both had one, but not the same: another record (never, but
+        /// with a tag two keys share, one in four billion a pair of a
+        /// bucket), or the same at another position, shorter than the
+        /// maps' or of another seq.
+        wrong: std.atomic.Value(u64) = .init(0),
+        /// Entries the table refused (`Table.Error`): none.
+        refused: std.atomic.Value(u64) = .init(0),
+    };
+
+    /// `hash`'s entry in the maps, compared with the table's (under
+    /// `lock`): for lookups.
+    fn indexGet(s: *Store, hash: KeyHash) ?Entry {
+        const e = s.index.get(hash);
+        s.tableCheck(hash, e);
+        return e;
+    }
+
+    fn tableCheck(s: *Store, hash: KeyHash, e: ?Entry) void {
+        if (s.hooks.no_table_check) return;
+        const t = &(s.table orelse return);
+        const got = t.get(hash, s.headPos(), s.pos_limit.load(.acquire));
+        const c = &s.table_counts;
+        const which = if (e) |m| (if (got) |g| (if (same(s, g, m)) &c.agree else &c.wrong) else &c.lost) else if (got != null) &c.extra else return;
+        _ = which.fetchAdd(1, .monotonic);
+    }
+
+    fn same(s: *const Store, g: @import("table.zig").Entry, m: Entry) bool {
+        return g.off == m.off and g.pos == s.posOf(m.off) and m.len <= g.len and g.seq == @as(u16, @truncate(m.seq));
+    }
+
+    /// Puts a record just written at the head in the table (under `lock`).
+    fn tablePut(s: *Store, hash: KeyHash, n: u64, seq: u64) void {
+        const head = s.headPos();
+        s.tablePutAt(hash, s.head, n, head, seq);
+    }
+
+    fn tablePutAt(s: *Store, hash: KeyHash, off: u64, n: u64, pos: u64, seq: u64) void {
+        const t = &(s.table orelse return);
+        const skew: u64 = if (s.hooks.table_wrong_off) block else 0;
+        _ = t.put(hash, off + skew, n, pos + skew, seq, s.headPos(), s.pos_limit.load(.acquire)) catch {
+            _ = s.table_counts.refused.fetchAdd(1, .monotonic);
+        };
+    }
+
+    fn tableRemove(s: *Store, hash: KeyHash) void {
+        const t = &(s.table orelse return);
+        _ = t.remove(hash, s.headPos(), s.pos_limit.load(.acquire));
     }
 
     /// Records in the index.
@@ -722,6 +809,9 @@ pub const Store = struct {
         index_bytes: u64,
         records: u64,
         order_bytes: u64,
+        /// The table beside the maps (step 4): its whole mapping, though
+        /// only the pages written take memory.
+        table_bytes: u64 = 0,
     };
 
     pub fn memory(s: *Store) Memory {
@@ -732,6 +822,7 @@ pub const Store = struct {
             .index_bytes = s.index.bytes(),
             .records = s.order.items.len - s.front,
             .order_bytes = s.order.capacity * @sizeOf(Live),
+            .table_bytes = if (s.table) |*t| t.bytes() else 0,
         };
     }
 
@@ -826,6 +917,7 @@ pub const Store = struct {
     }
 
     fn removeEntry(s: *Store, hash: KeyHash) ?Entry {
+        s.tableRemove(hash);
         const kv = s.index.fetchRemove(hash) orelse return null;
         s.noteOld(hash, kv.value);
         return kv.value;
@@ -852,7 +944,10 @@ pub const Store = struct {
         defer s.lock.unlock(s.io);
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
         const filed = if (cancel) |c| !c.load(.acquire) else true;
-        if (filed) try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = seq, .body_off = s.head });
+        if (filed) {
+            try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = seq, .body_off = s.head });
+            s.tablePut(hash, n, seq);
+        }
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -866,7 +961,7 @@ pub const Store = struct {
         const hash = keyHash(key);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        const e = s.index.get(hash) orelse return false;
+        const e = s.indexGet(hash) orelse return false;
         if (e.seq != seq) return false;
         const ahead = if (e.body_off >= s.head) e.body_off - s.head else s.sb.log_end - s.head + (e.body_off - s.sb.log_start);
         return ahead < window;
@@ -876,7 +971,7 @@ pub const Store = struct {
     pub fn lookup(s: *Store, key: []const u8) ?Placed {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        const e = s.index.get(keyHash(key)) orelse return null;
+        const e = s.indexGet(keyHash(key)) orelse return null;
         return .{ .entry = e, .body_pos = s.posOf(e.body_off) };
     }
 
@@ -885,7 +980,7 @@ pub const Store = struct {
         const hash = keyHash(key);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        const e = s.index.get(hash) orelse return null;
+        const e = s.indexGet(hash) orelse return null;
         return e.seq;
     }
 
@@ -956,7 +1051,10 @@ pub const Store = struct {
         if (body_pos) |p| s.checkPos(body_seq, p);
         const live = body_seq >= s.oldest_live.load(.acquire) and body_seq < seq;
         const filed = live and if (cancel) |c| !c.load(.acquire) else true;
-        if (filed) try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
+        if (filed) {
+            try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
+            if (!s.hooks.table_skips_updates) s.tablePut(hash, n, seq);
+        }
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -1063,6 +1161,7 @@ pub const Store = struct {
         s.oldest_live.store(oldest, .release);
         if (!s.hooks.stale_pos_limit) _ = s.pos_limit.fetchMax(s.headPos() - s.sb.logLen() + (to - from), .acq_rel);
         _ = s.written_over.fetchMax(if (s.hooks.over_as_written) oldest else over_to, .acq_rel);
+        if (s.table) |*t| _ = t.sweepTo(s.headPos(), s.pos_limit.load(.acquire));
         s.publish(oldest, s.pos_limit.load(.acquire), s.written_over.load(.acquire));
     }
 
@@ -1515,6 +1614,20 @@ pub const Store = struct {
         s.oldest_live.store(if (s.order.items.len > 0) s.order.items[0].seq else s.next_seq, .release);
         // Every record loaded is at most a lap behind the head.
         s.pos_limit.store(s.headPos() - s.sb.logLen(), .release);
+        // The table beside the maps (step 4), filled from them as built
+        // (a full bucket gives up its oldest by position, whatever the
+        // order).
+        if (s.table) |*tb| {
+            _ = tb;
+            for (&s.index.maps) |*m| {
+                var it = m.iterator();
+                while (it.next()) |kv| {
+                    const e = kv.value_ptr.*;
+                    s.tablePutAt(kv.key_ptr.*, e.off, e.len, s.posOf(e.off), e.seq);
+                }
+            }
+            times.index_us += sinceUs(s.io, &t);
+        }
         s.ckpt_gen = b.c.gen;
         s.recovery = .{ .gen = b.c.gen };
         try s.replay();
@@ -1685,7 +1798,7 @@ pub const Store = struct {
         const e, const body_pos = blk: {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
-            const e = s.index.get(hash) orelse return null;
+            const e = s.indexGet(hash) orelse return null;
             break :blk .{ e, s.posOf(e.body_off) };
         };
         // Header, key and metadata: usually within the first read.
@@ -2031,6 +2144,69 @@ test "a record's position says it is written over when its seq does" {
         try testing.expect(4 <= laps and 0 < pads and 0 < lap_back_updates);
         try testing.expect(1000 < checked_over);
         try testing.expectEqual(control, 0 < mismatches);
+    }
+}
+
+test "beside the maps, the table never names another record than they do" {
+    // docs/index-size.md, step 4. Puts, updates, removes and tombstones
+    // over several laps, reopened after a checkpoint and by replay, each
+    // op's key looked up after it. Control: updates not put in the table,
+    // which keeps the record before them.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(1 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks.table_skips_updates = control;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var r: std.Random.DefaultPrng = .init(9);
+        const rnd = r.random();
+        const body: [11000]u8 = @splat('b');
+        var key_buf: [32]u8 = undefined;
+        var n_agree: u64 = 0;
+        var n_lost: u64 = 0;
+        var n_extra: u64 = 0;
+        var n_wrong: u64 = 0;
+        var updates: usize = 0;
+        for (0..3) |round| {
+            for (0..600) |_| {
+                const k = try std.fmt.bufPrint(&key_buf, "GET http://t/{d}", .{rnd.uintLessThan(u32, 96)});
+                switch (rnd.uintLessThan(u8, 10)) {
+                    0 => _ = try t.store.putTombstone(k),
+                    1, 2 => if (t.store.lookup(k)) |p| {
+                        if (try t.store.refOf(k, p)) |ref| {
+                            if (try t.store.putUpdate(k, testMeta(203), ref, null) != null) updates += 1;
+                        }
+                    },
+                    3 => t.store.remove(k),
+                    else => _ = try t.store.put(k, testMeta(200), body[0..rnd.uintLessThan(usize, body.len)]),
+                }
+                _ = try t.store.get(arena, k);
+            }
+            const c = &t.store.table_counts;
+            n_agree += c.agree.load(.monotonic);
+            n_lost += c.lost.load(.monotonic);
+            n_extra += c.extra.load(.monotonic);
+            n_wrong += c.wrong.load(.monotonic);
+            try testing.expectEqual(0, c.refused.load(.monotonic));
+            // Reopened after a checkpoint, then by replay.
+            if (round == 0) try t.store.checkpoint();
+            t.store.close();
+            t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .table_skips_updates = control } });
+            if (round != 0) try testing.expect(0 < t.store.recovery.replayed);
+            try testing.expectEqual(0, t.store.table_counts.refused.load(.monotonic));
+        }
+        try testing.expect(3 * t.store.sb.logLen() < t.store.pos and 100 < updates);
+        // 96 keys: no bucket fills, and nothing is lost.
+        try testing.expect(1000 < n_agree);
+        try testing.expectEqual(0, n_lost);
+        try testing.expectEqual(0, n_extra);
+        if (control) {
+            try testing.expect(0 < n_wrong);
+        } else {
+            try testing.expectEqual(0, n_wrong);
+        }
     }
 }
 
@@ -2440,6 +2616,8 @@ test "an index entry is only a hint: the record must agree" {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         t.store.hooks.skip_header_check = control;
+        // The maps' entries are set by hand: the table cannot follow.
+        t.store.hooks.no_table_check = true;
         _ = try t.store.put("GET http://h/a", testMeta(200), "body a");
         _ = try t.store.put("GET http://h/b", testMeta(404), "body b");
         const ha = keyHash("GET http://h/a");

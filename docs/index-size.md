@@ -280,15 +280,32 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      live (control, no sweep: 22 do); churned at its load the table
      misses 2.14% of the live records (control, a fifth fewer buckets:
      8.69%).
-   - **Beside the maps**: the store updates the table where it updates
-     the maps, which still decide, and compares on every lookup: a miss
-     the maps have is a loss, counted; a hit the maps do not back, or at
-     another offset, is wrong, and fails a test's `close`. A key that
-     does not match its record becomes a miss, the entry left (today it
-     is dropped and counted damaged, which would let one key's lookup
-     drop another's). `disk_set.nodeOf` takes only bits every table
-     keeps (the tag's), which changes which store of a set owns a key.
-   - **In their place**, with step 5.
+   - **Beside the maps** (built): the store puts in the table what it
+     files in the maps (objects, updates, as written and as replayed),
+     clears what they drop, fills it from them at open, and sweeps it as
+     the write limit moves; the maps still decide. Every lookup
+     compares the two (`Store.TableCounts`, in each store's stats as
+     `table_agree`, `table_lost`, `table_extra`, `table_wrong`,
+     `table_refused`): a hit both have at the same record, position,
+     seq and length agrees; one only the maps have is lost; one only the
+     table has is extra (a record the maps dropped early that is not yet
+     written over); any other is wrong. A wrong lookup, or an entry the
+     table refused, fails a test's `close`: the whole suite runs with
+     the table, and none does. Test: puts, updates, removes and
+     tombstones over 10 laps, reopened after a checkpoint and by replay,
+     1498 lookups agree, none lost, extra or wrong (control, updates not
+     put in the table: 236 wrong). tools/check-disk.sh reads the stats:
+     120 lookups agree, none wrong (control, BURROW_TEST_TABLE_WRONG,
+     entries a block off: 120 wrong). Not yet exercised in the store: a
+     full bucket (lost and extra stay 0 with its few keys); the table's
+     own tests cover it. The table is on in every build meanwhile: 15 B
+     an object beside the maps, a fill at open, and a probe under the
+     lock at each lookup.
+   - **In their place**, with step 5. Two changes come with it: a key
+     that does not match its record becomes a miss, the entry left
+     (today it is dropped and counted damaged, which would let one
+     key's lookup drop another's); and `disk_set.nodeOf` takes only bits
+     every table keeps, which changes which store of a set owns a key.
 5. **The checkpoint is the table**, written a chunk at a time; the crash
    tests allow for lost entries.
 6. **The table in a memfd**, passed at handover.
