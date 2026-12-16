@@ -258,13 +258,37 @@ the new one listens, and the load's 16 threads try again every 10 ms
 (step 1) is what closes that gap. Past the first seconds the two
 behave alike.
 
-Not yet explained: the fill ran at about 800 objects a second (about 2
-hours, about 40 ms a miss on each of its 32 connections), and the load
-before the restart at about 500 requests a second (again about 40 ms a
-miss); after the restart the same store and origins took near 10
-thousand a second, in both builds. Most requests miss even with every
-key filled: the origin gives its objects an hour (`max-age=3600`) and
-the fill took two, so most were stale by the time the load asked.
+The fill ran at about 800 objects a second (about 2 hours, about 40 ms
+a miss on each of its 32 connections), and the load before the restart
+at about 500 requests a second (again about 40 ms a miss); after the
+restart the same store and origins took near 10 thousand a second, in
+both builds. The memory cache's key map was why: a
+`std.StringHashMapUnmanaged`, which leaves a tombstone where a key is
+removed and clears them only in a rehash it never does on its own. A
+full cache evicts one key for each it adds, so the map's free slots ran
+out, and a lookup of a missing key (every miss) walked the whole map,
+about a million slots for this 512 MiB cache, under the cache's lock.
+The new burrow began with a fresh map. In a benchmark of that pattern
+(750 thousand keys kept), a miss's lookup went from 52 ns to 344 us
+over 4.2 million adds, and stayed at 78 ns with a rehash every 100
+thousand. Through burrow itself (memory only, a 128 MiB cache, new
+keys from 32 clients asking 40 thousand a second in all, four rounds of
+500 thousand): before, 39.8, 4.6, 0.97 and 1.1 thousand a second; with
+the fix, 39.8 thousand in each. The cache now uses an array hash map, which leaves no
+tombstones; the store's index, the same kind of map, rehashes a map in
+place once its tombstones could crowd it (`Index.fetchRemove`), as a
+full store's log, wrapping, drops one entry for each it writes. That
+rehash, at a 16 million entry store's map size (250 thousand entries in
+524 thousand slots), takes about 4.5-4.9 ms under the store's lock,
+once in about 209 thousand removes from that map (about 13 million
+writes across the store). The index's slowdown is shown on its maps
+only: no store here has wrapped long enough to show it. A unit test for
+each runs the churn: the cache's fails with the old map, the index's
+with the rehash switched off.
+
+Most requests miss even with every key filled: the origin gives its
+objects an hour (`max-age=3600`) and the fill took two, so most were
+stale by the time the load asked.
 
 Still planned, from the breakdown above, at 16 million entries:
 

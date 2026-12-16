@@ -257,6 +257,12 @@ pub const Index = struct {
     pub const Map = std.AutoHashMapUnmanaged(KeyHash, Entry);
 
     maps: [shards]Map = @splat(.empty),
+    /// Removes from each map since it was last rehashed: at most that many
+    /// tombstones (an insert may reuse one). A std hash map leaves one
+    /// where a key is removed and never clears them on its own, so a
+    /// full store's steady evictions would use up its free slots, and a
+    /// missing key's lookup (every miss) would walk the whole map.
+    removed: [shards]u32 = @splat(0),
 
     pub fn shardOf(h: KeyHash) usize {
         return @intCast(h >> (128 - shard_bits));
@@ -289,7 +295,20 @@ pub const Index = struct {
     }
 
     pub fn fetchRemove(x: *Index, h: KeyHash) ?Map.KV {
-        return x.maps[shardOf(h)].fetchRemove(h);
+        const i = shardOf(h);
+        const m = &x.maps[i];
+        const kv = m.fetchRemove(h) orelse return null;
+        x.removed[i] += 1;
+        // Rehashed in place, tombstones cleared, once the entries and
+        // those that may be tombstones could fill 7/8 of it: with at least
+        // an eighth of the slots free, a missing key's probe stays short.
+        // At a map's most (4/5 full) that is a rehash every 3/40 of its
+        // capacity in removes; less full, fewer.
+        if (m.capacity() * 7 < (m.count() + x.removed[i]) * 8) {
+            m.rehash(std.hash_map.AutoContext(KeyHash){});
+            x.removed[i] = 0;
+        }
+        return kv;
     }
 
     pub fn iterator(x: *const Index) Iterator {
@@ -324,6 +343,41 @@ pub const Index = struct {
         }
     };
 };
+
+test "an index under steady removes keeps free slots in every map" {
+    // A full store: each step a new key in, the oldest out. Without the
+    // rehash in `fetchRemove`, the tombstones take the maps' free slots
+    // (this check fails then), and a lookup of a key not there walks
+    // most of a map.
+    const gpa = std.testing.allocator;
+    var x: Index = .{};
+    defer x.deinit(gpa);
+    const live = 32 * 1024;
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    const keys = try gpa.alloc(KeyHash, live);
+    defer gpa.free(keys);
+    const e: Entry = .{ .seq = 0, .off = 0, .len = 0, .body_seq = 0, .body_off = 0 };
+    for (keys) |*k| {
+        k.* = r.int(KeyHash);
+        try x.put(gpa, k.*, e);
+    }
+    for (0..40 * live) |n| {
+        const at = n % live;
+        try std.testing.expect(x.fetchRemove(keys[at]) != null);
+        keys[at] = r.int(KeyHash);
+        try x.put(gpa, keys[at], e);
+    }
+    try std.testing.expectEqual(@as(usize, live), x.count());
+    for (&x.maps) |*m| {
+        var free: usize = 0;
+        for (m.metadata.?[0..m.capacity()]) |md| {
+            if (md.isFree()) free += 1;
+        }
+        try std.testing.expect(m.capacity() <= free * 8);
+    }
+    for (keys) |k| try std.testing.expect(x.contains(k));
+}
 
 /// Runs `f(ctx, i)` for each i below `n`, on up to `threads` threads, this
 /// one among them; returns when all are done. CPU work only: the others
