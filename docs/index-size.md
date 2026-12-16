@@ -135,10 +135,10 @@ whole directory of a changed stripe.
 
 - Format version 2: the checkpoint area holds the table as it is in
   memory (12 B an entry, in table order), with the head, the next seq
-  and the lap in its header. A store whose checkpoints have another
-  version starts over, empty (`recover`: neither loads), so existing
-  stores lose their objects, strix-agent's ~/restart-bench/st64 too,
-  unless an open reads version 1 once. To be decided before step 4.
+  and the lap in its header. No upgrade path: burrow has never been
+  deployed, so a store with version 1 checkpoints starts over, empty
+  (`recover`: neither loads), and test stores (strix-agent's
+  ~/restart-bench/st64 too) are formatted again.
 - Written a chunk at a time while the writer runs, not copied whole: a
   chunk is copied under the lock and written, then the next. Replay
   from the checkpoint's head restores everything written since it
