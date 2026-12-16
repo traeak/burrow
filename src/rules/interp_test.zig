@@ -744,3 +744,60 @@ test "a failure at every host call while editing Set-Cookie fields releases all 
         }
     }
 }
+
+extern "c" fn inet_ntop(af: c_int, src: *const anyopaque, dst: [*]u8, size: u32) ?[*:0]const u8;
+
+test "prefixText writes the address as inet_ntop does" {
+    // Each address whole (a prefix that keeps every bit), so the text is
+    // only the formatter's, compared with libc's.
+    const cases = [_][16]u8{
+        @splat(0),
+        .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .{ 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1 },
+        // One zero group, which stays "0".
+        .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+        // Two equal runs: the first is "::".
+        .{ 0x20, 0x01, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1 },
+        // IPv4-compatible and IPv4-mapped tails, written dotted.
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1 },
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1 },
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 },
+        .{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1 },
+        .{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xab, 0xcd, 0, 0, 0, 0, 0xef, 0x01 },
+        .{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
+        .{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    for (cases) |bytes| {
+        var want_buf: [46]u8 = undefined;
+        const want = std.mem.sliceTo(inet_ntop(10, &bytes, &want_buf, want_buf.len).?, 0);
+        var buf: [interp.max_addr_text]u8 = undefined;
+        const got = interp.prefixText(.{ .v4 = false, .bytes = bytes, .text = "" }, .{ .addr = .client, .v4 = 32, .v6 = 128 }, &buf);
+        errdefer std.debug.print("want {s}\n", .{want});
+        try testing.expectEqualStrings(want, got);
+    }
+}
+
+test "prefixText keeps the prefix's bits and zeroes the rest" {
+    const Case = struct { description: []const u8, v4: bool, bytes: [16]u8, v4_bits: u8, v6_bits: u8, text: []const u8 };
+    const v4: [16]u8 = .{ 192, 168, 213, 77 } ++ @as([12]u8, @splat(0));
+    const v6: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0xef, 0x12, 0, 0, 0, 0, 0, 0, 0, 1 };
+    for ([_]Case{
+        .{ .description = "header_rewrite's default, IPv4", .v4 = true, .bytes = v4, .v4_bits = 24, .v6_bits = 48, .text = "192.168.213.0" },
+        .{ .description = "a prefix inside a byte", .v4 = true, .bytes = v4, .v4_bits = 18, .v6_bits = 48, .text = "192.168.192.0" },
+        .{ .description = "all of IPv4", .v4 = true, .bytes = v4, .v4_bits = 32, .v6_bits = 0, .text = "192.168.213.77" },
+        .{ .description = "none of IPv4", .v4 = true, .bytes = v4, .v4_bits = 0, .v6_bits = 128, .text = "0.0.0.0" },
+        .{ .description = "header_rewrite's default, IPv6", .v4 = false, .bytes = v6, .v4_bits = 24, .v6_bits = 48, .text = "2001:db8:abcd::" },
+        .{ .description = "an IPv6 prefix inside a group", .v4 = false, .bytes = v6, .v4_bits = 24, .v6_bits = 42, .text = "2001:db8:abc0::" },
+        .{ .description = "all of IPv6", .v4 = false, .bytes = v6, .v4_bits = 0, .v6_bits = 128, .text = "2001:db8:abcd:ef12::1" },
+        .{ .description = "none of IPv6", .v4 = false, .bytes = v6, .v4_bits = 32, .v6_bits = 0, .text = "::" },
+        .{ .description = "a prefix of one bit", .v4 = false, .bytes = v6, .v4_bits = 32, .v6_bits = 1, .text = "::" },
+        .{ .description = "a prefix of three bits", .v4 = false, .bytes = v6, .v4_bits = 32, .v6_bits = 3, .text = "2000::" },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var buf: [interp.max_addr_text]u8 = undefined;
+        try testing.expectEqualStrings(c.text, interp.prefixText(.{ .v4 = c.v4, .bytes = c.bytes, .text = "" }, .{ .addr = .client, .v4 = c.v4_bits, .v6 = c.v6_bits }, &buf));
+    }
+}

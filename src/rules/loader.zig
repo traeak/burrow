@@ -302,6 +302,7 @@ fn burrowReadRefusal(p: plan.Plan, op: Op) ?[]const u8 {
     switch (op) {
         .cond => |c| switch (c.subject) {
             .ip => |which| return addrRefusal(which),
+            .ip_prefix => |pre| return addrRefusal(pre.addr),
             .txn_text => |which| return txnTextRefusal(which, p.hook),
             else => {},
         },
@@ -314,6 +315,7 @@ fn burrowReadRefusal(p: plan.Plan, op: Op) ?[]const u8 {
     for (p.parts[value.start..end]) |part| {
         const why = switch (part) {
             .ip => |which| addrRefusal(which),
+            .ip_prefix => |pre| addrRefusal(pre.addr),
             .txn_text => |which| txnTextRefusal(which, p.hook),
             .number => |n| numberRefusal(n, p.hook),
             else => null,
@@ -628,6 +630,7 @@ const Accessor = union(enum) {
     url: plan.UrlPart,
     status,
     ip: plan.Addr,
+    ip_prefix: plan.AddrPrefix,
     txn_text: plan.TxnText,
     geo: plan.GeoRead,
     cookie: struct { target: Target, name: plan.StrId },
@@ -1640,6 +1643,7 @@ const Lowerer = struct {
             .method => .method,
             .url => |u| if (decode) .{ .url_decoded = u } else .{ .url = u },
             .ip => |which| .{ .ip = which },
+            .ip_prefix => |p| .{ .ip_prefix = p },
             .txn_text => |which| .{ .txn_text = which },
             .geo => |g| .{ .geo = g },
             .cookie => |c| .{ .cookie = .{ .target = c.target, .name = c.name } },
@@ -2203,12 +2207,41 @@ const Lowerer = struct {
         return .{ try self.lowerAccessor(node), false };
     }
 
+    /// Lowers addr.prefix(v4, v6), an address cut to a prefix as
+    /// header_rewrite's %{CIDR:v4,v6}.
+    fn lowerPrefix(self: *Lowerer, recv: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!Accessor {
+        const what = "prefix() applies to an address: req.clientIp(), req.localIp(), burrow.serverIp() or burrow.outboundIp()";
+        var buf: [1]Node.Index = undefined;
+        if (self.tree.fullCall(&buf, recv) == null) {
+            return self.fail(method_token, what, .{});
+        }
+        const inner = try self.lowerAccessor(recv);
+        if (inner != .ip) {
+            return self.fail(method_token, what, .{});
+        }
+        if (args.len != 2) {
+            return self.fail(method_token, "prefix takes the bits to keep of an IPv4 address and of an IPv6 one, as prefix(24, 48)", .{});
+        }
+        const v4 = try self.numberBound(args[0], "an IPv4 prefix", u8);
+        if (32 < v4) {
+            return self.failNode(args[0], "an IPv4 prefix is at most 32 bits, not {d}", .{v4});
+        }
+        const v6 = try self.numberBound(args[1], "an IPv6 prefix", u8);
+        if (128 < v6) {
+            return self.failNode(args[1], "an IPv6 prefix is at most 128 bits, not {d}", .{v6});
+        }
+        return .{ .ip_prefix = .{ .addr = inner.ip, .v4 = v4, .v6 = v6 } };
+    }
+
     fn lowerAccessor(self: *Lowerer, node: Node.Index) Error!Accessor {
         var buf: [1]Node.Index = undefined;
         const call = self.tree.fullCall(&buf, node) orelse
             return self.failNode(node, "expected header(...), method(), path(), host() or status()", .{});
         const args = call.ast.params;
         const recv, const method_token = try self.methodCall(call.ast.fn_expr);
+        if (std.mem.eql(u8, self.tokenText(method_token), "prefix")) {
+            return self.lowerPrefix(recv, method_token, args);
+        }
         if (self.isDslMember(call.ast.fn_expr, "cacheStatus")) {
             try self.expectArgs(method_token, args, 0);
             if (!plan.cacheStatusAvailable(self.hook)) {
@@ -2894,6 +2927,7 @@ const Lowerer = struct {
             .method => .method,
             .url => |u| if (decode) .{ .url_decoded = u } else .{ .url = u },
             .ip => |which| .{ .ip = which },
+            .ip_prefix => |p| .{ .ip_prefix = p },
             .txn_text => |which| .{ .txn_text = which },
             .geo => |g| .{ .geo = g },
             .cookie => |c| .{ .cookie = .{ .target = c.target, .name = c.name } },
@@ -3038,7 +3072,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
     return switch (err) {
         error.TooManyOps => "too many operations",
         error.JumpNotForward => "internal error: backward jump",
-        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.CheckOutOfRange, error.GeoOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
+        error.StringOutOfRange, error.PartsOutOfRange, error.PluginOutOfRange, error.CounterOutOfRange, error.StateOutOfRange, error.CheckOutOfRange, error.GeoOutOfRange, error.PrefixOutOfRange, error.StrategyOutOfRange => "internal error: index out of range",
         error.StrategyNotAllowed => "a next-hop strategy can only be set in remap",
         error.CacheKeyNotAllowed => "the cache key can only be set in remap",
         error.InvalidCacheKey => "a cache key has no spaces or control characters",

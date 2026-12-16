@@ -1141,6 +1141,67 @@ test "clientIp: ranges, text tests and values" {
     try testing.expectEqualStrings("1", host.values(.client_response, "X-Lan", &buf)[0]);
 }
 
+test "prefix: the client address cut to a prefix, as text in tests and values" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Net", req.clientIp().prefix(24, 48));
+        \\    req.setHeader("X-Wide", .{ "net=", req.clientIp().prefix(8, 16) });
+        \\    if (req.clientIp().prefix(16, 32).eql("192.168.0.0")) {
+        \\        req.setHeader("X-Lan", "1");
+        \\    }
+        \\    if (req.clientIp().prefix(0, 32).oneOf(.{ "2001:db8::", "0.0.0.0" })) {
+        \\        req.setHeader("X-Doc", "1");
+        \\    }
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var buf: [2][]const u8 = undefined;
+
+    var v6: interp.ConnAddr = .{ .v4 = false, .bytes = @splat(0), .text = "2001:db8:abcd:12::1" };
+    v6.bytes[0..8].* = .{ 0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0, 0x12 };
+    v6.bytes[15] = 1;
+    const Case = struct { description: []const u8, addr: ?interp.ConnAddr, net: []const u8, wide: []const u8, is_lan: bool, is_doc: bool };
+    for ([_]Case{
+        .{ .description = "IPv4 on a LAN", .addr = v4Client(192, 168, 201, 9, "192.168.201.9"), .net = "192.168.201.0", .wide = "net=192.0.0.0", .is_lan = true, .is_doc = true },
+        .{ .description = "IPv4 elsewhere", .addr = v4Client(10, 1, 2, 3, "10.1.2.3"), .net = "10.1.2.0", .wide = "net=10.0.0.0", .is_lan = false, .is_doc = true },
+        .{ .description = "IPv6", .addr = v6, .net = "2001:db8:abcd::", .wide = "net=2001::", .is_lan = false, .is_doc = true },
+        // No address: missing, as a value is empty and no test matches.
+        .{ .description = "no address", .addr = null, .net = "", .wide = "net=", .is_lan = false, .is_doc = false },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.client_addr = c.addr;
+        try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+        const net = host.values(.client_request, "X-Net", &buf);
+        try testing.expectEqualStrings(c.net, if (net.len == 0) "" else net[0]);
+        try testing.expectEqualStrings(c.wide, host.values(.client_request, "X-Wide", &buf)[0]);
+        try testing.expectEqual(@as(usize, @intFromBool(c.is_lan)), host.values(.client_request, "X-Lan", &buf).len);
+        try testing.expectEqual(@as(usize, @intFromBool(c.is_doc)), host.values(.client_request, "X-Doc", &buf).len);
+    }
+}
+
+test "prefix: refused unless on an address, with bits that fit" {
+    const head = "const burrow = @import(\"burrow\");\n\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = .{
+        .{ head ++ "req.setHeader(\"X\", req.clientIp().prefix(33, 48));\n}", 4, "an IPv4 prefix is at most 32 bits, not 33" },
+        .{ head ++ "req.setHeader(\"X\", req.clientIp().prefix(24, 129));\n}", 4, "an IPv6 prefix is at most 128 bits, not 129" },
+        .{ head ++ "req.setHeader(\"X\", req.clientIp().prefix(24));\n}", 4, "prefix takes the bits to keep of an IPv4 address and of an IPv6 one" },
+        .{ head ++ "req.setHeader(\"X\", req.clientIp().prefix(-1, 48));\n}", 4, "an IPv4 prefix takes a plain decimal number" },
+        .{ head ++ "req.setHeader(\"X\", req.path().prefix(24, 48));\n}", 4, "prefix() applies to an address" },
+        .{ head ++ "req.setHeader(\"X\", req.prefix(24, 48));\n}", 4, "prefix() applies to an address" },
+        .{ head ++ "if (req.clientIp().prefix(24, 48).inCidr(\"10.0.0.0/8\")) {}\n}", 4, "inCidr() applies to an address" },
+        .{ head ++ "if (req.clientIp().prefix(24, 48).exists()) {}\n}", 4, "exists() applies to" },
+        .{ head ++ "req.setHeader(\"X\", burrow.serverIp().prefix(24, 48));\n}", 4, "addresses of its connections to parents" },
+    };
+    inline for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "setPluginCntl chooses where clientIp takes the address from" {
     const source =
         \\const burrow = @import("burrow");

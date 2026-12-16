@@ -486,6 +486,9 @@ pub const Part = union(enum) {
     capture: struct { slot: u8, group: u8 },
     /// One of the transaction's addresses as text, or "" when it has none.
     ip: Addr,
+    /// One of the transaction's addresses cut to a prefix, as text, or ""
+    /// when it has none.
+    ip_prefix: AddrPrefix,
     /// Text about the transaction, or "" when it has none; see TxnText.
     txn_text: TxnText,
     /// A field of a geolocation database's entry for the client's address,
@@ -548,6 +551,9 @@ pub const Subject = union(enum) {
     method,
     /// One of the transaction's addresses; one it lacks matches nothing.
     ip: Addr,
+    /// One of the transaction's addresses cut to a prefix, as text; one it
+    /// lacks matches nothing.
+    ip_prefix: AddrPrefix,
     /// A header or URL part percent-decoded once; see percentDecode. Not for
     /// exists, which decoding doesn't change.
     header_decoded: FieldRef,
@@ -1017,7 +1023,7 @@ pub fn subjectRead(subject: Subject) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |part| if (part == .port) null else .{ .url = part },
         .query_param, .query_param_decoded => .{ .url = .query },
-        .method, .ip, .cookie, .cache_status, .state, .txn_text, .geo => null,
+        .method, .ip, .ip_prefix, .cookie, .cache_status, .state, .txn_text, .geo => null,
     };
 }
 
@@ -1027,7 +1033,7 @@ pub fn partRead(part: Part) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
         .query_param, .query_param_decoded, .query_suffix, .sorted_query => .{ .url = .query },
-        .literal, .cookie, .method, .capture, .ip, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
+        .literal, .cookie, .method, .capture, .ip, .ip_prefix, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
     };
 }
 
@@ -1230,6 +1236,7 @@ pub const ValidationError = error{
     StateOutOfRange,
     CheckOutOfRange,
     GeoOutOfRange,
+    PrefixOutOfRange,
     StrategyOutOfRange,
     StrategyNotAllowed,
     CacheKeyNotAllowed,
@@ -1332,6 +1339,17 @@ pub const Addr = enum(u8) {
     server = 2,
     /// Traffic Server's address on its connection to the origin.
     outbound = 3,
+};
+
+/// An address cut to a prefix, as header_rewrite's %{CIDR}: the first v4
+/// bits of an IPv4 address, or v6 bits of an IPv6 one, kept and the rest
+/// zeroed, then written as an address.
+pub const AddrPrefix = struct {
+    addr: Addr,
+    /// At most 32.
+    v4: u8,
+    /// At most 128.
+    v6: u8,
 };
 
 /// Whether hook comes after Traffic Server picks the origin, so the
@@ -2052,6 +2070,15 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
     }
 }
 
+fn validateAddrPrefix(plan: Plan, p: AddrPrefix) ValidationError!void {
+    if (!addrAvailable(p.addr, plan.hook)) {
+        return error.AddrNotAvailable;
+    }
+    if (32 < p.v4 or 128 < p.v6) {
+        return error.PrefixOutOfRange;
+    }
+}
+
 fn validateSubject(plan: Plan, subject: Subject) ValidationError!void {
     switch (subject) {
         .header, .header_decoded => |h| {
@@ -2064,6 +2091,7 @@ fn validateSubject(plan: Plan, subject: Subject) ValidationError!void {
         .ip => |addr| if (!addrAvailable(addr, plan.hook)) {
             return error.AddrNotAvailable;
         },
+        .ip_prefix => |p| try validateAddrPrefix(plan, p),
         .txn_text => |text| if (!txnTextAvailable(text, plan.hook)) {
             return error.TxnTextNotAvailable;
         },
@@ -2155,6 +2183,7 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         .ip => |addr| if (!addrAvailable(addr, plan.hook)) {
             return error.AddrNotAvailable;
         },
+        .ip_prefix => |p| try validateAddrPrefix(plan, p),
         .txn_text => |text| if (!txnTextAvailable(text, plan.hook)) {
             return error.TxnTextNotAvailable;
         },

@@ -119,6 +119,81 @@ pub const ConnAddr = struct {
     text: []const u8,
 };
 
+/// The longest text of an address prefixText writes: an IPv6 address with
+/// an IPv4 tail, as INET6_ADDRSTRLEN less its NUL.
+pub const max_addr_text = 45;
+
+/// addr cut to prefix p and written as inet_ntop writes it, so the text is
+/// header_rewrite's %{CIDR}: the first p.v4 bits of an IPv4 address, or
+/// p.v6 of an IPv6 one, kept and the rest zeroed.
+pub fn prefixText(addr: ConnAddr, p: plan_mod.AddrPrefix, buf: *[max_addr_text]u8) []const u8 {
+    const len: usize = if (addr.v4) 4 else 16;
+    const bits: usize = @min(if (addr.v4) p.v4 else p.v6, len * 8);
+    var bytes: [16]u8 = @splat(0);
+    for (0..len) |i| {
+        if ((i + 1) * 8 <= bits) {
+            bytes[i] = addr.bytes[i];
+        } else if (i * 8 < bits) {
+            // 1 to 7 bits of this byte stay.
+            const keep: u3 = @intCast(bits - i * 8);
+            bytes[i] = addr.bytes[i] & ~(@as(u8, 0xff) >> keep);
+        }
+    }
+    var w: std.Io.Writer = .fixed(buf);
+    // buf holds the longest address, so writing can't fail.
+    writeAddr(&w, addr.v4, &bytes) catch unreachable;
+    return w.buffered();
+}
+
+/// Writes an address as inet_ntop does (RFC 5952): IPv6 in lowercase hex
+/// without leading zeros, the first longest run of two or more zero groups
+/// as "::", and the last 32 bits dotted when the first 96 are zero but for
+/// a ffff before them (::a.b.c.d and ::ffff:a.b.c.d).
+fn writeAddr(w: *std.Io.Writer, v4: bool, bytes: *const [16]u8) std.Io.Writer.Error!void {
+    if (v4) {
+        return w.print("{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+    }
+    var words: [8]u16 = undefined;
+    for (&words, 0..) |*word, i| word.* = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .big);
+    var best_start: usize = 0;
+    var best_len: usize = 0;
+    var i: usize = 0;
+    while (i < 8) {
+        if (words[i] != 0) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < 8 and words[i] == 0) i += 1;
+        if (best_len < i - start) {
+            best_start = start;
+            best_len = i - start;
+        }
+    }
+    if (best_len < 2) {
+        best_len = 0;
+    }
+    i = 0;
+    while (i < 8) : (i += 1) {
+        if (best_len != 0 and best_start <= i and i < best_start + best_len) {
+            if (i == best_start) {
+                try w.writeByte(':');
+            }
+            continue;
+        }
+        if (i != 0) {
+            try w.writeByte(':');
+        }
+        if (i == 6 and best_start == 0 and (best_len == 6 or (best_len == 5 and words[5] == 0xffff))) {
+            return w.print("{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
+        }
+        try w.print("{x}", .{words[i]});
+    }
+    if (best_len != 0 and best_start + best_len == 8) {
+        try w.writeByte(':');
+    }
+}
+
 /// What a called remap plugin reported.
 pub const PluginResult = struct {
     /// The plugin's raw TSRemapStatus. It is foreign data: a plugin may
@@ -674,7 +749,7 @@ fn Context(comptime Host: type) type {
                     return matches(match, try self.host.method(try self.hdr(.client_request)), expected);
                 },
                 // execute sends these to evalIp and evalSlow.
-                .ip, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state, .txn_text, .geo => return error.InvalidPlan,
+                .ip, .ip_prefix, .header_decoded, .url_decoded, .cookie, .query_param, .query_param_decoded, .cache_status, .state, .txn_text, .geo => return error.InvalidPlan,
             }
         }
 
@@ -713,6 +788,14 @@ fn Context(comptime Host: type) type {
                     return self.testText(match, capture, decode, value);
                 },
                 .url, .url_decoded => |part| return self.testText(match, capture, decode, try self.urlPart(part)),
+                .ip_prefix => |p| {
+                    const addr = (try self.host.addr(p.addr)) orelse return false;
+                    if (match.kind == .exists) {
+                        return true;
+                    }
+                    var buf: [max_addr_text]u8 = undefined;
+                    return self.testText(match, capture, false, prefixText(addr, p, &buf));
+                },
                 .cookie => |c| {
                     const value = (try self.findCookie(try self.hdr(c.target), try self.str(c.name))) orelse return false;
                     if (match.kind == .exists) {
@@ -923,6 +1006,10 @@ fn Context(comptime Host: type) type {
                     },
                     .ip => |which| if (try self.host.addr(which)) |addr| {
                         try self.appendFromMessage(&len, addr.text);
+                    },
+                    .ip_prefix => |p| if (try self.host.addr(p.addr)) |addr| {
+                        var buf: [max_addr_text]u8 = undefined;
+                        try self.append(&len, prefixText(addr, p, &buf));
                     },
                     .txn_text => |which| if (try self.host.txnText(which)) |text| {
                         try self.appendFromMessage(&len, text);
