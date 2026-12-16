@@ -2169,10 +2169,10 @@ const H2Origin = struct {
             .counted = &counted,
         };
         var deadline: watchdog.Deadline = .init(io, stream);
-        var draining: std.atomic.Value(bool) = .init(refuse);
+        var draining: std.atomic.Value(bool) = .init(false);
         var payload: [frame.min_max_frame_size]u8 = undefined;
         var c: @import("h2/conn.zig").Conn = undefined;
-        c.init(std.testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = o, .call = serve }, &draining, &payload, .{ .max_concurrent_streams = o.max_streams }) catch return;
+        c.init(std.testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = o, .call = serve }, &draining, &payload, .{ .max_concurrent_streams = o.max_streams, .go_away_at_start = refuse }) catch return;
         defer c.deinit();
         c.run();
     }

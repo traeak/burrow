@@ -77,6 +77,11 @@ pub const DiskSet = struct {
         StateFile,
         /// Tests: `Controls.crash_after`.
         Crashed,
+        /// `openOrInUse`: a store is in use (another process has it).
+        InUse,
+        /// `openOrInUse` with `empty`: a store emptied could not be
+        /// checkpointed (`why`).
+        Checkpoint,
     };
 
     /// How a change of members treats each store.
@@ -114,8 +119,151 @@ pub const DiskSet = struct {
         return openWith(gpa, io, arena, paths, state_path, opts, .{}, why);
     }
 
+    /// As `open`, but a store another process holds fails the open
+    /// (`error.InUse`, every store closed again) where `open` leaves it
+    /// out: for a burrow taking over from another, which lets them go as
+    /// it ends. Left out, the store would lose its keys to the others,
+    /// and be emptied when it came back.
+    /// With `empty`, every store is emptied, durably (checkpointed),
+    /// before the set serves: for a tier that missed too much to drop
+    /// key by key (`DiskSlot`).
+    pub fn openOrInUse(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, empty: bool, why: *[]const u8) OpenError!*DiskSet {
+        return openWith(gpa, io, arena, paths, state_path, opts, .{ .in_use_fails = true, .empty = empty }, why);
+    }
+
+    /// A store a burrow handing over passed (docs/fast-restart.md, step
+    /// 4): its file, opened and locked, and where to publish the write
+    /// limit for it, which it reads until it ends.
+    pub const Passed = struct {
+        file: Io.File,
+        limit: ?*std.atomic.Value(u64),
+    };
+
+    /// As `openOrInUse`, the stores `passed` holds (`passed[i]` for
+    /// `paths[i]`, null where it has none) opened from it; the set owns
+    /// them from here, closing them on failure too. The others are opened
+    /// by path.
+    pub fn openPassed(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, passed: []const ?Passed, state_path: ?[]const u8, opts: disk_tier.Options, empty: bool, why: *[]const u8) OpenError!*DiskSet {
+        return openWith(gpa, io, arena, paths, state_path, opts, .{ .in_use_fails = true, .empty = empty, .passed = passed }, why);
+    }
+
+    /// Every store emptied in place (a set opened, not yet serving): its
+    /// entries dropped, then a checkpoint each. Whether every checkpoint
+    /// was written; if not, the set must not serve (a crash would bring
+    /// the entries back).
+    pub fn emptyAll(set: *DiskSet) bool {
+        for (set.tiers) |t| {
+            _ = t.store.retain(null) catch return false;
+            t.store.checkpoint() catch return false;
+        }
+        return true;
+    }
+
+    /// Every store frozen (`DiskTier.freeze`): nothing written from here
+    /// on, finds go on. Whether every checkpoint was written.
+    pub fn freeze(set: *DiskSet) bool {
+        var ok = true;
+        for (set.tiers) |t| ok = t.freeze() and ok;
+        return ok;
+    }
+
+    /// What `open` checks that needs no store opened (and so no store's
+    /// lock): each readable store's cache and set, and the state file's
+    /// set. An error here would refuse the open.
+    pub fn check(io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, why: *[]const u8) OpenError!void {
+        var set_id: ?format.StoreId = null;
+        var failed: std.Io.Writer.Allocating = .init(arena);
+        for (paths) |p| {
+            const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
+                failed.writer.print(" '{s}' ({s})", .{ p, @errorName(err) }) catch return error.OutOfMemory;
+                continue;
+            };
+            try checkSuperblock(arena, p, sb, opts, &set_id, why);
+        }
+        const id = set_id orelse {
+            why.* = std.fmt.allocPrint(arena, "disk: no store could be read:{s}", .{failed.written()}) catch "disk: no store could be read";
+            return error.NoStore;
+        };
+        if (state_path) |sp| {
+            const sf = readStateFile(io, arena, sp) catch |err| switch (err) {
+                error.FileNotFound => return,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    why.* = std.fmt.allocPrint(arena, "disk: the set's state file '{s}': {s} (remove it to start with every store emptied)", .{ sp, @errorName(err) }) catch "disk: a bad state file";
+                    return error.StateFile;
+                },
+            };
+            if (!std.mem.eql(u8, &id, &sf.set_id)) {
+                why.* = std.fmt.allocPrint(arena, "disk: the state file '{s}' is for set {x}, the stores are of {x}", .{ sp, &sf.set_id, &id }) catch "disk: a state file of another set";
+                return error.OtherSet;
+            }
+        }
+    }
+
+    /// A store's superblock refuses the set if it is for another cache, or
+    /// of another set than `set_id` (the first store's, set here).
+    fn checkSuperblock(arena: std.mem.Allocator, p: []const u8, sb: format.Superblock, opts: disk_tier.Options, set_id: *?format.StoreId, why: *[]const u8) OpenError!void {
+        if (!std.mem.eql(u8, sb.label(), opts.cache_name)) {
+            why.* = (if (opts.cache_name_given)
+                std.fmt.allocPrint(arena, "disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ p, sb.label(), opts.cache_name })
+            else
+                std.fmt.allocPrint(arena, "disk '{s}': the store is for cache '{s}', the set's first store for '{s}'", .{ p, sb.label(), opts.cache_name })) catch "disk: a store for another cache";
+            return error.WrongCache;
+        }
+        if (set_id.*) |id| if (!std.mem.eql(u8, &id, &sb.set_id)) {
+            why.* = std.fmt.allocPrint(arena, "disk '{s}': the store is of set {x}, the others of {x} (format it with -set {x})", .{ p, &sb.set_id, &id, &id }) catch "disk: a store of another set";
+            return error.OtherSet;
+        };
+        set_id.* = sb.set_id;
+    }
+
+    /// A store's open, on a thread of its own with an Io any thread may
+    /// call: the open is seconds of work at millions of entries (reading
+    /// and checking the checkpoint, building the index, the checkpoint at
+    /// its end), which on an io_uring thread would hold up every
+    /// connection served there.
+    const Opening = struct {
+        gpa: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        passed: ?Passed,
+        opts: disk_tier.Options,
+        result: Store.OpenError!Store = error.Crashed,
+        thread: ?std.Thread = null,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(o: *Opening) void {
+            o.result = if (o.passed) |f|
+                DiskTier.openStoreFile(o.gpa, o.io, f.file, f.limit, o.opts)
+            else
+                DiskTier.openStore(o.gpa, o.io, o.path, o.opts);
+            o.done.store(true, .release);
+        }
+
+        /// Runs every opening at once, and returns when all are done:
+        /// waits in short sleeps on `io` (not a join, which would hold the
+        /// calling thread); joins once they are, or if a sleep fails
+        /// (canceled: burrow never cancels an open, a stop waits for it,
+        /// as it did for one on the calling thread).
+        fn all(io: Io, openings: []?Opening) void {
+            for (openings) |*o| if (o.*) |*x| {
+                x.thread = std.Thread.spawn(.{}, run, .{x}) catch blk: {
+                    x.run(); // no thread: here.
+                    break :blk null;
+                };
+            };
+            wait: for (openings) |*o| if (o.*) |*x| {
+                while (!x.done.load(.acquire)) io.sleep(.fromMilliseconds(2), .awake) catch break :wait;
+            };
+            for (openings) |*o| if (o.*) |*x| if (x.thread) |t| t.join();
+        }
+    };
+
     /// Negative controls, for the tests.
     const Controls = struct {
+        /// `openOrInUse`.
+        in_use_fails: bool = false,
+        empty: bool = false,
         /// A change of members leaves every store's entries as they are.
         keep_all: bool = false,
         /// A store of a set of several opened without the state file is
@@ -125,6 +273,8 @@ pub const DiskSet = struct {
         /// the new generation, the next is checkpointed but its generation
         /// not written, and the open fails (`error.Crashed`).
         crash_after: ?usize = null,
+        /// `openPassed`.
+        passed: []const ?Passed = &.{},
     };
 
     fn openWith(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, ctl: Controls, why: *[]const u8) OpenError!*DiskSet {
@@ -135,29 +285,55 @@ pub const DiskSet = struct {
         @memset(stores, null);
         errdefer for (stores) |*s| if (s.*) |*st| st.close();
 
+        // Passed files not taken by a store are closed.
+        const passed = try arena.alloc(?Passed, paths.len);
+        @memset(passed, null);
+        for (passed, 0..) |*f, i| {
+            if (i < ctl.passed.len) f.* = ctl.passed[i];
+        }
+        defer for (passed) |f| if (f) |x| x.file.close(io);
+
+        // The superblocks, in order (the first store's set is the set's),
+        // then the stores opened at once, each on a thread of its own.
         var set_id: ?format.StoreId = null;
-        for (paths, members, stores) |p, *m, *slot| {
+        const openings = try arena.alloc(?Opening, paths.len);
+        @memset(openings, null);
+        const open_io = opts.open_io orelse io;
+        for (paths, members, passed, openings) |p, *m, *pf, *o| {
             const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
                 m.failed = @errorName(err);
                 continue;
             };
-            if (!std.mem.eql(u8, sb.label(), opts.cache_name)) {
-                why.* = (if (opts.cache_name_given)
-                    std.fmt.allocPrint(arena, "disk '{s}': the store is for cache '{s}', the config's .disk.name is '{s}'", .{ p, sb.label(), opts.cache_name })
-                else
-                    std.fmt.allocPrint(arena, "disk '{s}': the store is for cache '{s}', the set's first store for '{s}'", .{ p, sb.label(), opts.cache_name })) catch "disk: a store for another cache";
-                return error.WrongCache;
-            }
-            if (set_id) |id| if (!std.mem.eql(u8, &id, &sb.set_id)) {
-                why.* = std.fmt.allocPrint(arena, "disk '{s}': the store is of set {x}, the others of {x} (format it with -set {x})", .{ p, &sb.set_id, &id, &id }) catch "disk: a store of another set";
-                return error.OtherSet;
-            };
-            set_id = sb.set_id;
-            slot.* = DiskTier.openStore(gpa, io, p, opts) catch |err| {
-                m.failed = @errorName(err);
-                continue;
-            };
+            try checkSuperblock(arena, p, sb, opts, &set_id, why);
+            o.* = .{ .gpa = gpa, .io = open_io, .path = p, .passed = pf.*, .opts = opts };
         }
+        // No return before the opens: a passed file is the store's now,
+        // which closes it on failure too. The threads shared out.
+        var opening: usize = 0;
+        for (openings, passed) |o, *pf| if (o != null) {
+            pf.* = null;
+            opening += 1;
+        };
+        const each: u16 = @intCast(@max(1, @min(disk.store.max_open_threads, opts.open_threads / @max(1, opening))));
+        for (openings) |*o| if (o.*) |*x| {
+            x.opts.open_threads = each;
+        };
+        Opening.all(io, openings);
+        // Every store opened is held before any failure returns.
+        for (openings, stores) |o, *slot| if (o) |x| {
+            var st = x.result catch continue;
+            st.io = io;
+            slot.* = st;
+        };
+        for (openings, members) |o, *m| if (o) |x| {
+            _ = x.result catch |err| {
+                if (ctl.in_use_fails and err == error.InUse) {
+                    why.* = std.fmt.allocPrint(arena, "disk '{s}': in use", .{x.path}) catch "disk: a store in use";
+                    return error.InUse;
+                }
+                m.failed = @errorName(err);
+            };
+        };
 
         // The set's state file: which generation it last ran with.
         var state_lost = false;
@@ -291,6 +467,16 @@ pub const DiskSet = struct {
             }
             break :settle;
         }
+
+        if (ctl.empty) for (stores, members) |*s, *m| if (s.*) |*st| {
+            const before = st.count();
+            _ = try st.retain(null);
+            st.checkpoint() catch |err| {
+                why.* = std.fmt.allocPrint(arena, "disk '{s}': emptied, but not checkpointed: {s}", .{ m.path, @errorName(err) }) catch "disk: an emptied store not checkpointed";
+                return error.Checkpoint;
+            };
+            if (0 < before) m.emptied = true;
+        };
 
         // The tiers, in member order.
         const n = blk: {
@@ -808,6 +994,42 @@ test "a store of another set or cache refuses the set; none opened refuses it" {
     try testing.expect(std.mem.indexOf(u8, why, "(FileNotFound)") != null);
 }
 
+test "a set refused after a store was passed: the passed file is closed, its lock let go" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    _ = try disk.store.formatStore(testing.io, ts.tmp.dir, "other", 8 << 20, .{ .avg_object_bytes = 4096 });
+    // As a burrow handing over passes it: open and locked.
+    const f = try ts.tmp.dir.openFile(testing.io, "a", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    try testing.expect(disk.store.lockHeld(testing.io, Io.Dir.cwd(), a));
+    var why: []const u8 = "";
+    const passed = [_]?DiskSet.Passed{ .{ .file = f, .limit = null }, null };
+    try testing.expectError(error.OtherSet, DiskSet.openPassed(testing.allocator, testing.io, ts.arena.allocator(), &.{ a, try ts.path("other") }, &passed, null, .{}, false, &why));
+    try testing.expect(!disk.store.lockHeld(testing.io, Io.Dir.cwd(), a));
+}
+
+test "stores opened at once: of several in use, the first in path order is the one named" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    const c = try ts.add("c", 8);
+    const fb = try ts.tmp.dir.openFile(testing.io, "b", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    defer fb.close(testing.io);
+    const fc = try ts.tmp.dir.openFile(testing.io, "c", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    defer fc.close(testing.io);
+    const ar = ts.arena.allocator();
+    for ([_][3][]const u8{ .{ a, b, c }, .{ a, c, b } }) |order| {
+        for (0..5) |_| {
+            var why: []const u8 = "";
+            try testing.expectError(error.InUse, DiskSet.openOrInUse(testing.allocator, testing.io, ar, &order, try ts.path("set.state"), .{}, false, &why));
+            try testing.expect(std.mem.indexOf(u8, why, order[1]) != null);
+        }
+        // Every store opened was closed again: a is free.
+        try testing.expect(!disk.store.lockHeld(testing.io, Io.Dir.cwd(), a));
+    }
+}
+
 test "stores used before sets keep their entries only if one alone has any" {
     for ([_]bool{ false, true }) |both| {
         var ts = try TestStores.init();
@@ -1027,5 +1249,75 @@ test "a store that ran in a set of several, opened without the state file, refus
     for (0..2) |_| {
         const set = try DiskSet.open(testing.allocator, testing.io, ts.arena.allocator(), &.{c}, null, .{ .checkpoint_interval_s = 0 }, &why);
         set.stop();
+    }
+}
+
+test "a tier opening in the background: a key changed meanwhile is dropped from it before its first find" {
+    const DiskSlot = @import("disk_slot.zig").DiskSlot;
+    for ([_]bool{ false, true }) |control| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const a = try ts.add("a", 8);
+        {
+            const set = try ts.open(&.{a}, .{});
+            defer set.stop();
+            try keepWritten(set, "GET:http://k/changed", "old copy");
+            try keepWritten(set, "GET:http://k/same", "kept");
+        }
+        var slot: DiskSlot = .init(testing.allocator, testing.io);
+        defer slot.deinit();
+        // While it opens: a keep or drop of the key is noted, and the
+        // tier is not there.
+        if (!control) try testing.expect(slot.getOrNote("GET:http://k/changed") == null);
+        try testing.expect(slot.get() == null);
+        const set = try ts.open(&.{a}, .{});
+        defer set.stop();
+        try testing.expectEqual(DiskSlot.Published.published, slot.publish(set));
+        try testing.expect(slot.get() == set);
+        var out: [64]u8 = undefined;
+        try testing.expectEqualStrings("kept", (try bodyOf(set, "GET:http://k/same", &out)).?);
+        const got = try bodyOf(set, "GET:http://k/changed", &out);
+        if (control) {
+            // Not noted: the old copy would be served.
+            try testing.expectEqualStrings("old copy", got.?);
+        } else try testing.expectEqual(null, got);
+    }
+}
+
+test "a tier opening in the background that noted too much is emptied before its first find" {
+    const DiskSlot = @import("disk_slot.zig").DiskSlot;
+    for ([_]bool{ false, true }) |control| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const a = try ts.add("a", 8);
+        const b = try ts.add("b", 8);
+        {
+            const set = try ts.open(&.{ a, b }, .{});
+            defer set.stop();
+            try keepWritten(set, "GET:http://k/1", "old 1");
+            try keepWritten(set, "GET:http://k/2", "old 2");
+        }
+        var slot: DiskSlot = .init(testing.allocator, testing.io);
+        defer slot.deinit();
+        slot.max_noted = 1;
+        try testing.expect(slot.getOrNote("GET:http://k/1") == null);
+        try testing.expect(slot.getOrNote("GET:http://k/2") == null);
+        var out: [64]u8 = undefined;
+        {
+            const set = try ts.open(&.{ a, b }, .{});
+            defer set.stop();
+            try testing.expectEqual(DiskSlot.Published.must_empty, slot.publish(set));
+            try testing.expect(slot.get() == null);
+        }
+        // Opened again emptied (control: not), then published.
+        const set = try ts.open(&.{ a, b }, .{ .empty = !control });
+        defer set.stop();
+        try testing.expect(slot.publishEmptied(set));
+        try testing.expect(slot.get() == set);
+        for ([_][]const u8{ "GET:http://k/1", "GET:http://k/2" }) |k| {
+            const got = try bodyOf(set, k, &out);
+            if (control) try testing.expect(got != null) else try testing.expectEqual(null, got);
+        }
+        if (!control) try testing.expectEqual(@as(u64, 0), set.stats().objects);
     }
 }

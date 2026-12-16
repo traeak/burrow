@@ -103,11 +103,14 @@ pub const Server = struct {
     /// open (waiting on a parent) are left to the caller, which should
     /// exit.
     pub fn drain(s: *Server, io: Io, timeout_ms: u32, abort: *const fn () bool) Drained {
+        // Accepting stops first: a connection accepted meanwhile is
+        // served, not closed (with a passed socket, those not accepted
+        // wait for the next burrow).
+        stopListening(io, &s.listener, &s.accept_future);
+        if (s.tls_listener) |*l| stopListening(io, l, &s.tls_accept_future);
         s.handler.draining.store(true, .release);
         s.watchdog.draining.store(true, .release);
         s.stopping.store(true, .release);
-        stopListening(io, &s.listener, &s.accept_future);
-        if (s.tls_listener) |*l| stopListening(io, l, &s.tls_accept_future);
 
         const deadline = watchdog.nowMs(io) + timeout_ms;
         var result: Drained = .clean;
@@ -142,17 +145,15 @@ pub const Server = struct {
         return s.active.load(.acquire);
     }
 
-    /// Whether shutting down a listening socket wakes a blocked accept.
-    const listener_shut_down_works = @import("builtin").os.tag == .linux;
-
-    /// Ends `future`'s accept loop on `listener`, and closes it.
+    /// Ends `future`'s accept loop on `listener`, and closes this
+    /// process's descriptor of it. The accept is canceled, never woken by
+    /// shutting the socket down: that would stop the socket itself, which
+    /// systemd (socket activation) or a successor may hold too, and they
+    /// go on accepting on it. A connection the accept had taken as it was
+    /// canceled is served (draining has not started yet).
     fn stopListening(io: Io, listener: *net.Server, future: *?Io.Future(void)) void {
-        // Shutting the listener down wakes the accept (Linux: EINVAL,
-        // `SocketNotListening`); elsewhere, cancel it.
-        const ls: net.Stream = .{ .socket = listener.socket };
-        const shut = if (ls.shutdown(io, .both)) |_| listener_shut_down_works else |_| false;
         if (future.*) |*f| {
-            if (shut) f.await(io) else f.cancel(io);
+            f.cancel(io);
             future.* = null;
         }
         listener.deinit(io);
@@ -207,9 +208,8 @@ pub const Server = struct {
         s.watchdog.register(&deadline);
         // Before the close, so a reused descriptor is never shut down.
         defer s.watchdog.unregister(&deadline);
-        // Not before registering: a shutdown that started meanwhile would
-        // not see this connection.
-        if (s.handler.isDraining()) return;
+        // Served even if a shutdown started meanwhile: it was accepted, so
+        // its first request is answered (with Connection: close).
         serveConnection(s.handler, io, stream, secure, &deadline, if (header_ms == 0) null else accepted + header_ms);
     }
 };

@@ -13,7 +13,13 @@ pub const MemCache = struct {
     io: Io,
     max_bytes: u64,
     mutex: Io.Mutex = .init,
-    map: std.StringHashMapUnmanaged(*Entry) = .empty,
+    /// An array hash map, not `std.StringHashMapUnmanaged`: that one
+    /// leaves a tombstone where a key is removed and only a rehash
+    /// clears them, so under a full cache's steady evictions its free
+    /// slots run out and a lookup of a missing key (every miss) probes
+    /// the whole table, under the lock. This one moves entries back on a
+    /// remove and leaves none.
+    map: std.StringArrayHashMapUnmanaged(*Entry) = .empty,
     /// Most recently used first.
     lru: std.DoublyLinkedList = .{},
     bytes: u64 = 0,
@@ -30,8 +36,7 @@ pub const MemCache = struct {
     }
 
     pub fn deinit(c: *MemCache) void {
-        var it = c.map.valueIterator();
-        while (it.next()) |e| c.freeEntry(e.*);
+        for (c.map.values()) |e| c.freeEntry(e);
         c.map.deinit(c.gpa);
     }
 
@@ -64,7 +69,7 @@ pub const MemCache = struct {
         // out, then itself; and any earlier object for the key is now out
         // of date.
         if (obj.size > c.max_bytes) {
-            if (c.map.fetchRemove(key)) |kv| {
+            if (c.map.fetchSwapRemove(key)) |kv| {
                 c.lru.remove(&kv.value.node);
                 c.bytes -= kv.value.obj.size;
                 c.freeEntry(kv.value);
@@ -80,7 +85,7 @@ pub const MemCache = struct {
             c.lru.remove(&e.node);
             c.lru.prepend(&e.node);
         } else {
-            errdefer _ = c.map.remove(key);
+            errdefer _ = c.map.swapRemove(key);
             const e = try c.gpa.create(Entry);
             errdefer c.gpa.destroy(e);
             e.* = .{ .key = try c.gpa.dupe(u8, key), .obj = obj.retain() };
@@ -93,7 +98,7 @@ pub const MemCache = struct {
             const last = c.lru.last orelse break;
             const e: *Entry = @fieldParentPtr("node", last);
             c.lru.remove(last);
-            _ = c.map.remove(e.key);
+            _ = c.map.swapRemove(e.key);
             c.bytes -= e.obj.size;
             c.freeEntry(e);
         }
@@ -103,7 +108,7 @@ pub const MemCache = struct {
     pub fn remove(c: *MemCache, key: []const u8) void {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        const kv = c.map.fetchRemove(key) orelse return;
+        const kv = c.map.fetchSwapRemove(key) orelse return;
         const e = kv.value;
         c.lru.remove(&e.node);
         c.bytes -= e.obj.size;
@@ -190,4 +195,42 @@ test "an object larger than the cache is not kept, and drops the key's older one
     const other = c.peek("other").?;
     other.release();
     try std.testing.expectEqual(@as(u64, 10), c.size());
+}
+
+test "a full cache's evictions do not slow its misses" {
+    // Each step a miss on a new key, its add, and the oldest evicted. A
+    // map that leaves tombstones (`std.StringHashMapUnmanaged`) runs out
+    // of free slots after some multiple of its size in such steps, and a
+    // missing key's lookup then walks the whole table: here the later
+    // runs took about 15 times the first with it.
+    const live = 5000;
+    const o = try testObj(16);
+    defer o.release();
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, live * o.size);
+    defer c.deinit();
+    var key: [32]u8 = undefined;
+    var n: usize = 0;
+    const Steps = struct {
+        fn run(cache: *MemCache, obj: *CacheObj, k: *[32]u8, next: *usize, steps: usize) !u64 {
+            const t0 = Io.Clock.awake.now(cache.io);
+            for (0..steps) |_| {
+                const name = std.fmt.bufPrint(k, "GET:http://h/{d}", .{next.*}) catch unreachable;
+                next.* += 1;
+                if (cache.get(name)) |hit| hit.release();
+                try cache.add(name, obj);
+            }
+            return @intCast(t0.durationTo(Io.Clock.awake.now(cache.io)).toNanoseconds());
+        }
+    };
+    _ = try Steps.run(&c, o, &key, &n, live);
+    try std.testing.expectEqual(@as(usize, live), c.count());
+    // The fastest of a few short runs, first and after the churn, so
+    // that a stall of the machine counts for neither.
+    var first: u64 = std.math.maxInt(u64);
+    for (0..5) |_| first = @min(first, try Steps.run(&c, o, &key, &n, 1000));
+    _ = try Steps.run(&c, o, &key, &n, 30 * live);
+    var later: u64 = std.math.maxInt(u64);
+    for (0..5) |_| later = @min(later, try Steps.run(&c, o, &key, &n, 1000));
+    try std.testing.expectEqual(@as(usize, live), c.count());
+    try std.testing.expect(later <= 4 * first);
 }
