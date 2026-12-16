@@ -180,8 +180,13 @@ Each check is shown failing with the behaviour it tests switched off,
 and the end-to-end checks run with `BURROW_IO=uring` and
 `BURROW_IO=threaded`.
 
-1. **Baseline:** a test that reports the index's and the write order's
-   bytes an object at N entries, today's structures the control.
+1. **Baseline** (built): `Store.memory` gives what the index and the
+   write order take (`index_bytes` and `order_bytes` in each store's
+   stats). Its test fills a store through an allocator that counts what
+   is live, and the two agree to the maps' headers (2 KiB); the control,
+   the write order left out, falls 750 KB short. At 20,000 objects:
+   131 B an object, 93 of index (its maps 61% full) and 37 of write
+   order.
 2. **Position beside seq:** liveness by position in the current code,
    compared with seq on every check. Control: the head passes a record
    without moving the oldest live position.

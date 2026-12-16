@@ -569,6 +569,10 @@ pub const DiskTier = struct {
         /// lookup can wait for one), in microseconds.
         checkpoint_longest_hold_us: u64,
         removed: u64,
+        /// What the store's index takes in memory, and its write order
+        /// (`Store.memory`; docs/index-size.md).
+        index_bytes: u64,
+        order_bytes: u64,
         rewrites: u64,
         updates: u64,
         updates_whole: u64,
@@ -584,6 +588,7 @@ pub const DiskTier = struct {
             break :blk t.queued_bytes;
         };
         const c = &t.counters;
+        const mem = t.store.memory();
         return .{
             .objects = t.store.count(),
             .hits = c.hits.load(.monotonic),
@@ -600,6 +605,8 @@ pub const DiskTier = struct {
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
             .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
             .removed = c.removed.load(.monotonic),
+            .index_bytes = mem.index_bytes,
+            .order_bytes = mem.order_bytes,
             .rewrites = c.rewrites.load(.monotonic),
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),

@@ -278,6 +278,14 @@ pub const Index = struct {
         return n;
     }
 
+    /// What the maps' slots take, used or not: a key, an entry and a
+    /// control byte each (a map's small header left out).
+    pub fn bytes(x: *const Index) u64 {
+        var n: u64 = 0;
+        for (&x.maps) |*m| n += m.capacity();
+        return n * (1 + @sizeOf(KeyHash) + @sizeOf(Entry));
+    }
+
     pub fn get(x: *const Index, h: KeyHash) ?Entry {
         return x.maps[shardOf(h)].get(h);
     }
@@ -649,6 +657,26 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         return s.index.count();
+    }
+
+    /// What the index and the write order take in memory, and how many
+    /// entries and records they hold (docs/index-size.md).
+    pub const Memory = struct {
+        entries: u64,
+        index_bytes: u64,
+        records: u64,
+        order_bytes: u64,
+    };
+
+    pub fn memory(s: *Store) Memory {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return .{
+            .entries = s.index.count(),
+            .index_bytes = s.index.bytes(),
+            .records = s.order.items.len - s.front,
+            .order_bytes = s.order.capacity * @sizeOf(Live),
+        };
     }
 
     fn crashAt(s: *Store, point: Crash) bool {
@@ -1722,6 +1750,76 @@ test "objects read back, the newest of a key" {
     try testing.expectEqual(203, g.meta.code);
     try testing.expectEqualStrings("text/plain", g.meta.resp_fields[0].value);
     try testing.expectEqual(null, try t.store.get(arena, "GET http://a/3"));
+}
+
+/// An allocator that counts the bytes live in it.
+const Counting = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+
+    fn allocator(c: *Counting) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawAlloc(len, a, ra) orelse return null;
+        c.live += len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        if (!c.child.rawResize(m, a, n, ra)) return false;
+        c.live = c.live - m.len + n;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawRemap(m, a, n, ra) orelse return null;
+        c.live = c.live - m.len + n;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(m, a, ra);
+        c.live -= m.len;
+    }
+};
+
+test "the index's and the write order's memory is what they allocate" {
+    // The baseline for docs/index-size.md. A store filled through an
+    // allocator that counts what is live; what the store says its index
+    // and write order take must be what was allocated since the open.
+    // The control leaves the write order out of the sum: it falls short.
+    const n = 20_000;
+    for ([_]bool{ false, true }) |control| {
+        var counting: Counting = .{ .child = testing.allocator };
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        _ = try formatStore(testing.io, tmp.dir, "store", 128 << 20, .{ .avg_object_bytes = 4096 });
+        var s = try Store.open(counting.allocator(), testing.io, tmp.dir, "store", .{});
+        defer s.close();
+        const live0 = counting.live;
+        const m0 = s.memory();
+        var key_buf: [32]u8 = undefined;
+        for (0..n) |i| _ = try s.put(try std.fmt.bufPrint(&key_buf, "GET http://m/{d}", .{i}), testMeta(200), "x");
+        const m = s.memory();
+        try testing.expectEqual(n, m.entries);
+        try testing.expectEqual(n, m.records);
+        const counted = counting.live - live0;
+        const said = (m.index_bytes - m0.index_bytes) + if (control) 0 else m.order_bytes - m0.order_bytes;
+        // Short only by the maps' headers (`bytes` leaves them out).
+        const agrees = said <= counted and counted - said <= Index.shards * 64;
+        try testing.expectEqual(!control, agrees);
+        // Today's cost, 103-207 B an object (the maps 40-80% full, the
+        // write order up to twice its records): about 131 here, maps 61%
+        // full. The table of docs/index-size.md, step 3, brings it down.
+        const per = (m.index_bytes + m.order_bytes) / n;
+        try testing.expect(103 <= per and per <= 207);
+    }
 }
 
 // The model: the last body stored under each key, and every store in
