@@ -135,8 +135,10 @@ whole directory of a changed stripe.
 
 - Format version 2: the checkpoint area holds the table as it is in
   memory (12 B an entry, in table order), with the head, the next seq
-  and the lap in its header. Existing stores are formatted again
-  (strix-agent's ~/restart-bench/st64 too).
+  and the lap in its header. A store whose checkpoints have another
+  version starts over, empty (`recover`: neither loads), so existing
+  stores lose their objects, strix-agent's ~/restart-bench/st64 too,
+  unless an open reads version 1 once. To be decided before step 4.
 - Written a chunk at a time while the writer runs, not copied whole: a
   chunk is copied under the lock and written, then the next. Replay
   from the checkpoint's head restores everything written since it
@@ -186,10 +188,37 @@ and the end-to-end checks run with `BURROW_IO=uring` and
    is live, and the two agree to the maps' headers (2 KiB); the control,
    the write order left out, falls 750 KB short. At 20,000 objects:
    131 B an object, 93 of index (its maps 61% full) and 37 of write
-   order.
-2. **Position beside seq:** liveness by position in the current code,
-   compared with seq on every check. Control: the head passes a record
-   without moving the oldest live position.
+   order. In burrow, a 4 GiB store filled with 2 million objects (1.02
+   million kept): 180 B, 117 of index and 63 of write order (its list
+   at almost twice its records).
+2. **Position beside seq** (built): a record's position is how far the
+   head had moved when it was written. It is worked out from the
+   record's offset under the index lock, when an entry is copied
+   (`get`, `lookup`, `take`), and goes with the copy (`Found`,
+   `BodyReader`, `BodyRef`); nothing is added to `Entry` or `Live`.
+   `limit` moves a position limit beside `oldest_live`, and every
+   check of a record compares the two (`checkPos`): written over by its
+   seq and not by its position, or by its position and live by its seq,
+   is counted (`pos_mismatches`, in each store's stats). Seq still
+   decides. In tests every store's `close` fails on a count above 0,
+   except with replay's seq check removed (a control that takes the
+   lap before's records as new). Its test checks objects found before
+   the writer reached them, over 7 laps with 3 pads and 51 updates
+   whose bodies were a lap back, reopened after a checkpoint and after
+   a close without one (replayed): 58,604 checks of records written
+   over, no mismatch; the control, the position limit left where it
+   is, has 58,604. A second test holds records the writer evicts early
+   (past `max_entries`, a store formatted for 64 KiB objects filled
+   with one-block ones): dead by their seqs, not written over by their
+   positions, no mismatch; its control, `written_over` following
+   `oldest_live`, has mismatches. Through burrow (ReleaseFast, a 4 GiB
+   store, 2 million new keys, then 500 thousand of the oldest kept asked
+   again while 500 thousand new ones wrote over them): 250 thousand
+   disk hits on each I/O backend, no mismatch.
+   Positions are each process's own: the two burrows of a hand-over
+   share seqs. Before step 3 drops the seq from entries, they need a
+   lap count both agree on (in the shared page, or the checkpoint's
+   header in step 4).
 3. **The table** behind `Index`'s functions, with the sweep. Tests:
    lookups stay fast under churn (as the churn tests now); a full bucket
    gives up its oldest; a tag that matches a different key is a miss.

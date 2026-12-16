@@ -135,7 +135,7 @@ pub const Job = struct {
     /// The object (null for a tombstone).
     obj: ?*CacheObj,
     /// For an update: the key's entry whose body it keeps.
-    base: ?disk.store.Entry = null,
+    base: ?disk.store.Placed = null,
     /// Set by a newer store of the key, or a drop: not filed.
     cancel: std.atomic.Value(bool) = .init(false),
     bytes: u64,
@@ -148,7 +148,7 @@ pub const Job = struct {
 /// What `cancelLocked` took away.
 const Canceled = struct {
     job: bool = false,
-    entry: ?disk.store.Entry = null,
+    entry: ?disk.store.Placed = null,
 
     fn any(c: Canceled) bool {
         return c.job or c.entry != null;
@@ -569,6 +569,9 @@ pub const DiskTier = struct {
         /// lookup can wait for one), in microseconds.
         checkpoint_longest_hold_us: u64,
         removed: u64,
+        /// docs/index-size.md, step 2: records whose position said other
+        /// than their seq (0).
+        pos_mismatches: u64,
         /// What the store's index takes in memory, and its write order
         /// (`Store.memory`; docs/index-size.md).
         index_bytes: u64,
@@ -605,6 +608,7 @@ pub const DiskTier = struct {
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
             .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
             .removed = c.removed.load(.monotonic),
+            .pos_mismatches = t.store.pos_mismatches.load(.monotonic),
             .index_bytes = mem.index_bytes,
             .order_bytes = mem.order_bytes,
             .rewrites = c.rewrites.load(.monotonic),
