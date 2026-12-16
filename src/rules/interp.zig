@@ -1024,6 +1024,10 @@ fn Context(comptime Host: type) type {
                         try self.appendDecimal(&len, got);
                     },
                     .process_id => try self.append(&len, try self.host.processId()),
+                    .http_date => {
+                        var date: [plan_mod.http_date_len]u8 = undefined;
+                        try self.append(&len, plan_mod.httpDate(try self.now(), &date));
+                    },
                     .unique_id => {
                         try self.append(&len, try self.host.processId());
                         try self.append(&len, "-");

@@ -427,6 +427,28 @@ pub const Utc = struct {
     }
 };
 
+/// The length of every HTTP date httpDate writes.
+pub const http_date_len = 29;
+
+/// Writes utc as an HTTP date, RFC 9110 §5.6.7's IMF-fixdate, the form
+/// Date, Expires and Last-Modified take: "Sun, 06 Nov 1994 08:49:37 GMT".
+/// Years stay four digits, since utcFromEpoch clamps them to 1970-9999.
+pub fn httpDate(utc: Utc, buf: *[http_date_len]u8) []const u8 {
+    const days = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    const text = std.fmt.bufPrint(buf, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+        days[utc.get(.weekday)],
+        utc.get(.day),
+        months[utc.get(.month) - 1],
+        utc.get(.year),
+        utc.get(.hour),
+        utc.get(.minute),
+        utc.epoch % 60,
+    }) catch unreachable;
+    std.debug.assert(text.len == http_date_len);
+    return text;
+}
+
 /// Splits seconds since 1970-01-01T00:00:00Z into UTC fields in constant
 /// time, with Howard Hinnant's days-to-civil algorithm. Times before 1970
 /// or after max_year are clamped into that range.
@@ -517,6 +539,9 @@ pub const Part = union(enum) {
     /// process_id, "-" and the transaction's id: core's unique id for the
     /// transaction, as its logs show it.
     unique_id,
+    /// The current UTC time as an HTTP date, from the same instant time_in
+    /// tests; see httpDate.
+    http_date,
 };
 
 /// A value built by concatenating Plan.parts[start .. start + len].
@@ -1040,7 +1065,7 @@ pub fn partRead(part: Part) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
         .query_param, .query_param_decoded, .query_suffix, .sorted_query => .{ .url = .query },
-        .literal, .cookie, .method, .capture, .ip, .ip_prefix, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id => null,
+        .literal, .cookie, .method, .capture, .ip, .ip_prefix, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id, .http_date => null,
     };
 }
 
@@ -2205,7 +2230,7 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
             return error.StateOutOfRange;
         },
         .number => |n| try validateNumber(plan, n),
-        .process_id, .unique_id => {},
+        .process_id, .unique_id, .http_date => {},
     }
 }
 
@@ -3054,6 +3079,38 @@ test "validate keeps setCongestionControl to the client connection, with a kerne
     }
     const out_of_range = [_]Op{.{ .set_congestion_control = 5 }};
     try expectInvalid(error.StringOutOfRange, .{ .hook = .remap, .ops = &out_of_range, .strings = &strings, .parts = &.{} }, 0);
+}
+
+test "httpDate writes RFC 9110's IMF-fixdate" {
+    const Case = struct { description: []const u8, seconds: i64, date: []const u8 };
+    for ([_]Case{
+        .{ .description = "RFC 9110's example", .seconds = 784111777, .date = "Sun, 06 Nov 1994 08:49:37 GMT" },
+        .{ .description = "the epoch", .seconds = 0, .date = "Thu, 01 Jan 1970 00:00:00 GMT" },
+        .{ .description = "a leap day", .seconds = 951782400 + 59, .date = "Tue, 29 Feb 2000 00:00:59 GMT" },
+        .{ .description = "the last second", .seconds = max_epoch_seconds, .date = "Fri, 31 Dec 9999 23:59:59 GMT" },
+        .{ .description = "a clock before 1970", .seconds = -1, .date = "Thu, 01 Jan 1970 00:00:00 GMT" },
+    }) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.description});
+        var buf: [http_date_len]u8 = undefined;
+        try testing.expectEqualStrings(c.date, httpDate(utcFromEpoch(c.seconds), &buf));
+    }
+
+    // Any instant: the date's fields agree with std.time.epoch's.
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const random = prng.random();
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    for (0..1000) |_| {
+        const secs = random.intRangeAtMost(i64, 0, max_epoch_seconds);
+        var buf: [http_date_len]u8 = undefined;
+        const date = httpDate(utcFromEpoch(secs), &buf);
+        const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(secs) };
+        const yd = es.getEpochDay().calculateYearDay();
+        const md = yd.calculateMonthDay();
+        const ds = es.getDaySeconds();
+        var want: [64]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&want, "{d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{ md.day_index + 1, months[md.month.numeric() - 1], yd.year, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() });
+        try testing.expectEqualStrings(expected, date[5..]);
+    }
 }
 
 test "utcFromEpoch agrees with std.time.epoch and clamps a clock out of range" {

@@ -643,6 +643,7 @@ const Accessor = union(enum) {
     number: plan.Number,
     process_id,
     unique_id,
+    http_date,
 };
 
 /// Jump ops whose target is the position of a later op, filled in once
@@ -1656,6 +1657,7 @@ const Lowerer = struct {
             .state => |i| .{ .state = i },
             .number => unreachable,
             .process_id, .unique_id => return self.fail(method_token, "{s} is part of a value, such as a header's, and can't be tested", .{if (accessor == .process_id) "burrow.processId()" else "burrow.uniqueId()"}),
+            .http_date => return self.fail(method_token, "burrow.now().httpDate() is part of a value, such as a Date or Expires header's; test the time with its parts or epoch()", .{}),
         };
         if (accessor == .cache_status and (std.mem.eql(u8, method, "eql") or std.mem.eql(u8, method, "eqlNoCase"))) {
             try self.expectArgs(method_token, args, 1);
@@ -1763,8 +1765,9 @@ const Lowerer = struct {
         if (!try self.isNowCall(recv)) {
             return null;
         }
-        // epoch() is a number, tested as other numbers are.
-        if (std.mem.eql(u8, self.tokenText(field_token), "epoch")) {
+        // epoch() is a number, tested as other numbers are, and httpDate()
+        // is refused as other value-only reads are.
+        if (std.mem.eql(u8, self.tokenText(field_token), "epoch") or std.mem.eql(u8, self.tokenText(field_token), "httpDate")) {
             return null;
         }
         try self.expectArgs(field_token, call.ast.params, 0);
@@ -1784,7 +1787,7 @@ const Lowerer = struct {
                 return n[1];
             }
         }
-        return self.fail(token, "burrow.now() has year(), month(), day(), hour(), minute(), weekday(), yearDay() and epoch(), not '{s}'", .{name});
+        return self.fail(token, "burrow.now() has year(), month(), day(), hour(), minute(), weekday(), yearDay(), epoch() and httpDate(), not '{s}'", .{name});
     }
 
     /// Lowers burrow.now().<part>() read as a number: a part of the time, or
@@ -1796,6 +1799,9 @@ const Lowerer = struct {
         try self.expectArgs(method_token, args, 0);
         if (std.mem.eql(u8, self.tokenText(method_token), "epoch")) {
             return .{ .number = .epoch };
+        }
+        if (std.mem.eql(u8, self.tokenText(method_token), "httpDate")) {
+            return .http_date;
         }
         return .{ .number = .{ .time = try self.timeFieldNamed(method_token) } };
     }
@@ -2970,6 +2976,7 @@ const Lowerer = struct {
             .number => |n| .{ .number = n },
             .process_id => .process_id,
             .unique_id => .unique_id,
+            .http_date => .http_date,
         };
     }
 

@@ -2785,6 +2785,7 @@ test "burrow.now() parts and epoch() in values and tests, from the run's one ins
         \\pub fn remap(req: burrow.ClientRequest) void {
         \\    req.setHeader("X-Now", .{ burrow.now().year(), "-", burrow.now().month(), "-", burrow.now().day(), " ", burrow.now().hour(), ":", burrow.now().minute(), " wd", burrow.now().weekday(), " yd", burrow.now().yearDay() });
         \\    req.setHeader("X-Epoch", burrow.now().epoch());
+        \\    req.setHeader("X-Date", burrow.now().httpDate());
         \\    if (burrow.now().epoch().gt(1798156739)) {
         \\        req.setHeader("X-After", "1");
         \\    }
@@ -2798,12 +2799,12 @@ test "burrow.now() parts and epoch() in values and tests, from the run's one ins
 
     const is_after = true;
     const is_in_window = true;
-    const Case = struct { description: []const u8, seconds: i64, now: []const u8, epoch: []const u8, is_after: bool, is_in_window: bool };
+    const Case = struct { description: []const u8, seconds: i64, now: []const u8, epoch: []const u8, date: []const u8, is_after: bool, is_in_window: bool };
     for ([_]Case{
-        .{ .description = "Thursday 2026-12-24 23:59", .seconds = 1798156740, .now = "2026-12-24 23:59 wd4 yd358", .epoch = "1798156740", .is_after = is_after, .is_in_window = !is_in_window },
-        .{ .description = "Friday 2026-12-04 09:00, numbers without padding", .seconds = 1796374800, .now = "2026-12-4 9:0 wd5 yd338", .epoch = "1796374800", .is_after = !is_after, .is_in_window = is_in_window },
-        .{ .description = "the epoch itself", .seconds = 0, .now = "1970-1-1 0:0 wd4 yd1", .epoch = "0", .is_after = !is_after, .is_in_window = !is_in_window },
-        .{ .description = "a clock before 1970 is clamped to it", .seconds = -86400, .now = "1970-1-1 0:0 wd4 yd1", .epoch = "0", .is_after = !is_after, .is_in_window = !is_in_window },
+        .{ .description = "Thursday 2026-12-24 23:59", .seconds = 1798156740, .now = "2026-12-24 23:59 wd4 yd358", .epoch = "1798156740", .date = "Thu, 24 Dec 2026 23:59:00 GMT", .is_after = is_after, .is_in_window = !is_in_window },
+        .{ .description = "Friday 2026-12-04 09:00, numbers without padding", .seconds = 1796374800, .now = "2026-12-4 9:0 wd5 yd338", .epoch = "1796374800", .date = "Fri, 04 Dec 2026 09:00:00 GMT", .is_after = !is_after, .is_in_window = is_in_window },
+        .{ .description = "the epoch itself", .seconds = 0, .now = "1970-1-1 0:0 wd4 yd1", .epoch = "0", .date = "Thu, 01 Jan 1970 00:00:00 GMT", .is_after = !is_after, .is_in_window = !is_in_window },
+        .{ .description = "a clock before 1970 is clamped to it", .seconds = -86400, .now = "1970-1-1 0:0 wd4 yd1", .epoch = "0", .date = "Thu, 01 Jan 1970 00:00:00 GMT", .is_after = !is_after, .is_in_window = !is_in_window },
     }) |c| {
         errdefer std.debug.print("case: {s}\n", .{c.description});
         var host = MockHost.init(testing.allocator);
@@ -2814,6 +2815,7 @@ test "burrow.now() parts and epoch() in values and tests, from the run's one ins
         try testing.expectEqual(@as(usize, 1), host.now_calls);
         try expectHeader(&host, .client_request, "X-Now", &.{c.now});
         try expectHeader(&host, .client_request, "X-Epoch", &.{c.epoch});
+        try expectHeader(&host, .client_request, "X-Date", &.{c.date});
         var buf: [2][]const u8 = undefined;
         try testing.expectEqual(@as(usize, @intFromBool(c.is_after)), host.values(.client_request, "X-After", &buf).len);
         try testing.expectEqual(@as(usize, @intFromBool(c.is_in_window)), host.values(.client_request, "X-Window", &buf).len);
@@ -2836,7 +2838,9 @@ test "burrow.now() tests are checked when the rules load" {
         .{ remap ++ "if (burrow.now(1).hour().eql(1)) req.setHeader(\"A\", \"1\");\n}", 3, "now takes 0 argument(s), not 1" },
         .{ remap ++ "if (burrow.now().hour(1).eql(1)) req.setHeader(\"A\", \"1\");\n}", 3, "hour takes 0 argument(s), not 1" },
         .{ remap ++ "req.setHeader(\"A\", burrow.now());\n}", 3, "burrow.now() is the current time; read a part of it" },
-        .{ remap ++ "req.setHeader(\"A\", burrow.now().second());\n}", 3, "burrow.now() has year(), month(), day(), hour(), minute(), weekday(), yearDay() and epoch(), not 'second'" },
+        .{ remap ++ "req.setHeader(\"A\", burrow.now().second());\n}", 3, "burrow.now() has year(), month(), day(), hour(), minute(), weekday(), yearDay(), epoch() and httpDate(), not 'second'" },
+        .{ remap ++ "if (burrow.now().httpDate().eql(\"x\")) req.setHeader(\"A\", \"1\");\n}", 3, "burrow.now().httpDate() is part of a value, such as a Date or Expires header's" },
+        .{ remap ++ "req.setHeader(\"A\", burrow.now().httpDate(1));\n}", 3, "httpDate takes 0 argument(s), not 1" },
         .{ remap ++ "req.setHeader(\"A\", burrow.now().epoch(1));\n}", 3, "epoch takes 0 argument(s), not 1" },
         .{ remap ++ "if (burrow.now().epoch().eql(4294967296)) req.setHeader(\"A\", \"1\");\n}", 3, "a number" },
         .{ remap ++ "if (burrow.now().epoch().startsWith(\"1\")) req.setHeader(\"A\", \"1\");\n}", 3, "a number supports in(lo, hi), eql(n), lt(n) and gt(n)" },

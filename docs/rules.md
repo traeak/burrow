@@ -337,6 +337,7 @@ part of a value, written in decimal without leading zeros:
 | `burrow.now().weekday()` | 0-6, 0 is Sunday           |
 | `burrow.now().yearDay()` | 1-366, 1 is January 1      |
 | `burrow.now().epoch()`   | Seconds since 1970-01-01 00:00 UTC, as header_rewrite's `%{NOW}`. A number: see [Request ids, counts and random numbers](#request-ids-counts-and-random-numbers) for its tests, such as `burrow.now().epoch().gt(1798761599)`. |
+| `burrow.now().httpDate()` | The time as an HTTP date, RFC 9110's IMF-fixdate (§5.6.7), such as `Wed, 16 Dec 2026 15:36:38 GMT`: the form `Date`, `Expires` and `Last-Modified` take. Only in values. |
 
 ``` zig
 pub fn remap(req: burrow.ClientRequest) void {
@@ -346,6 +347,7 @@ pub fn remap(req: burrow.ClientRequest) void {
     }
     req.setHeader("X-Served-At", .{ burrow.now().hour(), ":", burrow.now().minute() });
     req.setHeader("X-Epoch", burrow.now().epoch());
+    req.setHeader("X-Sent", burrow.now().httpDate());
 }
 ```
 
