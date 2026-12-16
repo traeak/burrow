@@ -419,6 +419,8 @@ const max_epoch_seconds: i64 = 253402300799;
 /// The current time split into the fields TimeField names, in UTC.
 pub const Utc = struct {
     fields: [std.enums.values(TimeField).len]u16,
+    /// Seconds since 1970-01-01T00:00:00Z, clamped as the fields are.
+    epoch: u64,
 
     pub fn get(self: Utc, field: TimeField) u16 {
         return self.fields[@backingInt(field)];
@@ -446,7 +448,7 @@ pub fn utcFromEpoch(epoch_seconds: i64) Utc {
     const before_march: u64 = 31 + 28 + @as(u64, @intFromBool(leap));
     // doy counts from March 1.
     const year_day = if (306 <= doy) doy - 306 + 1 else doy + before_march + 1;
-    var utc: Utc = undefined;
+    var utc: Utc = .{ .fields = undefined, .epoch = secs };
     const values = [_]struct { TimeField, u64 }{
         .{ .year, year },
         .{ .month, month },
@@ -716,6 +718,11 @@ pub const Number = union(enum) {
     /// The autonomous system number in the nth geolocation database's entry
     /// for the client's address; n < Plan.geo_count.
     geo_asn: u8,
+    /// A part of the current UTC time, from the same instant time_in tests.
+    time: TimeField,
+    /// Seconds since 1970 in UTC, header_rewrite's %{NOW}, from the same
+    /// instant time_in tests.
+    epoch,
 };
 
 /// Whether a hook can read number: the origin connection's count only
@@ -727,7 +734,7 @@ pub fn numberAvailable(hook: Hook, number: Number) bool {
             .next_hop_port => originAvailable(hook),
             else => true,
         },
-        .random, .session, .state, .http_cntl, .file_readable, .geo_asn => true,
+        .random, .session, .state, .http_cntl, .file_readable, .geo_asn, .time, .epoch => true,
     };
 }
 

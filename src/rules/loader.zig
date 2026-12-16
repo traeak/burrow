@@ -1763,19 +1763,41 @@ const Lowerer = struct {
         if (!try self.isNowCall(recv)) {
             return null;
         }
+        // epoch() is a number, tested as other numbers are.
+        if (std.mem.eql(u8, self.tokenText(field_token), "epoch")) {
+            return null;
+        }
+        try self.expectArgs(field_token, call.ast.params, 0);
+        return try self.timeFieldNamed(field_token);
+    }
+
+    /// The field burrow.now().<name>() reads, where the name is at token.
+    fn timeFieldNamed(self: *Lowerer, token: TokenIndex) Error!plan.TimeField {
         const names = [_]struct { []const u8, plan.TimeField }{
             .{ "year", .year },        .{ "month", .month },   .{ "day", .day },
             .{ "hour", .hour },        .{ "minute", .minute }, .{ "weekday", .weekday },
             .{ "yearDay", .year_day },
         };
-        const name = self.tokenText(field_token);
+        const name = self.tokenText(token);
         for (names) |n| {
             if (std.mem.eql(u8, name, n[0])) {
-                try self.expectArgs(field_token, call.ast.params, 0);
                 return n[1];
             }
         }
-        return self.fail(field_token, "burrow.now() has year(), month(), day(), hour(), minute(), weekday() and yearDay(), not '{s}'", .{name});
+        return self.fail(token, "burrow.now() has year(), month(), day(), hour(), minute(), weekday(), yearDay() and epoch(), not '{s}'", .{name});
+    }
+
+    /// Lowers burrow.now().<part>() read as a number: a part of the time, or
+    /// epoch(), the seconds since 1970. Null when recv isn't burrow.now().
+    fn lowerNowRead(self: *Lowerer, recv: Node.Index, method_token: TokenIndex, args: []const Node.Index) Error!?Accessor {
+        if (!try self.isNowCall(recv)) {
+            return null;
+        }
+        try self.expectArgs(method_token, args, 0);
+        if (std.mem.eql(u8, self.tokenText(method_token), "epoch")) {
+            return .{ .number = .epoch };
+        }
+        return .{ .number = .{ .time = try self.timeFieldNamed(method_token) } };
     }
 
     /// Whether node is burrow.now(), the current time in UTC.
@@ -1913,6 +1935,9 @@ const Lowerer = struct {
             const name = self.tokenText(method_token);
             return self.fail(method_token, "burrow.{s}() is a test on its own, as in if (burrow.{s}(...)), not a value", .{ name, name });
         }
+        if (self.isDslMember(fn_expr, "now")) {
+            return self.fail(method_token, "burrow.now() is the current time; read a part of it, such as burrow.now().hour() or burrow.now().epoch()", .{});
+        }
         if (self.isDslMember(fn_expr, "random")) {
             try self.expectArgs(method_token, args, 1);
             const n = try self.numberBound(args[0], "burrow.random(n)", u16);
@@ -1993,7 +2018,8 @@ const Lowerer = struct {
                 .session => |f| f.max(),
                 .random => |limit| limit - 1,
                 .http_cntl, .file_readable => 1,
-                .txn, .state, .geo_asn => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
+                .time => |f| f.range()[1],
+                .txn, .state, .geo_asn, .epoch => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
             };
             if (max <= n) {
                 return self.failNode(args[0], "{s} is at most {d}, so nothing is greater than {d}", .{ if (number == .random) "burrow.random(n)" else "this session field", max, n });
@@ -2160,7 +2186,7 @@ const Lowerer = struct {
     /// The message a parameter name stands for.
     fn message(self: *Lowerer, node: Node.Index) Error!Target {
         if (try self.isNowCall(node)) {
-            return self.failNode(node, "burrow.now() is only for conditions, such as burrow.now().hour().in(9, 16)", .{});
+            return self.failNode(node, "burrow.now() is the current time; read a part of it, such as burrow.now().hour() or burrow.now().epoch()", .{});
         }
         if (self.tree.nodeTag(node) != .identifier) {
             return self.failNode(node, "expected a hook parameter such as req", .{});
@@ -2257,6 +2283,9 @@ const Lowerer = struct {
             return .cache_key;
         }
         if (try self.lowerDslRead(call.ast.fn_expr, method_token, args)) |accessor| {
+            return accessor;
+        }
+        if (try self.lowerNowRead(recv, method_token, args)) |accessor| {
             return accessor;
         }
         if (self.geoRef(recv)) |db| {

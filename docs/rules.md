@@ -324,7 +324,8 @@ regard to case.
 ### Time of day
 
 `burrow.now()` is the current time in UTC, in every hook. Its parts take
-`.in(lo, hi)`, inclusive, and `.eql(n)`:
+`.in(lo, hi)`, inclusive, and `.eql(n)` in conditions, and each can be
+part of a value, written in decimal without leading zeros:
 
 | Part                  | Values                     |
 |-----------------------|----------------------------|
@@ -335,6 +336,7 @@ regard to case.
 | `burrow.now().minute()`  | 0-59                       |
 | `burrow.now().weekday()` | 0-6, 0 is Sunday           |
 | `burrow.now().yearDay()` | 1-366, 1 is January 1      |
+| `burrow.now().epoch()`   | Seconds since 1970-01-01 00:00 UTC, as header_rewrite's `%{NOW}`. A number: see [Request ids, counts and random numbers](#request-ids-counts-and-random-numbers) for its tests, such as `burrow.now().epoch().gt(1798761599)`. |
 
 ``` zig
 pub fn remap(req: burrow.ClientRequest) void {
@@ -342,6 +344,8 @@ pub fn remap(req: burrow.ClientRequest) void {
     if (burrow.now().weekday().in(1, 5) and burrow.now().hour().in(9, 16)) {
         req.setHeader("X-Hours", "office");
     }
+    req.setHeader("X-Served-At", .{ burrow.now().hour(), ":", burrow.now().minute() });
+    req.setHeader("X-Epoch", burrow.now().epoch());
 }
 ```
 
@@ -351,9 +355,9 @@ pub fn remap(req: burrow.ClientRequest) void {
 - A range can't wrap around: `hour().in(22, 6)` is an error. Write
   `hour().in(22, 23) or hour().in(0, 6)`.
 - A value outside the part's values is an error when the rules load.
-- The clock is read once per hook, at the first time test, so every test
-  in one hook sees the same instant. Each hook reads it again.
-- A time is only for conditions; it can't be part of a value.
+- The clock is read once per hook, at the first time test or value, so
+  every test and value in one hook sees the same instant. Each hook reads
+  it again.
 
 ### Cache status
 

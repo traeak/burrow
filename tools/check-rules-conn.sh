@@ -11,7 +11,8 @@
 # never holds for a client's request; req.tcpInfo reads the client
 # socket's TCP_INFO; a burrow.geoDb database beside the rules places
 # the client's address; and req.clientIp().prefix() is the client's
-# address cut to a prefix, as header_rewrite's %{CIDR}.
+# address cut to a prefix, as header_rewrite's %{CIDR}; and
+# burrow.now()'s epoch and parts in values come from the clock.
 #
 # usage: tools/check-rules-conn.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -114,6 +115,7 @@ pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) voi
         resp.setHeader("X-Tcp-Measured", "1");
     }
     resp.setHeader("X-Tcp-Retrans", req.tcpInfo(.retrans));
+    resp.setHeader("X-Now", .{ burrow.now().epoch(), " ", burrow.now().hour(), " ", burrow.now().yearDay() });
     resp.setHeader("X-Net", req.clientIp().prefix(8, 48));
     if (req.clientIp().prefix(24, 48).eql("127.0.0.0")) {
         resp.setHeader("X-Net-Local", "1");
@@ -187,8 +189,10 @@ done
 
 # The system picks curl's port, which curl reports; a port of the check's
 # own could still be in TIME_WAIT from the last run.
+before=$(date -u +%s)
 head=$(curl -s -m 5 -D - -o /dev/null -w 'local-port: %{local_port}\n' \
   -H 'Host: conn.test' "http://127.0.0.1:$port/count?n=1") || problem "curl failed: $?"
+after=$(date -u +%s)
 [ -n "$(field "$head" local-port)" ] || problem "curl gave no local port"
 expect "clientPort() is the client's port" "$(field "$head" x-client-port)" "$(field "$head" local-port)"
 expect "fromUrl() is the rule's from, with the scheme's port" "$(field "$head" x-from)" "http://conn.test:80"
@@ -201,6 +205,15 @@ expect "httpCntl(.logging) is on by default" "$(field "$head" x-quiet-seen)" ""
 expect "isInternal() does not hold for a client's request" "$(field "$head" x-internal)" ""
 expect "tcpInfo() has measured the client connection" "$(field "$head" x-tcp-measured)" 1
 expect "tcpInfo(.retrans) is the segments resent, none on loopback" "$(field "$head" x-tcp-retrans)" 0
+now=$(field "$head" x-now)
+epoch=${now%% *}
+if [ -n "$epoch" ] && [ "$before" -le "$epoch" ] && [ "$epoch" -le "$after" ]; then
+  ok "now().epoch() is the clock's"
+else
+  problem "now().epoch() is '$epoch', not between $before and $after"
+fi
+# The parts come from the same instant as the epoch beside them.
+expect "now()'s parts are the epoch's" "${now#* }" "$(date -u -d "@${epoch:-0}" '+%-H %-j')"
 expect "prefix() cuts the client's address" "$(field "$head" x-net)" "127.0.0.0"
 expect "prefix() is text a test compares" "$(field "$head" x-net-local)" 1
 expect "geoDb() places the client's address" "$(field "$head" x-geo)" "US|NA|64500|Example Net"

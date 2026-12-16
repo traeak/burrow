@@ -1044,6 +1044,8 @@ fn Context(comptime Host: type) type {
                 .http_cntl => |c| @intFromBool(try self.host.httpCntl(c)),
                 .file_readable => |i| @intFromBool(try self.host.fileReadable(i)),
                 .geo_asn => |db| try self.host.geoAsn(db),
+                .time => |f| (try self.now()).get(f),
+                .epoch => (try self.now()).epoch,
             };
         }
 
