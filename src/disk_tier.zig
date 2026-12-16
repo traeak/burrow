@@ -118,6 +118,15 @@ pub const Counters = struct {
 };
 
 /// A write waiting, or being written.
+/// The tier's jobs by key (`DiskTier.pending`): an array hash map, not
+/// `std.AutoHashMapUnmanaged`. Every job queued adds a key and every one
+/// written removes it, and that map leaves a tombstone at each remove
+/// that only a rehash (never done on its own) clears: its free slots run
+/// out, and a lookup of a key not there (every disk lookup of a key not
+/// being written) walks as many slots as the map ever had, a deep
+/// queue's worth. This one moves entries back on a remove.
+pub const Pending = std.AutoArrayHashMapUnmanaged(KeyHash, *Job);
+
 pub const Job = struct {
     node: std.DoublyLinkedList.Node = .{},
     key: []u8,
@@ -164,7 +173,7 @@ pub const DiskTier = struct {
     /// Signaled as tombstones are written.
     tombs_cond: Io.Condition = .init,
     /// Each key's newest job, queued or being written.
-    pending: std.AutoHashMapUnmanaged(KeyHash, *Job) = .empty,
+    pending: Pending = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
     /// `freeze` called: nothing is written from then on, by the stop
     /// either.
@@ -383,7 +392,7 @@ pub const DiskTier = struct {
     /// so a write being filed now is either not filed or dropped after.
     fn cancelLocked(t: *DiskTier, hash: KeyHash, key: []const u8) Canceled {
         var was: Canceled = .{};
-        if (t.pending.fetchRemove(hash)) |kv| {
+        if (t.pending.fetchSwapRemove(hash)) |kv| {
             kv.value.cancel.store(true, .release);
             _ = t.counters.canceled.fetchAdd(1, .monotonic);
             was.job = true;
@@ -621,7 +630,7 @@ pub const DiskTier = struct {
             {
                 t.mutex.lockUncancelable(t.io);
                 defer t.mutex.unlock(t.io);
-                if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+                if (t.pending.get(job.hash) == job) _ = t.pending.swapRemove(job.hash);
                 if (job.kind == .tombstone) {
                     t.tombs_done = @max(t.tombs_done, job.ticket);
                     t.tombs_cond.broadcast(t.io);
@@ -643,7 +652,7 @@ pub const DiskTier = struct {
         for ([_]*std.DoublyLinkedList{ &t.tombs, &t.queue }) |list| while (list.popFirst()) |node| {
             const job: *Job = @alignCast(@fieldParentPtr("node", node));
             t.queued_bytes -= job.bytes;
-            if (t.pending.get(job.hash) == job) _ = t.pending.remove(job.hash);
+            if (t.pending.get(job.hash) == job) _ = t.pending.swapRemove(job.hash);
             t.freeJob(job);
         };
         t.tombs_done = t.tombs_queued;
@@ -749,6 +758,56 @@ fn varyNames(resp: []const Field, name: []const u8) bool {
 
 const testing = std.testing;
 const rfc = @import("rfc.zig");
+
+test "pending jobs: a deep queue drained, then steady writes, keep lookups short" {
+    // As `DiskTier` uses `Pending`: a queue grown deep (many keys), drained
+    // to a few, then a key added for each write queued and removed as it
+    // is written, while lookups ask for keys not queued. With
+    // `std.AutoHashMapUnmanaged` here the later lookups walk the slots the
+    // deep queue left, and this check fails (they took about 1600 times
+    // the first).
+    const gpa = std.testing.allocator;
+    var m: Pending = .empty;
+    defer m.deinit(gpa);
+    var job: Job = undefined;
+    var prng: std.Random.DefaultPrng = .init(3);
+    const r = prng.random();
+    const deep = 50_000;
+    const few = 100;
+    const keys = try gpa.alloc(KeyHash, deep);
+    defer gpa.free(keys);
+    for (keys) |*k| {
+        k.* = r.int(KeyHash);
+        try m.put(gpa, k.*, &job);
+    }
+    for (keys[few..]) |k| _ = m.swapRemove(k);
+    const Lookups = struct {
+        fn time(map: *const Pending, rand: std.Random, io: Io) u64 {
+            var best: u64 = std.math.maxInt(u64);
+            for (0..5) |_| {
+                const t0 = Io.Clock.awake.now(io);
+                for (0..2000) |_| std.mem.doNotOptimizeAway(map.get(rand.int(KeyHash)));
+                best = @min(best, @as(u64, @intCast(t0.durationTo(Io.Clock.awake.now(io)).toNanoseconds())));
+            }
+            return best;
+        }
+    };
+    // Against a map that only ever held the few; the fastest of a few
+    // short runs each, so that a stall of the machine counts for neither.
+    var fresh: Pending = .empty;
+    defer fresh.deinit(gpa);
+    for (keys[0..few]) |k| try fresh.put(gpa, k, &job);
+    const first = Lookups.time(&fresh, r, std.testing.io);
+    for (0..20 * deep) |n| {
+        const at = n % few;
+        _ = m.swapRemove(keys[at]);
+        keys[at] = r.int(KeyHash);
+        try m.put(gpa, keys[at], &job);
+    }
+    try std.testing.expectEqual(@as(usize, few), m.count());
+    const later = Lookups.time(&m, r, std.testing.io);
+    try std.testing.expect(later <= 4 * first);
+}
 
 test "request fields on disk: only what Vary names, and Authorization's presence" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);

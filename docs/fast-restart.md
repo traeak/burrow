@@ -284,7 +284,10 @@ once in about 209 thousand removes from that map (about 13 million
 writes across the store). The index's slowdown is shown on its maps
 only: no store here has wrapped long enough to show it. A unit test for
 each runs the churn: the cache's fails with the old map, the index's
-with the rehash switched off.
+with the rehash switched off. The disk tier's map of queued writes
+(`Pending`) had the same map and now the array one: there a lookup of a
+key not queued could walk as many slots as the deepest queue left
+(its unit test, with the old map, took about 1600 times as long).
 
 Most requests miss even with every key filled: the origin gives its
 objects an hour (`max-age=3600`) and the fill took two, so most were
