@@ -188,9 +188,9 @@ pub const Disk = struct {
     /// length, too large for memory (`max_object_bytes`), shared with the
     /// requests collapsed onto its fetch. 0: none. A store takes at most
     /// half its log; an object lives until its first bytes are written
-    /// over. Until such objects are served from disk (step 7C) this only
-    /// writes: a lookup of one is a miss, fetched from the parent and
-    /// written again. Each stream under way holds a piece of 1 MiB, and
+    /// over. A hit on one is sent from the store a fragment at a time
+    /// (step 7C), never kept in memory. Each stream under way holds a
+    /// piece of 1 MiB, and
     /// streams take at most half of `queue_bytes` (under 2 MiB, none
     /// is ever written).
     max_streamed_bytes: u64 = 0,

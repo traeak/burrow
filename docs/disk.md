@@ -36,8 +36,11 @@ written, and the key's older copy here is dropped. A response too
 large to keep (`windowed`) is not stored in memory, and here only as it
 arrives, if `.disk.max_streamed_bytes` takes it (off by default;
 docs/index-size.md, step 7B): copied out of the fill a piece at a time,
-each piece written as a `fragment` record, then a `manifest`. Such an
-object is found here, but a miss until step 7C serves it. A response not
+each piece written as a `fragment` record, then a `manifest`. A hit on
+such an object is not read into memory: it is sent from the store a
+fragment at a time, each read whole and checked before any of it goes
+out (step 7C), and a 304 for it writes its manifest again over the same
+fragments. A response not
 shared through a window (no strong validator, or a range) is passed on
 and not stored. Otherwise a record's length is known before its first
 byte is written, and one writer writes one record at a time.

@@ -18,6 +18,10 @@
 //! a 304's new fields) is written as an update: new metadata referring to
 //! the body already in the store.
 //!
+//! An object too large for memory is written as it arrives, in fragments
+//! (`Stream`), and a hit on one is not read whole: it is sent from the
+//! store a fragment at a time (`OnDisk`; docs/index-size.md, step 7C).
+//!
 //! Locks: `mutex` (the queue and `pending`), then the store's own.
 
 const std = @import("std");
@@ -105,6 +109,9 @@ pub const Options = struct {
     /// A negative control: a newer write or a drop of a key leaves its
     /// stream going (`cancelLocked`).
     no_stream_cancel: bool = false,
+    /// A negative control: a freshened object in fragments is dropped,
+    /// not its manifest written again (`queueObject`).
+    no_remanifest: bool = false,
 };
 
 pub const Counters = struct {
@@ -140,9 +147,58 @@ pub const Counters = struct {
     streams_written: std.atomic.Value(u64) = .init(0),
     streams_abandoned: std.atomic.Value(u64) = .init(0),
     streams_refused: std.atomic.Value(u64) = .init(0),
-    /// Lookups that found an object in fragments: misses until such
-    /// objects are served from the store (docs/index-size.md, step 7C).
-    fragmented_misses: std.atomic.Value(u64) = .init(0),
+    /// Hits on objects in fragments (`OnDisk`), counted in `hits` too,
+    /// and their manifests written again with a 304's fields (counted in
+    /// `updates` too).
+    fragmented_hits: std.atomic.Value(u64) = .init(0),
+    fragmented_updates: std.atomic.Value(u64) = .init(0),
+};
+
+/// A hit on an object in fragments (docs/index-size.md, step 7C): not read
+/// into memory, but sent from the store a fragment at a time, each read
+/// whole and checked before any of it is sent (`readFragment`). Held by
+/// its object (`CacheObj.on_disk`, in the object's arena): the tier it
+/// names is used only while a request serves it or a 304 freshens it,
+/// before the tier stops.
+pub const OnDisk = struct {
+    tier: *DiskTier,
+    /// The manifest's position and its first fragment's (`Store.Found`).
+    pos: u64,
+    body_pos: u64,
+    hash: KeyHash,
+    len: u64,
+    frags: []const disk.store.Frag,
+
+    pub fn dupe(od: *const OnDisk, a: std.mem.Allocator) error{OutOfMemory}!*const OnDisk {
+        const out = try a.create(OnDisk);
+        out.* = od.*;
+        out.frags = try a.dupe(disk.store.Frag, od.frags);
+        return out;
+    }
+
+    /// The longest fragment: what `readFragment`'s buffer must hold.
+    pub fn longestFragment(od: *const OnDisk) usize {
+        var n: u32 = 0;
+        for (od.frags) |f| n = @max(n, f.len);
+        return n;
+    }
+
+    /// Fragment `i`, read whole into `buf` and checked. A failed read is
+    /// counted (`read_failures`), and a damaged object dropped from the
+    /// store (`BodyReader`): what was sent of it before stays sent.
+    pub fn readFragment(od: *const OnDisk, i: usize, buf: []u8) error{DiskReadFailed}![]const u8 {
+        const t = od.tier;
+        const f = &od.frags[i];
+        var r = t.store.fragmentReader(od.pos, od.body_pos, od.hash, f);
+        const out = buf[0..f.len];
+        var at: usize = 0;
+        while (at < out.len) {
+            const n = r.read(out[at..]) catch |err| return t.fragmentFailed(err);
+            if (n == 0) return t.fragmentFailed(error.Truncated);
+            at += n;
+        }
+        return out;
+    }
 };
 
 /// An object written to the store as it arrives (docs/index-size.md,
@@ -310,7 +366,9 @@ pub const Job = struct {
     stream: ?*Stream = null,
     piece: []u8 = &.{},
 
-    pub const Kind = enum { object, update, tombstone, piece, manifest };
+    /// `remanifest`: an object in fragments freshened (`OnDisk`), its
+    /// manifest written again over the same fragments.
+    pub const Kind = enum { object, update, tombstone, piece, manifest, remanifest };
 };
 
 /// What `cancelLocked` took away.
@@ -480,6 +538,13 @@ pub const DiskTier = struct {
             if (was.any()) _ = t.queueTombstone(hash, key);
             return;
         }
+        // An object in fragments (a 304's fields over its body: `OnDisk`)
+        // has its manifest written again; never if its fragments are in
+        // another store (the set changed): then only the drop above.
+        if (obj.on_disk) |od| if (od.tier != t or t.opts.no_remanifest) {
+            if (was.any()) _ = t.queueTombstone(hash, key);
+            return;
+        };
         // An update needs the body in the store: the entry just taken. Not
         // if a write of the key was canceled: it may be on disk already,
         // and replay would file it, and refuse the update over another
@@ -492,7 +557,7 @@ pub const DiskTier = struct {
                 return t.dropOnOom(hash, key, was);
             },
             .hash = hash,
-            .kind = if (base != null) .update else .object,
+            .kind = if (obj.on_disk != null) .remanifest else if (base != null) .update else .object,
             .obj = obj.retain(),
             .base = base,
             .bytes = bytes,
@@ -678,7 +743,10 @@ pub const DiskTier = struct {
     /// queue is half full or the key changed since it was read. Returned
     /// as a queue hit then, so `promote` takes it.
     fn rewriteIfOld(t: *DiskTier, key: []const u8, hash: KeyHash, hit: Hit) Hit {
-        if (t.opts.rewrite_window_pct == 0) return hit;
+        // An object in fragments is not held to be written again: it goes
+        // when its first fragment is written over (docs/index-size.md,
+        // step 7C).
+        if (t.opts.rewrite_window_pct == 0 or hit.obj.on_disk != null) return hit;
         const window = t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
         const obj = hit.obj;
         const bytes = obj.body.len + key.len;
@@ -715,6 +783,8 @@ pub const DiskTier = struct {
     /// `mutex`, which `keep` and `drop` take before they change memory, so
     /// a hit read before them never lands in memory after them.
     pub fn promote(t: *DiskTier, key: []const u8, hit: Hit, mem: anytype) void {
+        // Memory holds whole bodies only: not one in fragments.
+        if (hit.obj.on_disk != null) return;
         if (t.opts.before_promote) |cb| cb.f(cb.ctx);
         const hash = disk.store.keyHash(key);
         t.mutex.lockUncancelable(t.io);
@@ -735,15 +805,27 @@ pub const DiskTier = struct {
             _ = t.counters.misses.fetchAdd(1, .monotonic);
             return null;
         };
+        const m = f.meta;
         if (f.frags.len != 0) {
-            // Not read whole into memory: served from the store a piece at
-            // a time, once that is built (docs/index-size.md, step 7C).
-            _ = t.counters.fragmented_misses.fetchAdd(1, .monotonic);
-            _ = t.counters.misses.fetchAdd(1, .monotonic);
-            return null;
+            // Not read whole into memory: sent from the store a fragment at
+            // a time (`OnDisk`; docs/index-size.md, step 7C).
+            const obj = try CacheObj.create(t.gpa, .{
+                .body = "",
+                .req_fields = m.req_fields,
+                .resp_fields = m.resp_fields,
+                .code = m.code,
+                .origin_code = m.origin_code,
+                .proxy = m.proxy,
+                .request_time = m.request_time,
+                .response_time = m.response_time,
+                .storable = m.storable,
+                .on_disk = &.{ .tier = t, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .len = f.body_len, .frags = f.frags },
+            });
+            _ = t.counters.hits.fetchAdd(1, .monotonic);
+            _ = t.counters.fragmented_hits.fetchAdd(1, .monotonic);
+            return .{ .obj = obj, .from = .{ .pos = .{ .pos = f.pos, .body_pos = f.body_pos } } };
         }
         if (f.body_len > t.opts.max_body) return t.readFailed();
-        const m = f.meta;
         // The body is read into the object itself: no copy after.
         const made = try CacheObj.createUnfilled(t.gpa, .{
             .body = "",
@@ -815,7 +897,8 @@ pub const DiskTier = struct {
         streams_written: u64,
         streams_abandoned: u64,
         streams_refused: u64,
-        fragmented_misses: u64,
+        fragmented_hits: u64,
+        fragmented_updates: u64,
         /// What opening the store found.
         recovery: disk.store.Recovery,
     };
@@ -854,7 +937,8 @@ pub const DiskTier = struct {
             .streams_written = c.streams_written.load(.monotonic),
             .streams_abandoned = c.streams_abandoned.load(.monotonic),
             .streams_refused = c.streams_refused.load(.monotonic),
-            .fragmented_misses = c.fragmented_misses.load(.monotonic),
+            .fragmented_hits = c.fragmented_hits.load(.monotonic),
+            .fragmented_updates = c.fragmented_updates.load(.monotonic),
             .recovery = t.store.recovery,
         };
     }
@@ -947,6 +1031,7 @@ pub const DiskTier = struct {
             .resp_fields = obj.resp_fields,
         };
         if (job.kind == .manifest) return t.writeManifest(job.stream.?, meta);
+        if (job.kind == .remanifest) return t.writeRemanifest(job, meta);
         if (job.kind == .update) update: {
             // The body the update refers to must still be the key's, and
             // the object's (else written whole).
@@ -1014,6 +1099,40 @@ pub const DiskTier = struct {
             _ = t.counters.written.fetchAdd(1, .monotonic);
             _ = t.counters.streams_written.fetchAdd(1, .monotonic);
         }
+    }
+
+    /// A freshened object in fragments (`OnDisk`): its manifest written
+    /// again, with the new metadata, over the same fragments, filed only
+    /// if the first is still live and the write not canceled. Else the
+    /// key stays dropped (`queueObject` took its entry): a miss.
+    fn writeRemanifest(t: *DiskTier, job: *Job, meta: disk.Meta) void {
+        const od = job.obj.?.on_disk.?;
+        var st = disk.store.Stream.ofFrags(t.gpa, od.frags) catch {
+            _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+            return;
+        };
+        defer st.deinit(t.gpa);
+        const filed = t.store.putManifest(job.key, meta, &st, &job.cancel) catch |err| {
+            // Its first fragment about to be written over: not an error
+            // of the disk.
+            if (err != error.TooLarge) {
+                _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+                std.debug.print("burrow: disk: writing the manifest of {s} again: {s}\n", .{ job.key, @errorName(err) });
+            }
+            return;
+        };
+        if (filed != null) {
+            _ = t.counters.written.fetchAdd(1, .monotonic);
+            _ = t.counters.updates.fetchAdd(1, .monotonic);
+            _ = t.counters.fragmented_updates.fetchAdd(1, .monotonic);
+        }
+    }
+
+    /// A fragment of a hit that could not be read (`OnDisk.readFragment`).
+    fn fragmentFailed(t: *DiskTier, err: anyerror) error{DiskReadFailed} {
+        _ = t.counters.read_failures.fetchAdd(1, .monotonic);
+        std.debug.print("burrow: disk: reading a fragment: {s}\n", .{@errorName(err)});
+        return error.DiskReadFailed;
     }
 
     fn checkpointLoop(t: *DiskTier) void {
@@ -1222,7 +1341,7 @@ fn readStreamed(t: *DiskTier, key: []const u8) !?[]u8 {
     return out;
 }
 
-test "a stream is written in fragments, and read back after a restart; a lookup of it misses, until step 7C" {
+test "a stream is written in fragments, and read back after a restart; a hit on it is read a fragment at a time, never into memory" {
     // Control: streams off (`max_streamed_bytes` 0): none begins.
     var off = try TestTier.init();
     defer off.deinit();
@@ -1248,14 +1367,197 @@ test "a stream is written in fragments, and read back after a restart; a lookup 
         s.finish(meta);
         try waitWritten(t, 1);
         try testing.expectEqual(1, t.counters.streams_written.load(.monotonic));
+        const small = try testObj("small", 200);
+        defer small.release();
+        t.keep("GET:http://small/1", small);
+        try waitWritten(t, 2);
     }
-    const t = try tt.open(streamOpts());
+    // Every hit near eviction would be written again (`rewrite_window_pct`
+    // 100), and promoted: a small one is, not one in fragments.
+    var o = streamOpts();
+    o.rewrite_window_pct = 100;
+    const t = try tt.open(o);
     defer t.stop();
+    var mem: MemCache = .init(testing.allocator, testing.io, 1 << 20);
+    defer mem.deinit();
+    {
+        const small = (try t.find("GET:http://small/1")).?;
+        defer small.obj.release();
+        try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
+        t.promote("GET:http://small/1", small, &mem);
+        const in_mem = mem.get("GET:http://small/1").?;
+        in_mem.release();
+    }
     const got = (try readStreamed(t, "GET:http://big/1")).?;
     defer testing.allocator.free(got);
     try testing.expectEqualSlices(u8, &body, got);
-    try testing.expectEqual(null, try t.lookup("GET:http://big/1"));
-    try testing.expectEqual(1, t.counters.fragmented_misses.load(.monotonic));
+    const hit = (try t.find("GET:http://big/1")).?;
+    defer hit.obj.release();
+    try testing.expectEqual(1, t.counters.fragmented_hits.load(.monotonic));
+    try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
+    try testing.expectEqual(.pos, std.meta.activeTag(hit.from));
+    try testing.expectEqualStrings("", hit.obj.body);
+    const read = try readOnDisk(hit.obj.on_disk.?);
+    defer testing.allocator.free(read);
+    try testing.expectEqualSlices(u8, &body, read);
+    t.promote("GET:http://big/1", hit, &mem);
+    try testing.expectEqual(null, mem.get("GET:http://big/1"));
+}
+
+/// A hit in fragments read the way the handler sends it, a fragment at a
+/// time.
+fn readOnDisk(od: *const OnDisk) ![]u8 {
+    const out = try testing.allocator.alloc(u8, @intCast(od.len));
+    errdefer testing.allocator.free(out);
+    const buf = try testing.allocator.alloc(u8, od.longestFragment());
+    defer testing.allocator.free(buf);
+    var at: usize = 0;
+    for (0..od.frags.len) |i| {
+        const piece = try od.readFragment(i, buf);
+        @memcpy(out[at..][0..piece.len], piece);
+        at += piece.len;
+    }
+    try testing.expectEqual(out.len, at);
+    return out;
+}
+
+/// Writes `body` as a stream under `key`, and waits for it.
+fn writeStreamed(t: *DiskTier, key: []const u8, body: []const u8, written: u64) !void {
+    const s = t.beginStream(key, body.len).?;
+    feedAll(s, body, 0);
+    const meta = try testObj("", 200);
+    defer meta.release();
+    s.finish(meta);
+    try waitWritten(t, written);
+}
+
+test "a damaged fragment of a hit fails its read, the fragments before it whole, and the object is dropped" {
+    // Control: bodies not checked (`verify_bodies` off): the damaged
+    // byte is read, and the object stays.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const body = streamBody();
+        var o = streamOpts();
+        o.verify_bodies = !control;
+        const t = try tt.open(o);
+        defer t.stop();
+        try writeStreamed(t, "GET:http://big/1", &body, 1);
+        const hit = (try t.find("GET:http://big/1")).?;
+        defer hit.obj.release();
+        const od = hit.obj.on_disk.?;
+        try testing.expect(3 <= od.frags.len);
+        const f = od.frags[1];
+        var b: [1]u8 = undefined;
+        _ = try t.store.file.readPositionalAll(testing.io, &b, f.off + disk.format.header_len + 5);
+        b[0] ^= 0xff;
+        try t.store.file.writePositionalAll(testing.io, &b, f.off + disk.format.header_len + 5);
+        const buf = try testing.allocator.alloc(u8, od.longestFragment());
+        defer testing.allocator.free(buf);
+        try testing.expectEqualSlices(u8, body[0..od.frags[0].len], try od.readFragment(0, buf));
+        if (control) {
+            const piece = try od.readFragment(1, buf);
+            try testing.expectEqual(b[0], piece[5]);
+            const again = (try t.lookup("GET:http://big/1")).?;
+            again.release();
+        } else {
+            try testing.expectError(error.DiskReadFailed, od.readFragment(1, buf));
+            try testing.expectEqual(1, t.counters.read_failures.load(.monotonic));
+            try testing.expectEqual(null, try t.lookup("GET:http://big/1"));
+        }
+    }
+}
+
+test "a hit in fragments freshened by a 304, then dropped: gone after a crash" {
+    var tt = try TestTier.init();
+    defer tt.deinit();
+    const body = streamBody();
+    {
+        var o = streamOpts();
+        o.no_stop_checkpoint = true;
+        const t = try tt.open(o);
+        defer t.stop();
+        try writeStreamed(t, "GET:http://big/1", &body, 1);
+        try t.store.checkpoint();
+        const hit = (try t.find("GET:http://big/1")).?;
+        defer hit.obj.release();
+        const fresh = try CacheObj.create(testing.allocator, .{
+            .body = "",
+            .req_fields = hit.obj.req_fields,
+            .resp_fields = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+            .code = 200,
+            .origin_code = 304,
+            .request_time = 200,
+            .response_time = 201,
+            .storable = true,
+            .on_disk = hit.obj.on_disk,
+        });
+        defer fresh.release();
+        t.freshen("GET:http://big/1", fresh);
+        try waitWritten(t, 2);
+        t.awaitTombstone(t.drop("GET:http://big/1"));
+    }
+    const t = try tt.open(streamOpts());
+    defer t.stop();
+    try testing.expectEqual(null, try t.find("GET:http://big/1"));
+}
+
+test "a hit in fragments freshened by a 304: its manifest written again over the same fragments, replayed after a crash" {
+    // Control: the freshened object dropped instead (`no_remanifest`):
+    // gone after the crash.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const body = streamBody();
+        {
+            var o = streamOpts();
+            o.no_stop_checkpoint = true;
+            o.no_remanifest = control;
+            const t = try tt.open(o);
+            defer t.stop();
+            try writeStreamed(t, "GET:http://big/1", &body, 1);
+            try t.store.checkpoint();
+            const hit = (try t.find("GET:http://big/1")).?;
+            defer hit.obj.release();
+            const fresh = try CacheObj.create(testing.allocator, .{
+                .body = "",
+                .req_fields = hit.obj.req_fields,
+                .resp_fields = &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "X-Freshened", .value = "1" } },
+                .code = 200,
+                .origin_code = 304,
+                .request_time = 200,
+                .response_time = 201,
+                .storable = true,
+                .on_disk = hit.obj.on_disk,
+            });
+            defer fresh.release();
+            t.freshen("GET:http://big/1", fresh);
+            if (control) {
+                for (0..400) |_| {
+                    if (t.counters.tombstones.load(.acquire) == 1) break;
+                    try testing.io.sleep(.fromMilliseconds(5), .awake);
+                }
+                try testing.expectEqual(1, t.counters.tombstones.load(.acquire));
+            } else {
+                try waitWritten(t, 2);
+                try testing.expectEqual(1, t.counters.fragmented_updates.load(.monotonic));
+            }
+        }
+        const t = try tt.open(streamOpts());
+        defer t.stop();
+        const got = try t.find("GET:http://big/1");
+        if (control) {
+            try testing.expectEqual(null, got);
+            continue;
+        }
+        const hit = got.?;
+        defer hit.obj.release();
+        try testing.expectEqualStrings("1", http.get(hit.obj.resp_fields, "X-Freshened").?);
+        try testing.expectEqual(201, hit.obj.response_time);
+        const read = try readOnDisk(hit.obj.on_disk.?);
+        defer testing.allocator.free(read);
+        try testing.expectEqualSlices(u8, &body, read);
+    }
 }
 
 test "a stream fed short, or abandoned, leaves no manifest, and the key's older object stays gone after a crash" {

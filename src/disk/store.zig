@@ -273,6 +273,20 @@ pub const Stream = struct {
         st.frags.deinit(gpa);
         st.* = undefined;
     }
+
+    /// The stream of an object a lookup found in fragments (`Found.frags`),
+    /// for its manifest to be written again over the same fragments, with
+    /// new metadata (a 304's: docs/index-size.md, step 7C).
+    /// `putManifest` files it only if its first fragment is still live.
+    pub fn ofFrags(gpa: std.mem.Allocator, frags: []const Frag) error{OutOfMemory}!Stream {
+        var st: Stream = .{ .first_pos = if (frags.len == 0) 0 else frags[0].pos };
+        try st.frags.ensureTotalCapacity(gpa, frags.len);
+        for (frags) |f| {
+            st.frags.appendAssumeCapacity(.{ .off = f.off, .seq = f.seq, .len = f.len, .crc = f.crc });
+            st.total += f.len;
+        }
+        return st;
+    }
 };
 
 /// A fragment of an object a lookup found (`Found.frags`): its record's
@@ -1815,6 +1829,15 @@ pub const Store = struct {
     pub fn bodyReader(s: *Store, f: Found) BodyReader {
         if (f.frags.len != 0) return .{ .store = s, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .at = 0, .end = f.body_len, .want_crc = 0, .frags = f.frags };
         return .{ .store = s, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .at = f.body_off, .end = f.body_off + f.body_len, .want_crc = f.body_crc };
+    }
+
+    /// Reads one fragment of an object found in fragments (`pos`,
+    /// `body_pos` and `hash` are its `Found`'s), its header checked
+    /// before its body is read and its CRC at its end: for a hit sent a
+    /// fragment at a time (docs/index-size.md, step 7C). `frag` stays
+    /// where it is while the reader is used.
+    pub fn fragmentReader(s: *Store, pos: u64, body_pos: u64, hash: KeyHash, frag: *const Frag) BodyReader {
+        return .{ .store = s, .pos = pos, .body_pos = body_pos, .hash = hash, .at = 0, .end = frag.len, .want_crc = 0, .frags = @as(*const [1]Frag, frag) };
     }
 };
 

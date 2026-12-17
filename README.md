@@ -133,12 +133,15 @@ file named by two tiers. See
 | `queue_bytes` | Objects waiting to be written, for each store (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
-| `max_streamed_bytes` | The largest response written to disk as it arrives, in fragments (docs/index-size.md, step 7B): a storable 200 to a GET, of known length, too large for memory and shared through a window. 0 (the default): none. At most half the store. Until such objects are served from disk (step 7C) this only writes: a lookup of one misses. |
+| `max_streamed_bytes` | The largest response written to disk as it arrives, in fragments (docs/index-size.md, step 7B): a storable 200 to a GET, of known length, too large for memory and shared through a window. 0 (the default): none. At most half the store. A hit on such an object is sent from the store a fragment at a time (step 7C), each checked before it is sent, and never kept in memory. |
 | `verify_bodies` | Check every body read from the store against its CRC before sending it (default true). Off, a disk hit costs less CPU (256 KiB disk hits went from about 35k to 43k requests/s), but a body damaged on disk, or overwritten by a write torn in a power cut, is served as it reads. Record headers, keys and metadata are checked either way. |
 
 Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if
-admission allows. `-avg-object` (default 64K) sizes the
+admission allows; one stored in fragments (`max_streamed_bytes`) is
+sent a fragment (1 MiB) at a time, each read whole and checked first,
+and a fragment that fails its check cuts the response short (the
+connection closed, or the h2 stream reset). `-avg-object` (default 64K) sizes the
 index: a store holds at most SIZE / BYTES objects, oldest written going
 first. A request that invalidates a key (a POST, say) is answered once
 the store's record of that is written, so a crash does not undo it; a
@@ -950,7 +953,8 @@ one:
                 "removed": 0, "rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0, "streams": 0,
                 "streams_written": 0, "streams_abandoned": 0,
-                "streams_refused": 0, "fragmented_misses": 0,
+                "streams_refused": 0, "fragmented_hits": 0,
+                "fragmented_updates": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
                               "stop": "older_record", ... } },
       "disk_stores": [
@@ -1006,8 +1010,9 @@ requests are not counted.
   `streams` responses too large for memory begun as streams to disk
   (`max_streamed_bytes`), of them `streams_written` whole,
   `streams_abandoned` cut short and `streams_refused` refused for
-  another of the key under way, `fragmented_misses` lookups that found
-  such an object (misses until they are served from disk), and
+  another of the key under way, `fragmented_hits` hits on such objects
+  (in `hits` too), `fragmented_updates` their manifests written again
+  with a 304's fields (in `updates` too), and
   `recovery` what opening the store found. With several stores,
   `disk` adds them up (`checkpoint_longest_hold_us` the longest of
   them, `recovery` the first store's), and `disk_stores` has each

@@ -10,6 +10,7 @@ const Io = std.Io;
 const http = @import("http.zig");
 const rfc = @import("rfc.zig");
 const Field = http.Field;
+const OnDisk = @import("disk_tier.zig").OnDisk;
 
 pub const CacheObj = struct {
     arena: std.heap.ArenaAllocator,
@@ -55,6 +56,10 @@ pub const CacheObj = struct {
     /// before that began: not again after (`dropSuperseded`), which would
     /// cancel it.
     streamed: bool = false,
+    /// A hit on an object in fragments in the disk tier's store
+    /// (docs/index-size.md, step 7C): `body` is empty, and the body is
+    /// sent from the store a fragment at a time. Never kept in memory.
+    on_disk: ?*const OnDisk = null,
 
     /// A body being filled by one task while others read what has come.
     ///
@@ -356,6 +361,8 @@ pub const CacheObj = struct {
         request_time: i64,
         response_time: i64,
         storable: bool = false,
+        /// Copied with its fragments' list.
+        on_disk: ?*const OnDisk = null,
     };
 
     /// Copies `in` into a new object with one reference.
@@ -381,6 +388,7 @@ pub const CacheObj = struct {
             .response_time = in.response_time,
             .storable = in.storable,
             .size = in.body.len + fieldBytes(resp),
+            .on_disk = if (in.on_disk) |od| try od.dupe(a) else null,
         };
         return obj;
     }

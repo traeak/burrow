@@ -1,8 +1,8 @@
 # A smaller index for large stores
 
 Status: steps 1 to 6 built (the table is the index and the checkpoint,
-and a hand-over passes it), 7A (objects in fragments, in the store) and
-7B (streaming writes); 7C planned. Written for the target hardware: 64- or
+and a hand-over passes it), and step 7: objects in fragments (7A),
+written as they arrive (7B) and served from the store (7C). Written for the target hardware: 64- or
 128-core EPYC, 512 GB to 1 TB of RAM, 12 or more 14 TB NVMe drives,
 400 Gb/s Ethernet. A lost index entry (a miss, never a wrong object) is
 acceptable; the average object size there is still to be measured on
@@ -575,12 +575,12 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      (one started when the first is no longer joinable) does not stream,
      and the first is kept. What a windowed revalidation supersedes is
      dropped before the stream begins, not after (`dropSuperseded`,
-     which would cancel it). Until 7C a lookup that finds such an object
-     is a miss (`fragmented_misses`): it is not read whole into memory.
+     which would cancel it). Until 7C a lookup that found such an object
+     was a miss: it is not read whole into memory.
      Not streamed: a response of unknown length (no fill), and one not
      shared through a window (passed on to its one client). Counters:
      `streams`, `streams_written`, `streams_abandoned`,
-     `streams_refused`, `fragmented_misses`.
+     `streams_refused`.
      Tests, in `disk_tier.zig`, each with its control: a stream written
      in fragments reads back byte for byte after a restart, and a lookup
      of it misses (control: streams off, none begins); fed short or
@@ -601,20 +601,66 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      that fails mid-body abandons its stream and leaves nothing; a
      response with Vary is kept as a variant (its record and itself),
      found after a restart.
-   - **7C, serving large hits** (planned). A hit in fragments is not
-     read whole or promoted to memory: it is sent a fragment at a time,
-     each checked before its bytes go out. A failure after the head is
-     sent ends the response as incomplete (RFC 9112 §8; RST_STREAM in
-     h2, RFC 9113 §8.1), which changes what fast-restart step 4 says of
-     disk reads. Range (RFC 9110 §14), HEAD and a 304 need the manifest
-     only. `rewriteIfOld` cannot hold such a body: a stream from the
-     store, or none.
+   - **7C, serving large hits** (built). A hit in fragments is not
+     read whole or promoted to memory: `DiskTier.find` returns its
+     metadata with an `OnDisk` (`CacheObj.on_disk`: the manifest's
+     place and the fragments' list, in the object's arena), and the
+     handler sends the body from the store (`Content.disk`), each
+     fragment a range touches read whole into a buffer (`longestFragment`,
+     1 MiB as streamed) and checked (`Store.fragmentReader`: its header,
+     and its CRC with `verify_bodies`) before any of it goes out. A
+     failure after the head is sent ends the response as incomplete
+     (RFC 9112 §8: the connection closed; in h2 the stream is reset,
+     RFC 9113 §8.1), the fragments before it sent, the failure counted
+     (`read_failures`) and a damaged object dropped; it changes what
+     docs/fast-restart.md, step 4, says of disk reads. Range (RFC 9110
+     §14, multipart included), HEAD and a conditional need the manifest
+     only, and read no fragment they do not send. A 304 from the parent
+     (RFC 9111 §4.3.4) answers the request from the same fragments, and
+     the freshened object has its manifest written again with the new
+     fields over them (`remanifest`, `Store.Stream.ofFrags` into
+     `putManifest`: filed only if the first fragment is still live,
+     replayed after a crash as any manifest), not a drop. `rewriteIfOld`
+     does not hold such a body: it goes when its first fragment is
+     written over. Counters: `fragmented_hits` (in `hits`) and
+     `fragmented_updates` (in `updates`).
+     What this leaves: the head goes out before the first fragment is
+     read, so a first fragment that fails is a 200 cut short, not a
+     miss fetched from the parent as a small object's failed read is; a
+     hit being sent when the writer reaches its first fragment is cut
+     there (every fragment's read checks that one, and such hits are not
+     written again); and each large hit being sent holds one fragment's
+     buffer (1 MiB), a small range included. On the target hardware,
+     10 000 large downloads at once take 10 GB: under 2% of the RAM.
+     Tests, in `disk_tier.zig`, each with its control: a stream read
+     back after a restart is a hit read a fragment at a time, byte for
+     byte (control: streams off, none begins), not promoted to memory,
+     and not written again near eviction (contrast: a small object in
+     the same tier is both); freshened and then dropped, gone after a
+     crash (the drop's tombstone after the manifest); a damaged fragment fails its
+     read, the fragment before it whole, and the object is dropped
+     (control, `verify_bodies` off: the damaged byte is read, the
+     object stays); a hit freshened by a 304 has its manifest written
+     again, replayed after a crash with the new fields over the same
+     body (control, `no_remanifest`: dropped, gone after the crash).
+     `tools/check-disk.sh`, both backends: a 3 MiB object streamed is
+     served from disk after a restart, the origin not asked again, whole,
+     a range across the first fragment's end, two ranges (multipart),
+     HEAD, If-None-Match (304) and over h2 (control: streams off, the
+     origin asked again); a fragment damaged on disk sends the first
+     fragment and then cuts the response short, curl's 18 in HTTP/1.1
+     and 92 (stream reset) in h2 (control: `verify_bodies` false, each
+     sent whole with its one damaged byte); a large object revalidated
+     is answered from its fragments and stays on disk, revalidated again
+     after a restart and never fetched whole twice (control,
+     `BURROW_TEST_NO_REMANIFEST`: dropped, fetched whole again); a Vary
+     variant streamed is served from disk after a restart.
    Decided in 7B: the largest object streamed is `.disk.max_streamed_bytes`
-   (0, off, by default, until 7C serves what it writes); a body of
-   unknown length is not streamed; a fill given up when its last client
-   leaves gives up its stream. Still to decide, in 7C: a 304 for an
-   object in fragments (a new manifest over the same fragments, or a
-   drop).
+   (0, off, by default); a body of unknown length is not streamed; a fill
+   given up when its last client leaves gives up its stream. Decided in
+   7C: a 304 for an object in fragments writes a new manifest over the
+   same fragments (not a drop), and `max_streamed_bytes` stays 0, off,
+   by default.
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the
 table.

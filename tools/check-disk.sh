@@ -8,8 +8,12 @@
 # opened only for the cache its label names; the newest checkpoint (the
 # index's table, docs/index-size.md, step 5C) damaged, the older one is
 # taken and replayed from; an object too large for memory is streamed to
-# disk (docs/index-size.md, step 7B). Negative controls: restarted on an empty store,
-# the same check fails; both checkpoints damaged, the store starts over.
+# disk (docs/index-size.md, step 7B) and served from it a fragment at a
+# time (step 7C): whole, in ranges, to HEAD, a conditional and h2, cut
+# short where a fragment is damaged, and kept on disk through a 304.
+# Negative controls: restarted on an empty store, the same check fails;
+# both checkpoints damaged, the store starts over; and each 7B and 7C
+# section's own.
 #
 # BURROW_TEST_DEVICE=/dev/X puts the main store on that block device (its
 # first MiB zeroed and the store formatted over it, so all on it is lost).
@@ -66,7 +70,8 @@ write_config() { # store [checkpoint interval] [disk name]
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",
     .remap_rules_file = "$T/remap.zon",
-    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field, .max_streamed_bytes = ${streamed:-0} },
+    .http2 = true,
+    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field, .max_streamed_bytes = ${streamed:-0}, .verify_bodies = ${verify:-true} },
 }
 ZON
 }
@@ -290,9 +295,11 @@ stop
 echo "ok: control: both checkpoints damaged, the store starts over and all $n come from the origin"
 
 # Too large for memory (docs/index-size.md, step 7B): written to disk as it
-# arrives, in fragments, and found there after a restart (a miss still,
-# counted, until step 7C serves such objects). Control: streams off
-# (max_streamed_bytes 0), nothing is streamed or found.
+# arrives, in fragments, and served from there after a restart, a fragment
+# at a time (step 7C), the origin not asked again: whole, a range across
+# the first fragment's end, two ranges, HEAD, If-None-Match, and over h2.
+# Control: streams off (max_streamed_bytes 0), nothing is streamed or
+# found, and the origin is asked again.
 large_check() { # max_streamed_bytes, expected streams written
     streamed=$1
     "$burrow" -format-disk "$T/large-$1" 64M -avg-object 16K > /dev/null
@@ -311,16 +318,138 @@ large_check() { # max_streamed_bytes, expected streams written
     [ "$(stat objects)" -eq "$2" ] || { echo "FAIL: $(stat objects) object(s) on disk, not $2" >&2; exit 1; }
     stop
     start
+    asked=$(grep -c '^GET /l/1$' "$T/origin.log")
     curl -sf -o "$T/got" "http://127.0.0.1:$bport/l/1"
     cmp -s "$T/got" "$T/want" || { echo "FAIL: /l/1 differs from the origin's after a restart" >&2; exit 1; }
-    [ "$(stat fragmented_misses)" -eq "$2" ] || { echo "FAIL: after a restart, $(stat fragmented_misses) lookup(s) found /l/1 in fragments, not $2" >&2; exit 1; }
+    [ "$(stat fragmented_hits)" -eq "$2" ] || { echo "FAIL: after a restart, $(stat fragmented_hits) hit(s) on /l/1 in fragments, not $2" >&2; exit 1; }
+    if [ "$2" -eq 0 ]; then
+        [ "$(grep -c '^GET /l/1$' "$T/origin.log")" -eq $((asked + 1)) ] || { echo "FAIL: control: /l/1 was not fetched again" >&2; exit 1; }
+        stop
+        streamed=0
+        return
+    fi
+    [ "$(stat requests.disk_hit)" -eq 1 ] || { echo "FAIL: /l/1 was not a disk hit" >&2; exit 1; }
+    slice() { # from, to (exclusive): those bytes of $T/want
+        python3 -c 'import sys; sys.stdout.buffer.write(open(sys.argv[1], "rb").read()[int(sys.argv[2]):int(sys.argv[3])])' "$T/want" "$1" "$2"
+    }
+    curl -sf -r 1048000-1049999 -o "$T/got" "http://127.0.0.1:$bport/l/1"
+    slice 1048000 1050000 > "$T/want-r"
+    cmp -s "$T/got" "$T/want-r" || { echo "FAIL: a range of /l/1 across its first fragment's end differs" >&2; exit 1; }
+    curl -sf -r 0-9,2097150-2097159 -D "$T/hdr" -o "$T/got" "http://127.0.0.1:$bport/l/1"
+    grep -qi '^content-type: multipart/byteranges' "$T/hdr" || { echo "FAIL: two ranges of /l/1 were not multipart" >&2; exit 1; }
+    slice 0 10 > "$T/want-a"
+    slice 2097150 2097160 > "$T/want-b"
+    python3 -c 'import sys; g = open(sys.argv[1], "rb").read(); a = open(sys.argv[2], "rb").read(); b = open(sys.argv[3], "rb").read(); sys.exit(0 if a in g and b in g and g.index(a) < g.index(b) else 1)' "$T/got" "$T/want-a" "$T/want-b" || { echo "FAIL: two ranges of /l/1 differ" >&2; exit 1; }
+    len=$(wc -c < "$T/want" | tr -d ' ')
+    curl -sf -I "http://127.0.0.1:$bport/l/1" | tr -d '\r' | grep -qi "^content-length: $len$" || { echo "FAIL: HEAD /l/1 does not give its length" >&2; exit 1; }
+    code=$(curl -s -o /dev/null -w '%{http_code}' -H 'If-None-Match: "l1"' "http://127.0.0.1:$bport/l/1")
+    [ "$code" = 304 ] || { echo "FAIL: If-None-Match on /l/1 got $code, not 304" >&2; exit 1; }
+    version=$(curl -sf --http2-prior-knowledge -o "$T/got" -w '%{http_version}' "http://127.0.0.1:$bport/l/1")
+    [ "$version" = 2 ] && cmp -s "$T/got" "$T/want" || { echo "FAIL: /l/1 over h2 (version $version) differs" >&2; exit 1; }
+    [ "$(grep -c '^GET /l/1$' "$T/origin.log")" -eq "$asked" ] || { echo "FAIL: the origin was asked for /l/1 again" >&2; exit 1; }
+    [ "$(stat read_failures)" -eq 0 ] || { echo "FAIL: $(stat read_failures) read failure(s)" >&2; exit 1; }
     stop
     streamed=0
 }
 large_check 8388608 1
-echo "ok: an object too large for memory is streamed to disk, and found there after a restart"
+echo "ok: an object too large for memory is streamed to disk, and served from its fragments after a restart"
 large_check 0 0
 echo "ok: control: streams off, nothing streamed or found"
+
+# A fragment damaged on disk (step 7C): the first fragment (1 MiB) is sent,
+# then the response is cut short: the connection closed (curl: 18) in
+# HTTP/1.1, the stream reset (curl: 92) in h2. Control: bodies not checked
+# (verify_bodies false), each is sent whole, the damaged byte with it.
+damage_check() { # verify_bodies
+    streamed=8388608
+    verify=$1
+    "$burrow" -format-disk "$T/damage-$1" 64M -avg-object 16K > /dev/null
+    write_config "$T/damage-$1"
+    start
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/l/1"
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/l/2"
+    i=0
+    until [ 2 -le "$(stat streams_written)" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: /l/1 and /l/2 were not streamed" >&2; exit 1; }
+        sleep 0.1
+    done
+    stop
+    python3 "$here/disk-origin.py" damage "$T/damage-$1" 1
+    python3 "$here/disk-origin.py" damage "$T/damage-$1" 2
+    start
+    python3 "$here/disk-origin.py" large 1 > "$T/want1"
+    python3 "$here/disk-origin.py" large 2 > "$T/want2"
+    c1=0
+    curl -s -o "$T/got1" "http://127.0.0.1:$bport/l/1" || c1=$?
+    c2=0
+    curl -s --http2-prior-knowledge -o "$T/got2" "http://127.0.0.1:$bport/l/2" || c2=$?
+    if [ "$1" = true ]; then
+        [ "$c1" -eq 18 ] && [ "$c2" -eq 92 ] || { echo "FAIL: damaged, /l/1 ended with curl $c1 (not 18), /l/2 over h2 with $c2 (not 92)" >&2; exit 1; }
+        for k in 1 2; do
+            [ "$(wc -c < "$T/got$k" | tr -d ' ')" -eq 1048576 ] || { echo "FAIL: damaged, /l/$k sent $(wc -c < "$T/got$k") bytes, not its first fragment" >&2; exit 1; }
+            cmp -s -n 1048576 "$T/got$k" "$T/want$k" || { echo "FAIL: damaged, /l/$k's first fragment differs" >&2; exit 1; }
+        done
+        [ "$(stat read_failures)" -eq 2 ] || { echo "FAIL: $(stat read_failures) read failure(s), not 2" >&2; exit 1; }
+    else
+        [ "$c1" -eq 0 ] && [ "$c2" -eq 0 ] || { echo "FAIL: control: unchecked, /l/1 ended with curl $c1, /l/2 with $c2" >&2; exit 1; }
+        for k in 1 2; do
+            [ "$(cmp -l "$T/got$k" "$T/want$k" | wc -l | tr -d ' ')" -eq 1 ] || { echo "FAIL: control: /l/$k was not sent whole with its one damaged byte" >&2; exit 1; }
+        done
+    fi
+    stop
+    streamed=0
+    verify=true
+}
+damage_check true
+echo "ok: a damaged fragment cuts the response short after the fragments before it, in HTTP/1.1 and h2"
+damage_check false
+echo "ok: control: bodies unchecked, the damaged byte is sent"
+
+# A large object revalidated (step 7C): the parent's 304 is answered from
+# the fragments, whose manifest is written again with the 304's fields;
+# after a restart it is revalidated again, never fetched whole a second
+# time. Control: the freshened object dropped from disk instead
+# (BURROW_TEST_NO_REMANIFEST): fetched whole again after the restart.
+fresh_check() { # expected whole fetches of /r/5; env for burrow
+    streamed=8388608
+    "$burrow" -format-disk "$T/fresh-$1" 64M -avg-object 16K > /dev/null
+    write_config "$T/fresh-$1"
+    before=$(grep -c '^GET /r/5' "$T/origin.log" || true)
+    [ "$before" -eq 0 ] || { echo "FAIL: /r/5 asked for before" >&2; exit 1; }
+    run() { if [ "$1" -eq 2 ]; then BURROW_TEST_NO_REMANIFEST=1 start; else start; fi; }
+    run "$1"
+    python3 "$here/disk-origin.py" large 5 > "$T/want"
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/r/5"
+    i=0
+    until [ 1 -le "$(stat streams_written)" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: /r/5 was not streamed" >&2; exit 1; }
+        sleep 0.1
+    done
+    sleep 1.5
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/r/5"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /r/5 after a 304 differs from the origin's" >&2; exit 1; }
+    [ "$(stat requests.disk_revalidated)" -eq 1 ] || { echo "FAIL: /r/5 was not revalidated from disk" >&2; exit 1; }
+    what=fragmented_updates
+    if [ "$1" -eq 2 ]; then what=tombstones; fi
+    i=0
+    until [ 1 -le "$(stat $what)" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: /r/5's 304 wrote no $what" >&2; exit 1; }
+        sleep 0.1
+    done
+    stop
+    run "$1"
+    sleep 1.5
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/r/5"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /r/5 after a restart differs from the origin's" >&2; exit 1; }
+    [ "$(grep -c '^GET /r/5$' "$T/origin.log")" -eq "$1" ] || { echo "FAIL: /r/5 fetched whole $(grep -c '^GET /r/5$' "$T/origin.log") time(s), not $1" >&2; exit 1; }
+    stop
+    streamed=0
+    sed -i '/^GET \/r\/5/d' "$T/origin.log"
+}
+fresh_check 1
+echo "ok: a large object freshened by a 304 stays on disk, its manifest written again"
+fresh_check 2
+echo "ok: control: dropped instead, it is fetched whole again"
 
 # A stream begun by a revalidation is not canceled by dropping what it
 # supersedes (dropped before it began); a fill that fails mid-body leaves
@@ -377,11 +506,12 @@ sleep 0.3
 [ "$(stat objects)" -eq 2 ] || { echo "FAIL: /v/4 left $(stat objects) object(s) on disk, not its record and itself" >&2; exit 1; }
 stop
 start
-curl -sf -o /dev/null -H 'Accept-Encoding: gzip' "http://127.0.0.1:$bport/v/4"
-[ "$(stat fragmented_misses)" -eq 1 ] || { echo "FAIL: after a restart, /v/4's variant was not found in fragments" >&2; exit 1; }
+curl -sf -o "$T/got" -H 'Accept-Encoding: gzip' "http://127.0.0.1:$bport/v/4"
+cmp -s "$T/got" "$T/want" || { echo "FAIL: /v/4 from disk differs from the origin's" >&2; exit 1; }
+[ "$(stat fragmented_hits)" -eq 1 ] || { echo "FAIL: after a restart, /v/4's variant was not served from its fragments" >&2; exit 1; }
 stop
 streamed=0
-echo "ok: a streamed response with Vary is kept as a variant, found after a restart"
+echo "ok: a streamed response with Vary is kept as a variant, served from disk after a restart"
 
 # Negative control: on an empty store the origin is asked for every one.
 write_config "$T/empty"

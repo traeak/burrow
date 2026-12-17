@@ -344,7 +344,10 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   checks) publishes "everything", as its positions start again.
 - A disk hit is read whole and checked before it is sent, so what the
   old burrow sends from its stores is never cut midway by this: a read
-  overwritten is a miss, fetched from the parent.
+  overwritten is a miss, fetched from the parent. Not a hit in fragments
+  (docs/index-size.md, step 7C): it is sent a fragment at a time, and a
+  fragment the successor overwrites (`Overwritten`) cuts the response
+  short after the fragments before it, as a damaged one does.
 - From `ready` on, what the old burrow stores (a keep, or the drop of
   an object no longer storable) is sent to the successor as a drop, as
   its invalidations are (step 1): after the freeze it no longer reaches

@@ -17,6 +17,7 @@ const MemCache = @import("memcache.zig").MemCache;
 const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const DiskSlot = @import("disk_slot.zig").DiskSlot;
+const OnDisk = @import("disk_tier.zig").OnDisk;
 const handover = @import("handover.zig");
 
 /// The successor this burrow hands over to, while it drains: every
@@ -157,7 +158,12 @@ pub const NamedCache = struct {
         // older than this one, and is dropped as it opens.
         const disk = if (c.disk) |slot| slot.getOrNote(key) else null;
         if (disk) |d| {
-            if (!obj.storable or !obj.complete() or obj.size > c.mem.max_bytes) {
+            if (obj.on_disk != null and obj.storable) {
+                // In fragments (a 304 over a hit on one): its manifest
+                // written again, with the new fields (docs/index-size.md,
+                // step 7C).
+                d.freshen(key, obj);
+            } else if (!obj.storable or !obj.complete() or c.mem.max_bytes < obj.size or obj.on_disk != null) {
                 // Not written: what the disk has for the key is out of date.
                 tombstone = d.drop(key);
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
@@ -170,6 +176,9 @@ pub const NamedCache = struct {
         if (handing_over.load(.acquire)) |succ| {
             if (!succ.forwardDrop(c.name, key)) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
         }
+        // Memory holds whole bodies only: one in fragments stays on disk,
+        // and what memory had for the key goes.
+        if (obj.on_disk != null) return c.mem.remove(key);
         try c.mem.add(key, obj);
     }
 
@@ -1749,6 +1758,7 @@ const Request = struct {
             .request_time = got.req_time,
             .response_time = got.resp_time,
             .storable = storable,
+            .on_disk = old.on_disk,
         });
         errdefer obj.release();
         if (storable) try cache.freshen(key, obj);
@@ -2134,6 +2144,7 @@ const Request = struct {
     }
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
+        if (obj.on_disk) |od| return r.sendContent(obj.stored(), .{ .disk = od }, age);
         if (obj.fill != null and !obj.complete()) return r.sendContent(obj.stored(), .{ .filling = obj }, age);
         return r.sendContent(obj.stored(), .{ .memory = obj.body }, age);
     }
@@ -2143,11 +2154,14 @@ const Request = struct {
         memory: []const u8,
         /// A body still arriving (`CacheObj.Fill`).
         filling: *CacheObj,
+        /// A body in the disk tier's store, in fragments (`OnDisk`).
+        disk: *const OnDisk,
 
         fn size(c: Content) u64 {
             return switch (c) {
                 .memory => |b| b.len,
                 .filling => |o| o.fill.?.total,
+                .disk => |od| od.len,
             };
         }
     };
@@ -2300,6 +2314,31 @@ const Request = struct {
                     try bw.writer().flush();
                 }
             },
+            .disk => |od| try r.writeFromDisk(bw, od, range),
+        }
+    }
+
+    /// Bytes `range` of a body in the disk tier's store, in fragments
+    /// (docs/index-size.md, step 7C): each fragment the range touches read
+    /// whole and checked before any of it is sent. A read that fails after
+    /// the head is sent cuts the response short and closes the connection
+    /// (RFC 9112 §8); in h2 the stream is reset (RFC 9113 §8.1).
+    fn writeFromDisk(r: *Request, bw: *Body, od: *const OnDisk, range: rfc.ByteRange) !void {
+        if (range.end <= range.start) return;
+        const buf = r.h.gpa.alloc(u8, od.longestFragment()) catch return r.diskCut();
+        defer r.h.gpa.free(buf);
+        var start: u64 = 0;
+        for (od.frags, 0..) |f, i| {
+            const end = start + f.len;
+            const from = start;
+            start = end;
+            if (end <= range.start) continue;
+            if (range.end <= from) break;
+            const piece = od.readFragment(i, buf) catch return r.diskCut();
+            const lo: usize = @intCast(@max(from, range.start) - from);
+            const hi: usize = @intCast(@min(end, range.end) - from);
+            r.armWrite();
+            try passOn(bw.writer(), piece[lo..hi]);
         }
     }
 
@@ -2412,6 +2451,13 @@ const Request = struct {
 
     /// The response cannot be completed: the connection closes with it
     /// short (RFC 9112 §8), never ended as if complete.
+    /// As `cutShort`, for a body from the disk tier that could not be
+    /// read: the store's fault, not the parent's.
+    fn diskCut(r: *Request) error{DiskReadFailed} {
+        r.keep_alive = false;
+        return error.DiskReadFailed;
+    }
+
     fn cutShort(r: *Request) error{ParentBodyFailed} {
         r.keep_alive = false;
         return error.ParentBodyFailed;

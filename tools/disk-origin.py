@@ -4,6 +4,7 @@
     disk-origin.py serve PORT LOG   serve /o/N, logging each request to LOG
     disk-origin.py body N           print /o/N's body
     disk-origin.py large N          print /l/N's body
+    disk-origin.py damage STORE N   flip a byte of /l/N's body in STORE, at 1.5 MiB
 
 /o/N is a deterministic body of a length that depends on N, cacheable for
 an hour. /s/N is fresh for two seconds, with an ETag: a request with it in
@@ -13,8 +14,9 @@ a window, and streamed to disk); /v/N is it with Vary: Accept-Encoding;
 /x/N says it is that long and closes a third of the way. /g/N is small
 and fresh for a second, with an ETag; asked again with it, it answers
 /l/N's body, with another ETag (a revalidation that brings a large
-response). Any POST is answered 200 (so it
-invalidates, RFC 9111 4.4).
+response). /r/N is /l/N's body fresh for a second, with a strong ETag: asked
+with it in If-None-Match, a 304 (logged as such). Any POST is answered 200
+(so it invalidates, RFC 9111 4.4).
 """
 import hashlib
 import http.server
@@ -68,6 +70,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b)))
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "max-age=2")
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        if self.path.startswith("/r/"):
+            n = self.path[3:]
+            etag = '"r%s"' % n
+            if self.headers.get("If-None-Match") == etag:
+                self.record(" 304")
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "max-age=1")
+                self.end_headers()
+                return
+            self.record()
+            b = large(int(n))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "max-age=1")
             self.end_headers()
             self.wfile.write(b)
             return
@@ -134,6 +155,19 @@ def main():
         return
     if sys.argv[1] == "large":
         sys.stdout.buffer.write(large(int(sys.argv[2])))
+        return
+    if sys.argv[1] == "damage":
+        # In the second fragment (pieces of 1 MiB): the first is sent
+        # whole before the damage is found.
+        at = 1536 * 1024
+        needle = large(int(sys.argv[3]))[at : at + 4096]
+        with open(sys.argv[2], "r+b") as f:
+            data = f.read()
+            i = data.find(needle)
+            if i < 0 or data.find(needle, i + 1) != -1:
+                sys.exit("damage: /l/%s's bytes found %s in the store" % (sys.argv[3], "not" if i < 0 else "twice"))
+            f.seek(i)
+            f.write(bytes([data[i] ^ 0xFF]))
         return
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), Handler)
     srv.log = sys.argv[3]

@@ -69,6 +69,8 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     tuneMalloc(init.environ_map);
+    // Before any store opens (`tierOptions`).
+    test_no_remanifest = init.environ_map.get("BURROW_TEST_NO_REMANIFEST") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where
@@ -604,6 +606,11 @@ fn diskState(dc: *const burrow.config.Disk) ?[]const u8 {
 /// of their own with it (`disk_tier.Options.open_io`).
 var threads_io: ?Io = null;
 
+/// Tests (tools/check-disk.sh): a negative control, a large object
+/// freshened by a 304 dropped from disk, not its manifest written again
+/// (`disk_tier.Options.no_remanifest`).
+var test_no_remanifest = false;
+
 fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: []const u8) burrow.disk_tier.Options {
     return .{
         .open_io = threads_io,
@@ -615,6 +622,7 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
         .verify_bodies = dc.verify_bodies,
         .max_streamed_bytes = dc.max_streamed_bytes,
+        .no_remanifest = test_no_remanifest,
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,
         .cache_name_given = dc.name != null,
