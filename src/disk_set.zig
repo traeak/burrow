@@ -137,6 +137,13 @@ pub const DiskSet = struct {
     pub const Passed = struct {
         file: Io.File,
         limit: ?*disk.store.WriteLimits,
+        /// Its table's memfd (docs/index-size.md, step 6), if passed.
+        table: ?std.os.linux.fd_t = null,
+
+        fn close(p: Passed, io: Io) void {
+            p.file.close(io);
+            if (p.table) |fd| _ = std.os.linux.close(fd);
+        }
     };
 
     /// As `openOrInUse`, the stores `passed` holds (`passed[i]` for
@@ -160,7 +167,7 @@ pub const DiskSet = struct {
     }
 
     /// Every store frozen (`DiskTier.freeze`): nothing written from here
-    /// on, finds go on. Whether every checkpoint was written.
+    /// on. Whether every table was passed or checkpoint written.
     pub fn freeze(set: *DiskSet) bool {
         var ok = true;
         for (set.tiers) |t| ok = t.freeze() and ok;
@@ -234,7 +241,7 @@ pub const DiskSet = struct {
 
         fn run(o: *Opening) void {
             o.result = if (o.passed) |f|
-                DiskTier.openStoreFile(o.gpa, o.io, f.file, f.limit, o.opts)
+                DiskTier.openStoreFile(o.gpa, o.io, f.file, f.limit, f.table, o.opts)
             else
                 DiskTier.openStore(o.gpa, o.io, o.path, o.opts);
             o.done.store(true, .release);
@@ -291,7 +298,7 @@ pub const DiskSet = struct {
         for (passed, 0..) |*f, i| {
             if (i < ctl.passed.len) f.* = ctl.passed[i];
         }
-        defer for (passed) |f| if (f) |x| x.file.close(io);
+        defer for (passed) |f| if (f) |x| x.close(io);
 
         // The superblocks, in order (the first store's set is the set's),
         // then the stores opened at once, each on a thread of its own.

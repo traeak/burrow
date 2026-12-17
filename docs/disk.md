@@ -133,7 +133,9 @@ to serve the response), so the index holds only a hash.
   directory), for 4/5 of its slots used: 15 bytes an entry the store can
   hold, mapped and so taking memory only as it fills. A 1 TB store of
   64 KiB objects holds 16 M records, about 240 MB of table. A full bucket
-  gives up its oldest entry, a miss.
+  gives up its oldest entry, a miss. The table is a memfd, which a
+  hand-over passes to the successor with the store (docs/index-size.md,
+  step 6): it maps it instead of loading a checkpoint.
 - **Positions:** a record's position is how far the head had moved since
   the store was formatted when it was written; it only grows, and names
   the record (docs/index-size.md). The write limit `pos_limit` is the

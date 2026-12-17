@@ -507,9 +507,14 @@ cur=$next
 # old burrow from serving what the successor wrote over them. Connections
 # to the old burrow opened before the hand-over; the successor writes 8
 # MiB, past the store's end and over the oldest objects; then each of the
-# 48 is asked of the old burrow on one of those connections.
+# 48 is asked of the old burrow on one of those connections. Twice: with
+# the tables passed (docs/index-size.md, step 6), the old burrow's index
+# goes with them and its finds miss from the freeze on: all 48 come from
+# the origin; and not passed (BURROW_TEST_HANDOVER_NO_TABLE, as for a
+# store past the 64 passed), the old burrow reads its frozen store.
+overlap() { # MODE: table (the tables passed) or none (BURROW_TEST_HANDOVER_NO_TABLE)
 kill -TERM "$cur"; gone "$cur"
-"$burrow" -format-disk "$T/lap" 16M -avg-object 64K > /dev/null
+"$burrow" -format-disk "$T/lap" 16M -avg-object 64K -force > /dev/null
 cat > "$T/remap.zon" <<ZON
 .{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
    .rules = .{ .{ .name = "o", .from = "http://127.0.0.1:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} } } }
@@ -519,56 +524,65 @@ cat > "$T/burrow.zon" <<ZON
    .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 1048576,
    .disk = .{ .path = "$T/lap", .checkpoint_interval_s = 1, .verify_bodies = false, .rewrite_window_pct = 0 } }
 ZON
-start_burrow "$T/lap.out"
+if [ "$1" = none ]; then start_burrow "$T/lap-$1.out" BURROW_TEST_HANDOVER_NO_TABLE=1; else start_burrow "$T/lap-$1.out"; fi
 cur=$first
 for n in $(seq 1 48); do curl -sf -o /dev/null "http://127.0.0.1:$port/rnd/262144/$n"; done
 sleep 2
 lap_objs=$(stat_of objects)
-rm -f "$T/go"
-python3 -I "$here/overlap-reads.py" "$port" 262144 48 "$T/go" "$T/lap-stats.json" > "$T/lap-reads.txt" 2>&1 &
+rm -f "$T/go-$1"
+python3 -I "$here/overlap-reads.py" "$port" 262144 48 "$T/go-$1" "$T/lap-stats-$1.json" > "$T/lap-reads-$1.txt" 2>&1 &
 reads=$!
 pids="$pids $reads"
 i=0
-until grep -q '^connected' "$T/lap-reads.txt"; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+until grep -q '^connected' "$T/lap-reads-$1.txt"; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
 h0=$(stat_of hits) m0=$(stat_of misses)
-opened=$(grep -c 'open after' "$T/lap.out")
+opened=$(grep -c 'open after' "$T/lap-$1.out")
 usr2 "$cur"
 i=0
-until [ "$opened" -lt "$(grep -c 'open after' "$T/lap.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
-next=$(successor_of "$T/lap.out")
+until [ "$opened" -lt "$(grep -c 'open after' "$T/lap-$1.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+next=$(successor_of "$T/lap-$1.out")
 echo "$next" >> "$T/pids"
-kill -0 "$cur" 2>/dev/null && ok "overlap: the successor's tier opened while the old burrow still ran" || problem "overlap: the old burrow was gone before the successor's tier opened"
+kill -0 "$cur" 2>/dev/null && ok "overlap ($1): the successor's tier opened while the old burrow still ran" || problem "overlap ($1): the old burrow was gone before the successor's tier opened"
 for n in $(seq 101 132); do curl -sf -o /dev/null "http://127.0.0.1:$port/rnd/262144/$n"; done
 sleep 2
 # The old burrow still drains (it reads behind the successor's limits):
 # the successor does not hand over in turn.
-refused=$(grep -c 'is still draining' "$T/lap.out" || true)
+refused=$(grep -c 'is still draining' "$T/lap-$1.out" || true)
 kill -USR2 "$next"
 sleep 0.3
-[ "$refused" -lt "$(grep -c 'is still draining' "$T/lap.out" || true)" ] && ok "a successor refuses a hand-over while the burrow before it still drains" || problem "a successor handed over while the burrow before it still drained"
-touch "$T/go"
+[ "$refused" -lt "$(grep -c 'is still draining' "$T/lap-$1.out" || true)" ] && ok "overlap ($1): a successor refuses a hand-over while the burrow before it still drains" || problem "overlap ($1): a successor handed over while the burrow before it still drained"
+touch "$T/go-$1"
 wait "$reads" || true
 gone "$cur"
-lok=$(grep -c ' ok$' "$T/lap-reads.txt" || true)
-lwrong=$(grep -c ' wrong$' "$T/lap-reads.txt" || true)
-lfail=$(grep -c ' fail' "$T/lap-reads.txt" || true)
+lok=$(grep -c ' ok$' "$T/lap-reads-$1.txt" || true)
+lwrong=$(grep -c ' wrong$' "$T/lap-reads-$1.txt" || true)
+lfail=$(grep -c ' fail' "$T/lap-reads-$1.txt" || true)
 lap_stats=$(python3 -I -c '
 import json, sys
 d = [c for c in json.load(open(sys.argv[1]))["caches"] if c["name"] == ""][0]["disk"]
-print(d["hits"] - int(sys.argv[2]), d["misses"] - int(sys.argv[3]))' "$T/lap-stats.json" "$h0" "$m0" 2>/dev/null || echo "0 0")
+print(d["hits"] - int(sys.argv[2]), d["misses"] - int(sys.argv[3]))' "$T/lap-stats-$1.json" "$h0" "$m0" 2>/dev/null || echo "0 0")
 dh=${lap_stats% *} dm=${lap_stats#* }
-echo "overlap: $lap_objs objects; the old burrow answered $lok right, $lwrong wrong, $lfail failed; $dh from its disk, $dm disk misses"
-[ "$lwrong" = 0 ] && [ "$lfail" = 0 ] && [ "$lok" = 48 ] && ok "overlap: every object the old burrow served as the successor wrote its store was its own bytes ($lok)" || problem "overlap: $lwrong wrong and $lfail failed of 48: $(grep -v ' ok$' "$T/lap-reads.txt" | head -3 | tr '\n' ' ')"
-[ 1 -le "$dh" ] && [ 1 -le "$dm" ] && ok "overlap: the old burrow served hits from its frozen store ($dh), and missed those the successor wrote over ($dm)" || problem "overlap: the check did not exercise both: $dh disk hits, $dm disk misses in the old burrow"
+echo "overlap ($1): $lap_objs objects; the old burrow answered $lok right, $lwrong wrong, $lfail failed; $dh from its disk, $dm disk misses"
+[ "$lwrong" = 0 ] && [ "$lfail" = 0 ] && [ "$lok" = 48 ] && ok "overlap ($1): every object the old burrow served as the successor wrote its store was its own bytes ($lok)" || problem "overlap ($1): $lwrong wrong and $lfail failed of 48: $(grep -v ' ok$' "$T/lap-reads-$1.txt" | head -3 | tr '\n' ' ')"
+if [ "$1" = none ]; then
+    [ 1 -le "$dh" ] && [ 1 -le "$dm" ] && ok "overlap ($1): the old burrow served hits from its frozen store ($dh), and missed those the successor wrote over ($dm)" || problem "overlap ($1): the check did not exercise both: $dh disk hits, $dm disk misses in the old burrow"
+else
+    [ "$dh" = 0 ] && ok "overlap ($1): the table passed, the old burrow found nothing in its store ($dm disk misses), and fetched all 48 again" || problem "overlap ($1): the table passed, the old burrow still found $dh in its store"
+fi
 cur=$next
+}
+overlap table
+# The control of the table's run: with the tables not passed, the old
+# burrow finds keys in its frozen store (and the limits are checked).
+overlap none
 # Once it has ended, the successor hands over.
 sleep 0.2
-was=$(handed_over "$T/lap.out")
+was=$(handed_over "$T/lap-none.out")
 usr2 "$cur"
 i=0
-until [ "$was" -lt "$(handed_over "$T/lap.out")" ]; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
-[ "$was" -lt "$(handed_over "$T/lap.out")" ] && ok "once the burrow before it ended, the successor hands over" || problem "the successor did not hand over once the burrow before it ended"
-next=$(successor_of "$T/lap.out")
+until [ "$was" -lt "$(handed_over "$T/lap-none.out")" ]; do i=$((i + 1)); [ $i -lt 500 ] || break; sleep 0.01; done
+[ "$was" -lt "$(handed_over "$T/lap-none.out")" ] && ok "once the burrow before it ended, the successor hands over" || problem "the successor did not hand over once the burrow before it ended"
+next=$(successor_of "$T/lap-none.out")
 echo "$next" >> "$T/pids"
 gone "$cur"
 cur=$next
@@ -605,6 +619,39 @@ keep_after_freeze() { # KEY [ENV]: 0 if the successor went to the origin
 }
 if keep_after_freeze 1; then ok "a keep on the old burrow after the freeze: the successor fetched the key again"; else problem "a keep on the old burrow after the freeze: the successor served the stores' older copy"; fi
 if keep_after_freeze 2 BURROW_TEST_HANDOVER_NO_FORWARD=1; then problem "control: without forwarding, the successor still fetched the key again: the check does not see it"; else ok "control: without forwarding, the successor served the stores' older copy"; fi
+
+# --- the table passed with the stores (docs/index-size.md, step 6) ------
+# Objects stored, then a hand-over: the successor maps the table the old
+# burrow passed, loads no checkpoint, and serves them from disk. Control:
+# the stores passed without their tables (BURROW_TEST_HANDOVER_NO_TABLE):
+# the successor loads the freeze's checkpoint.
+table_passed() { # NAME [ENV]: 0 if the successor took the table; its open line in $T/t-NAME.line
+    kill -TERM "$cur"; gone "$cur"
+    start_burrow "$T/t-$1.out" ${2:-}
+    cur=$first
+    for j in 1 2 3 4 5 6 7 8; do curl -sf -o /dev/null "http://127.0.0.1:$port/p/tp/$1/$j"; done
+    sleep 1.5
+    opened=$(grep -c 'open after' "$T/t-$1.out")
+    usr2 "$cur"
+    i=0
+    until [ "$opened" -lt "$(grep -c 'open after' "$T/t-$1.out")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+    next=$(successor_of "$T/t-$1.out")
+    echo "$next" >> "$T/pids"
+    gone "$cur"
+    cur=$next
+    before=$(gets "/p/tp/$1/1")
+    h0=$(stat_of hits)
+    for j in 1 2 3 4 5 6 7 8; do curl -sf -o /dev/null "http://127.0.0.1:$port/p/tp/$1/$j"; done
+    sleep 0.3
+    t_hits=$(($(stat_of hits) - h0))
+    [ "$before" = "$(gets "/p/tp/$1/1")" ] || t_hits=0
+    grep "^burrow: disk '" "$T/t-$1.out" | tail -n 1 > "$T/t-$1.line"
+    grep -q '; table passed' "$T/t-$1.line"
+}
+if table_passed 1; then ok "the successor took the table passed: $(sed 's/.*object(s); //' "$T/t-1.line")"; else problem "the successor did not take the table passed: $(cat "$T/t-1.line")"; fi
+[ 8 -le "$t_hits" ] && ok "and served all 8 objects from disk" || problem "the successor served $t_hits of 8 objects from disk"
+if table_passed 2 BURROW_TEST_HANDOVER_NO_TABLE=1; then problem "control: without the tables passed, the successor still took one: the check does not see it"; else ok "control: without the tables passed, the successor loaded a checkpoint: $(sed 's/.*object(s); //' "$T/t-2.line")"; fi
+[ 8 -le "$t_hits" ] && ok "and served all 8 objects from disk" || problem "the successor served $t_hits of 8 objects from disk"
 
 # Every burrow that ended checked its memory (a debug build).
 if grep -l 'leaked' "$T"/*.out; then problem "a burrow leaked memory: $(grep -h -m1 -A3 leaked "$T"/*.out | grep src/ | head -3)"; else ok "no burrow leaked memory"; fi

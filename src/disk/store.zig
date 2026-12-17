@@ -280,6 +280,18 @@ pub const Crash = enum {
 pub const Hooks = struct {
     /// Readers skip the check after reading (a negative control).
     skip_recheck: bool = false,
+    /// A store that passed its table goes on using it (a negative control,
+    /// docs/index-size.md, step 6).
+    keep_passed_table: bool = false,
+    /// A table passed is taken whatever its seal says (a negative control).
+    no_seal_check: bool = false,
+    /// A table taken keeps its seal (a negative control): a later open of
+    /// it takes the seal again.
+    keep_seal: bool = false,
+    /// A table taken leaves a gap in the seqs, as `recover` does, without
+    /// the checkpoint that goes with it (a negative control): a crash before
+    /// the next checkpoint loses what was written since.
+    seq_gap_on_pass: bool = false,
     /// Readers skip the header CRC and key checks (a negative control).
     skip_header_check: bool = false,
     /// The writer moves the write limit after writing, not before (a
@@ -352,8 +364,11 @@ pub const Hooks = struct {
 /// What opening a store found.
 pub const Recovery = struct {
     /// The checkpoint replay started from; 0 when neither checked and the
-    /// store started over.
+    /// store started over. With `passed`, the newest on disk.
     gen: u64 = 0,
+    /// The table was the one the burrow handing over passed (`Seal`):
+    /// replay started from its seal, and nothing was loaded.
+    passed: bool = false,
     /// Records replayed after it, pads included, and how far they took the
     /// head (a pad: to the end of the log).
     replayed: u64 = 0,
@@ -412,6 +427,63 @@ pub const OpenOptions = struct {
     /// one among them (at most `max_open_threads`): plain threads, CPU
     /// work only.
     threads: u16 = 1,
+    /// The memfd of the table the burrow handing over passed with the
+    /// store (docs/index-size.md, step 6), which the open owns: mapped
+    /// instead of a checkpoint loaded if its seal checks (`Seal`), else
+    /// closed untouched.
+    table_fd: ?std.os.linux.fd_t = null,
+};
+
+/// What a burrow handing a store over writes in the first page of the
+/// table it passes (`Store.passTable`, docs/index-size.md, step 6): the
+/// store as the table stands, so that the successor goes on from it as
+/// from a checkpoint, with nothing to load. Its successor clears it as it
+/// takes it: a seal is taken once.
+pub const Seal = extern struct {
+    magic: [8]u8 = magic_v,
+    version: u32 = version_v,
+    /// Over the seal with this field zero.
+    crc: u32 = 0,
+    store_id: format.StoreId,
+    buckets: u64,
+    head: u64,
+    next_seq: u64,
+    pos: u64,
+    pos_limit: u64,
+    /// The newest checkpoint on disk, and `pos` when it began: a crash of
+    /// the successor before its own recovers from it.
+    ckpt_gen: u64,
+    ckpt_pos: u64,
+    used: u64,
+    swept: u64,
+
+    pub const magic_v = "burrowTS".*;
+    /// Two builds read it: a layout of another version is refused.
+    pub const version_v: u32 = 1;
+
+    comptime {
+        std.debug.assert(@sizeOf(Seal) <= table_mod.page_len);
+    }
+
+    fn sum(s: Seal) u32 {
+        var c = s;
+        c.crc = 0;
+        return format.Crc.hash(std.mem.asBytes(&c));
+    }
+
+    fn write(s: Seal, page: []u8) void {
+        var c = s;
+        c.crc = c.sum();
+        @memcpy(page[0..@sizeOf(Seal)], std.mem.asBytes(&c));
+    }
+
+    /// The seal in `page`, if one is there whole.
+    fn read(page: []const u8) ?Seal {
+        var c: Seal = undefined;
+        @memcpy(std.mem.asBytes(&c), page[0..@sizeOf(Seal)]);
+        if (!std.mem.eql(u8, &c.magic, &magic_v) or c.version != version_v or c.crc != c.sum()) return null;
+        return c;
+    }
 };
 
 /// A store's write limits, as one burrow publishes them to another across
@@ -466,6 +538,14 @@ pub const Store = struct {
     refused: std.atomic.Value(u64) = .init(0),
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
+    /// The table's memfd was passed to a successor (docs/index-size.md,
+    /// step 6): a freeze passes the table (`passTable`) instead of writing
+    /// a checkpoint.
+    pass_table: bool = false,
+    /// `passTable` let the table go: the one here is empty, and the
+    /// successor writes the store: a checkpoint or a record from here is
+    /// refused (`error.TablePassed`). Under `write_lock` and `lock`.
+    table_passed: bool = false,
     /// `OpenOptions.publish_limit`.
     publish_limit: ?*WriteLimits = null,
     /// Another burrow's write limits for this store, which it writes now
@@ -506,15 +586,37 @@ pub const Store = struct {
     /// failure too.
     pub fn openFile(gpa: std.mem.Allocator, io: Io, file: Io.File, opts: OpenOptions) OpenError!Store {
         errdefer file.close(io);
+        var table_fd = opts.table_fd;
+        errdefer if (table_fd) |fd| {
+            _ = std.os.linux.close(fd);
+        };
         var b: [block]u8 = undefined;
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
         const sb = try Superblock.decode(&b);
         if (try storeLength(io, file) < sb.size) return error.Truncated;
-        // Mapped, not allocated: what it takes grows as it fills.
-        const table = Table.init(sb.max_entries, sb.log_start, sb.logLen()) catch return error.OutOfMemory;
+        var seal: ?Seal = null;
+        // The table passed, if its seal checks; else this store's own,
+        // mapped, not allocated: what it takes grows as it fills.
+        const table = passed: {
+            const fd = table_fd orelse break :passed null;
+            var t = Table.adopt(fd, Table.bucketsFor(sb.max_entries), sb.log_start, sb.logLen()) orelse break :passed null;
+            table_fd = null; // the table's, closed with it
+            seal = Seal.read(t.page);
+            if (seal) |c| if (!std.mem.eql(u8, &c.store_id, &sb.store_id) or c.buckets != t.buckets.len) {
+                seal = null;
+            };
+            if (seal == null and !opts.hooks.no_seal_check) {
+                t.deinit();
+                break :passed null;
+            }
+            if (!opts.hooks.keep_seal) @memset(t.page[0..@sizeOf(Seal)], 0);
+            break :passed t;
+        } orelse Table.init(sb.max_entries, sb.log_start, sb.logLen()) catch return error.OutOfMemory;
+        if (table_fd) |fd| _ = std.os.linux.close(fd);
+        table_fd = null;
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit, .threads = @max(1, opts.threads), .table = table };
         errdefer s.freeMemory();
-        try s.recover();
+        if (seal) |c| try s.goOn(c) else try s.recover();
         s.publish(s.pos_limit.load(.acquire));
         return s;
     }
@@ -586,7 +688,9 @@ pub const Store = struct {
 
     // ------------------------------------------------------------ writing
 
-    pub const PutError = error{ TooLarge, OutOfMemory, Crashed } || Io.File.WritePositionalError || Io.File.SyncError;
+    /// `TablePassed`: the table was passed to a successor (`passTable`),
+    /// which writes the store now.
+    pub const PutError = error{ TooLarge, OutOfMemory, Crashed, TablePassed } || Io.File.WritePositionalError || Io.File.SyncError;
 
     /// Writes `key`'s object at the head, replacing any older record of
     /// it. Returns its record's position. One writer at a time.
@@ -603,6 +707,7 @@ pub const Store = struct {
         defer s.gpa.free(meta_bytes);
         s.write_lock.lockUncancelable(s.io);
         defer s.write_lock.unlock(s.io);
+        if (s.table_passed) return error.TablePassed;
 
         const probe: Header = .{ .kind = .object, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = body.len };
         const n = probe.recordLen();
@@ -776,6 +881,7 @@ pub const Store = struct {
         defer s.gpa.free(meta_bytes);
         s.write_lock.lockUncancelable(s.io);
         defer s.write_lock.unlock(s.io);
+        if (s.table_passed) return error.TablePassed;
         const probe: Header = .{ .kind = .update, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = ref.len, .body_crc = ref.crc, .body_seq = ref.seq, .body_off = ref.off, .body_at = ref.at };
         const n = probe.recordLen();
         if (n > s.sb.logLen() / 2 or probe.prefixLen() > max_prefix) return error.TooLarge;
@@ -813,6 +919,7 @@ pub const Store = struct {
     pub fn putTombstone(s: *Store, key: []const u8) PutError!u64 {
         s.write_lock.lockUncancelable(s.io);
         defer s.write_lock.unlock(s.io);
+        if (s.table_passed) return error.TablePassed;
         const probe: Header = .{ .kind = .tombstone, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = 0, .body_len = 0 };
         const n = probe.recordLen();
         if (probe.prefixLen() > max_prefix) return error.TooLarge;
@@ -939,7 +1046,7 @@ pub const Store = struct {
 
     // -------------------------------------------------------- checkpoints
 
-    pub const CheckpointError = error{ OutOfMemory, Crashed } || Io.File.WritePositionalError || Io.File.SyncError;
+    pub const CheckpointError = error{ OutOfMemory, Crashed, TablePassed } || Io.File.WritePositionalError || Io.File.SyncError;
 
     /// Buckets a checkpoint writes at once (1 MiB), and copies per hold of
     /// `lock` unless `Hooks.ckpt_hold_buckets` says fewer.
@@ -964,6 +1071,7 @@ pub const Store = struct {
     pub fn checkpoint(s: *Store) CheckpointError!void {
         s.ckpt_lock.lockUncancelable(s.io);
         defer s.ckpt_lock.unlock(s.io);
+        if (s.table_passed) return error.TablePassed;
         const n = s.table.buckets.len;
         const per_write: usize = @min(n, ckpt_write_buckets);
         if (s.ckpt_buf == null) s.ckpt_buf = try s.gpa.alignedAlloc(u8, .fromByteUnits(block), per_write * @sizeOf(table_mod.Bucket));
@@ -1162,9 +1270,85 @@ pub const Store = struct {
         // used again: a record written over the one that stopped replay
         // must not be followed, at the next replay, by one of them.
         if (!s.hooks.no_seq_gap) s.next_seq += s.sb.logLen() / block + 1;
-        try s.checkpoint();
+        try s.openCheckpoint();
         times.checkpoint_us = sinceUs(s.io, &t);
         s.recovery.times = times;
+    }
+
+    /// The store as the seal of the table passed has it (docs/index-size.md,
+    /// step 6), then the records after its head, if any (none, after a
+    /// freeze). Nothing is loaded, and with nothing replayed nothing
+    /// written: the seqs go on from the seal's (no gap), so that a crash
+    /// before this store's first checkpoint replays from the newest on
+    /// disk through the records of both burrows.
+    fn goOn(s: *Store, c: Seal) !void {
+        var t = Io.Clock.awake.now(s.io);
+        var times: Recovery.Times = .{};
+        s.head = if (c.head == s.sb.log_end) s.sb.log_start else c.head;
+        s.next_seq = c.next_seq;
+        s.pos = c.pos;
+        s.pos_limit.store(c.pos_limit, .release);
+        s.ckpt_gen = c.ckpt_gen;
+        s.ckpt_pos = c.ckpt_pos;
+        s.table.used = @intCast(c.used);
+        s.table.swept = @intCast(c.swept);
+        s.recovery = .{ .gen = c.ckpt_gen, .passed = true };
+        times.load_us = sinceUs(s.io, &t);
+        try s.replay();
+        times.replay_us = sinceUs(s.io, &t);
+        if (s.hooks.seq_gap_on_pass) s.next_seq += s.sb.logLen() / block + 1;
+        if (s.recovery.replayed != 0) {
+            // As `recover`.
+            if (!s.hooks.no_seq_gap) s.next_seq += s.sb.logLen() / block + 1;
+            try s.openCheckpoint();
+        }
+        times.checkpoint_us = sinceUs(s.io, &t);
+        s.recovery.times = times;
+    }
+
+    /// Passes the table to the burrow this store is handed over to
+    /// (docs/index-size.md, step 6), for a store frozen (nothing written
+    /// from here): the seal written in the table's first page, and this
+    /// store's table from here an empty one, so that nothing here reads or
+    /// writes the one passed, which the successor writes once it takes it.
+    /// Its finds miss from here; reads begun go on, checked against the
+    /// successor's limits. False if the table has no memfd, or no empty
+    /// one could be made: the caller writes a checkpoint instead.
+    pub fn passTable(s: *Store) bool {
+        s.write_lock.lockUncancelable(s.io);
+        defer s.write_lock.unlock(s.io);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.table.fd == null) return false;
+        var empty = Table.initBuckets(table_mod.buckets_per_block, s.sb.log_start, s.sb.logLen()) catch return false;
+        (Seal{
+            .store_id = s.sb.store_id,
+            .buckets = s.table.buckets.len,
+            .head = s.head,
+            .next_seq = s.next_seq,
+            .pos = s.pos,
+            .pos_limit = s.pos_limit.load(.acquire),
+            .ckpt_gen = s.ckpt_gen,
+            .ckpt_pos = s.ckpt_pos,
+            .used = s.table.used,
+            .swept = s.table.swept,
+        }).write(s.table.page);
+        if (s.hooks.keep_passed_table) {
+            empty.deinit();
+            return true;
+        }
+        s.table.deinit();
+        s.table = empty;
+        s.table_passed = true;
+        return true;
+    }
+
+    /// The checkpoint an open writes: the table is this store's.
+    fn openCheckpoint(s: *Store) !void {
+        s.checkpoint() catch |err| switch (err) {
+            error.TablePassed => unreachable,
+            else => |e| return e,
+        };
     }
 
     /// Microseconds since `t`, which moves to now.
@@ -1838,6 +2022,197 @@ test "across a hand-over, the successor's positions are the first burrow's" {
         if (!control) try testing.expect(held.items.len * 10 < over);
         try testing.expectEqual(control, 0 < wrong);
     }
+}
+
+// docs/index-size.md, step 6: the table passed with its store.
+
+fn dupFd(fd: std.os.linux.fd_t) !std.os.linux.fd_t {
+    const rc = std.os.linux.dup(fd);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    return @intCast(rc);
+}
+
+fn fileOf(fd: std.os.linux.fd_t) Io.File {
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+/// A table's memory, its page and its buckets.
+fn tableMemory(t: *const Table) []const u8 {
+    const p: [*]const u8 = @ptrCast(t.page);
+    return p[0 .. table_mod.page_len + t.buckets.len * @sizeOf(table_mod.Bucket)];
+}
+
+/// Stores, updates of some and tombstones for others, under `prefix`:
+/// the keys' count.
+fn passFill(s: *Store, prefix: []const u8, n: usize, seed: u64) !usize {
+    var key_buf: [64]u8 = undefined;
+    const body: [3000]u8 = @splat('p');
+    var r: std.Random.DefaultPrng = .init(seed);
+    for (0..n) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "GET http://{s}/{d}", .{ prefix, i });
+        _ = try s.put(key, testMeta(200), body[0..r.random().uintLessThan(usize, body.len)]);
+    }
+    for (0..n) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "GET http://{s}/{d}", .{ prefix, i });
+        switch (r.random().uintLessThan(u8, 6)) {
+            0 => _ = try s.putTombstone(key),
+            1 => _ = try s.put(key, testMeta(203), body[0..r.random().uintLessThan(usize, body.len)]),
+            else => {},
+        }
+    }
+    return n;
+}
+
+fn passKey(buf: []u8, prefix: []const u8, i: usize) ![]const u8 {
+    return std.fmt.bufPrint(buf, "GET http://{s}/{d}", .{ prefix, i });
+}
+
+test "a table passed with its store: nothing loaded or replayed, every entry as it was, and a crash later recovers from disk" {
+    // The successor maps the table and goes on from its seal; it writes no
+    // checkpoint, so its seqs must follow the seal's for a crash before its
+    // first to replay through both burrows' records. Control: a seq gap as
+    // `recover` leaves (`seq_gap_on_pass`): what the successor wrote is
+    // lost.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        var key_buf: [64]u8 = undefined;
+        const n = try passFill(&t.store, "a", 300, 1);
+        // The entries as the store has them, frozen.
+        var want: [300]?Placed = undefined;
+        for (&want, 0..) |*w, i| w.* = t.store.lookup(try passKey(&key_buf, "a", i));
+        const gen = t.store.ckpt_gen;
+        const tfd = try dupFd(t.store.table.fd.?);
+        t.store.pass_table = true;
+        try testing.expect(t.store.passTable());
+        var next = try Store.openFile(gpa, testing.io, fileOf(try dupFd(t.store.file.handle)), .{ .table_fd = tfd, .hooks = .{ .seq_gap_on_pass = control } });
+        {
+            errdefer next.close();
+            try testing.expect(next.recovery.passed);
+            try testing.expectEqual(0, next.recovery.replayed);
+            // Nothing written: the newest checkpoint on disk is the first
+            // burrow's.
+            try testing.expectEqual(gen, next.ckpt_gen);
+            try testing.expectEqual(gen, try next.checkpointGen(if (gen % 2 == 1) next.sb.checkpoint_a else next.sb.checkpoint_b) orelse 0);
+            for (want[0..n], 0..) |w, i| {
+                const got = next.lookup(try passKey(&key_buf, "a", i));
+                try testing.expect(std.meta.eql(w, got));
+                // The first burrow finds nothing now.
+                try testing.expectEqual(null, t.store.lookup(try passKey(&key_buf, "a", i)));
+            }
+            _ = try passFill(&next, "b", 200, 2);
+        }
+        var had: [200]?Placed = undefined;
+        for (&had, 0..) |*w, i| w.* = next.lookup(try passKey(&key_buf, "b", i));
+        // A crash: closed with no checkpoint.
+        next.close();
+        var again = try Store.openFile(gpa, testing.io, fileOf(try dupFd(t.store.file.handle)), .{});
+        defer again.close();
+        try testing.expect(!again.recovery.passed);
+        // The first burrow's entries, from its checkpoint and replay.
+        for (want[0..n], 0..) |w, i| {
+            const got = again.lookup(try passKey(&key_buf, "a", i));
+            try testing.expectEqual(w == null, got == null);
+            if (w) |x| try testing.expect(got.?.off == x.off and got.?.pos == x.pos);
+        }
+        var lost: usize = 0;
+        for (had, 0..) |w, i| {
+            const got = again.lookup(try passKey(&key_buf, "b", i));
+            if (w == null) continue;
+            // Replay files a record anew: what it finds is the same record.
+            if (got == null or got.?.off != w.?.off or got.?.pos != w.?.pos) lost += 1;
+        }
+        try testing.expectEqual(control, 0 < lost);
+    }
+}
+
+test "a store that passed its table finds nothing, and leaves the table passed as it was" {
+    // Control: it goes on using it (`keep_passed_table`).
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks.keep_passed_table = control;
+        var key_buf: [64]u8 = undefined;
+        const n = try passFill(&t.store, "a", 300, 3);
+        // The successor's view of it.
+        var view = Table.adopt(try dupFd(t.store.table.fd.?), t.store.table.buckets.len, t.store.sb.log_start, t.store.sb.logLen()).?;
+        defer view.deinit();
+        try testing.expect(t.store.passTable());
+        const before = try testing.allocator.dupe(u8, tableMemory(&view));
+        defer testing.allocator.free(before);
+        var found: usize = 0;
+        for (0..n) |i| {
+            const key = try passKey(&key_buf, "a", i);
+            found += @intFromBool(t.store.lookup(key) != null);
+            if (i % 3 == 0) _ = t.store.take(key);
+            if (i % 3 == 1) t.store.remove(key);
+        }
+        _ = try t.store.retain(null);
+        if (!control) {
+            try testing.expectError(error.TablePassed, t.store.checkpoint());
+            try testing.expectError(error.TablePassed, t.store.put("GET http://a/new", testMeta(200), "x"));
+            try testing.expectError(error.TablePassed, t.store.putTombstone("GET http://a/1"));
+        }
+        try testing.expectEqual(control, 0 < found);
+        try testing.expectEqual(!control, std.mem.eql(u8, before, tableMemory(&view)));
+    }
+}
+
+test "a table passed is taken once, and only with a seal of its store: else the checkpoint is loaded and the table left as it was" {
+    const gpa = testing.allocator;
+    var key_buf: [64]u8 = undefined;
+    // Taken, then passed again without a new seal (a freeze that wrote a
+    // checkpoint instead): the second open loads the checkpoint. Control:
+    // the seal kept (`keep_seal`), the second open takes it, and goes on
+    // from the first burrow's head, behind what the second wrote.
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        _ = try passFill(&t.store, "a", 200, 4);
+        const tfd = try dupFd(t.store.table.fd.?);
+        try testing.expect(t.store.passTable());
+        var next = try Store.openFile(gpa, testing.io, fileOf(try dupFd(t.store.file.handle)), .{ .table_fd = tfd, .hooks = .{ .keep_seal = control } });
+        try testing.expect(next.recovery.passed);
+        _ = try passFill(&next, "b", 100, 5);
+        try next.checkpoint();
+        const tfd2 = try dupFd(next.table.fd.?);
+        next.close();
+        var third = try Store.openFile(gpa, testing.io, fileOf(try dupFd(t.store.file.handle)), .{ .table_fd = tfd2 });
+        defer third.close();
+        try testing.expectEqual(control, third.recovery.passed);
+    }
+    // Not taken, the checkpoint loaded, and the table not touched by the
+    // open or what it writes: a table with no seal (the store still uses
+    // it), another store's, one whose seal fails its CRC, one of another
+    // size. Control: taken whatever the seal (`no_seal_check`), and changed
+    // (the size is checked either way).
+    const Case = enum { no_seal, other_store, bad_crc, other_size };
+    for ([_]bool{ false, true }) |control| for (std.enums.values(Case)) |case| {
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        _ = try passFill(&t.store, "a", 200, 6);
+        var want: [200]?Placed = undefined;
+        for (&want, 0..) |*w, i| w.* = t.store.lookup(try passKey(&key_buf, "a", i));
+        var o = try T.init(if (case == .other_size) 16 << 20 else 8 << 20, 4096);
+        defer o.deinit();
+        _ = try passFill(&o.store, "o", 50, 8);
+        const from = if (case == .no_seal or case == .bad_crc) &t.store else &o.store;
+        const buckets = from.table.buckets.len;
+        const tfd = try dupFd(from.table.fd.?);
+        if (case != .no_seal) try testing.expect(from.passTable());
+        var view = Table.adopt(try dupFd(tfd), buckets, t.store.sb.log_start, t.store.sb.logLen()).?;
+        defer view.deinit();
+        if (case == .bad_crc) view.page[20] ^= 1;
+        const before = try gpa.dupe(u8, tableMemory(&view));
+        defer gpa.free(before);
+        var opened = try Store.openFile(gpa, testing.io, fileOf(try dupFd(t.store.file.handle)), .{ .table_fd = tfd, .hooks = .{ .no_seal_check = control } });
+        defer opened.close();
+        try testing.expect(!opened.recovery.passed);
+        _ = try passFill(&opened, "c", 50, 9);
+        for (want, 0..) |w, i| try testing.expect(std.meta.eql(w, opened.lookup(try passKey(&key_buf, "a", i))));
+        try testing.expectEqual(!control or case == .other_size, std.mem.eql(u8, before, tableMemory(&view)));
+    };
 }
 
 // The model: the last body stored under each key, and every store in

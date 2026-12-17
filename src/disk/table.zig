@@ -16,6 +16,10 @@
 //! 2% when every object is the size the store was formatted for
 //! (docs/index-size.md has the figures).
 //!
+//! The table lives in a memfd (step 6), behind a page for a seal: a
+//! burrow handing its stores over passes it to its successor, which maps
+//! it instead of loading a checkpoint.
+//!
 //! A position is rebuilt from a lap modulo 4, so an entry left four laps
 //! after it died would pass for a live one: `sweepTo` clears the dead, the
 //! whole table once a lap.
@@ -29,6 +33,9 @@ const block = format.block;
 const Crc = format.Crc;
 
 pub const KeyHash = u128;
+
+/// The page before the buckets in a table's memory (`Table.page`).
+pub const page_len = 4096;
 
 pub const slots_per_bucket = 21;
 
@@ -159,6 +166,12 @@ pub const Entry = struct {
 
 pub const Table = struct {
     buckets: []Bucket,
+    /// The memfd the table lives in (docs/index-size.md, step 6): a page
+    /// (`page`, for the seal a burrow handing the table over writes),
+    /// then the buckets. Null where no memfd could be made: anonymous
+    /// memory, which cannot be passed.
+    fd: ?linux.fd_t = null,
+    page: *align(page_len) [page_len]u8,
     log_start: u64,
     log_len: u64,
     /// The next bucket the sweep clears (`sweepTo`).
@@ -197,15 +210,51 @@ pub const Table = struct {
     }
 
     pub fn initBuckets(n: u64, log_start: u64, log_len: u64) Error!Table {
-        const len = n * @sizeOf(Bucket);
+        const len = mappedLen(n);
+        const rc = linux.memfd_create("burrow-table", linux.MFD.CLOEXEC);
+        if (linux.errno(rc) == .SUCCESS) {
+            const fd: linux.fd_t = @intCast(rc);
+            if (linux.errno(linux.ftruncate(fd, @intCast(len))) == .SUCCESS) {
+                if (mapShared(fd, n, log_start, log_len)) |t| return t;
+            }
+            _ = linux.close(fd);
+        }
         const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
         if (linux.errno(addr) != .SUCCESS) return error.OutOfMemory;
-        const p: [*]Bucket = @ptrFromInt(addr);
-        return .{ .buckets = p[0..n], .log_start = log_start, .log_len = log_len };
+        return at(addr, null, n, log_start, log_len);
+    }
+
+    /// The table of `n` buckets in the memfd `fd` (another burrow's,
+    /// passed), mapped as it is: null if the memfd is not of that size.
+    /// The table owns `fd` once it is returned; else the caller does.
+    pub fn adopt(fd: linux.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+        const size = linux.lseek(fd, 0, linux.SEEK.END);
+        if (linux.errno(size) != .SUCCESS or size != mappedLen(n)) return null;
+        return mapShared(fd, n, log_start, log_len);
+    }
+
+    fn mappedLen(n: u64) u64 {
+        return page_len + n * @sizeOf(Bucket);
+    }
+
+    fn mapShared(fd: linux.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+        const len = mappedLen(n);
+        const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(addr) != .SUCCESS) return null;
+        // Huge pages where the system gives them to shared memory
+        // (`shmem_enabled`: advise): a table is read at random.
+        _ = linux.madvise(@ptrFromInt(addr), len, linux.MADV.HUGEPAGE);
+        return at(addr, fd, n, log_start, log_len);
+    }
+
+    fn at(addr: usize, fd: ?linux.fd_t, n: u64, log_start: u64, log_len: u64) Table {
+        const p: [*]Bucket = @ptrFromInt(addr + page_len);
+        return .{ .buckets = p[0..n], .fd = fd, .page = @ptrFromInt(addr), .log_start = log_start, .log_len = log_len };
     }
 
     pub fn deinit(t: *Table) void {
-        _ = linux.munmap(@ptrCast(t.buckets.ptr), t.buckets.len * @sizeOf(Bucket));
+        _ = linux.munmap(@ptrCast(t.page), mappedLen(t.buckets.len));
+        if (t.fd) |fd| _ = linux.close(fd);
         t.* = undefined;
     }
 

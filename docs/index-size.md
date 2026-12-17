@@ -1,7 +1,7 @@
 # A smaller index for large stores
 
-Status: steps 1 to 5C built (the table is the index, and the
-checkpoint); 6 and 7 planned. Written for the target hardware: 64- or
+Status: steps 1 to 6 built (the table is the index and the checkpoint,
+and a hand-over passes it); 7 planned. Written for the target hardware: 64- or
 128-core EPYC, 512 GB to 1 TB of RAM, 12 or more 14 TB NVMe drives,
 400 Gb/s Ethernet. A lost index entry (a miss, never a wrong object) is
 acceptable; the average object size there is still to be measured on
@@ -165,6 +165,10 @@ whole directory of a changed stripe.
   only. ATS's `CacheShm` does the same for a restart of one process.
 - After a crash, or if anything does not check out, the open reads the
   checkpoint and replays, as now.
+- (Built as step 6, below. The old burrow writes no checkpoint at the
+  freeze either: the seal is the checkpoint, in memory. Its finds miss
+  from the freeze on, as a second view of the table would need it
+  unchanged.)
 
 ### Larger objects on disk
 
@@ -429,7 +433,70 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      both damaged, the store starts over and all 40 come from the
      origin). The open's log line gives its parts as load, replay and
      checkpoint (no index or sort).
-6. **The table in a memfd**, passed at handover.
+6. **The table in a memfd**, passed at handover (built). Each table
+   is a memfd (`Table.initBuckets`, `MAP_SHARED`, `MADV_HUGEPAGE`;
+   anonymous memory if none can be made), a page for a seal, then the
+   buckets. At SIGUSR2 the old burrow passes each store's memfd beside
+   its file (`BURROW_HANDOVER_STORES` lines are `FD\tSLOT\tTABLE\tPATH`;
+   the fds start at 256, out of the way of the 149 a child can be
+   given). Its freeze then seals the table (`Store.passTable`: head,
+   next seq, position, write limit, the newest checkpoint's generation
+   and position, slots used, the sweep's place, a CRC, a layout version
+   for the next build) and swaps in an empty table of its own, instead of
+   writing a checkpoint: from then on it never reads or writes the table
+   passed, and its finds miss (reads begun go on, behind the successor's
+   limits); its checkpoints and records are refused (`TablePassed`). A
+   find that misses there goes to the parent, and what it keeps is
+   forwarded to the successor as a drop (step 4), which drops its copy:
+   requests in flight at the freeze cost a fetch each. The successor maps the memfd (`Table.adopt`: its size must
+   be the store's table) and takes the seal if it checks and is for the
+   store; it clears the seal (taken once) and goes on from it
+   (`Store.goOn`): nothing loaded, replay from the seal's head (nothing,
+   after a freeze), no checkpoint and no seq gap, so that a crash before
+   its first checkpoint replays from the newest on disk through both
+   burrows' records (until the successor's first periodic checkpoint, a
+   crash replays from the old burrow's last one: up to about two
+   intervals of records). A table without a seal that checks is closed
+   untouched, and the checkpoint loaded, as before; so are stores past
+   the 64 passed, and `BURROW_TEST_HANDOVER_NO_TABLE` (a test switch)
+   passes none. The open's log line ends "table passed". The env line
+   changed shape: a burrow built before this step cannot hand over to
+   one after it, or back (the successor refuses the line and exits, and
+   the old burrow goes on; burrow has no upgrade paths).
+   Tests, in `store.zig`: a table passed opens with nothing loaded or
+   replayed and no checkpoint written, every entry as the old store had
+   it, and a crash before the successor's first checkpoint recovers what
+   it wrote (control, `seq_gap_on_pass`: a gap as `recover` leaves, and
+   what the successor wrote is lost); the store that passed its table
+   finds nothing, refuses checkpoints and records, and its lookups,
+   takes, removes and `retain` leave the memfd's bytes as they were
+   (control, `keep_passed_table`: found, and changed); a crash after
+   keeps the first burrow's entries too; a seal is taken once (control,
+   `keep_seal`: a later open takes it again); a table with no seal,
+   another store's, one whose seal fails its CRC, or one of another size
+   is not taken, and neither the open nor what it writes changes it
+   (control, `no_seal_check`: changed, but for the size, checked
+   either way). tools/check-handover.sh: objects stored,
+   a hand-over, the successor's open line says "table passed" (load 0,
+   replay 0, checkpoint 0) and it serves all 8 from disk without the
+   origin (control, `BURROW_TEST_HANDOVER_NO_TABLE`: it loads the
+   freeze's checkpoint). Its overlap section, which has the old burrow
+   asked for 48 keys on connections opened before the hand-over, runs
+   twice: tables passed, all 48 right and none from its disk (0 hits,
+   48 misses, fetched again); and not passed, as for a store past the 64
+   passed, its control: 30 from its frozen store, 18 missed where the
+   successor wrote over them, none wrong.
+   Measured on this machine (ReleaseFast, a 200 GiB store file formatted
+   for 4 KiB objects: 52 million entries, an 800 MB table, empty), SIGUSR2
+   to the successor's tier open: 111 and 123 ms with the table passed,
+   1668 and 1670 ms without (the freeze's checkpoint, then the
+   successor's load, 350 ms, and its checkpoint, 600 ms). A table's size
+   is fixed by the format, so a full one costs the same; at a 40 GB table
+   (14 TB at 4 KiB) that would be about 80 s without (extrapolated, not
+   measured), and no more than the mapping with. Not measured: lookups in shared memory. Shared memory
+   gets huge pages only where `shmem_enabled` allows them (`advise` or
+   `always`; it is `never` here, and anonymous memory was not
+   madvised either).
 7. **Streaming writes and fragments** for large objects.
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the

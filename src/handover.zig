@@ -14,10 +14,11 @@
 //! burrow stop accepting and drain, as at a stop; the port never closes.
 //!
 //! The stores (step 4) are passed too: their files, opened and locked
-//! (`BURROW_HANDOVER_STORES`), and a page of memory both share
+//! (`BURROW_HANDOVER_STORES`), each with its table's memfd
+//! (docs/index-size.md, step 6), and a page of memory both share
 //! (`Limits`, `BURROW_HANDOVER_LIMITS`). Once the successor serves, the
-//! old burrow freezes them (what is queued is written, a checkpoint, then
-//! nothing more) and says `stores`; the successor's tier opens them then
+//! old burrow freezes them (what is queued is written, the table sealed
+//! and let go, or else a checkpoint, then nothing more) and says `stores`; the successor's tier opens them then
 //! (`DiskSlot`), as the old burrow drains. The successor publishes each
 //! store's write limit in the page before it writes over a record, and
 //! the old burrow checks its reads against it: a record overwritten is a
@@ -37,7 +38,8 @@ const linux = std.os.linux;
 const WriteLimits = @import("disk/store.zig").WriteLimits;
 
 pub const env_fd = "BURROW_HANDOVER_FD";
-/// The stores passed: a line each, `FD\tSLOT\tPATH` (`PassedStores`).
+/// The stores passed: a line each, `FD\tSLOT\tTABLE\tPATH`, TABLE the
+/// table's memfd or `-` (`PassedStores`).
 pub const env_stores = "BURROW_HANDOVER_STORES";
 /// The memfd of the write limits (`Limits`).
 pub const env_limits = "BURROW_HANDOVER_LIMITS";
@@ -76,12 +78,20 @@ pub const Limits = struct {
     }
 };
 
-/// The most stores passed: the child moves what it is passed from 100 on
-/// down to 3 on, which must not reach 100.
+/// The most stores passed: the child moves what it is passed from
+/// `high_base` on down to 3 on, which must not reach `high_base`.
 pub const max_stores = 64;
+const max_listeners = 16;
+const high_base = 256;
 
-/// A store to pass: its file's descriptor and its path in the config.
-pub const StoreFd = struct { fd: linux.fd_t, path: []const u8 };
+comptime {
+    // The listeners, the channel, the page, the stores and their tables.
+    std.debug.assert(3 + max_listeners + 2 + 2 * max_stores < high_base);
+}
+
+/// A store to pass: its file's descriptor, its table's memfd (null: none
+/// passed) and its path in the config.
+pub const StoreFd = struct { fd: linux.fd_t, path: []const u8, table: ?linux.fd_t = null };
 
 /// The successor's side: the stores the burrow handing over passed.
 pub const PassedStores = struct {
@@ -95,6 +105,7 @@ pub const PassedStores = struct {
         path: []const u8,
         fd: ?linux.fd_t,
         slot: u32,
+        table: ?linux.fd_t = null,
     };
 
     /// What `env` passes, if anything.
@@ -115,19 +126,24 @@ pub const PassedStores = struct {
             const fd = std.fmt.parseInt(linux.fd_t, parts.first(), 10) catch return error.BadStores;
             const slot = std.fmt.parseInt(u32, parts.next() orelse return error.BadStores, 10) catch return error.BadStores;
             if (Limits.max_slots <= slot) return error.BadStores;
+            const table_text = parts.next() orelse return error.BadStores;
+            const table: ?linux.fd_t = if (std.mem.eql(u8, table_text, "-")) null else std.fmt.parseInt(linux.fd_t, table_text, 10) catch return error.BadStores;
             _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
-            try entries.append(arena, .{ .path = try arena.dupe(u8, parts.rest()), .fd = fd, .slot = slot });
+            if (table) |t| _ = linux.fcntl(t, linux.F.SETFD, linux.FD_CLOEXEC);
+            try entries.append(arena, .{ .path = try arena.dupe(u8, parts.rest()), .fd = fd, .slot = slot, .table = table });
         }
         return .{ .entries = entries.items, .slots = slots };
     }
 
-    /// The store passed for `path`, taken (once): its file and the slot
-    /// to publish its write limit in.
-    pub fn take(ps: *PassedStores, path: []const u8) ?struct { file: Io.File, limit: *WriteLimits } {
+    /// The store passed for `path`, taken (once): its file, the slot to
+    /// publish its write limit in, and its table's memfd if passed.
+    pub fn take(ps: *PassedStores, path: []const u8) ?struct { file: Io.File, limit: *WriteLimits, table: ?linux.fd_t } {
         for (ps.entries) |*e| if (e.fd != null and std.mem.eql(u8, e.path, path)) {
             const fd = e.fd.?;
             e.fd = null;
-            return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .limit = &ps.slots[e.slot] };
+            const table = e.table;
+            e.table = null;
+            return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .limit = &ps.slots[e.slot], .table = table };
         };
         return null;
     }
@@ -144,6 +160,8 @@ pub const PassedStores = struct {
         for (ps.entries) |*e| if (e.fd) |fd| if (!keep(ctx, e.path)) {
             _ = linux.close(fd);
             e.fd = null;
+            if (e.table) |t| _ = linux.close(t);
+            e.table = null;
         };
     }
 };
@@ -190,17 +208,20 @@ pub const Successor = struct {
     /// plus the listening sockets `listeners`, the channel, and the
     /// stores `stores` with the page `limits` (slot i for `stores[i]`).
     pub fn start(s: *Successor, io: Io, arena: std.mem.Allocator, exe: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listeners: []const linux.fd_t, stores: []const StoreFd, limits: ?Limits) StartError!void {
-        if (16 < listeners.len or max_stores < stores.len) return error.TooManySockets;
+        if (max_listeners < listeners.len or max_stores < stores.len) return error.TooManySockets;
         var pair: [2]linux.fd_t = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.SystemResources;
         errdefer for (pair) |fd| {
             _ = linux.close(fd);
         };
         // Out of the way of 3, 4, ..., where the child puts them: the
-        // listeners, the channel, then the page and the stores.
+        // listeners, the channel, then the page, the stores and the tables
+        // passed.
         const n = listeners.len;
         const with_stores = limits != null and 0 < stores.len;
-        const total = n + 1 + if (with_stores) 1 + stores.len else 0;
+        var tables: usize = 0;
+        for (stores) |st| tables += @intFromBool(st.table != null);
+        const total = n + 1 + if (with_stores) 1 + stores.len + tables else 0;
         const high = try arena.alloc(linux.fd_t, total);
         var made: usize = 0;
         defer for (high[0..made]) |fd| {
@@ -219,6 +240,10 @@ pub const Successor = struct {
                 high[made] = try dupHigh(st.fd);
                 made += 1;
             }
+            for (stores) |st| if (st.table) |t| {
+                high[made] = try dupHigh(t);
+                made += 1;
+            };
         }
 
         const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
@@ -237,7 +262,15 @@ pub const Successor = struct {
             try envs.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ env_limits, 3 + n + 1 }, 0));
             var text: std.Io.Writer.Allocating = .init(arena);
             text.writer.print("{s}=", .{env_stores}) catch return error.OutOfMemory;
-            for (stores, 0..) |st, i| text.writer.print("{d}\t{d}\t{s}\n", .{ 3 + n + 2 + i, i, st.path }) catch return error.OutOfMemory;
+            var table_at = 3 + n + 2 + stores.len;
+            for (stores, 0..) |st, i| {
+                text.writer.print("{d}\t{d}\t", .{ 3 + n + 2 + i, i }) catch return error.OutOfMemory;
+                if (st.table != null) {
+                    text.writer.print("{d}", .{table_at}) catch return error.OutOfMemory;
+                    table_at += 1;
+                } else text.writer.writeAll("-") catch return error.OutOfMemory;
+                text.writer.print("\t{s}\n", .{st.path}) catch return error.OutOfMemory;
+            }
             try envs.append(arena, try arena.dupeSentinel(u8, text.written(), 0));
         }
         // Filled in by the child, with its own id.
@@ -266,7 +299,7 @@ pub const Successor = struct {
     }
 
     fn dupHigh(fd: linux.fd_t) error{SystemResources}!linux.fd_t {
-        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 100);
+        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, high_base);
         if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
         return @intCast(rc);
     }

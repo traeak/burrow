@@ -202,9 +202,10 @@ pub const DiskTier = struct {
 
     /// As `openStore`, over `file` (opened and locked: a burrow handing
     /// over passed it), publishing the write limit at `limit`
-    /// (`OpenOptions.publish_limit`).
-    pub fn openStoreFile(gpa: std.mem.Allocator, io: Io, file: Io.File, limit: ?*disk.store.WriteLimits, opts: Options) !Store {
-        return Store.openFile(gpa, io, file, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .publish_limit = limit, .threads = opts.open_threads });
+    /// (`OpenOptions.publish_limit`), with the table it passed, if any
+    /// (`OpenOptions.table_fd`).
+    pub fn openStoreFile(gpa: std.mem.Allocator, io: Io, file: Io.File, limit: ?*disk.store.WriteLimits, table_fd: ?std.os.linux.fd_t, opts: Options) !Store {
+        return Store.openFile(gpa, io, file, .{ .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .publish_limit = limit, .threads = opts.open_threads, .table_fd = table_fd });
     }
 
     /// Starts the writer and the checkpoints over `store` (opened), which
@@ -258,14 +259,16 @@ pub const DiskTier = struct {
     }
 
     /// For a burrow handing its stores over (docs/fast-restart.md, step
-    /// 4): what is queued is written, then a checkpoint, and nothing more
-    /// is ever written, by `stop` either; finds go on until `stop`.
-    /// Whether the checkpoint was written (if not, the successor recovers
-    /// the store as after a crash).
+    /// 4): what is queued is written, then the table passed (its memfd was,
+    /// docs/index-size.md, step 6: from here finds miss) or else a
+    /// checkpoint, and nothing more is ever written, by `stop` either.
+    /// Whether the table was passed or the checkpoint written (if not, the
+    /// successor recovers the store as after a crash).
     pub fn freeze(t: *DiskTier) bool {
         if (t.frozen) return true;
         t.quiesce();
         t.frozen = true;
+        if (t.store.pass_table and t.store.passTable()) return true;
         t.store.checkpoint() catch |err| {
             _ = t.counters.checkpoint_errors.fetchAdd(1, .monotonic);
             std.debug.print("burrow: disk: checkpoint handing over: {s}\n", .{@errorName(err)});

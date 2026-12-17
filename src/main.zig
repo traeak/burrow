@@ -361,7 +361,10 @@ pub fn main(init: std.process.Init) !void {
             // Tests: no store passed (the successor waits for them, as
             // when they cannot be).
             const pass: []const *burrow.disk_slot.DiskSlot = if (init.environ_map.get("BURROW_TEST_HANDOVER_NO_STORES") == null) disk_slots.items else &.{};
-            if (handOver(&successor, io, arena, self_path, args, init.environ_map, listener, tls_listener, if (management) |*m| m.listener else null, pass, forward)) {
+            // Tests: the stores passed without their tables (the successor
+            // loads a checkpoint, as before docs/index-size.md, step 6).
+            const pass_tables = init.environ_map.get("BURROW_TEST_HANDOVER_NO_TABLE") == null;
+            if (handOver(&successor, io, arena, self_path, args, init.environ_map, listener, tls_listener, if (management) |*m| m.listener else null, pass, forward, pass_tables)) {
                 // A tier still opening gives up: the stores are the
                 // successor's.
                 tiers_given_up.store(true, .release);
@@ -551,7 +554,7 @@ fn openTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burro
             // Taken once: an open that fails closes them, and then the
             // stores are waited for by path, as the old burrow ends.
             const passed = arena.alloc(?burrow.disk_set.DiskSet.Passed, paths.len) catch return slot.fail();
-            for (paths, passed) |p, *f| f.* = if (ps.?.take(p)) |t| .{ .file = t.file, .limit = t.limit } else null;
+            for (paths, passed) |p, *f| f.* = if (ps.?.take(p)) |t| .{ .file = t.file, .limit = t.limit, .table = t.table } else null;
             break :passed burrow.disk_set.DiskSet.openPassed(gpa, io, arena, paths, passed, diskState(dc), tierOptions(cfg, dc, name), false, &why);
         } else burrow.disk_set.DiskSet.openOrInUse(gpa, io, arena, paths, diskState(dc), tierOptions(cfg, dc, name), false, &why);
         break opened catch |err| switch (err) {
@@ -631,6 +634,7 @@ fn sayOpened(t: *burrow.disk_set.DiskSet, dc: *const burrow.config.Disk) void {
                 return us / 1000;
             }
         }.f;
+        if (rec.passed) std.debug.print("; table passed", .{});
         if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, replay {d}, checkpoint {d})", .{ ms(rec.times.load_us), ms(rec.times.replay_us), ms(rec.times.checkpoint_us) });
         if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
         if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
@@ -739,7 +743,7 @@ fn freezeStores(io: Io, slots: []const *burrow.disk_slot.DiskSlot, succ: *burrow
 /// Starts a successor and waits for it to serve (SIGUSR2): true once it
 /// does, and this burrow should stop accepting and drain. Else it is
 /// killed, and this burrow goes on.
-fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, self_path: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listener: Io.net.Server, tls_listener: ?Io.net.Server, management: ?Io.net.Server, slots: []const *burrow.disk_slot.DiskSlot, forward: bool) bool {
+fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, self_path: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listener: Io.net.Server, tls_listener: ?Io.net.Server, management: ?Io.net.Server, slots: []const *burrow.disk_slot.DiskSlot, forward: bool, pass_tables: bool) bool {
     if (self_path.len == 0) {
         std.debug.print("burrow: hand-over: this binary's path is unknown\n", .{});
         return false;
@@ -768,11 +772,18 @@ fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, 
     defer if (limits) |l| {
         _ = std.os.linux.close(l.fd);
     };
+    // With each, its table's memfd (docs/index-size.md, step 6): the
+    // freeze passes the table instead of writing a checkpoint.
+    for (slots) |sl| if (sl.get()) |set| for (set.tiers) |t| {
+        t.store.pass_table = false;
+    };
     if (limits) |l| for (slots) |sl| if (sl.get()) |set| for (set.tiers, set.paths) |t, p| {
         // More open when this burrow ends (they are few).
         if (stores.items.len == burrow.handover.max_stores) break;
-        t.store.setPeerLimit(&l.slots[stores.items.len]);
-        stores.append(arena, .{ .fd = t.store.file.handle, .path = p }) catch break;
+        const table = if (pass_tables) t.store.table.fd else null;
+        stores.append(arena, .{ .fd = t.store.file.handle, .path = p, .table = table }) catch break;
+        t.store.setPeerLimit(&l.slots[stores.items.len - 1]);
+        t.store.pass_table = table != null;
     };
     std.debug.print("burrow: hand-over: starting {s}\n", .{self_path});
     succ.start(io, arena, self_path, args, env, fds[0..n], stores.items, limits) catch |err| {

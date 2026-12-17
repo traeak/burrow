@@ -327,6 +327,10 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   old burrow never has to resume writing stores the successor may have
   written. The freeze runs beside the drain: what is queued is written,
   a checkpoint, then nothing (no periodic checkpoint, none at exit).
+  Since docs/index-size.md, step 6, the table is passed instead of the
+  checkpoint (its memfd passed with the store, sealed at the freeze):
+  the successor maps it and loads nothing, and the old burrow's finds
+  miss from the freeze on (reads begun go on, as below).
   Then it says `stores`, and the successor's tiers open them (until
   then they serve from memory and the parents, as in step 2).
 - The successor publishes each store's write limit (`pos_limit`: the
