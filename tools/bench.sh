@@ -5,6 +5,7 @@
 #   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
 #                  [--work DIR] [--quick] [--rev REV | --burrow BIN]
 #                  [--proxies ats,burrow] [--rounds N] [--stores N]
+#                  [--client h1|h1s|h2s]
 #
 # --rev builds that commit of burrow (default HEAD); --burrow BIN uses a
 # binary already built instead (say, of uncommitted work: build it
@@ -13,6 +14,12 @@
 # --stores N splits burrow's disk cache into a set of N stores
 # (.disk.paths), together the size of the one store it has otherwise.
 # --quick sends a tenth of the requests, to check the setup.
+# --client is how h2load asks the proxy: h1 HTTP/1.1 in the clear (the
+# default), h1s HTTP/1.1 over TLS, h2s HTTP/2 over TLS (ALPN h2, one
+# stream at a time on each connection, as h1's one request). Over TLS both
+# proxies serve a self-signed certificate made for the run, and the
+# origin is still asked in the clear; a run whose client did not get the
+# protocol asked for fails.
 # --rounds N runs the whole sweep N times (default 1), the proxies in
 # turn first, and reports each figure's median: anything else on the
 # machine then shows in one round, not in every result.
@@ -59,6 +66,7 @@ burrow_bin=""
 proxies="ats burrow"
 rounds=1
 stores=1
+client_mode=h1
 while [ $# -gt 0 ]; do
   case $1 in
     --ats) ats=$2; shift 2 ;;
@@ -71,12 +79,21 @@ while [ $# -gt 0 ]; do
     --proxies) proxies=${2//,/ }; shift 2 ;;
     --rounds) rounds=$2; shift 2 ;;
     --stores) stores=$2; shift 2 ;;
+    --client) client_mode=$2; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "--rounds takes a count of 1 or more, not $rounds" >&2; exit 2; }
 [[ $stores =~ ^[1-9][0-9]*$ ]] || { echo "--stores takes a count of 1 or more, not $stores" >&2; exit 2; }
+# h2load's protocol flags, the ALPN it must get, and the scheme and port
+# of the proxy's side it asks.
+case $client_mode in
+  h1) proto=(--h1) alpn="" ;;
+  h1s) proto=(--h1) alpn=http/1.1 ;;
+  h2s) proto=() alpn=h2 ;;
+  *) echo "--client takes h1, h1s or h2s, not $client_mode" >&2; exit 2 ;;
+esac
 zig_dsl=""
 if [[ " $proxies " == *" ats "* ]]; then
   [ -n "$ats" ] || { echo "usage: $0 --ats ATS_PREFIX [--cores N] [--only NAME,...] [--work DIR]" >&2; exit 2; }
@@ -100,6 +117,8 @@ wide_n=$(( ncpu - cores - 2 < cores * 2 ? ncpu - cores - 2 : cores * 2 ))
 wide_cpus=$(cpus $((cores + 2)) "$wide_n")
 origin_port=18901
 proxy_port=18900
+tls_port=18943
+if [ -n "$alpn" ]; then scheme=https front_port=$tls_port; else scheme=http front_port=$proxy_port; fi
 disk_size=2G
 disk_bytes=$((2 << 30))
 
@@ -128,11 +147,16 @@ else
   burrow=$work/burrow/bin/burrow
 fi
 
-for port in $origin_port $proxy_port; do
+for port in $origin_port $proxy_port $tls_port; do
   if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
     echo "port $port is in use (a run left behind?): $(ss -ltnpH "sport = :$port" 2>/dev/null)" >&2; exit 1
   fi
 done
+if [ -n "$alpn" ]; then
+  mkdir -p "$work/tls"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/tls/key.pem" -out "$work/tls/cert.pem" -days 2 \
+    -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:heavy.bench,DNS:heavyz.bench" 2>/dev/null
+fi
 taskset -c "$origin_cpus" python3 -I "$here/bench-origin.py" "$origin_port" &
 pids+=($!)
 origin_pid=$!
@@ -166,7 +190,14 @@ start_burrow() { # RAM_BYTES
   cat > "$d/burrow.zon" <<EOF
 .{
     .port = $proxy_port,
-    .https_port = 0,
+$(if [ -n "$alpn" ]; then
+    echo "    .https_port = $tls_port,"
+    echo "    .cert_file = \"$work/tls/cert.pem\","
+    echo "    .key_file = \"$work/tls/key.pem\","
+    echo "    .http2 = $([ "$alpn" = h2 ] && echo true || echo false),"
+  else
+    echo "    .https_port = 0,"
+  fi)
     .remap_rules_file = "$d/remap.zon",
     .cache_size_bytes = $1,
     .max_object_bytes = $(( $1 < 33554432 ? $1 : 33554432 )),
@@ -181,9 +212,9 @@ EOF
     .timeout_ms = 30000,
     .retry_codes = .{},
     .rules = .{
-        .{ .name = "bench", .from = "http://127.0.0.1:$proxy_port", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
-        .{ .name = "heavy", .from = "http://heavy.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
-        .{ .name = "heavyz", .from = "http://heavyz.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
+        .{ .name = "bench", .from = "$scheme://127.0.0.1:$front_port", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
+        .{ .name = "heavy", .from = "$scheme://heavy.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
+        .{ .name = "heavyz", .from = "$scheme://heavyz.bench", .rules_file = "$here/bench-rules/heavy.zig", .to = .{.{ .url = "http://127.0.0.1:$origin_port" }} },
     },
 }
 EOF
@@ -204,15 +235,21 @@ start_ats() { # RAM_BYTES
   local etc
   etc=$(sed -n 's/^sysconfdir: *//p' "$rr/runroot.yaml")
   # A soft copy links to the install's files: replace, don't edit.
-  rm -f "$etc/remap.config" "$etc/storage.yaml" "$etc/plugin.config"
+  rm -f "$etc/remap.config" "$etc/storage.yaml" "$etc/plugin.config" "$etc/ssl_multicert.yaml"
   {
-    echo "map http://127.0.0.1:$proxy_port/ http://127.0.0.1:$origin_port/"
-    echo "map http://heavy.bench/ http://127.0.0.1:$origin_port/ @plugin=header_rewrite.so @pparam=$here/bench-rules/heavy.conf"
+    echo "map $scheme://127.0.0.1:$front_port/ http://127.0.0.1:$origin_port/"
+    echo "map $scheme://heavy.bench/ http://127.0.0.1:$origin_port/ @plugin=header_rewrite.so @pparam=$here/bench-rules/heavy.conf"
     if [ -n "$zig_dsl" ]; then
-      echo "map http://heavyz.bench/ http://127.0.0.1:$origin_port/ @plugin=zig_dsl.so @pparam=$here/bench-rules/heavy_ats.zig"
+      echo "map $scheme://heavyz.bench/ http://127.0.0.1:$origin_port/ @plugin=zig_dsl.so @pparam=$here/bench-rules/heavy_ats.zig"
     fi
   } > "$etc/remap.config"
   : > "$etc/plugin.config"
+  local ports=$proxy_port
+  if [ -n "$alpn" ]; then
+    ports="$proxy_port $tls_port:ssl"
+    printf 'ssl_multicert:\n  - ssl_cert_name: %s\n    ssl_key_name: %s\n    dest_ip: "*"\n' \
+      "$work/tls/cert.pem" "$work/tls/key.pem" > "$etc/ssl_multicert.yaml"
+  fi
   truncate -s "$disk_size" "$d/span.db"
   cat > "$etc/storage.yaml" <<EOF
 cache:
@@ -225,7 +262,7 @@ cache:
       size: 100%
 EOF
   env \
-    PROXY_CONFIG_HTTP_SERVER_PORTS="$proxy_port" \
+    PROXY_CONFIG_HTTP_SERVER_PORTS="$ports" \
     PROXY_CONFIG_EXEC_THREAD_AUTOCONFIG_ENABLED=0 \
     PROXY_CONFIG_EXEC_THREAD_LIMIT="$cores" \
     PROXY_CONFIG_ACCEPT_THREADS=1 \
@@ -293,7 +330,7 @@ rss_mb() { awk '/^VmRSS/ { printf "%d", $2 / 1024 }' "/proc/$proxy_pid/status"; 
 
 urls() { # FILE KIND SIZE COUNT
   : > "$1"
-  for i in $(seq 0 $(($4 - 1))); do echo "http://127.0.0.1:$proxy_port/$2/$3/$i" >> "$1"; done
+  for i in $(seq 0 $(($4 - 1))); do echo "$scheme://127.0.0.1:$front_port/$2/$3/$i" >> "$1"; done
 }
 urls "$work/u-1k" obj 1024 1
 urls "$work/u-64k" obj 65536 1
@@ -301,7 +338,7 @@ urls "$work/u-1m" obj 1048576 1
 urls "$work/u-many-16k" obj 16384 2000
 urls "$work/u-miss-1k" nostore 1024 1
 urls "$work/u-disk-256k" obj 262144 2000
-echo "http://127.0.0.1:$proxy_port/r3/clip.ts" > "$work/u-heavy"
+echo "$scheme://127.0.0.1:$front_port/r3/clip.ts" > "$work/u-heavy"
 
 # name ram urls connections requests warm(0/1) client(n: N CPUs, w: 2N)
 # The request counts give the faster proxy about 2 s of measuring on a
@@ -366,7 +403,7 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
     # connection at the top of it, so more would warm only the first
     # part. Twice, so a store still being written on the first pass is
     # there.
-    for _ in 1 2; do taskset -c "$client_cpus" h2load --h1 -c 1 -t 1 -n "$(wc -l < "$file")" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true; done
+    for _ in 1 2; do taskset -c "$client_cpus" h2load "${proto[@]}" -c 1 -t 1 -n "$(wc -l < "$file")" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true; done
     sleep 1
   fi
   # Then the measured connection count, briefly, so what is measured is
@@ -376,11 +413,15 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   local lines warm_n
   lines=$(wc -l < "$file")
   warm_n=$(( lines > c * 16 ? lines : c * 16 ))
-  taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$warm_n" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true
+  taskset -c "$client_cpus" h2load "${proto[@]}" -c "$c" -t "$t" -n "$warm_n" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true
   o0=$(origin_count)
   before=$(cpu_ticks)
-  out=$(taskset -c "$client_cpus" h2load --h1 -c "$c" -t "$t" -n "$n" "${hdrs[@]}" -i "$file" 2>&1) || true
+  out=$(taskset -c "$client_cpus" h2load "${proto[@]}" -c "$c" -t "$t" -n "$n" "${hdrs[@]}" -i "$file" 2>&1) || true
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
+  # A row is only what it says if the client got the protocol asked for.
+  if [ -n "$alpn" ] && ! grep -q "^Application protocol: $alpn$" <<< "$out"; then
+    out="h2load did not get $alpn: $(grep -m1 'Application protocol' <<< "$out" || echo 'no TLS')"
+  fi
   after=$(cpu_ticks)
   times > "$work/times1"
   local b1 k1 p1 g1 t1=$EPOCHREALTIME
@@ -492,7 +533,7 @@ if [[ " $proxies " == *" ats "* && " $proxies " == *" burrow "* ]]; then
   # The chart is a by-product: a run whose results it cannot draw still
   # reports them.
   if python3 -I "$here/bench-chart.py" "$results" "$work/benchmarks-cpu.svg" \
-    --subtitle "$runs of tools/bench.sh, $which_burrow against ATS ${ats_release%-*}"; then
+    --subtitle "$runs of tools/bench.sh --client $client_mode, $which_burrow against ATS ${ats_release%-*}"; then
     chart=$work/benchmarks-cpu.svg
   fi
 fi
@@ -500,7 +541,7 @@ fi
 echo
 column -t -s $'\t' "$results"
 echo
-echo "burrow $rev ($stores disk store(s)); ATS $ats_version"
+echo "burrow $rev ($stores disk store(s)); ATS $ats_version; client $client_mode"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
 echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."

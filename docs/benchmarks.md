@@ -53,6 +53,55 @@ request time.
   scenario's range. Every other round's `other-cpu` was at most 0.11
   (see below).
 
+## Over TLS
+
+`tools/bench.sh --client h1s` asks each proxy over HTTP/1.1 over TLS, and
+`--client h2s` over HTTP/2 over TLS (one stream at a time on each
+connection, as HTTP/1.1's one request). Both proxies serve the same
+self-signed RSA certificate, and both negotiated TLS 1.3 with
+TLS_AES_256_GCM_SHA384. The machine above has no kTLS (the `tls` module
+is not loaded), so OpenSSL encrypts everything for both. Same builds,
+`--rounds 7`, medians; every response was a 2xx and none failed.
+
+| Scenario | h1s req/s ATS | h1s req/s burrow | h1s CPU ATS | h1s CPU burrow | h2s req/s ATS | h2s req/s burrow | h2s CPU ATS | h2s CPU burrow |
+|---|---|---|---|---|---|---|---|---|
+| hit-1k | 376k | 730k | 9.6 µs | 4.6 µs | 286k | 538k | 13.0 µs | 6.5 µs |
+| hit-64k | 128k | 147k | 25.9 µs | 22.4 µs | 91.5k | 92.7k | 37.7 µs | 34.6 µs |
+| hit-1m | 10.8k | 10.2k | 286 µs | 312 µs | 7.8k | 6.1k | 413 µs | 507 µs |
+| hit-many-16k | 252k | 319k | 13.6 µs | 10.1 µs | 181k | 273k | 19.7 µs | 12.2 µs |
+| miss-1k | 22.7k | 40.7k | 13.7 µs | 13.3 µs | 21.0k | 40.8k | 16.3 µs | 14.3 µs |
+| disk-256k | 31.8k | 31.2k | 94.5 µs | 108 µs | 22.4k | 21.2k | 142 µs | 155 µs |
+| heavy-1k | 176k | 405k | 21.7 µs | 8.9 µs | 140k | 313k | 27.4 µs | 11.8 µs |
+| heavyz-1k | 194k | 405k | 19.5 µs | 8.9 µs | 151k | 313k | 25.4 µs | 11.8 µs |
+
+burrow's CPU per request as a share of ATS's, in the clear and over TLS:
+
+| Scenario | h1 | h1s | h2s |
+|---|---|---|---|
+| hit-1k | 0.42× | 0.48× | 0.50× |
+| hit-64k | 0.61× | 0.86× | 0.92× |
+| hit-1m | 0.88× | 1.09× | 1.23× |
+| hit-many-16k | 0.53× | 0.74× | 0.62× |
+| miss-1k | 1.06× | 0.97× | 0.88× |
+| disk-256k | 1.04× | 1.14× | 1.09× |
+| heavy-1k | 0.39× | 0.41× | 0.43× |
+| heavyz-1k | 0.43× | 0.46× | 0.46× |
+
+- **Small objects and rules:** burrow keeps most of its lead: 0.41 to
+  0.50 times ATS's CPU per request on hit-1k and heavy-1k, serving 1.9 to
+  2.3 times the requests.
+- **Large objects:** the lead goes as encrypting the body becomes most of
+  the work. hit-64k is 0.86 and 0.92 times; on hit-1m burrow uses 1.09
+  times ATS's CPU over HTTP/1.1 and 1.23 times over HTTP/2, and on
+  disk-256k 1.14 and 1.09 times. With kTLS burrow would hand that work
+  to the kernel ([HTTPS](../README.md#https)); not measured here.
+- **p99** is lower for burrow in every scenario but hit-1m (3.27 against
+  3.08 ms over HTTP/1.1, 5.35 against 4.20 ms over HTTP/2) and miss-1k
+  over HTTP/1.1 (0.97 against 0.15 ms); over HTTP/2 ATS's miss-1k p99
+  is 5.14 ms against burrow's 0.97 ms.
+- One round was flagged for other programs' CPU: burrow's hit-1k over
+  HTTP/1.1 in round 2 (`other-cpu` 0.60).
+
 ## Rules: heavy-1k
 
 heavy-1k is hit-1k with 46 rules over three hooks (`tools/bench-rules`):
