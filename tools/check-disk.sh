@@ -5,10 +5,10 @@
 # invalidation reaches the origin, and still does after a SIGKILL (its
 # tombstone replayed); a stale object from disk is revalidated with a
 # 304, written as an update, and read back after a restart; a store is
-# opened only for the cache its label names; the index's table
-# (docs/index-size.md, step 4) agrees with it. Negative controls:
-# restarted on an empty store, the same check fails; the table's entries
-# a block off, it is counted wrong.
+# opened only for the cache its label names; the newest checkpoint (the
+# index's table, docs/index-size.md, step 5C) damaged, the older one is
+# taken and replayed from. Negative controls: restarted on an empty store,
+# the same check fails; both checkpoints damaged, the store starts over.
 #
 # BURROW_TEST_DEVICE=/dev/X puts the main store on that block device (its
 # first MiB zeroed and the store formatted over it, so all on it is lost).
@@ -221,13 +221,7 @@ fetch_all
 [ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after a clean stop, the origin was asked again" >&2; exit 1; }
 echo "ok: after a clean stop, $n objects from disk"
 
-# The table beside the index (docs/index-size.md, step 4): it named the
-# record the index did at each lookup, and refused no entry.
-[ "$(stat table_wrong)" -eq 0 ] || { echo "FAIL: the table named another record than the index" >&2; exit 1; }
 [ "$(stat table_refused)" -eq 0 ] || { echo "FAIL: the table refused an entry" >&2; exit 1; }
-[ "$(stat table_extra)" -eq 0 ] || { echo "FAIL: the table had an entry the index had dropped" >&2; exit 1; }
-[ $n -le "$(stat table_agree)" ] || { echo "FAIL: fewer than $n lookups agreed with the table" >&2; exit 1; }
-echo "ok: the table agrees with the index ($(stat table_agree) lookups)"
 
 # Stale on disk: revalidated (a 304), and the freshened copy written back
 # (with only the Vary-named request fields) reads back after a restart.
@@ -250,16 +244,49 @@ fetch_stale
 echo "ok: a stale object from disk is revalidated, and its freshened copy read back"
 stop
 
-# Negative control: the table's entries put a block off, its lookups are
-# counted wrong.
-BURROW_TEST_TABLE_WRONG=1
-export BURROW_TEST_TABLE_WRONG
+# A checkpoint is the table (docs/index-size.md, step 5C), a CRC to each
+# block of it. The newest one's first block of table damaged: the open
+# takes the older one, and replays from its head to every object. With
+# interval 0 the two newest are the open's and the stop's, one record
+# (/o/$((n + 1))) between them.
+write_config "$store" 0
 start
-unset BURROW_TEST_TABLE_WRONG
-fetch_all
-[ 0 -lt "$(stat table_wrong)" ] || { echo "FAIL: control: a table a block off was not counted wrong" >&2; exit 1; }
-echo "ok: control: a table a block off, $(stat table_wrong) lookups wrong, $(stat table_lost) lost"
+curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$((n + 1))"
+wait_written 1
 stop
+u64_at() { # the little-endian u64 at byte $1 of the store
+    od -An -tu8 -j "$1" -N8 "$store" | tr -d ' '
+}
+damage_table() { # a checkpoint area's first block of table, overwritten
+    head -c 4096 /dev/urandom | dd of="$store" bs=4096 seek=$(($1 / 4096 + 1)) conv=notrunc status=none
+}
+ckpt_a=$(u64_at 56)
+ckpt_b=$(u64_at 64)
+newest=$ckpt_a
+older=$ckpt_b
+if [ "$(u64_at $((ckpt_a + 24)))" -lt "$(u64_at $((ckpt_b + 24)))" ]; then newest=$ckpt_b; older=$ckpt_a; fi
+older_gen=$(u64_at $((older + 24)))
+damage_table "$newest"
+start
+grep -q "checkpoint $older_gen, [1-9][0-9]* record(s) replayed" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: the damaged checkpoint was not passed over for generation $older_gen" >&2; exit 1; }
+before=$(origin_gets)
+fetch_all
+[ "$(origin_gets)" -eq "$before" ] || { echo "FAIL: after the newest checkpoint was damaged, the origin was asked again" >&2; exit 1; }
+stop
+echo "ok: the newest checkpoint damaged, generation $older_gen and replay: $n objects from disk"
+
+# Negative control: both damaged, the store starts over, empty.
+ckpt_a=$(u64_at 56)
+ckpt_b=$(u64_at 64)
+damage_table "$ckpt_a"
+damage_table "$ckpt_b"
+start
+grep -q "checkpoint 0, 0 record(s) replayed, stopped: no_checkpoint" "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: control: with both checkpoints damaged, the store did not start over" >&2; exit 1; }
+before=$(origin_gets)
+fetch_all
+[ "$(origin_gets)" -eq $((before + n)) ] || { echo "FAIL: control: a store started over served objects" >&2; exit 1; }
+stop
+echo "ok: control: both checkpoints damaged, the store starts over and all $n come from the origin"
 
 # Negative control: on an empty store the origin is asked for every one.
 write_config "$T/empty"

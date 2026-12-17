@@ -1,6 +1,7 @@
 # A smaller index for large stores
 
-Status: plan, nothing built. Written for the target hardware: 64- or
+Status: steps 1 to 5C built (the table is the index, and the
+checkpoint); 6 and 7 planned. Written for the target hardware: 64- or
 128-core EPYC, 512 GB to 1 TB of RAM, 12 or more 14 TB NVMe drives,
 400 Gb/s Ethernet. A lost index entry (a miss, never a wrong object) is
 acceptable; the average object size there is still to be measured on
@@ -143,10 +144,13 @@ whole directory of a changed stripe.
 - Written a chunk at a time while the writer runs, not copied whole: a
   chunk is copied under the lock and written, then the next. Replay
   from the checkpoint's head restores everything written since it
-  began; an entry that moved into a chunk already written is lost, a
-  miss. The crash tests, which compare with a twin store exactly, allow
-  for such losses.
-- Written only when changed, and throttled, as ATS's sync. Even at 12 B
+  began, but an update whose key's earlier entry was gone from a chunk
+  copied after it (the chunk held the update's own entry, which the load
+  clears as written after the head) is not filed again: a miss (step
+  5C). The crash tests allow for such losses only where a write raced
+  the copy.
+- Written only when changed, and throttled, as ATS's sync (not built:
+  step 5C writes the whole table every `checkpoint_interval_s`). Even at 12 B
   a full table is about 40 GB a 14 TB store at 4 KiB: the interval and
   the replay it costs are set by the store's size, not a fixed 60 s;
   writing only the chunks changed since the last checkpoint is a later
@@ -372,18 +376,61 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      the table drops such an entry as damaged at a read, while the maps'
      entry, at another position, stays: a later lookup of the key is
      lost.
-   - **5C. The checkpoint is the table**: chunks of whole buckets, a
-     multiple of 4 KiB, each with a CRC that names the checkpoint's
-     generation, so a slot torn between two is refused; the header
-     last, after a sync. At load, the whole table is swept at the
-     checkpoint's head before replay (a chunk copied late holds entries
-     of records written after that head, which replay may not reach).
-     The maps, the write order and its walk go; a count of entries is
-     kept (`count` feeds the stats). The crash tests split: exact (no
-     hit is stale or invalidated) and bounded (entries lost: none when
-     no bucket fills and no write races the checkpoint).
+   - **5C. The checkpoint is the table** (built): a checkpoint area is a
+     block for the header, then the table's buckets as they are in
+     memory (`Superblock.layout`: 15 B an entry the store can hold, where
+     a checkpoint entry took 56). The table is a whole number of blocks
+     of 16 buckets, and each block's CRC, of the generation and the
+     block, sits in its first bucket's spare word (`table.seal`,
+     `Table.loadPart`): a block of another checkpoint is refused. The
+     header (head, next seq, `head_pos`, the bucket count; 0 for the
+     empty one formatting writes) is taken under the lock before the
+     first part is copied and written last: the table copied 1 MiB per
+     hold of the lock and written without it, the file synced (the
+     records before the head with it), the header, synced. At load the blocks are checked and swept at the
+     checkpoint's head, in parts on `threads` threads; an entry copied
+     after a later write of its key decodes as a lap or more behind and
+     goes, and replay files it again. The maps, `Entry`, the write order
+     and its walk, `TableCounts` and their hooks are gone; `count` is
+     the table's slots in use (`Table.used`, a dead one among them
+     until it is cleared); `limit` only moves the write limit and
+     sweeps. An update outlives its body in the table until a read finds
+     the body written over (a miss). `startOver` now clears the set's
+     state in memory too: it rewrites block 0, which erased it on disk,
+     and the store, under a new id, was refused by its set. Format
+     versions: superblock 4, checkpoint 3; older stores are formatted
+     again (strix-agent's ~/restart-bench ones too). Tests: the crash
+     twins compare each key's lookup and read, exact (none lost) except
+     with checkpoints copied a bucket per hold and operations between
+     the holds, where an entry may be lost only to an update a copy
+     raced: over four seeds, 5,033 racing operations, 1,335 racing
+     updates, 601 entries lost and no hit stale (control,
+     `ckpt_head_at_end`, the header's head taken after the copy: all 4
+     seeds serve a stale entry); a checkpoint torn between generations 2
+     and 4, the other gone, is refused and the store starts over
+     (control, `skip_checkpoint_check`: generation 2 loaded); a record
+     written during the copy, in a bucket copied after it, and lost to
+     the crash: after the load every slot in use is live and the key a
+     miss once another record takes its place (control, `no_load_sweep`:
+     a dead slot, and the key found at the other record); writer and
+     checkpoints on two threads, reopened: every entry as it was or lost
+     (at most a tenth; 0 of 170 in 20 runs); an open on 4 threads loads the table byte for
+     byte as one does (control: a slot changed is seen); a block of
+     buckets checks only in its generation, unchanged (control, unchecked:
+     passes); the index allocates nothing a record and takes at most 16 B
+     an entry (control: a checkpoint buffer allocated again is counted);
+     an update is a miss once its body is written over (control,
+     `skip_recheck`: served, and in the crash twins, which replaces
+     `keep_orphan_updates`). tools/check-disk.sh drops the table-against-
+     maps section and its control (`BURROW_TEST_TABLE_WRONG`) for one
+     that damages the newest checkpoint's first block of table (interval
+     0: the open's and the stop's checkpoints, a record between them):
+     the open takes the older generation and replays to all 40 objects (control:
+     both damaged, the store starts over and all 40 come from the
+     origin). The open's log line gives its parts as load, replay and
+     checkpoint (no index or sort).
 6. **The table in a memfd**, passed at handover.
 7. **Streaming writes and fragments** for large objects.
 
-Then docs/disk.md, "In memory", gets the new figures (it says 60 B an
-entry today, about half the real cost).
+docs/disk.md, "In memory" and "Checkpoints and recovery", describe the
+table.

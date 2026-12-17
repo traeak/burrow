@@ -69,7 +69,6 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     tuneMalloc(init.environ_map);
-    test_table_wrong = init.environ_map.get("BURROW_TEST_TABLE_WRONG") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where
@@ -600,10 +599,6 @@ fn diskState(dc: *const burrow.config.Disk) ?[]const u8 {
 /// of their own with it (`disk_tier.Options.open_io`).
 var threads_io: ?Io = null;
 
-/// BURROW_TEST_TABLE_WRONG: the stores' tables put each entry a block off
-/// (tools/check-disk.sh's negative control for `table_wrong`).
-var test_table_wrong = false;
-
 fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: []const u8) burrow.disk_tier.Options {
     return .{
         .open_io = threads_io,
@@ -617,7 +612,6 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,
         .cache_name_given = dc.name != null,
-        .hooks = .{ .table_wrong_off = test_table_wrong },
     };
 }
 
@@ -637,7 +631,7 @@ fn sayOpened(t: *burrow.disk_set.DiskSet, dc: *const burrow.config.Disk) void {
                 return us / 1000;
             }
         }.f;
-        if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, index {d}, sort {d}, replay {d}, checkpoint {d})", .{ ms(rec.times.load_us), ms(rec.times.index_us), ms(rec.times.sort_us), ms(rec.times.replay_us), ms(rec.times.checkpoint_us) });
+        if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, replay {d}, checkpoint {d})", .{ ms(rec.times.load_us), ms(rec.times.replay_us), ms(rec.times.checkpoint_us) });
         if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
         if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
         std.debug.print("\n", .{});

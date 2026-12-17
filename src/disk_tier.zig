@@ -570,19 +570,10 @@ pub const DiskTier = struct {
         /// lookup can wait for one), in microseconds.
         checkpoint_longest_hold_us: u64,
         removed: u64,
-        /// What the store's index takes in memory, and its write order
-        /// (`Store.memory`; docs/index-size.md).
-        index_bytes: u64,
-        order_bytes: u64,
-        /// docs/index-size.md, steps 4 and 5B: the table, which decides,
-        /// its mapping's size, and what lookups found in it against the
-        /// maps beside it (`Store.TableCounts`; `table_wrong` and
-        /// `table_extra` are 0).
+        /// What the store's index takes in memory: its table's mapping
+        /// (`Store.memory`; docs/index-size.md), and the entries it
+        /// refused (`Store.refused`: none).
         table_bytes: u64,
-        table_agree: u64,
-        table_lost: u64,
-        table_extra: u64,
-        table_wrong: u64,
         table_refused: u64,
         rewrites: u64,
         updates: u64,
@@ -616,14 +607,8 @@ pub const DiskTier = struct {
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
             .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
             .removed = c.removed.load(.monotonic),
-            .index_bytes = mem.index_bytes,
-            .order_bytes = mem.order_bytes,
             .table_bytes = mem.table_bytes,
-            .table_agree = t.store.table_counts.agree.load(.monotonic),
-            .table_lost = t.store.table_counts.lost.load(.monotonic),
-            .table_extra = t.store.table_counts.extra.load(.monotonic),
-            .table_wrong = t.store.table_counts.wrong.load(.monotonic),
-            .table_refused = t.store.table_counts.refused.load(.monotonic),
+            .table_refused = t.store.refused.load(.monotonic),
             .rewrites = c.rewrites.load(.monotonic),
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),

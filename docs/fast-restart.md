@@ -517,7 +517,8 @@ unfrozen one does).
 
 - The single-store open times at the top came from a temporary
   subcommand, not kept. The open now logs its parts (`opened in ms:
-  load, index, sort, replay, checkpoint`), and `tools/time-open.sh`
+  load, replay, checkpoint`; load, index and sort before the
+  checkpoint was the table, docs/index-size.md step 5C), and `tools/time-open.sh`
   times it with `tools/latency-probe.py` running through it.
   `tools/fill-set.sh` makes a set of four stores to time.
   strix-agent keeps such a set of 6 million objects

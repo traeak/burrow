@@ -125,14 +125,15 @@ to serve the response), so the index holds only a hash.
 
 ## In memory
 
-- **Index:** key hash (128 bits) to {offset in 4 KiB blocks, seq, record
-  length, body reference}: about 40 bytes an entry, 60 with the hash
-  map's overhead. A 1 TB store of 64 KiB objects holds 16 M records, about
-  1 GB of index. The superblock's avg object size bounds it, as ATS sizes
-  its directory: past that, the writer evicts the oldest early.
-- **Write order:** the live records' (seq, offset), oldest first. As the
-  head moves over `[p, p + n)`, the records starting there leave the front
-  of the queue and the index, and the write limit moves on.
+- **Index:** a table of 12-byte entries in 256-byte buckets of 21
+  (`src/disk/table.zig`; docs/index-size.md): a key's bucket from the top
+  of its hash, a 32-bit tag from the bottom, and the record's block,
+  rounded length, lap and the low 16 bits of its seq. Sized when the store
+  is formatted, from the superblock's avg object size (as ATS sizes its
+  directory), for 4/5 of its slots used: 15 bytes an entry the store can
+  hold, mapped and so taking memory only as it fills. A 1 TB store of
+  64 KiB objects holds 16 M records, about 240 MB of table. A full bucket
+  gives up its oldest entry, a miss.
 - **Positions:** a record's position is how far the head had moved since
   the store was formatted when it was written; it only grows, and names
   the record (docs/index-size.md). The write limit `pos_limit` is the
@@ -144,12 +145,13 @@ to serve the response), so the index holds only a hash.
 The writer takes a record off the queue and lays it out in an aligned
 buffer. Then, as cyclone-d's writer does (its slice D):
 
-1. Under the index lock: the records in `[head, head + n)` leave the
-   queue and the index, and `pos_limit` moves past them. This is the
-   write limit: it is published before the write.
+1. Under the index lock: `pos_limit` moves past the records in `[head,
+   head + n)`, whose entries are dead from then (a lookup is a miss, and
+   the sweep clears them, the whole table once a lap). This is the write
+   limit: it is published before the write.
 2. Without the lock: the write.
 3. Under the lock: the new record enters the index (replacing the key's
-   older entry) and the queue, and the head moves on.
+   older entry), and the head moves on.
 
 ## Reading
 
@@ -174,10 +176,10 @@ checks, including the power-cut case below.
 
 - **A 304 that freshens a stored object** writes an `update` record: the
   key, the new metadata, and a reference to the record holding the body.
-  It is valid while that record is live: evicting the body's record
-  drops the entry (the index entry and checkpoint entries carry the
-  body's seq and offset, and the write order holds the body's record
-  for it). The body is not rewritten. An update of an update refers to
+  It is valid while that record is live: the entry is the update's, and
+  a read of it finds the body's place in its header and checks the
+  body's position against the write limit, a miss once the writer has
+  reached it. The body is not rewritten. An update of an update refers to
   the same body. The writer checks the reference is still live and the
   body's length and CRC are the freshened object's; otherwise it writes
   the object whole. Replay files an update only over the body the key's
@@ -206,30 +208,34 @@ checks, including the power-cut case below.
 
 ## Checkpoints and recovery
 
-A checkpoint is the index, in write order (key hash, seq, offset, length,
-body reference: 56 bytes an entry), plus the head, the next seq, a
-generation and CRCs of its header and entries. Formatting writes an empty
-one (generation 1) in A. Each one after goes to the slot the newest is not
-in, so a torn checkpoint leaves the one before it. It is the index as it
-was when the checkpoint started, copied without holding the lock for
-long: the write order is walked 4096 records per hold of the lock (it is
-in seq order, so the entries come out sorted), and an entry that leaves
-the index (replaced, removed or evicted) before the walk reaches its
-record is first kept aside for the walk. One exception: an entry whose
-record is evicted before the walk reaches it is left out. The write that
-evicted it comes after the checkpoint's head, so replay evicts it again.
-Then the file is synced (the records it names are on disk before it is),
-the copy written, and synced again (the order cyclone-d's periodic sync
-uses). A checkpoint the writer forces still holds the writer for the
-whole walk (stores queue meanwhile); lookups wait at most one chunk. It is written every
+A checkpoint is the index's table as it is in memory (docs/index-size.md,
+step 5C), after a block holding its header: the head, the next seq and
+the head's position when the copy began, a generation, and the header's
+CRC. Each block of buckets (16) has a CRC of the generation and the
+block, kept in its first bucket's spare word, so a block of another
+checkpoint is refused. Formatting writes an empty one (generation 1, no
+buckets) in A. Each one after goes to the area the newest is not in, so
+a torn checkpoint leaves the one before it. The order: the table copied
+1 MiB at a time under the lock and written without it, the file synced
+(the records before the head with it: they are on disk before a
+checkpoint is), then the header, synced (the order cyclone-d's periodic
+sync uses). The writer runs meanwhile: an entry copied after its key was
+written again decodes as dead at the checkpoint's head (its lap is
+ahead), and replay files it again; an entry a later write took out of a
+part copied before is in the checkpoint, and replay takes it out again;
+an update whose earlier entry was gone from a part copied late is not
+filed by replay, a miss. A checkpoint the writer forces still holds the
+writer for the whole copy (stores queue meanwhile); lookups wait at most
+one part. It is written every
 `checkpoint_interval` seconds (60 by default; step 3), at shutdown, and
 by the writer before its head would reach the last whole checkpoint's
 head a lap on: replay starts there, so what was written there must still
 be.
 
-On start: the newest checkpoint whose CRCs, store id and entries check
-(entries in write order, in the log, before its next seq), then the
-records after its head. A record is taken only if its magic, store id and
+On start: the newest checkpoint whose header, store id and blocks
+check, its table read whole and swept at its head (an entry of a record
+written after the head, dead there, is cleared before the head passes
+it again), then the records after its head. A record is taken only if its magic, store id and
 CRCs check (the body's too, which replay reads) and its seq is the next
 one; it applies as the writer applied it, evicting what it overwrote.
 A header's lengths are not trusted before its CRC is checked: key and
@@ -605,7 +611,9 @@ refusals above are checked too.
    | 1 M | 22 ms | 0.26 ms | 1221 ms | 70 ms |
    | 4 M | 88 ms | 0.27 ms | 6642 ms | 295 ms |
 
-   The stats report `checkpoint_longest_hold_us`.
+   The stats report `checkpoint_longest_hold_us`. (Since
+   docs/index-size.md, step 5C, a checkpoint copies the table instead,
+   1 MiB per hold of the lock: no walk, no notes.)
    Tests, in `store.zig`:
    - the crash test with checkpoints walking three records at a time and
      random stores, updates and tombstones between chunks (an update

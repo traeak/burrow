@@ -1,8 +1,9 @@
 //! The disk tier's on-disk structures (docs/disk.md, "On disk"): the
-//! superblock and the record header. Pure encoding over byte slices, little
-//! endian, no I/O.
+//! superblock, the checkpoint header and the record header. Pure encoding
+//! over byte slices, little endian, no I/O.
 
 const std = @import("std");
+const table = @import("table.zig");
 
 /// Everything on disk starts on a block boundary.
 pub const block: u64 = 4096;
@@ -14,10 +15,10 @@ pub const StoreId = [16]u8;
 // ---------------------------------------------------------------- superblock
 
 pub const super_magic = "BURROWD1";
-/// Version 3: checkpoints with a 128-byte header (version 2), so the
-/// layout `layout` gives changed. No version before is read: such a store
-/// is formatted again.
-pub const super_version: u32 = 3;
+/// Version 4: a checkpoint is the index table (docs/index-size.md, step
+/// 5C), so the layout `layout` gives changed. No version before is read:
+/// such a store is formatted again.
+pub const super_version: u32 = 4;
 const super_crc_at = 180;
 
 /// The longest label a store may have.
@@ -85,9 +86,9 @@ pub fn membersDigest(ids: []const StoreId) u64 {
     return sum;
 }
 
-/// Bytes a checkpoint spends on its header and on each index entry.
+/// A checkpoint's header: in the first block of its area, the table's
+/// buckets after it (`Checkpoint`).
 pub const checkpoint_header_len = 128;
-pub const checkpoint_entry_len = 56;
 
 pub const Superblock = struct {
     store_id: StoreId,
@@ -139,7 +140,9 @@ pub const Superblock = struct {
         const end = size / block * block;
         if (end < 64 * block) return error.TooSmall;
         const max_entries = (end - block) / avg_object_bytes;
-        const ckpt = alignUp(checkpoint_header_len + max_entries * checkpoint_entry_len, block);
+        // A block for the header, then the table, whole buckets to a
+        // block.
+        const ckpt = block + table.Table.bucketsFor(max_entries) * @sizeOf(table.Bucket);
         const log_start = block + 2 * ckpt;
         if (log_start + 16 * block > end) return error.TooSmall;
         return .{
@@ -223,24 +226,28 @@ pub const Superblock = struct {
 // ---------------------------------------------------------------- checkpoints
 
 pub const checkpoint_magic = "BCkp";
-/// Version 2: the head's position (`head_pos`) in a 128-byte header.
-/// burrow has never been deployed, so there is no reading version 1: such
-/// a store starts over (docs/index-size.md).
-pub const checkpoint_version: u16 = 2;
+/// Version 3: the table (docs/index-size.md, step 5C). burrow has never
+/// been deployed, so there is no reading an older version: such a store
+/// is formatted again.
+pub const checkpoint_version: u16 = 3;
 
-/// A checkpoint's header, at the start of its region (A or B); `count`
-/// entries follow it, in write order.
+/// A checkpoint's header, at the start of its area (A or B). The table's
+/// buckets follow from the next block, as they are in memory, a block of
+/// them (`table.buckets_per_block`) to each CRC: the first bucket's
+/// `spare` holds the CRC of the generation and the block, that `spare`
+/// zero (`table.chunkCrc`), so a block of another checkpoint is refused.
+/// Written last, after the buckets are synced.
 pub const Checkpoint = struct {
     store_id: StoreId,
     /// +1 per checkpoint; the newest one that checks is used.
     gen: u64,
-    /// Where the next record was to go when the index was copied, and its
-    /// seq: replay starts there.
+    /// Where the next record was to go when the copy of the table began,
+    /// and its seq: replay starts there.
     head: u64,
     next_seq: u64,
-    count: u64,
-    /// CRC-32C of the entries.
-    entries_crc: u32,
+    /// The table's buckets that follow, as many as the store's (0: none,
+    /// an empty table, as `formatStore` writes it).
+    buckets: u64,
     /// How far the head had moved since the store was formatted, the
     /// space pads skip included, when the index was copied: a record's
     /// position (docs/index-size.md) goes on from it, in whichever burrow
@@ -257,8 +264,7 @@ pub const Checkpoint = struct {
         put(u64, out, 24, c.gen);
         put(u64, out, 32, c.head);
         put(u64, out, 40, c.next_seq);
-        put(u64, out, 48, c.count);
-        put(u32, out, 56, c.entries_crc);
+        put(u64, out, 48, c.buckets);
         put(u64, out, 64, c.head_pos);
         put(u32, out, checkpoint_header_len - 4, Crc.hash(out[0 .. checkpoint_header_len - 4]));
     }
@@ -277,51 +283,14 @@ pub const Checkpoint = struct {
             .gen = get(u64, b, 24),
             .head = get(u64, b, 32),
             .next_seq = get(u64, b, 40),
-            .count = get(u64, b, 48),
-            .entries_crc = get(u32, b, 56),
+            .buckets = get(u64, b, 48),
             .head_pos = get(u64, b, 64),
         };
     }
 
-    /// The header and `count` entries.
-    pub fn usedLen(count: u64) u64 {
-        return checkpoint_header_len + count * checkpoint_entry_len;
-    }
-
-    /// What is written: `usedLen`, padded to a block.
-    pub fn len(count: u64) u64 {
-        return alignUp(usedLen(count), block);
-    }
-};
-
-/// An index entry in a checkpoint.
-pub const CheckpointEntry = struct {
-    hash: u128,
-    seq: u64,
-    off: u64,
-    len: u64,
-    /// For an update (step 4): the record holding the body.
-    body_seq: u64 = 0,
-    body_off: u64 = 0,
-
-    pub fn encode(e: CheckpointEntry, out: *[checkpoint_entry_len]u8) void {
-        put(u128, out, 0, e.hash);
-        put(u64, out, 16, e.seq);
-        put(u64, out, 24, e.off);
-        put(u64, out, 32, e.len);
-        put(u64, out, 40, e.body_seq);
-        put(u64, out, 48, e.body_off);
-    }
-
-    pub fn decode(b: *const [checkpoint_entry_len]u8) CheckpointEntry {
-        return .{
-            .hash = get(u128, b, 0),
-            .seq = get(u64, b, 16),
-            .off = get(u64, b, 24),
-            .len = get(u64, b, 32),
-            .body_seq = get(u64, b, 40),
-            .body_off = get(u64, b, 48),
-        };
+    /// Where the buckets of the checkpoint area at `at` start.
+    pub fn tableAt(at: u64) u64 {
+        return at + block;
     }
 };
 
@@ -526,8 +495,8 @@ test "superblock round trip, and what it refuses" {
     try testing.expectError(error.TooSmall, Superblock.layout(id, 128 << 10, 16 << 10));
 }
 
-test "checkpoint header and entries round trip" {
-    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .count = 3, .entries_crc = 0xabcd, .head_pos = 5 << 40 };
+test "checkpoint header round trip" {
+    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .buckets = 3, .head_pos = 5 << 40 };
     var b: [checkpoint_header_len]u8 = undefined;
     c.encode(&b);
     try testing.expectEqual(c, try Checkpoint.decode(&b));
@@ -538,13 +507,23 @@ test "checkpoint header and entries round trip" {
         put(u32, &v1, 60, Crc.hash(v1[0..60]));
         try testing.expectError(error.UnknownVersion, Checkpoint.decode(&v1));
     }
+    // Version 2, the index's entries: named too.
+    {
+        var v2 = b;
+        put(u16, &v2, 4, 2);
+        put(u32, &v2, checkpoint_header_len - 4, Crc.hash(v2[0 .. checkpoint_header_len - 4]));
+        try testing.expectError(error.UnknownVersion, Checkpoint.decode(&v2));
+    }
     b[30] ^= 1;
     try testing.expectError(error.BadCheckpoint, Checkpoint.decode(&b));
-    const e: CheckpointEntry = .{ .hash = 0x0123456789abcdef_fedcba9876543210, .seq = 3, .off = 8192, .len = 4096 };
-    var eb: [checkpoint_entry_len]u8 = undefined;
-    e.encode(&eb);
-    try testing.expectEqual(e, CheckpointEntry.decode(&eb));
-    try testing.expectEqual(block, Checkpoint.len(3));
+}
+
+test "a checkpoint area holds the header's block and the table" {
+    const sb = try Superblock.layout(@splat(1), 64 << 20, 16 << 10);
+    const buckets = table.Table.bucketsFor(sb.max_entries);
+    try testing.expectEqual(0, buckets % table.buckets_per_block);
+    try testing.expectEqual(block + buckets * @sizeOf(table.Bucket), sb.checkpoint_len);
+    try testing.expectEqual(sb.checkpoint_a + sb.checkpoint_len, sb.checkpoint_b);
 }
 
 test "a record checks itself" {

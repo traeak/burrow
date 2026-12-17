@@ -1,6 +1,7 @@
-//! The index of a large store (docs/index-size.md, step 4): a table of
-//! 12-byte entries in buckets of 256 bytes, sized when the store opens and
-//! never grown: no rehash, no tombstones, no pointers. A key's bucket comes
+//! A store's index (docs/index-size.md, steps 4 and 5C): a table of
+//! 12-byte entries in buckets of 256 bytes, sized when the store is
+//! formatted and never grown: no rehash, no tombstones, no pointers. A
+//! checkpoint is a copy of it, a CRC to each block of buckets (`seal`). A key's bucket comes
 //! from the top of its hash and its tag from the bottom 32 bits. An entry
 //! gives its record's block, its length rounded up, its position (the
 //! record's offset and its lap modulo 4) and the low bits of its seq.
@@ -23,7 +24,9 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const block = @import("format.zig").block;
+const format = @import("format.zig");
+const block = format.block;
+const Crc = format.Crc;
 
 pub const KeyHash = u128;
 
@@ -64,6 +67,37 @@ pub const Bucket = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(Slot) == 12 and @sizeOf(Bucket) == 256);
+    std.debug.assert(@offsetOf(Bucket, "spare") == 252);
+}
+
+/// Buckets in a block: a checkpoint's unit of CRC (`chunkCrc`), and the
+/// table is a whole number of them.
+pub const buckets_per_block: usize = @intCast(block / @sizeOf(Bucket));
+
+/// The CRC of a block of buckets in checkpoint `gen`: the generation,
+/// then the buckets, the first one's `spare` (where the CRC is kept on
+/// disk) taken as zero. A block of another checkpoint does not check.
+pub fn chunkCrc(gen: u64, chunk: *const [buckets_per_block]Bucket) u32 {
+    var c = Crc.init();
+    var g: [8]u8 = undefined;
+    std.mem.writeInt(u64, &g, gen, .little);
+    c.update(&g);
+    const bytes = std.mem.asBytes(chunk);
+    c.update(bytes[0..252]);
+    c.update(&[_]u8{ 0, 0, 0, 0 });
+    c.update(bytes[256..]);
+    return c.final();
+}
+
+/// Puts each block's CRC in its first bucket's `spare` (a copy of the
+/// table, to be written in checkpoint `gen`).
+pub fn seal(gen: u64, buckets: []Bucket) void {
+    std.debug.assert(buckets.len % buckets_per_block == 0);
+    var i: usize = 0;
+    while (i < buckets.len) : (i += buckets_per_block) {
+        const chunk = buckets[i..][0..buckets_per_block];
+        chunk[0].spare = chunkCrc(gen, chunk);
+    }
 }
 
 const Field = struct { shift: u7, len: u7 };
@@ -129,6 +163,9 @@ pub const Table = struct {
     log_len: u64,
     /// The next bucket the sweep clears (`sweepTo`).
     swept: usize = 0,
+    /// Slots in use, live or dead (a dead one until a lookup, a put or the
+    /// sweep clears it): about the entries, for stats.
+    used: usize = 0,
     hooks: Hooks = .{},
 
     pub const Hooks = struct {
@@ -145,9 +182,11 @@ pub const Table = struct {
     pub const Error = error{ OutOfMemory, TooLarge, BadEntry };
 
     /// Buckets for `entries` live at the load the table is sized for.
+    /// A whole number of blocks of them (`buckets_per_block`).
     pub fn bucketsFor(entries: u64) u64 {
         const slots = (entries * load_den + load_num - 1) / load_num;
-        return @max(1, (slots + slots_per_bucket - 1) / slots_per_bucket);
+        const n = @max(1, (slots + slots_per_bucket - 1) / slots_per_bucket);
+        return (n + buckets_per_block - 1) / buckets_per_block * buckets_per_block;
     }
 
     /// A table for `entries` live, over a log of `log_len` bytes from
@@ -221,6 +260,7 @@ pub const Table = struct {
             const e = t.decode(s.*, head);
             if (e.pos < limit) {
                 s.* = .{};
+                t.used -= 1;
                 return null;
             }
             return e;
@@ -274,6 +314,7 @@ pub const Table = struct {
         }
         if (free) |s| {
             s.* = slot;
+            t.used += 1;
             return .{ .how = .free, .old = null };
         }
         if (dead) |s| {
@@ -295,6 +336,7 @@ pub const Table = struct {
             if (!s.used() or s.get(f_tag) != tag) continue;
             const e = t.decode(s.*, head);
             s.* = .{};
+            t.used -= 1;
             return if (limit <= e.pos) e else null;
         }
         return null;
@@ -307,14 +349,20 @@ pub const Table = struct {
     pub fn sweepTo(t: *Table, head: u64, limit: u64) usize {
         if (t.hooks.no_sweep) return 0;
         const n = t.buckets.len;
-        const to: usize = @intCast(@as(u128, head % t.log_len) * n / t.log_len);
+        const to = t.sweptAt(head);
         var cleared: usize = 0;
         while (t.swept != to) {
             cleared += t.sweepBucket(&t.buckets[t.swept], head, limit);
             t.swept += 1;
             if (t.swept == n) t.swept = 0;
         }
+        t.used -= cleared;
         return cleared;
+    }
+
+    /// The bucket the sweep reaches with the head at `head`.
+    pub fn sweptAt(t: *const Table, head: u64) usize {
+        return @intCast(@as(u128, head % t.log_len) * t.buckets.len / t.log_len);
     }
 
     fn sweepBucket(t: *const Table, b: *Bucket, head: u64, limit: u64) usize {
@@ -338,9 +386,43 @@ pub const Table = struct {
             const live = limit <= t.decode(s.*, head).pos;
             if (live and keep(ctx, @intCast(s.get(f_tag)))) continue;
             s.* = .{};
+            t.used -= 1;
             cleared += @intFromBool(live);
         };
         return cleared;
+    }
+
+    /// Blocks of buckets (`buckets_per_block` each).
+    pub fn blockCount(t: *const Table) usize {
+        return t.buckets.len / buckets_per_block;
+    }
+
+    /// Blocks `[from, to)` of a table just read from checkpoint `gen`:
+    /// each checked against its CRC (unless `check` is off), its CRC
+    /// cleared, and (with `sweep`) its dead entries cleared, the head at
+    /// `head`: an entry copied after the checkpoint's head, of a record
+    /// written since, decodes as a lap or more behind it, and replay puts
+    /// it back if it reaches the record. The slots used, or null if a
+    /// block does not check. Several threads may each take a part.
+    pub fn loadPart(t: *Table, gen: u64, check: bool, sweep: bool, from: usize, to: usize, head: u64, limit: u64) ?usize {
+        var used: usize = 0;
+        for (from..to) |k| {
+            const chunk = t.buckets[k * buckets_per_block ..][0..buckets_per_block];
+            if (check and chunk[0].spare != chunkCrc(gen, chunk)) return null;
+            chunk[0].spare = 0;
+            for (chunk) |*b| {
+                if (sweep) _ = t.sweepBucket(b, head, limit);
+                for (b.slots) |s| used += @intFromBool(s.used());
+            }
+        }
+        return used;
+    }
+
+    /// After `loadPart` over every block: the slots used, and the sweep
+    /// goes on from the head's place.
+    pub fn loaded(t: *Table, used: usize, head: u64) void {
+        t.used = used;
+        t.swept = t.sweptAt(head);
     }
 
     /// Live entries: the whole table walked (tests and stats).
@@ -502,6 +584,7 @@ fn churn(entries: u64, buckets: u64, laps: u64, hooks: Table.Hooks) !struct { mi
         if (p.how == .evicted) evicted += 1;
         _ = t.sweepTo(head, head - lap);
         if (entries <= i and (i + 1) % entries == 0) {
+            try testing.expectEqual(usedSlots(&t), t.used);
             // Every record of the last lap is live.
             missing += 1 - @as(f64, @floatFromInt(t.count(head, head - lap))) / @as(f64, @floatFromInt(entries));
             samples += 1;
@@ -584,5 +667,46 @@ test "retain clears the entries of the tags refused, and keeps the rest" {
         }
         // The dead are cleared too, uncounted.
         try testing.expectEqual(kept, t.count(head, limit));
+        try testing.expectEqual(kept, t.used);
     }
+}
+
+/// The slots in use, by a walk (what `Table.used` counts).
+fn usedSlots(t: *const Table) usize {
+    var n: usize = 0;
+    for (t.buckets) |*b| for (b.slots) |s| {
+        n += @intFromBool(s.used());
+    };
+    return n;
+}
+
+test "a block of buckets checks only in its checkpoint's generation" {
+    const log_start = 3 * block;
+    const lap = 1000 * block;
+    var t = try Table.initBuckets(2 * buckets_per_block, log_start, lap);
+    defer t.deinit();
+    const head = 3 * lap;
+    for (0..300) |i| {
+        const pos = head - lap + (i % 999) * block;
+        _ = try t.put(testHash(i), log_start + pos % lap, 100, pos, i, head, head - lap);
+    }
+    const copy = try testing.allocator.alloc(Bucket, t.buckets.len);
+    defer testing.allocator.free(copy);
+    var back = try Table.initBuckets(t.buckets.len, log_start, lap);
+    defer back.deinit();
+    @memcpy(copy, t.buckets);
+    seal(7, copy);
+    // Read back in its generation: every block checks, its CRC cleared.
+    @memcpy(back.buckets, copy);
+    try testing.expectEqual(usedSlots(&t), back.loadPart(7, true, false, 0, 2, head, head - lap).?);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(t.buckets), std.mem.sliceAsBytes(back.buckets));
+    // In another, the blocks do not.
+    @memcpy(back.buckets, copy);
+    try testing.expectEqual(null, back.loadPart(8, true, false, 0, 2, head, head - lap));
+    // Nor one changed by a bit.
+    @memcpy(back.buckets, copy);
+    back.buckets[buckets_per_block + 3].slots[0].w[1] ^= 1;
+    try testing.expectEqual(null, back.loadPart(7, true, false, 1, 2, head, head - lap));
+    // Negative control: unchecked, both pass.
+    try testing.expect(back.loadPart(8, false, false, 0, 2, head, head - lap) != null);
 }

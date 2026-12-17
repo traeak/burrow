@@ -3,9 +3,9 @@
 //!
 //! Locks, in this order: `write_lock` (one writer), `ckpt_lock` (one
 //! checkpoint at a time; the writer takes it to write one before its head
-//! passes the last one's), then `lock` (the index, the write order, the
-//! head; held for no I/O). Readers take `lock` only to copy an entry, and
-//! check `pos_limit` (an atomic) after every read.
+//! passes the last one's), then `lock` (the table, the head; held for no
+//! I/O). Readers take `lock` only to copy an entry, and check `pos_limit`
+//! (an atomic) after every read.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -200,7 +200,7 @@ fn writeFirstCheckpoint(io: Io, file: Io.File, sb: Superblock) !void {
     var b: [block]u8 align(block) = @splat(0);
     try file.writePositionalAll(io, &b, sb.checkpoint_b);
     try file.writePositionalAll(io, &b, sb.log_start);
-    const c: format.Checkpoint = .{ .store_id = sb.store_id, .gen = 1, .head = sb.log_start, .next_seq = 1, .count = 0, .entries_crc = format.Crc.hash("") };
+    const c: format.Checkpoint = .{ .store_id = sb.store_id, .gen = 1, .head = sb.log_start, .next_seq = 1, .buckets = 0 };
     c.encode(b[0..format.checkpoint_header_len]);
     try file.writePositionalAll(io, &b, sb.checkpoint_a);
     try file.sync(io);
@@ -213,18 +213,6 @@ pub fn keyHash(key: []const u8) KeyHash {
     std.crypto.hash.sha2.Sha256.hash(key, &d, .{});
     return std.mem.readInt(u128, d[0..16], .little);
 }
-
-/// An index entry: the newest record of a key.
-pub const Entry = struct {
-    seq: u64,
-    /// Byte offset of the record in the store.
-    off: u64,
-    len: u64,
-    /// The record holding the body: this one, or for an update the
-    /// earlier record of the key it refers to (whose eviction drops it).
-    body_seq: u64,
-    body_off: u64,
-};
 
 /// A key's entry as the table gives it (`Store.lookup`, `take`): its
 /// record's offset, length (rounded up), position and the low bits of
@@ -241,160 +229,6 @@ pub const BodyRef = struct {
     len: u64,
     crc: u32,
 };
-
-/// A record in the log, in write order.
-const Live = struct {
-    seq: u64,
-    off: u64,
-    hash: KeyHash,
-
-    fn bySeq(_: void, a: Live, b: Live) bool {
-        return a.seq < b.seq;
-    }
-
-    fn orderSeq(seq: u64, l: Live) std.math.Order {
-        return std.math.order(seq, l.seq);
-    }
-};
-
-/// The index: a key's hash to its entry, in maps by the hash's top bits
-/// (a SHA-256's, so even), which an open fills on several threads, a map
-/// to each (`Store.buildIndex`).
-pub const Index = struct {
-    pub const shard_bits = 6;
-    pub const shards = 1 << shard_bits;
-    pub const Map = std.AutoHashMapUnmanaged(KeyHash, Entry);
-
-    maps: [shards]Map = @splat(.empty),
-    /// Removes from each map since it was last rehashed: at most that many
-    /// tombstones (an insert may reuse one). A std hash map leaves one
-    /// where a key is removed and never clears them on its own, so a
-    /// full store's steady evictions would use up its free slots, and a
-    /// missing key's lookup (every miss) would walk the whole map.
-    removed: [shards]u32 = @splat(0),
-
-    pub fn shardOf(h: KeyHash) usize {
-        return @intCast(h >> (128 - shard_bits));
-    }
-
-    pub fn deinit(x: *Index, gpa: std.mem.Allocator) void {
-        for (&x.maps) |*m| m.deinit(gpa);
-    }
-
-    pub fn count(x: *const Index) usize {
-        var n: usize = 0;
-        for (&x.maps) |*m| n += m.count();
-        return n;
-    }
-
-    /// What the maps' slots take, used or not: a key, an entry and a
-    /// control byte each (a map's small header left out).
-    pub fn bytes(x: *const Index) u64 {
-        var n: u64 = 0;
-        for (&x.maps) |*m| n += m.capacity();
-        return n * (1 + @sizeOf(KeyHash) + @sizeOf(Entry));
-    }
-
-    pub fn get(x: *const Index, h: KeyHash) ?Entry {
-        return x.maps[shardOf(h)].get(h);
-    }
-
-    pub fn contains(x: *const Index, h: KeyHash) bool {
-        return x.maps[shardOf(h)].contains(h);
-    }
-
-    pub fn put(x: *Index, gpa: std.mem.Allocator, h: KeyHash, e: Entry) error{OutOfMemory}!void {
-        return x.maps[shardOf(h)].put(gpa, h, e);
-    }
-
-    pub fn fetchPut(x: *Index, gpa: std.mem.Allocator, h: KeyHash, e: Entry) error{OutOfMemory}!?Map.KV {
-        return x.maps[shardOf(h)].fetchPut(gpa, h, e);
-    }
-
-    pub fn fetchRemove(x: *Index, h: KeyHash) ?Map.KV {
-        const i = shardOf(h);
-        const m = &x.maps[i];
-        const kv = m.fetchRemove(h) orelse return null;
-        x.removed[i] += 1;
-        // Rehashed in place, tombstones cleared, once the entries and
-        // those that may be tombstones could fill 7/8 of it: with at least
-        // an eighth of the slots free, a missing key's probe stays short.
-        // At a map's most (4/5 full) that is a rehash every 3/40 of its
-        // capacity in removes; less full, fewer.
-        if (m.capacity() * 7 < (m.count() + x.removed[i]) * 8) {
-            m.rehash(std.hash_map.AutoContext(KeyHash){});
-            x.removed[i] = 0;
-        }
-        return kv;
-    }
-
-    pub fn iterator(x: *const Index) Iterator {
-        return .{ .x = x, .it = x.maps[0].iterator() };
-    }
-
-    pub fn keyIterator(x: *const Index) KeyIterator {
-        return .{ .it = x.iterator() };
-    }
-
-    /// Every entry, map by map.
-    pub const Iterator = struct {
-        x: *const Index,
-        shard: usize = 0,
-        it: Map.Iterator,
-
-        pub fn next(i: *Iterator) ?Map.Entry {
-            while (true) {
-                if (i.it.next()) |kv| return kv;
-                if (shards <= i.shard + 1) return null;
-                i.shard += 1;
-                i.it = i.x.maps[i.shard].iterator();
-            }
-        }
-    };
-
-    pub const KeyIterator = struct {
-        it: Iterator,
-
-        pub fn next(i: *KeyIterator) ?*KeyHash {
-            return if (i.it.next()) |kv| kv.key_ptr else null;
-        }
-    };
-};
-
-test "an index under steady removes keeps free slots in every map" {
-    // A full store: each step a new key in, the oldest out. Without the
-    // rehash in `fetchRemove`, the tombstones take the maps' free slots
-    // (this check fails then), and a lookup of a key not there walks
-    // most of a map.
-    const gpa = std.testing.allocator;
-    var x: Index = .{};
-    defer x.deinit(gpa);
-    const live = 32 * 1024;
-    var prng: std.Random.DefaultPrng = .init(7);
-    const r = prng.random();
-    const keys = try gpa.alloc(KeyHash, live);
-    defer gpa.free(keys);
-    const e: Entry = .{ .seq = 0, .off = 0, .len = 0, .body_seq = 0, .body_off = 0 };
-    for (keys) |*k| {
-        k.* = r.int(KeyHash);
-        try x.put(gpa, k.*, e);
-    }
-    for (0..40 * live) |n| {
-        const at = n % live;
-        try std.testing.expect(x.fetchRemove(keys[at]) != null);
-        keys[at] = r.int(KeyHash);
-        try x.put(gpa, keys[at], e);
-    }
-    try std.testing.expectEqual(@as(usize, live), x.count());
-    for (&x.maps) |*m| {
-        var free: usize = 0;
-        for (m.metadata.?[0..m.capacity()]) |md| {
-            if (md.isFree()) free += 1;
-        }
-        try std.testing.expect(m.capacity() <= free * 8);
-    }
-    for (keys) |k| try std.testing.expect(x.contains(k));
-}
 
 /// Runs `f(ctx, i)` for each i below `n`, on up to `threads` threads, this
 /// one among them; returns when all are done. CPU work only: the others
@@ -436,7 +270,7 @@ pub const Crash = enum {
     /// A record is filed but never written, and the store goes on: a
     /// write a power cut lost while later ones were kept.
     lose_record,
-    /// A checkpoint is copied and the store synced, and nothing written.
+    /// A checkpoint's header is taken, and nothing written.
     checkpoint_copied,
     /// Half a checkpoint is written.
     checkpoint_half,
@@ -460,9 +294,6 @@ pub const Hooks = struct {
     /// 3 (a negative control for the positions two burrows of a hand-over
     /// agree on).
     pos_from_open: bool = false,
-    /// Lookups are not compared with the maps (a test that sets the
-    /// table's entries itself, which the maps do not follow).
-    no_table_check: bool = false,
     /// A record of another key found at a key's entry drops the entry, as
     /// a damaged one does (a negative control: the entry is the other
     /// key's, which shares its tag).
@@ -471,12 +302,6 @@ pub const Hooks = struct {
     /// time of the read, not behind the update's own position (a negative
     /// control: a body written over passes for the one now at its offset).
     body_pos_from_head: bool = false,
-    /// An update is not put in the table (a negative control: the table
-    /// keeps the record before, at another offset).
-    table_skips_updates: bool = false,
-    /// Each entry put in the table a block past its record (a negative
-    /// control: every lookup of it is wrong).
-    table_wrong_off: bool = false,
     /// Called after a record is written and before it is filed.
     after_write: ?Callback = null,
 
@@ -489,25 +314,30 @@ pub const Hooks = struct {
     replay_skip_crc: bool = false,
     /// Replay takes records whatever their seq.
     replay_skip_seq: bool = false,
-    /// Checkpoints are loaded without checking their CRC or entries.
+    /// Checkpoints are loaded without checking their blocks' CRCs.
     skip_checkpoint_check: bool = false,
     /// The writer passes the last checkpoint's head without writing one.
     no_forced_checkpoint: bool = false,
     /// Recovery goes on from the seq replay stopped at.
     no_seq_gap: bool = false,
-    /// A checkpoint walks this many records per hold of `lock` (0: the
-    /// default).
-    walk_chunk: usize = 0,
-    /// Called between a checkpoint's chunks, `lock` not held (tests).
+    /// A checkpoint copies this many buckets per hold of `lock` (0: a
+    /// write's worth, `ckpt_write_buckets`).
+    ckpt_hold_buckets: usize = 0,
+    /// Called between a checkpoint's holds of `lock`, `lock` not held
+    /// (tests).
     between_chunks: ?Callback = null,
+    /// A checkpoint's header takes the head as it is when the copy of the
+    /// table ends, not when it begins (a negative control: an entry copied
+    /// before a later write of its key is not replayed over).
+    ckpt_head_at_end: bool = false,
+    /// A table loaded from a checkpoint is not swept at its head (a
+    /// negative control: entries copied after the head stay, dead, until
+    /// the head passes them again and they pass for live).
+    no_load_sweep: bool = false,
     /// An open on several threads works in parts of at least this many
-    /// entries (0: 4096): small, for tests to have several parts.
+    /// blocks of the table (0: 4096): small, for tests to have several
+    /// parts.
     open_part_len: usize = 0,
-    /// A negative control: entries leaving the index during a walk are
-    /// not kept aside for it.
-    skip_walk_notes: bool = false,
-    /// Evicting a record leaves the updates that take their body from it.
-    keep_orphan_updates: bool = false,
     /// Replay passes over tombstones.
     replay_skip_tombstones: bool = false,
     /// Replay files an update whatever the key's entry is.
@@ -534,14 +364,12 @@ pub const Recovery = struct {
     dropped_from: u64 = 0,
     dropped_to: u64 = 0,
     /// How long each part of the open took, in microseconds: loading the
-    /// checkpoints (reads, CRC, checks), building the index and the write
-    /// order, sorting it, the replay, and the checkpoint at its end.
+    /// checkpoint (reads, CRCs, the sweep), the replay, and the checkpoint
+    /// at its end.
     times: Times = .{},
 
     pub const Times = struct {
         load_us: u64 = 0,
-        index_us: u64 = 0,
-        sort_us: u64 = 0,
         replay_us: u64 = 0,
         checkpoint_us: u64 = 0,
     };
@@ -580,7 +408,7 @@ pub const OpenOptions = struct {
     /// here, in memory it shares, before a byte is written over a record;
     /// it checks its reads against them (`setPeerLimit`).
     publish_limit: ?*WriteLimits = null,
-    /// Threads the open decodes the checkpoint and builds the index on, this
+    /// Threads the open checks and sweeps the checkpoint's table on, this
     /// one among them (at most `max_open_threads`): plain threads, CPU
     /// work only.
     threads: u16 = 1,
@@ -612,13 +440,8 @@ pub const Store = struct {
     lock: Io.Mutex = .init,
     /// `OpenOptions.verify_bodies`.
     verify_bodies: bool = true,
-    index: Index = .{},
     /// `OpenOptions.threads`.
     threads: u16 = 1,
-    /// Every record from the oldest live one on, in write order:
-    /// `order.items[front..]`.
-    order: std.ArrayList(Live) = .empty,
-    front: usize = 0,
     /// Where the next record goes.
     head: u64,
     next_seq: u64 = 1,
@@ -635,11 +458,12 @@ pub const Store = struct {
     /// early (past `max_entries`) leaves the index but is not written
     /// over: a read of it already begun goes on.
     pos_limit: std.atomic.Value(u64) = .init(0),
-    /// docs/index-size.md, step 5B: the table decides (under `lock`); the
-    /// maps beside it are what each lookup is compared with
-    /// (`tableCheck`), until the checkpoint is the table (step 5C).
+    /// The index (docs/index-size.md): a key's entry, under `lock`. Each
+    /// checkpoint is a copy of it.
     table: Table,
-    table_counts: TableCounts = .{},
+    /// Entries the table refused (`Table.Error`): none, as `put` refuses
+    /// a record longer than an entry can say.
+    refused: std.atomic.Value(u64) = .init(0),
     /// Records found damaged, and dropped.
     corrupt: std.atomic.Value(u64) = .init(0),
     /// `OpenOptions.publish_limit`.
@@ -652,13 +476,10 @@ pub const Store = struct {
     forced_checkpoints: std.atomic.Value(u64) = .init(0),
 
     /// The newest checkpoint written whole (under `ckpt_lock`), and `pos`
-    /// when it was copied (under `lock`).
+    /// when it began (under `lock`).
     ckpt_gen: u64 = 0,
     ckpt_pos: u64 = 0,
     ckpt_buf: ?[]align(block) u8 = null,
-    /// A checkpoint's walk of the write order, while one runs (under
-    /// `lock`): see `checkpoint`.
-    walk: ?Walk = null,
     /// The longest a checkpoint has held `lock` at once, in microseconds.
     ckpt_longest_hold_us: std.atomic.Value(u64) = .init(0),
     recovery: Recovery = .{},
@@ -702,118 +523,55 @@ pub const Store = struct {
     /// clean shutdown): what is written since the last one is replayed
     /// when it is opened again.
     pub fn close(s: *Store) void {
-        // In tests, every store checks that the table never named another
-        // record than the maps.
-        if (builtin.is_test and !s.hooks.table_skips_updates and !s.hooks.table_wrong_off and !s.hooks.no_table_check and s.table_counts.wrong.load(.monotonic) != 0)
-            @panic("disk store: the table and the maps name different records");
-        // Nor had an entry the maps had dropped (it decides: it would be
-        // served).
-        if (builtin.is_test and !s.hooks.table_skips_updates and !s.hooks.table_wrong_off and !s.hooks.no_table_check and s.table_counts.extra.load(.monotonic) != 0)
-            @panic("disk store: the table served an entry the maps had dropped");
-        // Nor refused an entry the maps took (but from a checkpoint not
-        // checked, a negative control's).
-        if (builtin.is_test and !s.hooks.skip_checkpoint_check and s.table_counts.refused.load(.monotonic) != 0)
+        // In tests, every store checks that the table refused no entry.
+        if (builtin.is_test and s.refused.load(.monotonic) != 0)
             @panic("disk store: the table refused an entry");
         s.freeMemory();
         s.file.close(s.io);
     }
 
     fn freeMemory(s: *Store) void {
-        if (s.walk) |*w| w.side.deinit(s.gpa);
-        s.walk = null;
-        s.index.deinit(s.gpa);
         s.table.deinit();
-        s.order.deinit(s.gpa);
         if (s.ckpt_buf) |b| s.gpa.free(b);
         s.ckpt_buf = null;
     }
 
-    /// What the lookups found in the table against the maps.
-    pub const TableCounts = struct {
-        /// Both had the key's entry, at the same record.
-        agree: std.atomic.Value(u64) = .init(0),
-        /// The maps had it, the table not: lost to a full bucket or a
-        /// shared tag, or dropped as damaged at a read. A miss now.
-        lost: std.atomic.Value(u64) = .init(0),
-        /// The table had a record the maps did not: none, as every drop
-        /// from the maps clears the table too (`removeEntry`). The table
-        /// decides, so it would be served.
-        extra: std.atomic.Value(u64) = .init(0),
-        /// Both had one, but not the same: another record (never, but
-        /// with a tag two keys share, one in four billion a pair of a
-        /// bucket), or the same at another position, shorter than the
-        /// maps' or of another seq.
-        wrong: std.atomic.Value(u64) = .init(0),
-        /// Entries the table refused (`Table.Error`): none.
-        refused: std.atomic.Value(u64) = .init(0),
-    };
-
-    /// `hash`'s entry in the table, which decides, compared with the
-    /// maps' (under `lock`): for lookups.
+    /// `hash`'s entry (under `lock`).
     fn indexGet(s: *Store, hash: KeyHash) ?Placed {
-        const got = s.table.get(hash, s.headPos(), s.pos_limit.load(.acquire));
-        s.tableCheck(got, s.index.get(hash));
-        return got;
-    }
-
-    fn tableCheck(s: *Store, got: ?Placed, e: ?Entry) void {
-        if (s.hooks.no_table_check) return;
-        const c = &s.table_counts;
-        const which = if (e) |m| (if (got) |g| (if (same(s, g, m)) &c.agree else &c.wrong) else &c.lost) else if (got != null) &c.extra else return;
-        _ = which.fetchAdd(1, .monotonic);
-    }
-
-    fn same(s: *const Store, g: @import("table.zig").Entry, m: Entry) bool {
-        return g.off == m.off and g.pos == s.posOf(m.off) and m.len <= g.len and g.seq == @as(u16, @truncate(m.seq));
+        return s.table.get(hash, s.headPos(), s.pos_limit.load(.acquire));
     }
 
     /// Puts a record just written at the head in the table (under `lock`).
     fn tablePut(s: *Store, hash: KeyHash, n: u64, seq: u64) void {
-        const head = s.headPos();
-        s.tablePutAt(hash, s.head, n, head, seq);
-    }
-
-    fn tablePutAt(s: *Store, hash: KeyHash, off: u64, n: u64, pos: u64, seq: u64) void {
-        const t = &s.table;
-        const skew: u64 = if (s.hooks.table_wrong_off) block else 0;
-        _ = t.put(hash, off + skew, n, pos + skew, seq, s.headPos(), s.pos_limit.load(.acquire)) catch {
-            _ = s.table_counts.refused.fetchAdd(1, .monotonic);
+        _ = s.table.put(hash, s.head, n, s.headPos(), seq, s.headPos(), s.pos_limit.load(.acquire)) catch {
+            _ = s.refused.fetchAdd(1, .monotonic);
         };
     }
 
-    fn tableRemove(s: *Store, hash: KeyHash) void {
+    fn removeEntry(s: *Store, hash: KeyHash) void {
         _ = s.table.remove(hash, s.headPos(), s.pos_limit.load(.acquire));
     }
 
-    /// Records in the index.
+    /// Entries in the index: the table's slots in use, a dead one among
+    /// them until it is cleared (within a lap).
     pub fn count(s: *Store) usize {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        return s.index.count();
+        return s.table.used;
     }
 
-    /// What the index and the write order take in memory, and how many
-    /// entries and records they hold (docs/index-size.md).
+    /// What the index takes in memory (docs/index-size.md).
     pub const Memory = struct {
         entries: u64,
-        index_bytes: u64,
-        records: u64,
-        order_bytes: u64,
-        /// The table beside the maps (step 4): its whole mapping, though
-        /// only the pages written take memory.
-        table_bytes: u64 = 0,
+        /// The table's whole mapping, though only the pages written take
+        /// memory.
+        table_bytes: u64,
     };
 
     pub fn memory(s: *Store) Memory {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        return .{
-            .entries = s.index.count(),
-            .index_bytes = s.index.bytes(),
-            .records = s.order.items.len - s.front,
-            .order_bytes = s.order.capacity * @sizeOf(Live),
-            .table_bytes = s.table.bytes(),
-        };
+        return .{ .entries = s.table.used, .table_bytes = s.table.bytes() };
     }
 
     fn crashAt(s: *Store, point: Crash) bool {
@@ -867,33 +625,16 @@ pub const Store = struct {
         return pos;
     }
 
-    /// Sets `hash`'s entry (under `lock`), noting the one it replaces for a
-    /// checkpoint's walk (`noteOld`).
-    fn setEntry(s: *Store, hash: KeyHash, e: Entry) !void {
-        const old = try s.index.fetchPut(s.gpa, hash, e);
-        if (old) |kv| s.noteOld(hash, kv.value);
-    }
-
-    /// Drops `hash`'s entry (under `lock`), noting it as `setEntry` does.
     /// Drops every entry `owns` says is not the store's (all of them with
     /// `owns` null): only in memory, until the next checkpoint. Returns
-    /// how many were dropped. For a set's change of members, before
-    /// anything is served (docs/disk.md, "Several stores").
+    /// how many live ones were dropped. For a set's change of members,
+    /// before anything is served (docs/disk.md, "Several stores").
     /// Ownership goes by a key's tag (`Table.tagOf`), all the table keeps
-    /// of its hash: the table's entries are walked, and the maps' dropped
-    /// by the same test.
+    /// of its hash.
     pub fn retain(s: *Store, owns: ?Owns) error{OutOfMemory}!usize {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        var gone: std.ArrayList(KeyHash) = .empty;
-        defer gone.deinit(s.gpa);
-        var it = s.index.keyIterator();
-        while (it.next()) |h| {
-            if (!owned(owns, Table.tagOf(h.*))) try gone.append(s.gpa, h.*);
-        }
-        const dropped = s.table.retain(owns, owned, s.headPos(), s.pos_limit.load(.acquire));
-        for (gone.items) |h| _ = s.removeEntry(h);
-        return dropped;
+        return s.table.retain(owns, owned, s.headPos(), s.pos_limit.load(.acquire));
     }
 
     fn owned(owns: ?Owns, tag: u32) bool {
@@ -920,38 +661,13 @@ pub const Store = struct {
         s.set = next;
     }
 
-    fn removeEntry(s: *Store, hash: KeyHash) ?Entry {
-        s.tableRemove(hash);
-        const kv = s.index.fetchRemove(hash) orelse return null;
-        s.noteOld(hash, kv.value);
-        return kv.value;
-    }
-
-    /// An entry leaving the index while a checkpoint walks the write order
-    /// (under `lock`): if the checkpoint holds it (older than its start)
-    /// and the walk has not reached its record yet, kept aside for the
-    /// walk. Without room for it, the checkpoint fails.
-    fn noteOld(s: *Store, hash: KeyHash, old: Entry) void {
-        const w = &(s.walk orelse return);
-        if (s.hooks.skip_walk_notes) return;
-        if (old.seq >= w.start_next or old.seq <= w.cursor) return;
-        w.side.put(s.gpa, old.seq, .{ .hash = hash, .e = old }) catch {
-            w.failed = true;
-        };
-    }
-
     /// Files a record just written (or replayed) at the head: in the
-    /// write order always (its space is used), in the index unless
-    /// `cancel` is set. Whether it went in the index.
+    /// index unless `cancel` is set. Whether it went in the index.
     fn fileRecord(s: *Store, hash: KeyHash, seq: u64, n: u64, cancel: ?*const std.atomic.Value(bool)) !bool {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
         const filed = if (cancel) |c| !c.load(.acquire) else true;
-        if (filed) {
-            try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = seq, .body_off = s.head });
-            s.tablePut(hash, n, seq);
-        }
+        if (filed) s.tablePut(hash, n, seq);
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -1072,23 +788,20 @@ pub const Store = struct {
         defer s.gpa.free(rec);
         try s.writeAt(rec, probe.prefixLen() / 2);
         const pos = s.headPos();
-        if (!try s.fileUpdate(keyHash(key), seq, n, ref.seq, ref.pos, ref.off, cancel)) return null;
+        if (!try s.fileUpdate(keyHash(key), seq, n, ref.seq, ref.pos, cancel)) return null;
         return pos;
     }
 
     /// Files an update written (or replayed) at the head: in the index if
     /// not canceled and its body's record is live. `body_pos` is the body
-    /// record's position, when known.
-    fn fileUpdate(s: *Store, hash: KeyHash, seq: u64, n: u64, body_seq: u64, body_pos: ?u64, body_off: u64, cancel: ?*const std.atomic.Value(bool)) !bool {
+    /// record's position, when known. Once the body is written over, a
+    /// read of the update finds it so (`stillValid` of its body), a miss.
+    fn fileUpdate(s: *Store, hash: KeyHash, seq: u64, n: u64, body_seq: u64, body_pos: ?u64, cancel: ?*const std.atomic.Value(bool)) !bool {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
         const live = if (body_pos) |p| s.pos_limit.load(.acquire) <= p and body_seq < seq else false;
         const filed = live and if (cancel) |c| !c.load(.acquire) else true;
-        if (filed) {
-            try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
-            if (!s.hooks.table_skips_updates) s.tablePut(hash, n, seq);
-        }
+        if (filed) s.tablePut(hash, n, seq);
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -1119,8 +832,7 @@ pub const Store = struct {
     fn fileTombstone(s: *Store, hash: KeyHash, seq: u64, n: u64) !void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
-        _ = s.removeEntry(hash);
+        s.removeEntry(hash);
         s.head += n;
         s.pos += n;
         s.next_seq = seq + 1;
@@ -1142,10 +854,10 @@ pub const Store = struct {
         }
     }
 
-    /// The write limit, then the write: the records `rec` overwrites (and
-    /// any over the index's size) leave the index, and `pos_limit` moves
-    /// past them, before a byte of it is written. `torn` is how much of it
-    /// a `record_body` crash writes.
+    /// The write limit, then the write: `pos_limit` moves past the records
+    /// `rec` overwrites before a byte of it is written, and their entries
+    /// are dead from then. `torn` is how much of it a `record_body` crash
+    /// writes.
     fn writeAt(s: *Store, rec: []const u8, torn: u64) !void {
         if (!s.hooks.late_write_limit) s.limit(s.head, s.head + rec.len);
         if (s.crashAt(.record_header)) {
@@ -1161,31 +873,13 @@ pub const Store = struct {
         if (s.hooks.late_write_limit) s.limit(s.head, s.head + rec.len);
     }
 
-    /// Drops the records starting in `[from, to)` and, past the index's
-    /// size, the oldest; then moves the write limit past `[from, to)`.
+    /// Moves the write limit past the records starting in `[from, to)`, a
+    /// lap behind: their entries are dead (`Table.get`), and the sweep
+    /// clears them.
     fn limit(s: *Store, from: u64, to: u64) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         std.debug.assert(from == s.head);
-        while (s.front < s.order.items.len) {
-            const f = s.order.items[s.front];
-            const in_range = f.off >= from and f.off < to;
-            const over = s.order.items.len - s.front >= s.sb.max_entries;
-            if (!in_range and !over) break;
-            // The key's entry goes with its record, or with the record
-            // holding its body (an update's).
-            if (s.index.get(f.hash)) |e| if (e.seq == f.seq or (e.body_seq == f.seq and !s.hooks.keep_orphan_updates)) {
-                _ = s.removeEntry(f.hash);
-            };
-            s.front += 1;
-        }
-        // Keep the list from growing without end.
-        if (s.front > 1024 and s.front * 2 > s.order.items.len) {
-            const rest = s.order.items.len - s.front;
-            std.mem.copyForwards(Live, s.order.items[0..rest], s.order.items[s.front..]);
-            s.order.shrinkRetainingCapacity(rest);
-            s.front = 0;
-        }
         // The records a lap behind from the head to `to` are written over.
         if (!s.hooks.stale_pos_limit) _ = s.pos_limit.fetchMax(s.headPos() - s.sb.logLen() + (to - from), .acq_rel);
         _ = s.table.sweepTo(s.headPos(), s.pos_limit.load(.acquire));
@@ -1247,204 +941,168 @@ pub const Store = struct {
 
     pub const CheckpointError = error{ OutOfMemory, Crashed } || Io.File.WritePositionalError || Io.File.SyncError;
 
-    const Snap = struct {
-        hash: KeyHash,
-        e: Entry,
-    };
+    /// Buckets a checkpoint writes at once (1 MiB), and copies per hold of
+    /// `lock` unless `Hooks.ckpt_hold_buckets` says fewer.
+    const ckpt_write_buckets = 4096;
 
-    /// Records a checkpoint walks per hold of `lock`.
-    const walk_chunk = 4096;
+    comptime {
+        std.debug.assert(ckpt_write_buckets % table_mod.buckets_per_block == 0);
+    }
 
-    /// A checkpoint's walk: the seq it started at (later records are
-    /// replayed, not checkpointed), the last record walked, and the
-    /// entries that left the index ahead of it, by seq.
-    const Walk = struct {
-        start_next: u64,
-        cursor: u64 = 0,
-        side: std.AutoHashMapUnmanaged(u64, Snap) = .empty,
-        failed: bool = false,
-    };
-
-    /// Writes a checkpoint: the index, head and next seq copied under
-    /// `lock`, then (without it) the records synced and the copy written
-    /// over the older of A and B, and synced. Called every so often, at
-    /// shutdown, and by the writer before its head passes the last one's.
+    /// Writes a checkpoint: the table, copied a part at a time under `lock`
+    /// while the writer runs, each part written without it, then the file
+    /// synced, then the header, which takes the head, next seq and position from
+    /// before the first part was copied: replay from there puts back what
+    /// was written since. An entry copied after its key's record was
+    /// written there decodes as dead at that head (`Table.loadPart`), and
+    /// replay files it again; an entry that left a part already copied is
+    /// in the checkpoint, and replay drops it again if the record that
+    /// took it is replayed; an entry lost to a part copied late (an update
+    /// whose earlier entry is gone, and whose body replay cannot find) is
+    /// a miss. Written over the older of A and B. Called every so often,
+    /// at shutdown, and by the writer before its head passes the last one's.
     pub fn checkpoint(s: *Store) CheckpointError!void {
         s.ckpt_lock.lockUncancelable(s.io);
         defer s.ckpt_lock.unlock(s.io);
-        if (s.ckpt_buf == null) s.ckpt_buf = try s.gpa.alignedAlloc(u8, .fromByteUnits(block), @intCast(s.sb.checkpoint_len));
-        const buf = s.ckpt_buf.?;
-        const hl = format.checkpoint_header_len;
-        const el = format.checkpoint_entry_len;
-
-        // The index as it is now, copied without holding `lock` for long:
-        // the write order is walked a chunk at a time, and an entry that
-        // leaves the index before the walk reaches its record is kept
-        // aside for it (`noteOld`). Every entry older than the start is
-        // then written as it was at the start, in seq order, except one
-        // whose record is evicted meanwhile: the write that evicted it is
-        // after the checkpoint's head, and replay evicts it again.
+        const n = s.table.buckets.len;
+        const per_write: usize = @min(n, ckpt_write_buckets);
+        if (s.ckpt_buf == null) s.ckpt_buf = try s.gpa.alignedAlloc(u8, .fromByteUnits(block), per_write * @sizeOf(table_mod.Bucket));
+        const buf: []table_mod.Bucket = @alignCast(std.mem.bytesAsSlice(table_mod.Bucket, s.ckpt_buf.?));
         var c: format.Checkpoint = undefined;
-        var pos: u64 = undefined;
         {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
-            pos = s.pos;
-            // The head sits where its position says (`loadCheckpoint`
-            // refuses one that does not).
-            if (builtin.is_test) std.debug.assert((s.head - s.sb.log_start) % s.sb.logLen() == pos % s.sb.logLen());
-            c = .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .count = 0, .entries_crc = 0, .head_pos = pos };
-            s.walk = .{ .start_next = s.next_seq };
+            c = s.checkpointHeader();
         }
-        defer {
-            s.lock.lockUncancelable(s.io);
-            defer s.lock.unlock(s.io);
-            s.walk.?.side.deinit(s.gpa);
-            s.walk = null;
-        }
-        const chunk_len = if (s.hooks.walk_chunk > 0) s.hooks.walk_chunk else walk_chunk;
-        const chunk = try s.gpa.alloc(Snap, chunk_len);
-        defer s.gpa.free(chunk);
-        var n_out: usize = 0;
-        while (true) {
-            if (s.hooks.between_chunks) |cb| cb.f(cb.ctx);
-            var got: usize = 0;
-            var done = false;
-            {
-                s.lock.lockUncancelable(s.io);
-                const t0 = Io.Clock.awake.now(s.io);
-                defer {
-                    const held: u64 = @intCast(@max(0, t0.durationTo(Io.Clock.awake.now(s.io)).toMicroseconds()));
-                    _ = s.ckpt_longest_hold_us.fetchMax(held, .monotonic);
-                    s.lock.unlock(s.io);
-                }
-                const w = &s.walk.?;
-                if (w.failed) return error.OutOfMemory;
-                const live = s.order.items[s.front..];
-                // The first record after the last one walked (the list
-                // may have been compacted since).
-                var i = std.sort.lowerBound(Live, live, w.cursor + 1, Live.orderSeq);
-                while (got < chunk.len) : (i += 1) {
-                    if (i == live.len or live[i].seq >= w.start_next) {
-                        done = true;
-                        break;
-                    }
-                    const l = live[i];
-                    // The key's entry if it is this record's, else the
-                    // one kept aside for it, if any.
-                    const cur = s.index.get(l.hash);
-                    if (cur != null and cur.?.seq == l.seq) {
-                        chunk[got] = .{ .hash = l.hash, .e = cur.? };
-                        got += 1;
-                    } else if (w.side.fetchRemove(l.seq)) |kv| {
-                        chunk[got] = kv.value;
-                        got += 1;
-                    }
-                    w.cursor = l.seq;
-                }
-            }
-            if (n_out + got > s.sb.max_entries) return error.OutOfMemory;
-            for (chunk[0..got], n_out..) |x, k| {
-                const e: format.CheckpointEntry = .{ .hash = x.hash, .seq = x.e.seq, .off = x.e.off, .len = x.e.len, .body_seq = x.e.body_seq, .body_off = x.e.body_off };
-                e.encode(buf[hl + k * el ..][0..el]);
-            }
-            n_out += got;
-            if (done) break;
-        }
-        c.count = n_out;
-        const used: usize = @intCast(format.Checkpoint.usedLen(n_out));
-        const len: usize = @intCast(format.Checkpoint.len(n_out));
-        c.entries_crc = format.Crc.hash(buf[hl..used]);
-        c.encode(buf[0..hl]);
-        @memset(buf[used..len], 0);
-
-        // The records it names are on disk before it is.
-        try s.file.sync(s.io);
         if (s.crashAt(.checkpoint_copied)) return error.Crashed;
         const at = if (c.gen % 2 == 1) s.sb.checkpoint_a else s.sb.checkpoint_b;
-        if (s.crashAt(.checkpoint_half)) {
-            try s.file.writePositionalAll(s.io, buf[0 .. used / 2], at);
-            return error.Crashed;
+        const hold = if (s.hooks.ckpt_hold_buckets == 0) per_write else s.hooks.ckpt_hold_buckets;
+        // A crash at `checkpoint_half` writes the blocks before this one.
+        const half = n / 2 / table_mod.buckets_per_block * table_mod.buckets_per_block;
+        var done: usize = 0;
+        while (done < n) {
+            const len = @min(per_write, n - done);
+            var got: usize = 0;
+            while (got < len) {
+                if (s.hooks.between_chunks) |cb| cb.f(cb.ctx);
+                const k = @min(hold, len - got);
+                s.lock.lockUncancelable(s.io);
+                const t0 = Io.Clock.awake.now(s.io);
+                @memcpy(buf[got..][0..k], s.table.buckets[done + got ..][0..k]);
+                const held: u64 = @intCast(@max(0, t0.durationTo(Io.Clock.awake.now(s.io)).toMicroseconds()));
+                s.lock.unlock(s.io);
+                _ = s.ckpt_longest_hold_us.fetchMax(held, .monotonic);
+                got += k;
+            }
+            table_mod.seal(c.gen, buf[0..len]);
+            const bytes = std.mem.sliceAsBytes(buf[0..len]);
+            const where = format.Checkpoint.tableAt(at) + done * @sizeOf(table_mod.Bucket);
+            if (done <= half and half < done + len and s.crashAt(.checkpoint_half)) {
+                try s.file.writePositionalAll(s.io, bytes[0 .. (half - done) * @sizeOf(table_mod.Bucket)], where);
+                return error.Crashed;
+            }
+            try s.file.writePositionalAll(s.io, bytes, where);
+            done += len;
         }
-        try s.file.writePositionalAll(s.io, buf[0..len], at);
+        if (s.hooks.ckpt_head_at_end) {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            c = s.checkpointHeader();
+        }
+        // The records before its head, and the buckets, are on disk before
+        // the header that names them.
+        try s.file.sync(s.io);
+        var hb: [block]u8 align(block) = @splat(0);
+        c.encode(hb[0..format.checkpoint_header_len]);
+        try s.file.writePositionalAll(s.io, &hb, at);
         try s.file.sync(s.io);
         s.ckpt_gen = c.gen;
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        s.ckpt_pos = pos;
+        s.ckpt_pos = c.head_pos;
     }
 
-    const Loaded = struct {
-        c: format.Checkpoint,
-        entries: []format.CheckpointEntry,
-    };
+    /// The next checkpoint's header, as things are now (under `lock`).
+    fn checkpointHeader(s: *const Store) format.Checkpoint {
+        // The head sits where its position says (`loadCheckpoint` refuses
+        // one that does not).
+        if (builtin.is_test) std.debug.assert((s.head - s.sb.log_start) % s.sb.logLen() == s.pos % s.sb.logLen());
+        return .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .buckets = s.table.buckets.len, .head_pos = s.pos };
+    }
 
-    /// The checkpoint at `at`, or null if it does not check: its header
-    /// and entries CRCs, store id, and entries that make sense (in write
-    /// order, in the log, before its next seq).
-    fn loadCheckpoint(s: *Store, at: u64) !?Loaded {
+    /// The checkpoint at `at`, its table read into `table`, checked and
+    /// swept at its head; or null if it does not check (the table then
+    /// empty).
+    fn loadCheckpoint(s: *Store, at: u64) !?format.Checkpoint {
         const hl = format.checkpoint_header_len;
         var hb: [hl]u8 = undefined;
         if (try s.file.readPositionalAll(s.io, &hb, at) != hl) return null;
         const c = format.Checkpoint.decode(&hb) catch return null;
-        const check = !s.hooks.skip_checkpoint_check;
         if (!std.mem.eql(u8, &c.store_id, &s.sb.store_id)) return null;
-        if (c.count > s.sb.max_entries) return null;
-        if (c.head < s.sb.log_start or c.head > s.sb.log_end or c.head % block != 0) return null;
+        if (c.head < s.sb.log_start or s.sb.log_end < c.head or c.head % block != 0) return null;
         // The head's position puts it where it is in the log (at the end
         // of the log is at its start, a lap on).
         if ((c.head - s.sb.log_start) % s.sb.logLen() != c.head_pos % s.sb.logLen()) return null;
-        const used: usize = @intCast(format.Checkpoint.usedLen(c.count));
-        const buf = try s.gpa.alloc(u8, used);
-        defer s.gpa.free(buf);
-        if (try s.file.readPositionalAll(s.io, buf, at) != used) return null;
-        if (check and format.Crc.hash(buf[hl..]) != c.entries_crc) return null;
-        const entries = try s.gpa.alloc(format.CheckpointEntry, @intCast(c.count));
-        errdefer s.gpa.free(entries);
-        // Decoded and checked in parts, on `threads` threads.
-        var d: Decoding = .{ .s = s, .c = c, .buf = buf[hl..], .entries = entries, .check = check, .parts = s.partsFor(entries.len) };
-        forEach(s.threads, d.parts, &d, Decoding.part);
-        if (d.bad.load(.monotonic)) {
-            s.gpa.free(entries);
+        if (c.buckets == 0) return c;
+        const t = &s.table;
+        if (c.buckets != t.buckets.len) return null;
+        const bytes = std.mem.sliceAsBytes(t.buckets);
+        if (try s.file.readPositionalAll(s.io, bytes, format.Checkpoint.tableAt(at)) != bytes.len) {
+            try s.clearTable();
             return null;
         }
-        return .{ .c = c, .entries = entries };
+        // Checked and swept in parts, on `threads` threads.
+        const head = s.posFrom(c) + 2 * s.sb.logLen();
+        var l: Loading = .{ .t = t, .gen = c.gen, .check = !s.hooks.skip_checkpoint_check, .sweep = !s.hooks.no_load_sweep, .head = head, .limit = head - s.sb.logLen(), .blocks = t.blockCount(), .parts = s.partsFor(t.blockCount()) };
+        forEach(s.threads, l.parts, &l, Loading.part);
+        if (l.bad.load(.monotonic)) {
+            try s.clearTable();
+            return null;
+        }
+        t.loaded(l.used.load(.monotonic), head);
+        return c;
     }
 
-    /// A checkpoint's entries, decoded and checked a part at a time.
-    const Decoding = struct {
-        s: *const Store,
-        c: format.Checkpoint,
-        buf: []const u8,
-        entries: []format.CheckpointEntry,
+    /// A checkpoint's table, checked and swept a part at a time.
+    const Loading = struct {
+        t: *Table,
+        gen: u64,
         check: bool,
+        sweep: bool,
+        head: u64,
+        limit: u64,
+        blocks: usize,
         parts: usize,
+        used: std.atomic.Value(usize) = .init(0),
         bad: std.atomic.Value(bool) = .init(false),
 
-        fn part(d: *Decoding, k: usize) void {
-            const el = format.checkpoint_entry_len;
-            const from, const to = partRange(d.entries.len, d.parts, k);
-            // In write order across parts too: the entry before the part's
-            // first is read again for its seq.
-            var prev: u64 = if (from == 0) 0 else format.CheckpointEntry.decode(d.buf[(from - 1) * el ..][0..el]).seq;
-            const sb = &d.s.sb;
-            for (d.entries[from..to], from..) |*e, i| {
-                e.* = .decode(d.buf[i * el ..][0..el]);
-                const sane = prev < e.seq and e.seq < d.c.next_seq and sb.log_start <= e.off and e.off % block == 0 and
-                    0 < e.len and e.len % block == 0 and e.off + e.len <= sb.log_end and
-                    (e.body_seq == e.seq and e.body_off == e.off or
-                        e.body_seq < e.seq and sb.log_start <= e.body_off and e.body_off < sb.log_end and e.body_off % block == 0);
-                if (d.check and !sane) {
-                    d.bad.store(true, .monotonic);
-                    return;
-                }
-                prev = e.seq;
-            }
+        fn part(l: *Loading, k: usize) void {
+            const from, const to = partRange(l.blocks, l.parts, k);
+            const used = l.t.loadPart(l.gen, l.check, l.sweep, from, to, l.head, l.limit) orelse {
+                l.bad.store(true, .monotonic);
+                return;
+            };
+            _ = l.used.fetchAdd(used, .monotonic);
         }
     };
 
-    /// How many parts an open works `n` entries in, on `threads` threads:
-    /// one, on one; else several a thread, so a slow one holds up less.
+    /// An empty table in place of one that did not load.
+    fn clearTable(s: *Store) !void {
+        s.table.deinit();
+        s.table = Table.init(s.sb.max_entries, s.sb.log_start, s.sb.logLen()) catch return error.OutOfMemory;
+    }
+
+    /// The store's position at a checkpoint's head: the checkpoint's,
+    /// whichever burrow wrote it (unless the hook starts it where the
+    /// open is).
+    fn posFrom(s: *const Store, c: format.Checkpoint) u64 {
+        const head = if (c.head == s.sb.log_end) s.sb.log_start else c.head;
+        return if (s.hooks.pos_from_open) head - s.sb.log_start else c.head_pos;
+    }
+
+    /// How many parts an open works `n` blocks of the table in, on
+    /// `threads` threads: one, on one; else several a thread, so a slow
+    /// one holds up less.
     fn partsFor(s: *const Store, n: usize) usize {
         if (s.threads <= 1) return 1;
         const len = if (s.hooks.open_part_len == 0) 4096 else s.hooks.open_part_len;
@@ -1468,121 +1126,6 @@ pub const Store = struct {
         return c.gen;
     }
 
-    /// The index and the write order from a checkpoint's entries: every
-    /// entry's record, and the records updates take their bodies from
-    /// (evicting those drops the update). On `threads` threads: the
-    /// entries counted, then placed (in the order, and by map), in parts;
-    /// then each map filled by one thread, in the entries' order, so a
-    /// hash named twice ends as on one thread: the later entry.
-    fn buildIndex(s: *Store, entries: []const format.CheckpointEntry) !void {
-        try s.order.ensureTotalCapacity(s.gpa, 2 * entries.len);
-        if (s.threads <= 1 or std.math.maxInt(u32) < entries.len) {
-            // Each map sized once, for its entries.
-            var in_map: [Index.shards]usize = @splat(0);
-            for (entries) |e| in_map[Index.shardOf(e.hash)] += 1;
-            for (&s.index.maps, in_map) |*m, n| try m.ensureTotalCapacity(s.gpa, @intCast(n));
-            for (entries) |e| {
-                s.order.appendAssumeCapacity(.{ .seq = e.seq, .off = e.off, .hash = e.hash });
-                if (e.body_seq != e.seq) s.order.appendAssumeCapacity(.{ .seq = e.body_seq, .off = e.body_off, .hash = e.hash });
-                s.index.maps[Index.shardOf(e.hash)].putAssumeCapacity(e.hash, entryOf(e));
-            }
-            return;
-        }
-        var b: Building = .{ .entries = entries, .parts = s.partsFor(entries.len), .index = &s.index };
-        b.counts = try s.gpa.alloc(usize, b.parts * Index.shards);
-        defer s.gpa.free(b.counts);
-        b.bodies = try s.gpa.alloc(usize, b.parts);
-        defer s.gpa.free(b.bodies);
-        b.picks = try s.gpa.alloc(u32, entries.len);
-        defer s.gpa.free(b.picks);
-        forEach(s.threads, b.parts, &b, Building.count);
-        // Counts made places: where each part's records start in the
-        // order, and its picks in each map's run of `picks`.
-        var at: usize = 0;
-        for (b.bodies, 0..) |*n, k| {
-            const from, const to = partRange(entries.len, b.parts, k);
-            const records = to - from + n.*;
-            n.* = at;
-            at += records;
-        }
-        var pos: usize = 0;
-        for (&b.map_end, &s.index.maps, 0..) |*end, *map, m| {
-            const start = pos;
-            for (0..b.parts) |k| {
-                const c = &b.counts[k * Index.shards + m];
-                const n = c.*;
-                c.* = pos;
-                pos += n;
-            }
-            end.* = pos;
-            try map.ensureTotalCapacity(s.gpa, @intCast(pos - start));
-        }
-        s.order.items.len = at;
-        b.order = s.order.items;
-        forEach(s.threads, b.parts, &b, Building.place);
-        forEach(s.threads, Index.shards, &b, Building.fill);
-    }
-
-    /// `buildIndex` on several threads.
-    const Building = struct {
-        entries: []const format.CheckpointEntry,
-        parts: usize,
-        index: *Index,
-        /// By part, then map: the part's entries in the map; then where
-        /// the next of them goes in `picks`.
-        counts: []usize = &.{},
-        /// By part: its records with a body elsewhere; then where its
-        /// records start in `order`.
-        bodies: []usize = &.{},
-        /// The entries, by map (each map's run in entry order).
-        picks: []u32 = &.{},
-        /// Where each map's run of `picks` ends.
-        map_end: [Index.shards]usize = undefined,
-        order: []Live = &.{},
-
-        fn count(b: *Building, k: usize) void {
-            const from, const to = partRange(b.entries.len, b.parts, k);
-            const c = b.counts[k * Index.shards ..][0..Index.shards];
-            @memset(c, 0);
-            var n: usize = 0;
-            for (b.entries[from..to]) |e| {
-                c[Index.shardOf(e.hash)] += 1;
-                n += @intFromBool(e.body_seq != e.seq);
-            }
-            b.bodies[k] = n;
-        }
-
-        fn place(b: *Building, k: usize) void {
-            const from, const to = partRange(b.entries.len, b.parts, k);
-            const c = b.counts[k * Index.shards ..][0..Index.shards];
-            var o = b.bodies[k];
-            for (b.entries[from..to], from..) |e, i| {
-                b.order[o] = .{ .seq = e.seq, .off = e.off, .hash = e.hash };
-                o += 1;
-                if (e.body_seq != e.seq) {
-                    b.order[o] = .{ .seq = e.body_seq, .off = e.body_off, .hash = e.hash };
-                    o += 1;
-                }
-                const m = Index.shardOf(e.hash);
-                b.picks[c[m]] = @intCast(i);
-                c[m] += 1;
-            }
-        }
-
-        fn fill(b: *Building, m: usize) void {
-            const from = if (m == 0) 0 else b.map_end[m - 1];
-            const map = &b.index.maps[m];
-            for (b.picks[from..b.map_end[m]]) |i| {
-                const e = b.entries[i];
-                map.putAssumeCapacity(e.hash, entryOf(e));
-            }
-        }
-    };
-
-    fn entryOf(e: format.CheckpointEntry) Entry {
-        return .{ .seq = e.seq, .off = e.off, .len = e.len, .body_seq = e.body_seq, .body_off = e.body_off };
-    }
-
     /// The newest checkpoint that checks, then the records written after
     /// it (`replay`), then a checkpoint of the result. With neither
     /// checkpoint usable, the store starts over (`startOver`).
@@ -1596,41 +1139,22 @@ pub const Store = struct {
         const gen_a = try s.checkpointGen(slots[0]) orelse 0;
         const gen_b = try s.checkpointGen(slots[1]) orelse 0;
         if (gen_a < gen_b) std.mem.swap(u64, &slots[0], &slots[1]);
-        var best: ?Loaded = null;
-        defer if (best) |b| s.gpa.free(b.entries);
+        var best: ?format.Checkpoint = null;
         for (slots) |at| {
             best = try s.loadCheckpoint(at) orelse continue;
             break;
         }
-        const b = best orelse return s.startOver();
+        const c = best orelse return s.startOver();
         times.load_us = sinceUs(s.io, &t);
-        try s.buildIndex(b.entries);
-        times.index_us = sinceUs(s.io, &t);
-        std.mem.sort(Live, s.order.items, {}, Live.bySeq);
-        times.sort_us = sinceUs(s.io, &t);
-        s.head = if (b.c.head == s.sb.log_end) s.sb.log_start else b.c.head;
-        s.next_seq = b.c.next_seq;
-        // Positions go on from the checkpoint's: the store's, whichever
-        // burrow wrote it (unless the hook starts them where the open is).
-        s.pos = if (s.hooks.pos_from_open) s.head - s.sb.log_start else b.c.head_pos;
+        s.head = if (c.head == s.sb.log_end) s.sb.log_start else c.head;
+        s.next_seq = c.next_seq;
+        // Positions go on from the checkpoint's.
+        s.pos = s.posFrom(c);
         s.ckpt_pos = s.pos;
-        // Every record loaded is at most a lap behind the head.
+        // Every record the table holds is at most a lap behind the head.
         s.pos_limit.store(s.headPos() - s.sb.logLen(), .release);
-        // The table beside the maps (step 4), filled from them as built
-        // (a full bucket gives up its oldest by position, whatever the
-        // order).
-        {
-            for (&s.index.maps) |*m| {
-                var it = m.iterator();
-                while (it.next()) |kv| {
-                    const e = kv.value_ptr.*;
-                    s.tablePutAt(kv.key_ptr.*, e.off, e.len, s.posOf(e.off), e.seq);
-                }
-            }
-            times.index_us += sinceUs(s.io, &t);
-        }
-        s.ckpt_gen = b.c.gen;
-        s.recovery = .{ .gen = b.c.gen };
+        s.ckpt_gen = c.gen;
+        s.recovery = .{ .gen = c.gen };
         try s.replay();
         times.replay_us = sinceUs(s.io, &t);
         // Records after the one replay stopped at may have been written
@@ -1707,17 +1231,17 @@ pub const Store = struct {
                     s.limit(h, h + n);
                     const key = prefix[format.header_len..][0..hd.key_len];
                     const hash = keyHash(key);
-                    // Only over the body the key's entry leads to: the
-                    // write order holds that body's record, so its
-                    // eviction drops the update. A body no checkpoint or
-                    // replayed record gave the key (a checkpoint taken
+                    // Only over the body the key's entry leads to: one
+                    // whose record the key had (a read of the update
+                    // checks the body is still live). A body no checkpoint
+                    // or replayed record gave the key (a checkpoint taken
                     // between the freshen and the update's write) leaves it
                     // a miss, and so does one live by position alone (a
                     // tombstone between it and an update canceled then).
                     const known = try s.replayBodyPos(hash, key, hd);
                     const skip: std.atomic.Value(bool) = .init(known == null and !s.hooks.replay_trust_updates);
                     const body_pos = known orelse if (s.hooks.replay_trust_updates) s.posOf(hd.body_off) else null;
-                    _ = try s.fileUpdate(hash, hd.seq, n, hd.body_seq, body_pos, hd.body_off, &skip);
+                    _ = try s.fileUpdate(hash, hd.seq, n, hd.body_seq, body_pos, &skip);
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
                 },
@@ -1725,7 +1249,7 @@ pub const Store = struct {
                     s.limit(h, h + n);
                     const hash = keyHash(prefix[format.header_len..][0..hd.key_len]);
                     if (s.hooks.replay_skip_tombstones) {
-                        _ = try s.fileUpdate(hash, hd.seq, n, 0, null, 0, null);
+                        _ = try s.fileUpdate(hash, hd.seq, n, 0, null, null);
                     } else try s.fileTombstone(hash, hd.seq, n);
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
@@ -1773,10 +1297,13 @@ pub const Store = struct {
         s.ckpt_pos = 0;
         s.io.random(&s.sb.store_id);
         try writeFirstCheckpoint(s.io, s.file, s.sb);
+        // The block is the superblock alone: the set's state, kept past
+        // it, goes too, as the store is not the one the set ran with.
         var b: [block]u8 align(block) = @splat(0);
         s.sb.encode(&b);
         try s.file.writePositionalAll(s.io, &b, 0);
         try s.file.sync(s.io);
+        s.set = .{};
         s.ckpt_gen = 1;
         s.recovery = .{ .stop = .no_checkpoint };
     }
@@ -1894,8 +1421,7 @@ pub const Store = struct {
         return null;
     }
 
-    /// Drops `hash`'s entry if it is still the record at `pos`: from the
-    /// table, and from the maps beside it.
+    /// Drops `hash`'s entry if it is still the record at `pos`.
     fn dropAt(s: *Store, hash: KeyHash, pos: u64) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
@@ -1903,10 +1429,6 @@ pub const Store = struct {
         const lim = s.pos_limit.load(.acquire);
         if (s.table.get(hash, head, lim)) |g| if (g.pos == pos) {
             _ = s.table.remove(hash, head, lim);
-        };
-        if (s.index.get(hash)) |e| if (s.posOf(e.off) == pos) {
-            const kv = s.index.fetchRemove(hash).?;
-            s.noteOld(hash, kv.value);
         };
     }
 
@@ -2080,11 +1602,11 @@ const Counting = struct {
     }
 };
 
-test "the index's and the write order's memory is what they allocate" {
-    // The baseline for docs/index-size.md. A store filled through an
-    // allocator that counts what is live; what the store says its index
-    // and write order take must be what was allocated since the open.
-    // The control leaves the write order out of the sum: it falls short.
+test "the index is its table: nothing allocated a record" {
+    // docs/index-size.md: a store filled through an allocator that counts
+    // what is live; after the open, puts allocate nothing that stays. The
+    // control shows the count sees what the store keeps: a checkpoint's
+    // buffer, allocated again.
     const n = 20_000;
     for ([_]bool{ false, true }) |control| {
         var counting: Counting = .{ .child = testing.allocator };
@@ -2093,23 +1615,20 @@ test "the index's and the write order's memory is what they allocate" {
         _ = try formatStore(testing.io, tmp.dir, "store", 128 << 20, .{ .avg_object_bytes = 4096 });
         var s = try Store.open(counting.allocator(), testing.io, tmp.dir, "store", .{});
         defer s.close();
+        if (control) {
+            s.gpa.free(s.ckpt_buf.?);
+            s.ckpt_buf = null;
+        }
         const live0 = counting.live;
-        const m0 = s.memory();
         var key_buf: [32]u8 = undefined;
         for (0..n) |i| _ = try s.put(try std.fmt.bufPrint(&key_buf, "GET http://m/{d}", .{i}), testMeta(200), "x");
+        if (control) try s.checkpoint();
+        try testing.expectEqual(!control, counting.live == live0);
         const m = s.memory();
-        try testing.expectEqual(n, m.entries);
-        try testing.expectEqual(n, m.records);
-        const counted = counting.live - live0;
-        const said = (m.index_bytes - m0.index_bytes) + if (control) 0 else m.order_bytes - m0.order_bytes;
-        // Short only by the maps' headers (`bytes` leaves them out).
-        const agrees = said <= counted and counted - said <= Index.shards * 64;
-        try testing.expectEqual(!control, agrees);
-        // Today's cost, 103-207 B an object (the maps 40-80% full, the
-        // write order up to twice its records): about 131 here, maps 61%
-        // full. The table of docs/index-size.md, step 4, brings it down.
-        const per = (m.index_bytes + m.order_bytes) / n;
-        try testing.expect(103 <= per and per <= 207);
+        // At half the load the table is sized for, a full bucket is rare.
+        try testing.expect(n - n / 100 <= m.entries and m.entries <= n);
+        // 15 B an entry the store can hold (12 B a slot, 4/5 of them).
+        try testing.expect(m.table_bytes <= 16 * s.sb.max_entries);
     }
 }
 
@@ -2205,69 +1724,6 @@ test "a record is valid until the writer reaches it, by its position" {
         try testing.expect(1000 < checked_over);
         try testing.expectEqual(control, 0 < wrong);
         try testing.expectEqual(control, 0 < stale);
-    }
-}
-
-test "beside the maps, the table never names another record than they do" {
-    // docs/index-size.md, step 4. Puts, updates, removes and tombstones
-    // over several laps, reopened after a checkpoint and by replay, each
-    // op's key looked up after it. Control: updates not put in the table,
-    // which keeps the record before them.
-    for ([_]bool{ false, true }) |control| {
-        const gpa = testing.allocator;
-        var t = try T.init(1 << 20, 4096);
-        defer t.deinit();
-        t.store.hooks.table_skips_updates = control;
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var r: std.Random.DefaultPrng = .init(9);
-        const rnd = r.random();
-        const body: [11000]u8 = @splat('b');
-        var key_buf: [32]u8 = undefined;
-        var n_agree: u64 = 0;
-        var n_lost: u64 = 0;
-        var n_extra: u64 = 0;
-        var n_wrong: u64 = 0;
-        var updates: usize = 0;
-        for (0..3) |round| {
-            for (0..600) |_| {
-                const k = try std.fmt.bufPrint(&key_buf, "GET http://t/{d}", .{rnd.uintLessThan(u32, 96)});
-                switch (rnd.uintLessThan(u8, 10)) {
-                    0 => _ = try t.store.putTombstone(k),
-                    1, 2 => if (t.store.lookup(k)) |p| {
-                        if (try t.store.refOf(k, p)) |ref| {
-                            if (try t.store.putUpdate(k, testMeta(203), ref, null) != null) updates += 1;
-                        }
-                    },
-                    3 => t.store.remove(k),
-                    else => _ = try t.store.put(k, testMeta(200), body[0..rnd.uintLessThan(usize, body.len)]),
-                }
-                _ = try t.store.get(arena, k);
-            }
-            const c = &t.store.table_counts;
-            n_agree += c.agree.load(.monotonic);
-            n_lost += c.lost.load(.monotonic);
-            n_extra += c.extra.load(.monotonic);
-            n_wrong += c.wrong.load(.monotonic);
-            try testing.expectEqual(0, c.refused.load(.monotonic));
-            // Reopened after a checkpoint, then by replay.
-            if (round == 0) try t.store.checkpoint();
-            t.store.close();
-            t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .table_skips_updates = control } });
-            if (round != 0) try testing.expect(0 < t.store.recovery.replayed);
-            try testing.expectEqual(0, t.store.table_counts.refused.load(.monotonic));
-        }
-        try testing.expect(3 * t.store.sb.logLen() < t.store.pos and 100 < updates);
-        // 96 keys: no bucket fills, and nothing is lost.
-        try testing.expect(1000 < n_agree);
-        try testing.expectEqual(0, n_lost);
-        try testing.expectEqual(0, n_extra);
-        if (control) {
-            try testing.expect(0 < n_wrong);
-        } else {
-            try testing.expectEqual(0, n_wrong);
-        }
     }
 }
 
@@ -2651,8 +2107,6 @@ test "an index entry is only a hint: the record must agree" {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         t.store.hooks.skip_header_check = control;
-        // The table's entries are set by hand: the maps do not follow.
-        t.store.hooks.no_table_check = true;
         _ = try t.store.put("GET http://h/a", testMeta(200), "body a");
         _ = try t.store.put("GET http://h/b", testMeta(404), "body b");
         const ha = keyHash("GET http://h/a");
@@ -2687,7 +2141,6 @@ test "a record of another key at a key's entry leaves the entry" {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        t.store.hooks.no_table_check = true;
         t.store.hooks.drop_other_key = control;
         _ = try t.store.put("GET http://h/a", testMeta(200), "body a");
         _ = try t.store.put("GET http://h/b", testMeta(404), "body b");
@@ -2800,9 +2253,9 @@ const CrashRun = struct {
     checkpoints: bool = true,
     /// For the crashing store (the negative controls).
     hooks: Hooks = .{},
-    /// Checkpoints walk three records at a time, and operations run
-    /// between their chunks.
-    walk_ops: bool = false,
+    /// Checkpoints copy a bucket per hold of `lock`, and operations run
+    /// between the holds: entries may be lost (`agree`'s `lost`).
+    racing: bool = false,
 };
 
 const keys_in_run = 60;
@@ -2813,9 +2266,13 @@ const Outcome = struct {
     /// The longest replay, in bytes of log.
     longest_replay: u64 = 0,
     forced_checkpoints: u64 = 0,
-    /// Updates made during a checkpoint's walk of an entry it had not yet
-    /// reached.
-    ahead_updates: u64 = 0,
+    /// Operations, and updates among them, made while a checkpoint copied
+    /// the table.
+    race_ops: u64 = 0,
+    race_updates: u64 = 0,
+    /// Entries the twin had and the store, reopened, did not (racing runs
+    /// only: in others, a disagreement).
+    lost: u64 = 0,
 };
 
 /// The state of a crash run, and one random operation on both stores.
@@ -2829,12 +2286,12 @@ const RunState = struct {
     codes: [keys_in_run]u16 = @splat(200),
     updates: usize = 0,
     tombstones: usize = 0,
-    /// Operations made while a checkpoint walked, and of them updates of
-    /// an entry the walk had not reached (what only its notes keep).
-    walk_ops: usize = 0,
-    ahead_updates: usize = 0,
-    /// An operation in a checkpoint's walk that failed.
-    walk_err: ?anyerror = null,
+    /// Within a checkpoint's copy (`between`).
+    racing_now: bool = false,
+    race_ops: usize = 0,
+    race_updates: usize = 0,
+    /// An operation in a checkpoint's copy that failed.
+    race_err: ?anyerror = null,
 
     fn deinit(rs: *RunState) void {
         for (rs.latest) |l| if (l) |b| testing.allocator.free(b);
@@ -2852,8 +2309,8 @@ const RunState = struct {
         var key_buf: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buf, "GET http://c/{d}", .{k});
         const o = rand.uintLessThan(u32, 100);
-        const update_pct = if (s.walk != null) 50 else run.update_pct;
-        if (o >= update_pct + run.tombstone_pct or rs.latest[k] == null) {
+        const update_pct = if (rs.racing_now) 50 else run.update_pct;
+        if (update_pct + run.tombstone_pct <= o or rs.latest[k] == null) {
             const b = try gpa.alloc(u8, 64 + rand.uintLessThan(usize, 64 * 1024));
             rand.bytes(b);
             if (s.put(key, testMeta(200), b)) |_| {
@@ -2875,15 +2332,11 @@ const RunState = struct {
             const sref = if (se) |e| try s.refOf(key, e) else null;
             const tref = if (te) |e| try t.refOf(key, e) else null;
             if (sref != null and tref != null) {
-                // The entry's seq whole, from the maps beside the table.
-                const seq = s.index.get(keyHash(key)).?.seq;
                 if (s.putUpdate(key, testMeta(code), sref.?, null)) |_| {
                     _ = try t.putUpdate(key, testMeta(code), tref.?, null);
                     rs.codes[k] = code;
                     rs.updates += 1;
-                    if (s.walk) |w| if (w.cursor < seq and seq < w.start_next) {
-                        rs.ahead_updates += 1;
-                    };
+                    if (rs.racing_now) rs.race_updates += 1;
                 } else |err| {
                     if (err != error.Crashed) return err;
                     return true;
@@ -2903,20 +2356,22 @@ const RunState = struct {
         return false;
     }
 
-    /// Between a checkpoint's chunks: an operation now and then, with no
-    /// crash armed, and only with room for it without a forced checkpoint
-    /// (which would wait for this one).
+    /// Between a checkpoint's holds of `lock`: an operation now and then,
+    /// with no crash armed, and only with room for it without a forced
+    /// checkpoint (which would wait for this one).
     fn between(ctx: *anyopaque) void {
         const rs: *RunState = @ptrCast(@alignCast(ctx));
-        if (rs.walk_err != null or rs.rand.uintLessThan(u32, 3) != 0) return;
+        if (rs.race_err != null or rs.rand.uintLessThan(u32, 3) != 0) return;
         const s = rs.s;
-        if (s.pos + 512 * 1024 > s.ckpt_pos + s.sb.logLen()) return;
+        if (s.ckpt_pos + s.sb.logLen() < s.pos + 512 * 1024) return;
         const armed = s.hooks.crash;
         s.hooks.crash = null;
         defer s.hooks.crash = armed;
-        rs.walk_ops += 1;
+        rs.race_ops += 1;
+        rs.racing_now = true;
+        defer rs.racing_now = false;
         _ = rs.op() catch |err| {
-            rs.walk_err = err;
+            rs.race_err = err;
         };
     }
 };
@@ -2937,14 +2392,14 @@ fn crashRun(run: CrashRun) !Outcome {
     var rs: RunState = .{ .run = &run, .s = undefined, .t = &t, .rand = prng.random() };
     defer rs.deinit();
     var hooks = run.hooks;
-    if (run.walk_ops) hooks.walk_chunk = 3;
+    if (run.racing) hooks.ckpt_hold_buckets = 1;
     s_slot = try Store.open(gpa, io, tmp.dir, "s", .{ .hooks = hooks });
     rs.s = &s_slot.?;
     // Not during recovery's checkpoint, in `open`.
-    if (run.walk_ops) rs.s.hooks.between_chunks = .{ .ctx = &rs, .f = RunState.between };
+    if (run.racing) rs.s.hooks.between_chunks = .{ .ctx = &rs, .f = RunState.between };
     const rand = rs.rand;
     // Entries the crashing store dropped at recovery (a torn record may
-    // have reached them) that the twin still has.
+    // have reached them), or lost, that the twin still has.
     var dropped: std.AutoHashMapUnmanaged(KeyHash, u64) = .empty;
     defer dropped.deinit(gpa);
     var crashes: usize = 0;
@@ -2964,16 +2419,16 @@ fn crashRun(run: CrashRun) !Outcome {
         } else if (r < 90 or !run.checkpoints) {
             crashed = try rs.op();
         } else {
-            const before = rs.walk_ops;
+            const before = rs.race_ops;
             s.checkpoint() catch |err| {
                 if (err != error.Crashed) return err;
                 crashed = true;
             };
-            if (rs.walk_err) |err| return err;
-            // What changed during the walk is replayed over it: crash
+            if (rs.race_err) |err| return err;
+            // What changed during the copy is replayed over it: crash
             // now, before another checkpoint covers it.
-            if (rs.walk_ops > before) crashed = true;
-            clean = !crashed and r >= 96;
+            if (before < rs.race_ops) crashed = true;
+            clean = !crashed and 96 <= r;
         }
         if (!crashed and !clean) continue;
         if (crashed) crashes += 1;
@@ -2983,93 +2438,111 @@ fn crashRun(run: CrashRun) !Outcome {
         var reopen = hooks;
         reopen.crash = null;
         s_slot = try Store.open(gpa, io, tmp.dir, "s", .{ .hooks = reopen });
-        if (run.walk_ops) rs.s.hooks.between_chunks = .{ .ctx = &rs, .f = RunState.between };
+        if (run.racing) rs.s.hooks.between_chunks = .{ .ctx = &rs, .f = RunState.between };
         out.longest_replay = @max(out.longest_replay, s_slot.?.recovery.replayed_bytes);
         // A write that crashed after wrapping left its pad, which replay
         // keeps: the twin, which never made the write, pads too.
         if (crashed and s_slot.?.head == s_slot.?.sb.log_start and t.head != s_slot.?.head and t.head != t.sb.log_end and
             s_slot.?.recovery.dropped_from == s_slot.?.sb.log_start) try t.wrap();
-        if (!try agree(&s_slot.?, &t, &rs.latest, &rs.codes, &dropped, clean)) {
+        if (!try agree(&s_slot.?, &t, &rs.latest, &rs.codes, &dropped, clean, if (run.racing) &out.lost else null)) {
             out.agreed = false;
-            out.ahead_updates = rs.ahead_updates;
-            return out;
+            break;
         }
     }
-    out.ahead_updates = rs.ahead_updates;
-    try testing.expect(crashes >= 10);
-    if (run.update_pct > 0) try testing.expect(rs.updates >= 20);
-    if (run.tombstone_pct > 0) try testing.expect(rs.tombstones >= 20);
+    out.race_ops = rs.race_ops;
+    out.race_updates = rs.race_updates;
+    if (!out.agreed) return out;
+    try testing.expect(10 <= crashes);
+    if (0 < run.update_pct) try testing.expect(20 <= rs.updates);
+    if (0 < run.tombstone_pct) try testing.expect(20 <= rs.tombstones);
     return out;
 }
 
 /// Whether the store just recovered holds what its twin holds: the same
-/// head, the same records for the same keys (less those it dropped where
-/// replay stopped, never on a clean restart), and every one it holds read
-/// back whole as the key's newest body.
-fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const [keys_in_run]u16, dropped: *std.AutoHashMapUnmanaged(KeyHash, u64), clean: bool) !bool {
+/// head, the same entry for each key (less those it dropped where replay
+/// stopped, never on a clean restart, and with `lost` those a checkpoint
+/// raced, counted there), and every hit read back whole as the key's
+/// newest body, a miss only where the twin misses too.
+fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const [keys_in_run]u16, dropped: *std.AutoHashMapUnmanaged(KeyHash, u64), clean: bool, lost: ?*u64) !bool {
     const gpa = testing.allocator;
     // The end of the log is its start (recovery says the start).
     const t_head = if (t.head == t.sb.log_end) t.sb.log_start else t.head;
     if (s.head != t_head) return false;
-    if (s.recovery.dropped_to > s.recovery.dropped_from) {
-        var it = t.index.iterator();
-        while (it.next()) |kv| {
-            const off = kv.value_ptr.off;
-            const body_off = kv.value_ptr.body_off;
-            const in_range = off >= s.recovery.dropped_from and off < s.recovery.dropped_to or
-                body_off >= s.recovery.dropped_from and body_off < s.recovery.dropped_to;
-            if (in_range) {
-                // A clean restart may stop at what an earlier crash tore,
-                // but drops nothing new.
-                if (clean and dropped.get(kv.key_ptr.*) != off) return false;
-                try dropped.put(gpa, kv.key_ptr.*, off);
-            }
-        }
-    }
-    var it = t.index.iterator();
-    while (it.next()) |kv| {
-        const te = kv.value_ptr.*;
-        if (s.index.get(kv.key_ptr.*)) |se| {
-            if (se.off != te.off or se.len != te.len or se.body_off != te.body_off) return false;
-        } else if (dropped.get(kv.key_ptr.*) != te.off) return false;
-    }
-    var sit = s.index.iterator();
-    while (sit.next()) |kv| if (!t.index.contains(kv.key_ptr.*)) return false;
-
+    const from = s.recovery.dropped_from;
+    const to = s.recovery.dropped_to;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     for (0..keys_in_run) |k| {
         _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
         var key_buf: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buf, "GET http://c/{d}", .{k});
-        // Every entry it kept must read back: a miss would be a record it
-        // should have dropped.
-        if (!s.index.contains(keyHash(key))) continue;
-        const f = try s.get(arena_state.allocator(), key) orelse return false;
-        var r = s.bodyReader(f);
+        const hash = keyHash(key);
+        const te = t.lookup(key);
+        const se = s.lookup(key);
+        if (te) |x| if (from < to) {
+            // Its record, or its body's, where a torn record may have
+            // reached.
+            const body = try t.refOf(key, x);
+            const in_range = from <= x.off and x.off < to or if (body) |b| from <= b.off and b.off < to else false;
+            if (in_range) {
+                // A clean restart may stop at what an earlier crash tore,
+                // but drops nothing new.
+                if (clean and dropped.get(hash) != x.off) return false;
+                try dropped.put(gpa, hash, x.off);
+            }
+        };
+        if (te) |x| {
+            if (se) |y| {
+                // Not the seq: the crashing store's skip those replay may
+                // not have reached.
+                if (y.off != x.off or y.len != x.len or y.pos != x.pos) return false;
+            } else if (dropped.get(hash) != x.off and try t.get(arena, key) != null) {
+                // (An update whose body is gone is a miss on both: replay
+                // does not file it.)
+                const l = lost orelse return false;
+                l.* += 1;
+                try dropped.put(gpa, hash, x.off);
+            }
+        } else if (se != null) return false;
+        const sf = try s.get(arena, key) orelse {
+            // A miss where the twin hits: only an entry dropped (or its
+            // body) or lost.
+            if (se != null and dropped.get(hash) != se.?.off and try t.get(arena, key) != null) return false;
+            continue;
+        };
+        if (try t.get(arena, key) == null) return false;
+        var r = s.bodyReader(sf);
         const b = readAll(gpa, &r) catch return false;
         defer gpa.free(b);
         const want = latest[k] orelse return false;
         if (!std.mem.eql(u8, want, b)) return false;
-        if (f.meta.code != codes[k]) return false;
+        if (sf.meta.code != codes[k]) return false;
     }
     return true;
 }
 
-test "operations during a checkpoint's walk: the checkpoint is the index at its start" {
-    var ahead: u64 = 0;
+test "operations racing a checkpoint's copy: no hit is stale, and only updates are lost" {
+    var ops: u64 = 0;
+    var lost: u64 = 0;
+    var updates: u64 = 0;
     for ([_]u64{ 21, 22, 23, 24 }) |seed| {
-        const o = try crashRun(.{ .seed = seed, .walk_ops = true });
+        const o = try crashRun(.{ .seed = seed, .racing = true });
         try testing.expect(o.agreed);
-        ahead += o.ahead_updates;
+        ops += o.race_ops;
+        lost += o.lost;
+        updates += o.race_updates;
     }
-    try testing.expect(ahead >= 20);
-    // Negative control: without the entries kept aside, an update of an
-    // entry the walk had not reached leaves the key out of the checkpoint,
-    // and replay refuses the update.
+    try testing.expect(100 <= ops and 20 <= updates);
+    // An entry is lost only to an update a copy raced, whose earlier entry
+    // a part copied late no longer had.
+    try testing.expect(lost <= updates);
+    // Negative control: the header takes the head as it is when the copy
+    // ends, and a write after a part was copied is not replayed over it:
+    // the part's entry, older, is served.
     var failed = false;
     for ([_]u64{ 21, 22, 23, 24 }) |seed| {
-        if (!(try crashRun(.{ .seed = seed, .walk_ops = true, .hooks = .{ .skip_walk_notes = true } })).agreed) failed = true;
+        if (!(try crashRun(.{ .seed = seed, .racing = true, .hooks = .{ .ckpt_head_at_end = true } })).agreed) failed = true;
     }
     try testing.expect(failed);
 }
@@ -3087,26 +2560,102 @@ test "the writer checkpoints before passing the last checkpoint's head" {
     for ([_]u64{ 8, 9 }) |seed| {
         const out = try crashRun(.{ .seed = seed, .points = &.{}, .checkpoints = false, .crash_pct = 1, .steps = 2000 });
         try testing.expect(out.agreed);
-        try testing.expect(out.forced_checkpoints >= 10);
-        try testing.expect(out.longest_replay > lap / 2);
+        try testing.expect(10 <= out.forced_checkpoints);
+        try testing.expect(lap / 2 < out.longest_replay);
     }
 }
 
 test "recovery negative controls: each check, removed, lets the crash show" {
     // Without tombstones on replay, invalidated keys come back.
     try testing.expect(!(try crashRun(.{ .seed = 9, .points = &.{}, .hooks = .{ .replay_skip_tombstones = true } })).agreed);
-    // Updates kept when the record holding their body goes: their bodies
-    // are another record's bytes.
-    try testing.expect(!(try crashRun(.{ .seed = 10, .hooks = .{ .keep_orphan_updates = true } })).agreed);
+    // Without the check of a body's position at a read, an update that
+    // outlives its body serves another record's bytes.
+    try testing.expect(!(try crashRun(.{ .seed = 10, .hooks = .{ .skip_recheck = true } })).agreed);
     // Without the CRCs on replay, a torn record is taken.
     try testing.expect(!(try crashRun(.{ .seed = 5, .points = &.{.record_body}, .hooks = .{ .replay_skip_crc = true } })).agreed);
     // Without the seq check, replay goes on into the previous lap.
     try testing.expect(!(try crashRun(.{ .seed = 6, .points = &.{}, .hooks = .{ .replay_skip_seq = true } })).agreed);
-    // Without the checkpoint's checks, a torn one is loaded.
-    try testing.expect(!(try crashRun(.{ .seed = 7, .points = &.{.checkpoint_half}, .hooks = .{ .skip_checkpoint_check = true } })).agreed);
     // Without the checkpoint before the head passes the last one's, replay
     // finds its start overwritten.
     try testing.expect(!(try crashRun(.{ .seed = 8, .points = &.{}, .checkpoints = false, .crash_pct = 1, .steps = 2000, .hooks = .{ .no_forced_checkpoint = true } })).agreed);
+}
+
+test "a checkpoint torn between two generations is refused" {
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        var kb: [32]u8 = undefined;
+        for (0..40) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://g/{d}", .{i}), testMeta(200), "body");
+        // Generations 2 (the open's) and 3: in B and A.
+        try t.store.checkpoint();
+        try testing.expectEqual(3, t.store.ckpt_gen);
+        for (40..80) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://g/{d}", .{i}), testMeta(200), "body");
+        // Generation 4 over B, half written: B's header still says 2.
+        t.store.hooks.crash = .checkpoint_half;
+        try testing.expectError(error.Crashed, t.store.checkpoint());
+        // A gone: B, torn, is all there is.
+        const zero: [block]u8 align(block) = @splat(0);
+        try t.store.file.writePositionalAll(testing.io, &zero, t.store.sb.checkpoint_a);
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .skip_checkpoint_check = control } });
+        // Refused, the store starts over. Negative control: unchecked, its
+        // blocks of generation 4 are loaded under generation 2's head.
+        try testing.expectEqual(@as(u64, if (control) 2 else 0), t.store.recovery.gen);
+    }
+}
+
+/// A record written while a checkpoint copies the table, in the bucket
+/// copied after it, then lost to a crash that keeps the checkpoint.
+const AheadWrite = struct {
+    store: *Store,
+    key_buf: [32]u8 = undefined,
+    key: []const u8 = "",
+    done: bool = false,
+
+    fn hook(ctx: *anyopaque) void {
+        const a: *AheadWrite = @ptrCast(@alignCast(ctx));
+        if (a.done) return;
+        a.done = true;
+        const s = a.store;
+        // A key whose bucket the sweep does not reach as the head moves a
+        // few records on.
+        const near = s.table.sweptAt(s.headPos()) / 8;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            a.key = std.fmt.bufPrint(&a.key_buf, "GET http://ahead/{d}", .{i}) catch unreachable;
+            if (s.table.bucketOf(keyHash(a.key)) / 8 != near) break;
+        }
+        _ = s.put(a.key, testMeta(200), "ahead") catch unreachable;
+    }
+};
+
+test "a checkpoint's table is swept at its head: entries copied after it go" {
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        var kb: [32]u8 = undefined;
+        for (0..20) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://f/{d}", .{i}), testMeta(200), "body");
+        var a: AheadWrite = .{ .store = &t.store };
+        t.store.hooks.ckpt_hold_buckets = 1;
+        t.store.hooks.between_chunks = .{ .ctx = &a, .f = AheadWrite.hook };
+        try t.store.checkpoint();
+        t.store.hooks.between_chunks = null;
+        const p = t.store.lookup(a.key).?;
+        // A crash, and the record's first block lost: replay stops there.
+        const zero: [block]u8 align(block) = @splat(0);
+        try t.store.file.writePositionalAll(testing.io, &zero, p.off);
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .no_load_sweep = control } });
+        try testing.expectEqual(.not_a_record, t.store.recovery.stop);
+        try testing.expectEqual(p.off, t.store.recovery.dropped_from);
+        // Every slot in use is live.
+        const live = t.store.table.count(t.store.headPos(), t.store.pos_limit.load(.acquire));
+        try testing.expectEqual(!control, live == t.store.table.used);
+        // Another key's record where the lost one was: the key's entry,
+        // copied after the head, passes for live in the negative control.
+        _ = try t.store.put("GET http://f/other", testMeta(200), "other");
+        try testing.expectEqual(control, t.store.lookup(a.key) != null);
+    }
 }
 
 /// A write lost to a power cut, later ones kept; after recovery the lost
@@ -3160,6 +2709,8 @@ test "a store with neither checkpoint starts over under a new id" {
     defer t.deinit();
     _ = try t.store.put("GET http://z/1", testMeta(200), "one");
     try t.store.checkpoint();
+    // It ran in a set of two.
+    try t.store.writeSetState(5, format.membersDigest(&.{ t.store.sb.store_id, @splat(9) }));
     const id = t.store.sb.store_id;
     const zero: [block]u8 = @splat(0);
     try t.store.file.writePositionalAll(testing.io, &zero, t.store.sb.checkpoint_a);
@@ -3169,10 +2720,15 @@ test "a store with neither checkpoint starts over under a new id" {
     try testing.expectEqual(.no_checkpoint, t.store.recovery.stop);
     try testing.expectEqual(0, t.store.count());
     try testing.expect(!std.mem.eql(u8, &id, &t.store.sb.store_id));
+    // Its set's state is gone with the old id, on disk and here: a new
+    // store (`disk_set` would refuse one that says it ran in a set whose
+    // members it is not).
+    try testing.expectEqual(0, t.store.set.gen);
     // And it opens again as itself, from the checkpoint it wrote.
     t.store.close();
     t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
     try testing.expectEqual(1, t.store.recovery.gen);
+    try testing.expectEqual(0, t.store.set.gen);
 }
 
 const CancelMidWrite = struct {
@@ -3395,7 +2951,6 @@ test "an update serves new metadata with the old body, and goes with that body" 
     for ([_]bool{ false, true }) |control| {
         var t = try T.init(2 << 20, 4096);
         defer t.deinit();
-        t.store.hooks.keep_orphan_updates = control;
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -3423,12 +2978,16 @@ test "an update serves new metadata with the old body, and goes with that body" 
         while (t.store.stillValid(ref.pos)) : (i += 1) {
             var key_buf: [32]u8 = undefined;
             _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://f/{d}", .{i % 50}), testMeta(200), &filler);
-            if (i > 2000) return error.NeverLapped;
+            if (2000 < i) return error.NeverLapped;
         }
-        // The update's own record is still there; the body's is not.
+        // The update's own record, and its entry, are still there; the
+        // body's record is not, and the read finds so.
         try testing.expect(t.store.stillValid(upos));
-        // Negative control: kept, the entry outlives the body it refers to.
-        try testing.expectEqual(control, t.store.index.contains(keyHash("GET http://u")));
+        try testing.expect(t.store.lookup("GET http://u") != null);
+        // Negative control: without the check, the update is served.
+        t.store.hooks.skip_recheck = control;
+        try testing.expectEqual(control, try t.store.get(arena, "GET http://u") != null);
+        try testing.expectEqual(control, try t.store.refOf("GET http://u", t.store.lookup("GET http://u").?) != null);
     }
 }
 
@@ -3437,7 +2996,6 @@ test "an update's body is placed behind the update, not by the head" {
         var t = try T.init(2 << 20, 4096);
         defer t.deinit();
         // The entry outlives its body: the read alone must find it gone.
-        t.store.hooks.keep_orphan_updates = true;
         t.store.hooks.body_pos_from_head = control;
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
@@ -3499,40 +3057,25 @@ test "an update replayed over a body no checkpoint knows is not filed" {
         // A crash.
         t.store.close();
         t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .replay_trust_updates = control } });
-        const filed = t.store.index.contains(keyHash("GET http://u"));
-        // Fill until the body's record is gone.
-        const filler: [100]u8 = @splat('f');
-        var i: usize = 0;
-        while (t.store.stillValid(ref.pos)) : (i += 1) {
-            var key_buf: [32]u8 = undefined;
-            _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://f/{d}", .{i % 50}), testMeta(200), &filler);
-            if (i > 2000) break;
-        }
-        const evicted = !t.store.stillValid(ref.pos);
-        // Negative control: replay files it with nothing to drop it when
-        // its body goes (the body's record is not in the write order):
-        // the entry outlives its body.
-        if (control) {
-            try testing.expect(filed);
-            try testing.expect(evicted and t.store.index.contains(keyHash("GET http://u")));
-        } else try testing.expect(!filed);
+        // Negative control: replay files it whatever the key's entry.
+        try testing.expectEqual(control, t.store.lookup("GET http://u") != null);
     }
 }
 
-const WalkThreads = struct {
+const RaceThreads = struct {
     store: *Store,
     done: std.atomic.Value(bool) = .init(false),
     checkpoints: usize = 0,
     err: ?anyerror = null,
 
-    fn write(wt: *WalkThreads) void {
+    fn write(wt: *RaceThreads) void {
         defer wt.done.store(true, .release);
         wt.writeOps() catch |err| {
             wt.err = err;
         };
     }
 
-    fn writeOps(wt: *WalkThreads) !void {
+    fn writeOps(wt: *RaceThreads) !void {
         const s = wt.store;
         var prng: std.Random.DefaultPrng = .init(31);
         const rand = prng.random();
@@ -3554,7 +3097,7 @@ const WalkThreads = struct {
         }
     }
 
-    fn checkpointLoop(wt: *WalkThreads) void {
+    fn checkpointLoop(wt: *RaceThreads) void {
         while (!wt.done.load(.acquire)) {
             wt.store.checkpoint() catch |err| {
                 wt.err = err;
@@ -3565,64 +3108,44 @@ const WalkThreads = struct {
     }
 };
 
-test "checkpoints while the writer writes: reopened, the index is the same" {
+/// Checkpoints on one thread while the writer writes on another, then a
+/// crash: the keys that had an entry, and of them the ones lost.
+fn checkpointsWhileWriting() !struct { had: usize, lost: usize } {
     var t = try T.init(4 << 20, 4096);
     defer t.deinit();
-    t.store.hooks.walk_chunk = 8;
-    var wt: WalkThreads = .{ .store = &t.store };
-    const w = try std.Thread.spawn(.{}, WalkThreads.write, .{&wt});
-    const c = try std.Thread.spawn(.{}, WalkThreads.checkpointLoop, .{&wt});
+    t.store.hooks.ckpt_hold_buckets = 1;
+    var wt: RaceThreads = .{ .store = &t.store };
+    const w = try std.Thread.spawn(.{}, RaceThreads.write, .{&wt});
+    const c = try std.Thread.spawn(.{}, RaceThreads.checkpointLoop, .{&wt});
     w.join();
     c.join();
     if (wt.err) |err| return err;
-    try testing.expect(wt.checkpoints >= 5);
-    var want: std.AutoHashMapUnmanaged(KeyHash, Entry) = .empty;
-    defer want.deinit(testing.allocator);
-    var it = t.store.index.iterator();
-    while (it.next()) |kv| try want.put(testing.allocator, kv.key_ptr.*, kv.value_ptr.*);
+    try testing.expect(5 <= wt.checkpoints);
+    var want: [200]?Placed = undefined;
+    var kb: [32]u8 = undefined;
+    var had: usize = 0;
+    for (&want, 0..) |*x, i| {
+        x.* = t.store.lookup(try std.fmt.bufPrint(&kb, "GET http://w/{d}", .{i}));
+        had += @intFromBool(x.* != null);
+    }
     // A crash: no checkpoint at close. The last one, and replay after it.
     t.store.close();
     t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
-    try testing.expectEqual(want.count(), t.store.index.count());
-    var wit = want.iterator();
-    while (wit.next()) |kv| {
-        const got = t.store.index.get(kv.key_ptr.*) orelse return error.Missing;
-        try testing.expectEqual(kv.value_ptr.*, got);
+    var lost: usize = 0;
+    for (want, 0..) |x, i| {
+        const got = t.store.lookup(try std.fmt.bufPrint(&kb, "GET http://w/{d}", .{i}));
+        if (x) |e| {
+            if (got) |g| try testing.expectEqual(e, g) else lost += 1;
+        } else try testing.expectEqual(null, got);
     }
+    return .{ .had = had, .lost = lost };
 }
 
-/// The index and the write order of `s`, as copies to compare.
-const Built = struct {
-    index: std.AutoHashMapUnmanaged(KeyHash, Entry) = .empty,
-    order: []Live = &.{},
-
-    fn of(s: *const Store) !Built {
-        var b: Built = .{};
-        errdefer b.deinit();
-        var it = s.index.iterator();
-        while (it.next()) |kv| try b.index.put(testing.allocator, kv.key_ptr.*, kv.value_ptr.*);
-        b.order = try testing.allocator.dupe(Live, s.order.items[s.front..]);
-        return b;
-    }
-
-    fn same(a: *const Built, b: *const Built) bool {
-        if (a.index.count() != b.index.count() or a.order.len != b.order.len) return false;
-        var it = a.index.iterator();
-        while (it.next()) |kv| {
-            const o = b.index.get(kv.key_ptr.*) orelse return false;
-            if (!std.meta.eql(o, kv.value_ptr.*)) return false;
-        }
-        for (a.order, b.order) |x, y| if (!std.meta.eql(x, y)) return false;
-        return true;
-    }
-
-    fn deinit(b: *Built) void {
-        b.index.deinit(testing.allocator);
-        testing.allocator.free(b.order);
-    }
-};
-
-test "an open on several threads builds the index and the write order one thread does" {
+test "checkpoints while the writer writes: reopened, every entry is as it was, or lost" {
+    const got = try checkpointsWhileWriting();
+    try testing.expect(100 < got.had and got.lost * 10 <= got.had);
+}
+test "an open on several threads loads the table one thread does" {
     var t = try T.init(32 << 20, 4096);
     defer t.deinit();
     var kb: [32]u8 = undefined;
@@ -3630,52 +3153,22 @@ test "an open on several threads builds the index and the write order one thread
         const key = try std.fmt.bufPrint(&kb, "GET http://h/{d}", .{i});
         _ = try t.store.put(key, testMeta(200), "body");
     }
-    // Updates: records whose body is an earlier one's.
-    for (0..2000) |i| if (i % 7 == 0) {
-        const key = try std.fmt.bufPrint(&kb, "GET http://h/{d}", .{i});
-        const ref = (try t.store.refOf(key, t.store.lookup(key).?)).?;
-        _ = (try t.store.putUpdate(key, testMeta(304), ref, null)).?;
-    };
     try t.store.checkpoint();
     t.store.close();
 
     t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
-    var one = try Built.of(&t.store);
-    defer one.deinit();
+    const one = try testing.allocator.dupe(table_mod.Bucket, t.store.table.buckets);
+    defer testing.allocator.free(one);
+    const used = t.store.table.used;
     t.store.close();
-    try testing.expectEqual(@as(usize, 2000), one.index.count());
-    try testing.expect(2000 < one.order.len);
+    try testing.expect(1900 <= used);
 
-    t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .threads = 4, .hooks = .{ .open_part_len = 64 } });
-    try testing.expectEqual(@as(usize, 16), t.store.partsFor(2000));
-    var four = try Built.of(&t.store);
-    defer four.deinit();
-    try testing.expect(one.same(&four));
-    // Control: the comparison sees one entry changed.
-    four.index.getPtr(keyHash("GET http://h/7")).?.len += block;
-    try testing.expect(!one.same(&four));
-}
-
-test "a checkpoint decoded in parts: entries out of order where parts meet are refused" {
-    var t = try T.init(4 << 20, 4096);
-    defer t.deinit();
-    t.store.threads = 4;
-    t.store.hooks.open_part_len = 4;
-    const el = format.checkpoint_entry_len;
-    var buf: [32 * el]u8 = undefined;
-    var entries: [32]format.CheckpointEntry = undefined;
-    const c: format.Checkpoint = .{ .store_id = t.store.sb.store_id, .gen = 2, .head = t.store.sb.log_start, .next_seq = 100, .count = 32, .entries_crc = 0 };
-    for (0..2) |round| {
-        for (0..32) |i| {
-            // Round 1: the entry that starts part 1 (of 8) goes back a seq.
-            const seq: u64 = if (round == 1 and i == 4) 3 else i + 1;
-            const e: format.CheckpointEntry = .{ .hash = i, .seq = seq, .off = t.store.sb.log_start + i * block, .len = block, .body_seq = seq, .body_off = t.store.sb.log_start + i * block };
-            e.encode(buf[i * el ..][0..el]);
-        }
-        var d: Store.Decoding = .{ .s = &t.store, .c = c, .buf = &buf, .entries = &entries, .check = true, .parts = t.store.partsFor(32) };
-        try testing.expectEqual(@as(usize, 8), d.parts);
-        forEach(t.store.threads, d.parts, &d, Store.Decoding.part);
-        // Round 0 is the control: in order, it checks.
-        try testing.expectEqual(round == 1, d.bad.load(.monotonic));
-    }
+    t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .threads = 4, .hooks = .{ .open_part_len = 2 } });
+    const blocks = t.store.table.blockCount();
+    try testing.expect(4 < t.store.partsFor(blocks));
+    try testing.expectEqual(used, t.store.table.used);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(one), std.mem.sliceAsBytes(t.store.table.buckets));
+    // Control: the comparison sees one slot changed.
+    one[blocks].slots[0].w[0] ^= 1;
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(one), std.mem.sliceAsBytes(t.store.table.buckets)));
 }
