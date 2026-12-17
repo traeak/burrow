@@ -747,8 +747,15 @@ pub const Conn = struct {
             c.ctrl_type = null;
             return len;
         }
-        c.out.writeAll(buf[0..@intCast(len)]) catch return -1;
+        // Straight to the socket, past `out`'s buffer: a record is
+        // sent whole, and copying it there first is a pass over every
+        // byte of the response for nothing.
         c.out.flush() catch return -1;
+        var rest: []const u8 = buf[0..@intCast(len)];
+        while (0 < rest.len) {
+            const n = c.out.vtable.drain(c.out, &.{rest}, 1) catch return -1;
+            rest = rest[n..];
+        }
         return len;
     }
 

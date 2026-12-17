@@ -1036,7 +1036,14 @@ pub const Stream = struct {
                         c.mutex.unlock(c.io);
                         return error.WriteFailed;
                     }
-                    const room = @min(c.send_window, s.send_window, c.peer.max_frame_size);
+                    // A frame that more body follows fills one TLS record (16 KiB
+                    // of plaintext) with its header, not a full record and a
+                    // 9-byte one. A body that fits one frame goes as one.
+                    const max_frame: u24 = if (rest.len <= c.peer.max_frame_size)
+                        c.peer.max_frame_size
+                    else
+                        @min(c.peer.max_frame_size, (1 << 14) - frame.header_len);
+                    const room = @min(c.send_window, s.send_window, max_frame);
                     if (room > 0) {
                         n = @min(@as(usize, @intCast(room)), rest.len);
                         c.send_window -= @intCast(n);
