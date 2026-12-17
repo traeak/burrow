@@ -542,8 +542,8 @@ pub const DiskSet = struct {
             };
         }
 
-        /// The node's score for a key whose hash's top 64 bits are `k`:
-        /// weight / -ln(u), u uniform in (0, 1) from (k, seed).
+        /// The node's score for a key whose tag is `k`: weight / -ln(u),
+        /// u uniform in (0, 1) from (k, seed).
         fn score(n: Node, k: u64) f64 {
             const h = std.hash.Wyhash.hash(n.seed, std.mem.asBytes(&k));
             const u = (@as(f64, @floatFromInt(h >> 11)) + 0.5) * 0x1p-53;
@@ -551,15 +551,21 @@ pub const DiskSet = struct {
         }
     };
 
-    /// The node a key hashing to `hash` belongs to: the highest score
-    /// (ties, which take a collision of 64-bit hashes, to the first).
+    /// The node a key hashing to `hash` belongs to: by its tag, all a
+    /// store's table keeps of the hash (`Store.retain` walks the table).
     pub fn nodeOf(nodes: []const Node, hash: KeyHash) u32 {
-        const k: u64 = @truncate(hash >> 64);
+        return nodeOfTag(nodes, disk.table.Table.tagOf(hash));
+    }
+
+    /// The node a key whose tag is `tag` belongs to: the highest score
+    /// (ties, which take a collision of the seeded hashes, to the first).
+    pub fn nodeOfTag(nodes: []const Node, tag: u32) u32 {
+        const k: u64 = tag;
         var best: u32 = 0;
         var best_score: f64 = -1;
         for (nodes, 0..) |n, i| {
             const sc = n.score(k);
-            if (sc > best_score) {
+            if (best_score < sc) {
                 best = @intCast(i);
                 best_score = sc;
             }
@@ -576,9 +582,9 @@ pub const DiskSet = struct {
             return .{ .ctx = o, .f = f };
         }
 
-        fn f(ctx: *const anyopaque, hash: KeyHash) bool {
+        fn f(ctx: *const anyopaque, tag: u32) bool {
             const o: *const Owner = @ptrCast(@alignCast(ctx));
-            return nodeOf(o.nodes, hash) == o.me;
+            return nodeOfTag(o.nodes, tag) == o.me;
         }
     };
 
@@ -1159,6 +1165,39 @@ test "a lost state file empties every store; one of another set refuses" {
     // One that is not one.
     try ts.tmp.dir.writeFile(testing.io, .{ .sub_path = "set.state", .data = "nonsense\n" });
     try testing.expectError(error.StateFile, ts.open(&.{ a, b }, .{}));
+}
+
+test "a key's store goes by its tag alone, all a store's table keeps" {
+    var nodes: [4]DiskSet.Node = undefined;
+    for (&nodes, 0..) |*n, i| n.* = .{ .seed = 0x9e37 * (i + 1), .weight = @floatFromInt(1 + i) };
+    var prng: std.Random.DefaultPrng = .init(11);
+    const r = prng.random();
+    var moved: usize = 0;
+    for (0..1000) |_| {
+        const h = r.int(KeyHash);
+        // The same tag, the rest of the hash another.
+        const h2 = h ^ (@as(KeyHash, r.int(u96) | 1) << 32);
+        try testing.expectEqual(DiskSet.nodeOf(&nodes, h), DiskSet.nodeOf(&nodes, h2));
+        // Negative control: by the hash's top bits, as before, the two
+        // often go to different stores, which a walk of the table could
+        // not tell.
+        moved += @intFromBool(byTop(&nodes, h) != byTop(&nodes, h2));
+    }
+    try testing.expect(100 < moved);
+}
+
+fn byTop(nodes: []const DiskSet.Node, h: KeyHash) u32 {
+    const k: u64 = @truncate(h >> 64);
+    var best: u32 = 0;
+    var best_score: f64 = -1;
+    for (nodes, 0..) |n, i| {
+        const sc = n.score(k);
+        if (best_score < sc) {
+            best = @intCast(i);
+            best_score = sc;
+        }
+    }
+    return best;
 }
 
 /// A key that is the first store's under each of `sets` (placement needs

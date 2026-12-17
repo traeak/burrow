@@ -325,16 +325,53 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      none wrong (control, the successor counting positions from its
      open: 70,884 wrong). The step 2 test of records evicted early (dead
      by seq, not by position) goes: nothing decides by seq now.
-   - **5B. The table decides**, the maps beside it as the answer to
-     check it against (the shadow, turned round). A record of another
-     key, whole, is a miss and its entry stays; one that does not check
-     is dropped. An update's body comes from its header. A read sized
-     from the rounded length stops at the log's end. Replay files an
-     update only if the key's entry leads to that body (its record, or
-     an update naming the same body): a body live by position is not
-     enough (a tombstone between the body and a canceled update).
-     `disk_set.nodeOf` and `retain` go by the tag's bits, which moves
-     which store of a set owns a key.
+   - **5B. The table decides** (built), the maps beside it as the
+     answer to check it against (the shadow, turned round: `indexGet`
+     answers from the table and counts it against the maps, the same
+     `table_*` stats). The table is no longer optional: a store whose
+     table cannot be mapped does not open. A lookup gives the table's
+     entry (`Placed` is `table.Entry`: offset, rounded length,
+     position, seq's low 16 bits). A record of another key, whole, is a
+     miss and its entry stays; one that does not check (seq bits,
+     rounded length, kind) is dropped, from the table and the maps, if
+     still at that position (`dropAt`). An update's body comes from
+     its header, placed behind the update's own position
+     (`bodyPos`), not by the head: read outside the lock, the head may
+     have written over the body since. A read sized from the rounded
+     length stops at the log's end. Replay files an update only if the
+     key's entry in the table leads to that body (its record, or an
+     update naming the same body, read from its header): a body live by
+     position is not enough (a tombstone between the body and a canceled
+     update). `nearEviction` takes the body's position from the read
+     (`Hit.from.pos.body_pos`). `disk_set.nodeOf` goes by the tag
+     (`nodeOfTag`), and `retain` walks the table's slots (`Table.retain`)
+     and drops the maps' entries by the same test, which moves which
+     store of a set owns a key. Tests: planted table entries for a key,
+     another key's record, a seq a lap off and a length too long, are
+     never served (control, the header checks skipped: all 3 served),
+     the first a miss that keeps its entry and the others dropped; the
+     other key's record leaves the entry and counts nothing damaged
+     (control, `drop_other_key`: the entry gone); an update kept past
+     its body (`keep_orphan_updates`) is a miss once the body is written
+     over (control, `body_pos_from_head`: served); keys of the same tag
+     and different hashes go to the same store, 1000 of 1000 (control,
+     the top 64 bits as before: they part). The step 4 and recovery
+     controls (`table_skips_updates`, `replay_trust_updates`,
+     `keep_orphan_updates`, the crash twins) fail as before.
+     `Table.retain` clears the live entries of the tags refused and the
+     dead, counting only the live (control, a keep that refuses nothing:
+     none cleared). A test's `close` now fails on `extra` too (the
+     table would serve it), and tools/check-disk.sh requires
+     `table_extra` 0. `put` refuses a record longer than an entry can
+     say (2 GiB), which would otherwise be written and never found. Not
+     shown by a control: the read stopping at the log's end, which only
+     bounds a buffer (past it, a file read is only short). On
+     strix, `zig build test` and all 15 checks pass on both backends;
+     tools/check-disk.sh's control (entries a block off) now counts 41
+     lookups wrong and 39 lost, where step 4 counted 120 wrong: deciding,
+     the table drops such an entry as damaged at a read, while the maps'
+     entry, at another position, stays: a later lookup of the key is
+     lost.
    - **5C. The checkpoint is the table**: chunks of whole buckets, a
      multiple of 4 KiB, each with a CRC that names the checkpoint's
      generation, so a slot torn between two is refused; the header

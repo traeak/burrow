@@ -225,6 +225,7 @@ echo "ok: after a clean stop, $n objects from disk"
 # record the index did at each lookup, and refused no entry.
 [ "$(stat table_wrong)" -eq 0 ] || { echo "FAIL: the table named another record than the index" >&2; exit 1; }
 [ "$(stat table_refused)" -eq 0 ] || { echo "FAIL: the table refused an entry" >&2; exit 1; }
+[ "$(stat table_extra)" -eq 0 ] || { echo "FAIL: the table had an entry the index had dropped" >&2; exit 1; }
 [ $n -le "$(stat table_agree)" ] || { echo "FAIL: fewer than $n lookups agreed with the table" >&2; exit 1; }
 echo "ok: the table agrees with the index ($(stat table_agree) lookups)"
 
@@ -257,7 +258,7 @@ start
 unset BURROW_TEST_TABLE_WRONG
 fetch_all
 [ 0 -lt "$(stat table_wrong)" ] || { echo "FAIL: control: a table a block off was not counted wrong" >&2; exit 1; }
-echo "ok: control: a table a block off, $(stat table_wrong) lookups wrong"
+echo "ok: control: a table a block off, $(stat table_wrong) lookups wrong, $(stat table_lost) lost"
 stop
 
 # Negative control: on an empty store the origin is asked for every one.

@@ -316,9 +316,9 @@ removed between runs.
   tried first: its points per store were scaled to the set's total size,
   so adding a store moved keys between the others too, and points scaled
   to absolute size would run to hundreds of thousands a store.) A key is
-  placed by the top 64 bits of its `KeyHash` (SHA-256), which the store's
-  index already holds: who owns an entry can be told from the index
-  alone. Keys that move are misses until fetched again; the copies left
+  placed by its tag, the low 32 bits of its `KeyHash` (SHA-256), which
+  the store's index table keeps (docs/index-size.md, step 5B): who owns
+  an entry can be told from the table alone. Keys that move are misses until fetched again; the copies left
   behind are dropped (below).
 - **Configuration.** `.disk.paths` lists the stores (`.disk.path` stays
   for one). Every store must have the same set id (`-format-disk -set`)

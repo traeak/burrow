@@ -409,11 +409,13 @@ pub const DiskTier = struct {
 
     /// A lookup's result: the object, and which version of the key it is,
     /// for `promote`.
+    pub const At = struct { pos: u64, body_pos: u64 };
+
     pub const Hit = struct {
         obj: *CacheObj,
         from: union(enum) {
-            /// Read from the store: the record's position.
-            pos: u64,
+            /// Read from the store: the record's position, and its body's.
+            pos: At,
             /// Answered from the queue.
             job: *Job,
         },
@@ -458,7 +460,7 @@ pub const DiskTier = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         if (t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes / 2) return hit;
-        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.pos, window)) return hit;
+        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.pos.pos, hit.from.pos.body_pos, window)) return hit;
         const job = t.gpa.create(Job) catch return hit;
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
@@ -494,7 +496,7 @@ pub const DiskTier = struct {
         defer t.mutex.unlock(t.io);
         const current = t.opts.skip_promote_check or switch (hit.from) {
             .job => |job| t.pending.get(hash) == job,
-            .pos => |pos| t.pending.get(hash) == null and t.store.entryPos(key) == pos,
+            .pos => |at| t.pending.get(hash) == null and t.store.entryPos(key) == at.pos,
         };
         if (!current) return;
         mem.add(key, hit.obj) catch {};
@@ -547,7 +549,7 @@ pub const DiskTier = struct {
             return t.readFailed();
         }
         _ = t.counters.hits.fetchAdd(1, .monotonic);
-        return .{ .obj = obj, .from = .{ .pos = f.pos } };
+        return .{ .obj = obj, .from = .{ .pos = .{ .pos = f.pos, .body_pos = f.body_pos } } };
     }
 
     pub const Stats = struct {
@@ -572,9 +574,10 @@ pub const DiskTier = struct {
         /// (`Store.memory`; docs/index-size.md).
         index_bytes: u64,
         order_bytes: u64,
-        /// docs/index-size.md, step 4: the table beside the maps, its
-        /// mapping's size, and what lookups found in it against the maps
-        /// (`Store.TableCounts`; `table_wrong` is 0).
+        /// docs/index-size.md, steps 4 and 5B: the table, which decides,
+        /// its mapping's size, and what lookups found in it against the
+        /// maps beside it (`Store.TableCounts`; `table_wrong` and
+        /// `table_extra` are 0).
         table_bytes: u64,
         table_agree: u64,
         table_lost: u64,
@@ -1257,7 +1260,7 @@ fn fillUntilNear(t: *DiskTier, key: []const u8, pos: u64, written: u64) !u64 {
     const window = t.store.sb.logLen() / 100 * 25;
     var n = written;
     var i: usize = 0;
-    while (!t.store.nearEviction(key, pos, window)) : (i += 1) {
+    while (!t.store.nearEviction(key, pos, pos, window)) : (i += 1) {
         if (i > 1000) return error.NeverNear;
         var key_buf: [32]u8 = undefined;
         t.keep(try std.fmt.bufPrint(&key_buf, "GET:http://fill/{d}", .{i}), o);

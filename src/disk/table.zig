@@ -97,6 +97,13 @@ pub fn sizeCode(blocks: u64) ?u8 {
     return null;
 }
 
+/// A record's length as its entry gives it back: rounded up to whole
+/// blocks, then to its 8 bits (`sizeCode`); null past `max_blocks`.
+pub fn roundLen(len: u64) ?u64 {
+    const code = sizeCode((len + block - 1) / block) orelse return null;
+    return sizeBlocks(code) * block;
+}
+
 pub fn sizeBlocks(code: u8) u64 {
     const e = code >> 4;
     const m: u64 = code & 15;
@@ -322,6 +329,20 @@ pub const Table = struct {
         return cleared;
     }
 
+    /// Clears every entry whose tag `keep` refuses (and the dead): the
+    /// whole table walked. Returns how many live entries it cleared.
+    pub fn retain(t: *Table, ctx: anytype, comptime keep: fn (@TypeOf(ctx), u32) bool, head: u64, limit: u64) usize {
+        var cleared: usize = 0;
+        for (t.buckets) |*b| for (&b.slots) |*s| {
+            if (!s.used()) continue;
+            const live = limit <= t.decode(s.*, head).pos;
+            if (live and keep(ctx, @intCast(s.get(f_tag)))) continue;
+            s.* = .{};
+            cleared += @intFromBool(live);
+        };
+        return cleared;
+    }
+
     /// Live entries: the whole table walked (tests and stats).
     pub fn count(t: *const Table, head: u64, limit: u64) u64 {
         var n: u64 = 0;
@@ -516,4 +537,52 @@ test "sized for its load, the table misses about 2% of the live records" {
     // Negative control: a table a fifth smaller (every slot needed).
     const control = try churn(64 * 1024, 64 * 1024 / slots_per_bucket, 4, .{});
     try testing.expect(0.05 < control.missing);
+}
+
+test "retain clears the entries of the tags refused, and keeps the rest" {
+    for ([_]bool{ false, true }) |control| {
+        const log_start = 3 * block;
+        const lap = 1000 * block;
+        var t = try Table.init(4000, log_start, lap);
+        defer t.deinit();
+        const head = 3 * lap;
+        const limit = head - lap;
+        for (0..2000) |i| {
+            const pos = limit + (i % 999) * block;
+            // Every fourth one dead, a lap before.
+            const p = if (i % 4 == 3) pos - lap else pos;
+            _ = try t.put(testHash(i), log_start + p % lap, 100, p, i, head, limit);
+        }
+        const Odd = struct {
+            fn keep(no: bool, tag: u32) bool {
+                return no or tag % 2 == 0;
+            }
+        };
+        // Negative control: a keep that refuses nothing clears no live one.
+        const cleared = t.retain(control, Odd.keep, head, limit);
+        var kept: usize = 0;
+        var odd: usize = 0;
+        var gone: usize = 0;
+        for (0..2000) |i| {
+            if (i % 4 == 3) continue;
+            const h = testHash(i);
+            if (t.get(h, head, limit) == null) {
+                gone += 1;
+            } else {
+                kept += 1;
+                odd += Table.tagOf(h) % 2;
+            }
+        }
+        try testing.expectEqual(gone, cleared);
+        try testing.expectEqual(1500, kept + gone);
+        if (control) {
+            try testing.expectEqual(0, cleared);
+            try testing.expect(0 < odd);
+        } else {
+            try testing.expectEqual(0, odd);
+            try testing.expect(500 < cleared);
+        }
+        // The dead are cleared too, uncounted.
+        try testing.expectEqual(kept, t.count(head, limit));
+    }
 }
