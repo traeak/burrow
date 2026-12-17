@@ -18,7 +18,7 @@ pub const super_magic = "BURROWD1";
 /// Version 4: a checkpoint is the index table (docs/index-size.md, step
 /// 5C), so the layout `layout` gives changed. No version before is read:
 /// such a store is formatted again.
-pub const super_version: u32 = 4;
+pub const super_version: u32 = 5;
 const super_crc_at = 180;
 
 /// The longest label a store may have.
@@ -297,7 +297,7 @@ pub const Checkpoint = struct {
 // ---------------------------------------------------------------- records
 
 pub const record_magic = "BRec";
-pub const record_version: u16 = 1;
+pub const record_version: u16 = 2;
 pub const header_len = 96;
 
 pub const Kind = enum(u8) {
@@ -310,7 +310,40 @@ pub const Kind = enum(u8) {
     tombstone = 3,
     /// The rest of the log, skipped: the next record is at `log_start`.
     pad = 4,
+    /// A piece of an object written as it arrived (docs/index-size.md,
+    /// step 7A): its body only, no key or metadata, and no index entry.
+    /// Only the manifest that lists it makes it part of an object.
+    fragment = 5,
+    /// An object written in fragments, written after them: the key and
+    /// metadata, and as its body the fragments' list (`FragRef`s). The
+    /// object's one index entry is this record's. `body_seq` and
+    /// `body_off` are its first fragment's (the oldest: the object lives
+    /// as long as it does), and `body_at` is the object's length.
+    manifest = 6,
     _,
+};
+
+/// A manifest's entry for one of its fragments: where the fragment's
+/// record is, its seq, and its body's length and CRC (which its own
+/// header repeats: a reader checks the two agree).
+pub const FragRef = struct {
+    off: u64,
+    seq: u64,
+    len: u32,
+    crc: u32,
+
+    pub const len_bytes = 24;
+
+    pub fn encode(f: FragRef, out: *[len_bytes]u8) void {
+        put(u64, out, 0, f.off);
+        put(u64, out, 8, f.seq);
+        put(u32, out, 16, f.len);
+        put(u32, out, 20, f.crc);
+    }
+
+    pub fn decode(b: *const [len_bytes]u8) FragRef {
+        return .{ .off = get(u64, b, 0), .seq = get(u64, b, 8), .len = get(u32, b, 16), .crc = get(u32, b, 20) };
+    }
 };
 
 pub const Header = struct {

@@ -257,6 +257,34 @@ fn forEach(threads: usize, n: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx),
 }
 
 /// The most threads one store's open uses (`OpenOptions.threads`).
+/// An object being written in fragments (docs/index-size.md, step 7A):
+/// `Store.putFragment` writes each piece as it arrives, and
+/// `Store.putManifest` the record that makes them an object. Holds no
+/// reference to the store: what it lists is on disk.
+pub const Stream = struct {
+    frags: std.ArrayList(format.FragRef) = .empty,
+    /// The first fragment's position: the stream is lost once the writer
+    /// reaches it.
+    first_pos: u64 = 0,
+    /// The object's length so far.
+    total: u64 = 0,
+
+    pub fn deinit(st: *Stream, gpa: std.mem.Allocator) void {
+        st.frags.deinit(gpa);
+        st.* = undefined;
+    }
+};
+
+/// A fragment of an object a lookup found (`Found.frags`): its record's
+/// place and position, and its body's length and CRC.
+pub const Frag = struct {
+    off: u64,
+    pos: u64,
+    seq: u64,
+    len: u32,
+    crc: u32,
+};
+
 pub const max_open_threads = 16;
 
 /// Where a crash test stops the store, as a crash there would (the
@@ -316,6 +344,15 @@ pub const Hooks = struct {
     body_pos_from_head: bool = false,
     /// Called after a record is written and before it is filed.
     after_write: ?Callback = null,
+    /// A manifest lives as long as its own record, not its first fragment
+    /// (a negative control, docs/index-size.md, step 7A: an object whose
+    /// first fragments were written over is found).
+    manifest_live_by_own_pos: bool = false,
+    /// A stream's fragment is written even over the stream's own first
+    /// fragment (a negative control).
+    no_stream_lap_check: bool = false,
+    /// Replay passes over manifests (a negative control).
+    replay_skip_manifests: bool = false,
 
     /// Crash at `crash`, once, after passing it `crash_skip` times.
     crash: ?Crash = null,
@@ -730,6 +767,81 @@ pub const Store = struct {
         return pos;
     }
 
+    /// Writes `bytes` as the next fragment of `st` (docs/index-size.md,
+    /// step 7A): a record of its own, at the head, with no index entry.
+    /// `TooLarge` if it would be written over the stream's first fragment
+    /// (the stream is longer than the log takes, with what else was written
+    /// meanwhile): the stream is lost, and nothing written. Empty: nothing.
+    pub fn putFragment(s: *Store, st: *Stream, bytes: []const u8) PutError!void {
+        if (bytes.len == 0) return;
+        s.write_lock.lockUncancelable(s.io);
+        defer s.write_lock.unlock(s.io);
+        if (s.table_passed) return error.TablePassed;
+        const probe: Header = .{ .kind = .fragment, .store_id = s.sb.store_id, .seq = 0, .key_len = 0, .meta_len = 0, .body_len = bytes.len };
+        const n = probe.recordLen();
+        if (s.sb.logLen() / 2 < n or std.math.maxInt(u32) < bytes.len) return error.TooLarge;
+        if (s.sb.log_end < s.head + n) try s.wrap();
+        try s.room(n);
+        try s.streamLapped(st, n);
+        const seq = s.next_seq;
+        var h = probe;
+        h.seq = seq;
+        const rec = try format.buildRecord(s.gpa, h, "", "", bytes);
+        defer s.gpa.free(rec);
+        const at = s.head;
+        const pos = s.headPos();
+        try st.frags.ensureUnusedCapacity(s.gpa, 1);
+        try s.writeAt(rec, bytes.len / 2);
+        _ = try s.fileUpdate(0, seq, n, 0, null, null);
+        if (st.frags.items.len == 0) st.first_pos = pos;
+        st.frags.appendAssumeCapacity(.{ .off = at, .seq = seq, .len = @intCast(bytes.len), .crc = format.Crc.hash(bytes) });
+        st.total += bytes.len;
+    }
+
+    /// Writing `n` bytes at the head would write over `st`'s first
+    /// fragment: the write limit would pass it (`writeAt` moves it to a lap
+    /// behind the end of what it writes), or has (a pad, wrapping).
+    fn streamLapped(s: *Store, st: *const Stream, n: u64) error{TooLarge}!void {
+        if (st.frags.items.len == 0 or s.hooks.no_stream_lap_check) return;
+        if (st.first_pos < s.pos_limit.load(.acquire) or st.first_pos + s.sb.logLen() < s.headPos() + n) return error.TooLarge;
+    }
+
+    /// Writes the manifest of `st` for `key` (docs/index-size.md, step 7A):
+    /// the key, `meta`, and the fragments' list, after them. Filed as
+    /// `putUnless` files, and only if the first fragment is still live
+    /// (as an update is filed only over a live body). Null if not filed;
+    /// an empty stream is no object (nothing written). `TooLarge` as
+    /// `putFragment`.
+    pub fn putManifest(s: *Store, key: []const u8, meta: Meta, st: *const Stream, cancel: ?*const std.atomic.Value(bool)) PutError!?u64 {
+        const frags = st.frags.items;
+        if (frags.len == 0) return null;
+        const meta_bytes = try meta.encode(s.gpa);
+        defer s.gpa.free(meta_bytes);
+        const list = try s.gpa.alloc(u8, frags.len * format.FragRef.len_bytes);
+        defer s.gpa.free(list);
+        for (frags, 0..) |f, i| f.encode(list[i * format.FragRef.len_bytes ..][0..format.FragRef.len_bytes]);
+        s.write_lock.lockUncancelable(s.io);
+        defer s.write_lock.unlock(s.io);
+        if (s.table_passed) return error.TablePassed;
+        const probe: Header = .{ .kind = .manifest, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = list.len, .body_seq = frags[0].seq, .body_off = frags[0].off, .body_at = st.total };
+        const n = probe.recordLen();
+        if (s.sb.logLen() / 2 < n or max_prefix < probe.prefixLen()) return error.TooLarge;
+        if (table_mod.roundLen(n) == null) return error.TooLarge;
+        if (s.sb.log_end < s.head + n) try s.wrap();
+        try s.room(n);
+        try s.streamLapped(st, n);
+        const seq = s.next_seq;
+        var h = probe;
+        h.seq = seq;
+        const rec = try format.buildRecord(s.gpa, h, key, meta_bytes, list);
+        defer s.gpa.free(rec);
+        try s.writeAt(rec, probe.prefixLen() / 2);
+        const pos = s.headPos();
+        const body_pos = if (s.hooks.manifest_live_by_own_pos) pos else st.first_pos;
+        if (!try s.fileUpdate(keyHash(key), seq, n, frags[0].seq, body_pos, cancel)) return null;
+        return pos;
+    }
+
     /// Drops every entry `owns` says is not the store's (all of them with
     /// `owns` null): only in memory, until the next checkpoint. Returns
     /// how many live ones were dropped. For a set's change of members,
@@ -867,8 +979,14 @@ pub const Store = struct {
         const sb = s.sb;
         if (h.body_off < sb.log_start or sb.log_end <= h.body_off or h.body_off % block != 0 or h.seq <= h.body_seq) return null;
         if (s.hooks.body_pos_from_head) return s.posOf(h.body_off);
-        // At the update's own offset: a lap behind, written over.
-        const back = if (h.body_off < off) off - h.body_off else sb.logLen() - (h.body_off - off);
+        return s.placedBehind(pos, off, h.body_off);
+    }
+
+    /// The position of the record at `at`, written before the one at `off`
+    /// and position `pos`, and less than a lap before it. At `off` itself:
+    /// a lap behind, written over.
+    fn placedBehind(s: *const Store, pos: u64, off: u64, at: u64) ?u64 {
+        const back = if (at < off) off - at else s.sb.logLen() - (at - off);
         if (pos < back) return null;
         return pos - back;
     }
@@ -1399,13 +1517,28 @@ pub const Store = struct {
                     s.head = s.sb.log_start;
                     s.next_seq = hd.seq + 1;
                 },
-                .object => {
+                // Whole, body and all: an object, a fragment (filed as
+                // nothing: the manifest that lists it files the object),
+                // or a manifest (its body the fragments' list), filed if
+                // its first fragment is still live, as the writer filed it.
+                // A manifest's fragments are not read: a read checks them.
+                .object, .fragment, .manifest => {
                     const body = try s.gpa.alloc(u8, @intCast(hd.body_len));
                     defer s.gpa.free(body);
                     if (try s.file.readPositionalAll(s.io, body, h + prefix_len) != body.len) break .{ .why = .bad_body, .reach = n };
                     if (!s.hooks.replay_skip_crc and format.Crc.hash(body) != hd.body_crc) break .{ .why = .bad_body, .reach = n };
                     s.limit(h, h + n);
-                    _ = try s.fileRecord(keyHash(prefix[format.header_len..][0..hd.key_len]), hd.seq, n, null);
+                    const hash = keyHash(prefix[format.header_len..][0..hd.key_len]);
+                    switch (hd.kind) {
+                        .object => _ = try s.fileRecord(hash, hd.seq, n, null),
+                        .fragment => _ = try s.fileUpdate(0, hd.seq, n, 0, null, null),
+                        else => {
+                            const pos = s.headPos();
+                            const body_pos = if (s.hooks.manifest_live_by_own_pos) pos else s.bodyPos(pos, h, hd);
+                            const skip: std.atomic.Value(bool) = .init(s.hooks.replay_skip_manifests);
+                            _ = try s.fileUpdate(hash, hd.seq, n, hd.body_seq, body_pos, &skip);
+                        },
+                    }
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
                 },
@@ -1515,6 +1648,10 @@ pub const Store = struct {
         body_off: u64,
         body_len: u64,
         body_crc: u32,
+        /// An object written in fragments (a manifest's): its pieces, in
+        /// order (`body_off` and `body_crc` unused; `body_len` is the
+        /// object's). Empty for one record's body.
+        frags: []const Frag = &.{},
     };
 
     pub const GetError = error{OutOfMemory} || Io.File.ReadPositionalError;
@@ -1569,14 +1706,48 @@ pub const Store = struct {
                 .object => {},
                 // The body is the older record: checking it checks both.
                 .update => body_pos = s.bodyPos(pos, e.off, h) orelse return s.damaged(hash, pos),
+                // The first fragment is the oldest: while it is live, so
+                // are the others.
+                .manifest => body_pos = if (s.hooks.manifest_live_by_own_pos) pos else s.bodyPos(pos, e.off, h) orelse return s.damaged(hash, pos),
                 else => return s.damaged(hash, pos),
             }
-        } else if (h.kind == .update) body_pos = s.bodyPos(pos, e.off, h) orelse pos;
+        } else if (h.kind == .update or h.kind == .manifest) body_pos = s.bodyPos(pos, e.off, h) orelse pos;
         if (!s.stillValid(body_pos)) return null;
+        var frags: []const Frag = &.{};
+        if (h.kind == .manifest) {
+            // The fragments' list: the manifest's body, read whole.
+            const need = h.prefixLen() + h.body_len;
+            if (reach < need) return s.damaged(hash, pos);
+            if (got < need) {
+                buf = try arena.alloc(u8, @intCast(need));
+                got = try s.file.readPositionalAll(s.io, buf, e.off);
+                if (!s.stillValid(body_pos)) return null;
+                if (got < need) return s.damaged(hash, pos);
+                // Read again: the same record (`stillValid`), its header
+                // checked once more all the same.
+                if (!std.meta.eql(s.checkPrefix(buf[0..got]) catch return s.damaged(hash, pos), h)) return s.damaged(hash, pos);
+            }
+            const list = buf[h.prefixLen()..][0..@intCast(h.body_len)];
+            if (!s.hooks.skip_header_check and format.Crc.hash(list) != h.body_crc) return s.damaged(hash, pos);
+            frags = s.fragsOf(arena, pos, e.off, h, list) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadList => return s.damaged(hash, pos),
+            };
+        }
         const meta_bytes = buf[format.header_len + h.key_len ..][0..h.meta_len];
         const meta = Meta.decode(arena, meta_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return s.damaged(hash, pos),
+        };
+        if (h.kind == .manifest) return .{
+            .pos = pos,
+            .body_pos = body_pos,
+            .hash = hash,
+            .meta = meta,
+            .body_off = 0,
+            .body_len = h.body_at,
+            .body_crc = 0,
+            .frags = frags,
         };
         return .{
             .pos = pos,
@@ -1587,6 +1758,30 @@ pub const Store = struct {
             .body_len = h.body_len,
             .body_crc = h.body_crc,
         };
+    }
+
+    /// Manifest `h`'s fragments, from its `list` (checked by its CRC): each
+    /// placed behind the manifest (at `off` and position `pos`), in order
+    /// of seq and position, the first the one the header names, their
+    /// lengths the object's. `BadList` if not.
+    fn fragsOf(s: *const Store, arena: std.mem.Allocator, pos: u64, off: u64, h: Header, list: []const u8) error{ OutOfMemory, BadList }![]const Frag {
+        const each = format.FragRef.len_bytes;
+        if (list.len == 0 or list.len % each != 0) return error.BadList;
+        const out = try arena.alloc(Frag, list.len / each);
+        var sum: u64 = 0;
+        for (out, 0..) |*f, i| {
+            const r = format.FragRef.decode(list[i * each ..][0..each]);
+            if (r.len == 0 or r.off < s.sb.log_start or s.sb.log_end <= r.off or r.off % block != 0) return error.BadList;
+            if (s.sb.log_end < r.off + format.header_len + r.len or h.seq <= r.seq) return error.BadList;
+            const p = s.placedBehind(pos, off, r.off) orelse return error.BadList;
+            if (i == 0) {
+                if (r.off != h.body_off or r.seq != h.body_seq) return error.BadList;
+            } else if (r.seq <= out[i - 1].seq or p <= out[i - 1].pos) return error.BadList;
+            f.* = .{ .off = r.off, .pos = p, .seq = r.seq, .len = r.len, .crc = r.crc };
+            sum += r.len;
+        }
+        if (sum != h.body_at) return error.BadList;
+        return out;
     }
 
     fn checkPrefix(s: *const Store, b: []const u8) !Header {
@@ -1618,6 +1813,7 @@ pub const Store = struct {
 
     /// Reads a found object's body, in pieces as the caller sends it.
     pub fn bodyReader(s: *Store, f: Found) BodyReader {
+        if (f.frags.len != 0) return .{ .store = s, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .at = 0, .end = f.body_len, .want_crc = 0, .frags = f.frags };
         return .{ .store = s, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .at = f.body_off, .end = f.body_off + f.body_len, .want_crc = f.body_crc };
     }
 };
@@ -1633,6 +1829,13 @@ pub const BodyReader = struct {
     end: u64,
     crc: format.Crc = .init(),
     want_crc: u32,
+    /// An object in fragments (`Found.frags`): `at` and `end` count the
+    /// object's bytes, and `in` is how far into fragment `fi` the read
+    /// has got. Each fragment's header is checked before its body is
+    /// read, and its CRC at its end.
+    frags: []const Frag = &.{},
+    fi: usize = 0,
+    in: u64 = 0,
 
     pub const Error = error{
         /// The writer reached the record while it was read: what was read
@@ -1648,9 +1851,57 @@ pub const BodyReader = struct {
         return r.end - r.at;
     }
 
+    /// What is left of the piece being read: the current fragment's, or
+    /// the whole body's. A caller that must check bytes before it sends
+    /// them reads a fragment whole: its CRC is checked as its last byte is
+    /// read (docs/index-size.md, step 7A).
+    pub fn pieceLeft(r: *const BodyReader) u64 {
+        if (r.frags.len == 0) return r.remaining();
+        if (r.fi == r.frags.len) return 0;
+        return r.frags[r.fi].len - r.in;
+    }
+
+    fn corrupt(r: *BodyReader) Error {
+        r.store.dropAt(r.hash, r.pos);
+        _ = r.store.corrupt.fetchAdd(1, .monotonic);
+        return error.BodyCorrupt;
+    }
+
+    fn readFragment(r: *BodyReader, dest: []u8) Error!usize {
+        const s = r.store;
+        const f = r.frags[r.fi];
+        const check = !s.hooks.skip_header_check;
+        if (r.in == 0) {
+            var hb: [format.header_len]u8 = undefined;
+            const got = try s.file.readPositionalAll(s.io, &hb, f.off);
+            if (!s.stillValid(r.body_pos)) return error.Overwritten;
+            if (got != hb.len) return error.Truncated;
+            if (check) {
+                const h = format.checkPrefix(&hb, s.sb.store_id) catch return r.corrupt();
+                if (h.kind != .fragment or h.seq != f.seq or h.body_len != f.len or h.body_crc != f.crc or h.key_len != 0 or h.meta_len != 0) return r.corrupt();
+            }
+            r.crc = .init();
+        }
+        const n: usize = @intCast(@min(dest.len, f.len - r.in));
+        const got = try s.file.readPositionalAll(s.io, dest[0..n], f.off + format.header_len + r.in);
+        if (!s.stillValid(r.body_pos)) return error.Overwritten;
+        if (got != n) return error.Truncated;
+        const verify = s.verify_bodies and check;
+        if (verify) r.crc.update(dest[0..n]);
+        r.in += n;
+        r.at += n;
+        if (r.in == f.len) {
+            if (verify and r.crc.final() != f.crc) return r.corrupt();
+            r.fi += 1;
+            r.in = 0;
+        }
+        return n;
+    }
+
     /// Fills up to `dest.len` bytes; 0 at the end.
     pub fn read(r: *BodyReader, dest: []u8) Error!usize {
         if (r.at == r.end or dest.len == 0) return 0;
+        if (r.frags.len != 0) return r.readFragment(dest);
         const n: usize = @intCast(@min(dest.len, r.end - r.at));
         const got = try r.store.file.readPositionalAll(r.store.io, dest[0..n], r.at);
         if (!r.store.stillValid(r.body_pos)) return error.Overwritten;
@@ -2024,6 +2275,273 @@ test "across a hand-over, the successor's positions are the first burrow's" {
     }
 }
 
+// docs/index-size.md, step 7A: objects in fragments.
+
+/// Writes `body` as an object in fragments of `piece` bytes (the last
+/// shorter), with a small object of another key between each two: the
+/// manifest's position, or null if not filed.
+fn putStreamed(s: *Store, key: []const u8, body: []const u8, piece: usize, between: ?[]const u8) !?u64 {
+    var st: Stream = .{};
+    defer st.deinit(testing.allocator);
+    var at: usize = 0;
+    var i: usize = 0;
+    while (at < body.len) : (i += 1) {
+        const n = @min(piece, body.len - at);
+        try s.putFragment(&st, body[at..][0..n]);
+        at += n;
+        if (between) |b| {
+            var key_buf: [64]u8 = undefined;
+            _ = try s.put(try std.fmt.bufPrint(&key_buf, "{s}/between/{d}", .{ key, i }), testMeta(200), b);
+        }
+    }
+    return s.putManifest(key, testMeta(200), &st, null);
+}
+
+/// `key`'s body, read a piece at a time (each fragment whole), or null.
+fn readStreamed(s: *Store, key: []const u8) !?[]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const f = try s.get(arena_state.allocator(), key) orelse return null;
+    var r = s.bodyReader(f);
+    const out = try testing.allocator.alloc(u8, @intCast(r.remaining()));
+    errdefer testing.allocator.free(out);
+    var at: usize = 0;
+    while (at < out.len) {
+        const want: usize = @intCast(r.pieceLeft());
+        const n = try r.read(out[at..][0..want]);
+        // A piece is read whole, and checked as its last byte is.
+        try testing.expectEqual(want, n);
+        at += n;
+    }
+    return out;
+}
+
+test "an object in fragments reads back whole, past what was written between them, after a clean restart and after a crash" {
+    // Control: replay passes over manifests (`replay_skip_manifests`): the
+    // object written after the last checkpoint is gone after the crash.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        var r: std.Random.DefaultPrng = .init(70);
+        const one = try gpa.alloc(u8, 300 * 1024 + 123);
+        defer gpa.free(one);
+        r.random().bytes(one);
+        const two = try gpa.alloc(u8, 200 * 1024 + 7);
+        defer gpa.free(two);
+        r.random().bytes(two);
+        const small: [5000]u8 = @splat('s');
+        // A checkpoint in the middle of the first: its first fragments are
+        // before the checkpoint's head, its manifest after.
+        var st: Stream = .{};
+        defer st.deinit(gpa);
+        try t.store.putFragment(&st, one[0 .. 64 * 1024]);
+        try t.store.checkpoint();
+        try t.store.putFragment(&st, one[64 * 1024 .. 200 * 1024]);
+        _ = try t.store.put("GET http://big/x", testMeta(200), &small);
+        try t.store.putFragment(&st, one[200 * 1024 ..]);
+        try testing.expect(try t.store.putManifest("GET http://big/1", testMeta(200), &st, null) != null);
+        {
+            const got = (try readStreamed(&t.store, "GET http://big/1")).?;
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u8, one, got);
+        }
+        // A clean restart.
+        try t.store.checkpoint();
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{});
+        {
+            const got = (try readStreamed(&t.store, "GET http://big/1")).?;
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u8, one, got);
+        }
+        // Another, then a crash: replayed.
+        try testing.expect(try putStreamed(&t.store, "GET http://big/2", two, 48 * 1024, &small) != null);
+        // A manifest canceled is not filed.
+        var canceled: Stream = .{};
+        defer canceled.deinit(gpa);
+        try t.store.putFragment(&canceled, &small);
+        const cancel: std.atomic.Value(bool) = .init(true);
+        try testing.expectEqual(null, try t.store.putManifest("GET http://big/3", testMeta(200), &canceled, &cancel));
+        try testing.expectEqual(null, t.store.lookup("GET http://big/3"));
+        // (Replay files it: the tier writes a tombstone after what it
+        // cancels, as it does for an object.)
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .replay_skip_manifests = control } });
+        try testing.expect(0 < t.store.recovery.replayed);
+        {
+            const got = (try readStreamed(&t.store, "GET http://big/1")).?;
+            defer gpa.free(got);
+            try testing.expectEqualSlices(u8, one, got);
+        }
+        const got2 = try readStreamed(&t.store, "GET http://big/2");
+        defer if (got2) |g| gpa.free(g);
+        try testing.expectEqual(control, got2 == null);
+        if (got2) |g| try testing.expectEqualSlices(u8, two, g);
+    }
+}
+
+test "an object in fragments, its first ones before the checkpoint's head, is replayed after a crash" {
+    // Control: replay passes over manifests (`replay_skip_manifests`).
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        var r: std.Random.DefaultPrng = .init(71);
+        var body: [150 * 1024]u8 = undefined;
+        r.random().bytes(&body);
+        var st: Stream = .{};
+        defer st.deinit(gpa);
+        try t.store.putFragment(&st, body[0 .. 50 * 1024]);
+        try t.store.checkpoint();
+        try t.store.putFragment(&st, body[50 * 1024 .. 100 * 1024]);
+        _ = try t.store.put("GET http://big/x", testMeta(200), "between");
+        try t.store.putFragment(&st, body[100 * 1024 ..]);
+        try testing.expect(try t.store.putManifest("GET http://big/1", testMeta(200), &st, null) != null);
+        // A crash: closed with no checkpoint.
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .replay_skip_manifests = control } });
+        const got = try readStreamed(&t.store, "GET http://big/1");
+        defer if (got) |g| gpa.free(g);
+        try testing.expectEqual(control, got == null);
+        if (got) |g| try testing.expectEqualSlices(u8, &body, g);
+    }
+}
+
+test "a damaged fragment fails the read at that piece, the pieces before it whole, and the object is dropped" {
+    // Control: bodies not checked (`verify_bodies` off): the damaged byte
+    // is read.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        t.store.verify_bodies = !control;
+        var body: [3 * 64 * 1024]u8 = undefined;
+        for (&body, 0..) |*b, i| b.* = @truncate(i / 64 * 1024 + i);
+        var st: Stream = .{};
+        defer st.deinit(gpa);
+        var at: usize = 0;
+        while (at < body.len) : (at += 64 * 1024) try t.store.putFragment(&st, body[at..][0 .. 64 * 1024]);
+        _ = (try t.store.putManifest("GET http://big/1", testMeta(200), &st, null)).?;
+        // A byte of the second fragment's body.
+        const where = st.frags.items[1].off + format.header_len + 100;
+        var b: [1]u8 = undefined;
+        _ = try t.store.file.readPositionalAll(testing.io, &b, where);
+        b[0] ^= 0x40;
+        try t.store.file.writePositionalAll(testing.io, &b, where);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const f = (try t.store.get(arena_state.allocator(), "GET http://big/1")).?;
+        var r = t.store.bodyReader(f);
+        var piece: [64 * 1024]u8 = undefined;
+        try testing.expectEqual(piece.len, try r.read(&piece));
+        try testing.expectEqualSlices(u8, body[0 .. 64 * 1024], &piece);
+        if (r.read(&piece)) |n| {
+            try testing.expect(control);
+            try testing.expectEqual(piece.len, n);
+            try testing.expect(!std.mem.eql(u8, body[64 * 1024 ..][0 .. 64 * 1024], &piece));
+        } else |err| {
+            try testing.expect(!control);
+            try testing.expectEqual(error.BodyCorrupt, err);
+            try testing.expectEqual(null, t.store.lookup("GET http://big/1"));
+        }
+    }
+}
+
+test "a manifest whose fragments' list fails its CRC is a miss" {
+    // Control: no header or list checks (`skip_header_check`): found.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks.skip_header_check = control;
+        const body: [100 * 1024]u8 = @splat('m');
+        _ = (try putStreamed(&t.store, "GET http://big/1", &body, 40 * 1024, null)).?;
+        const e = t.store.lookup("GET http://big/1").?;
+        var hb: [format.header_len]u8 = undefined;
+        _ = try t.store.file.readPositionalAll(testing.io, &hb, e.off);
+        const h = try Header.decode(&hb);
+        // The first fragment's CRC, in the list.
+        const where = e.off + h.prefixLen() + 20;
+        var b: [1]u8 = undefined;
+        _ = try t.store.file.readPositionalAll(testing.io, &b, where);
+        b[0] ^= 1;
+        try t.store.file.writePositionalAll(testing.io, &b, where);
+        const before = t.store.corrupt.load(.monotonic);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const f = try t.store.get(arena_state.allocator(), "GET http://big/1");
+        try testing.expectEqual(control, f != null);
+        try testing.expectEqual(!control, before < t.store.corrupt.load(.monotonic));
+    }
+}
+
+test "an object in fragments is a miss once its first fragment is written over" {
+    // Control: it lives as long as its manifest (`manifest_live_by_own_pos`):
+    // found, with its first fragment gone.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks.manifest_live_by_own_pos = control;
+        const body: [3 * 64 * 1024]u8 = @splat('f');
+        var st: Stream = .{};
+        defer st.deinit(gpa);
+        var at: usize = 0;
+        while (at < body.len) : (at += 64 * 1024) try t.store.putFragment(&st, body[at..][0 .. 64 * 1024]);
+        const pos = (try t.store.putManifest("GET http://big/1", testMeta(200), &st, null)).?;
+        // Other objects, until the writer has passed the first fragment and
+        // not the manifest.
+        const other: [16 * 1024]u8 = @splat('o');
+        var i: usize = 0;
+        var key_buf: [32]u8 = undefined;
+        while (t.store.pos_limit.load(.acquire) <= st.first_pos) : (i += 1) {
+            _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://o/{d}", .{i}), testMeta(200), &other);
+        }
+        try testing.expect(t.store.stillValid(pos));
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const f = try t.store.get(arena_state.allocator(), "GET http://big/1");
+        try testing.expectEqual(control, f != null);
+        if (f) |x| {
+            // Its first fragment's header is another record's now.
+            var r = t.store.bodyReader(x);
+            var buf: [64 * 1024]u8 = undefined;
+            try testing.expectError(error.BodyCorrupt, r.read(&buf));
+        }
+    }
+}
+
+test "a stream that would write over its own first fragment is refused, and the fragment stays" {
+    // Control: written all the same (`no_stream_lap_check`): the first
+    // fragment is gone.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        t.store.hooks.no_stream_lap_check = control;
+        const piece: [256 * 1024]u8 = @splat('p');
+        var st: Stream = .{};
+        defer st.deinit(gpa);
+        const most = t.store.sb.logLen() / piece.len + 3;
+        var refused = false;
+        for (0..most) |_| {
+            t.store.putFragment(&st, &piece) catch |err| switch (err) {
+                error.TooLarge => {
+                    refused = true;
+                    break;
+                },
+                else => return err,
+            };
+        }
+        try testing.expectEqual(!control, refused);
+        var hb: [format.header_len]u8 = undefined;
+        _ = try t.store.file.readPositionalAll(testing.io, &hb, st.frags.items[0].off);
+        const h = try Header.decode(&hb);
+        try testing.expectEqual(!control, h.kind == .fragment and h.seq == st.frags.items[0].seq);
+    }
+}
+
 // docs/index-size.md, step 6: the table passed with its store.
 
 fn dupFd(fd: std.os.linux.fd_t) !std.os.linux.fd_t {
@@ -2153,6 +2671,9 @@ test "a store that passed its table finds nothing, and leaves the table passed a
             try testing.expectError(error.TablePassed, t.store.checkpoint());
             try testing.expectError(error.TablePassed, t.store.put("GET http://a/new", testMeta(200), "x"));
             try testing.expectError(error.TablePassed, t.store.putTombstone("GET http://a/1"));
+            var st: Stream = .{};
+            defer st.deinit(testing.allocator);
+            try testing.expectError(error.TablePassed, t.store.putFragment(&st, "x"));
         }
         try testing.expectEqual(control, 0 < found);
         try testing.expectEqual(!control, std.mem.eql(u8, before, tableMemory(&view)));
@@ -2631,6 +3152,9 @@ const CrashRun = struct {
     /// Checkpoints copy a bucket per hold of `lock`, and operations run
     /// between the holds: entries may be lost (`agree`'s `lost`).
     racing: bool = false,
+    /// Per hundred stores: objects in fragments instead (docs/index-size.md,
+    /// step 7A), a fragment an operation, others between them.
+    stream_pct: u32 = 0,
 };
 
 const keys_in_run = 60;
@@ -2648,6 +3172,10 @@ const Outcome = struct {
     /// Entries the twin had and the store, reopened, did not (racing runs
     /// only: in others, a disagreement).
     lost: u64 = 0,
+    /// Objects in fragments written whole on both, and streams given up
+    /// (a crash between their fragments, or too long for the log).
+    streams_done: usize = 0,
+    streams_lost: usize = 0,
 };
 
 /// The state of a crash run, and one random operation on both stores.
@@ -2667,9 +3195,77 @@ const RunState = struct {
     race_updates: usize = 0,
     /// An operation in a checkpoint's copy that failed.
     race_err: ?anyerror = null,
+    /// An object being written in fragments, on both stores.
+    stream: ?Streaming = null,
+    /// Manifests written on both, and streams given up (a crash, or too
+    /// long for the log).
+    streams_done: usize = 0,
+    streams_lost: usize = 0,
+
+    const Streaming = struct {
+        k: usize,
+        body: []u8,
+        at: usize = 0,
+        piece: usize,
+        s: Stream = .{},
+        t: Stream = .{},
+    };
 
     fn deinit(rs: *RunState) void {
         for (rs.latest) |l| if (l) |b| testing.allocator.free(b);
+        rs.dropStream();
+    }
+
+    /// The stream in progress given up: never finished, on either store.
+    fn dropStream(rs: *RunState) void {
+        const x = &(rs.stream orelse return);
+        testing.allocator.free(x.body);
+        x.s.deinit(testing.allocator);
+        x.t.deinit(testing.allocator);
+        rs.stream = null;
+        rs.streams_lost += 1;
+    }
+
+    /// The stream's next fragment, or its manifest once all are written, on
+    /// both: whether the crashing store crashed.
+    fn streamStep(rs: *RunState) !bool {
+        const gpa = testing.allocator;
+        const x = &rs.stream.?;
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "GET http://c/{d}", .{x.k});
+        if (x.at < x.body.len) {
+            const piece = x.body[x.at..][0..@min(x.piece, x.body.len - x.at)];
+            rs.s.putFragment(&x.s, piece) catch |err| switch (err) {
+                error.Crashed => return true,
+                error.TooLarge => {
+                    rs.dropStream();
+                    return false;
+                },
+                else => return err,
+            };
+            try rs.t.putFragment(&x.t, piece);
+            x.at += piece.len;
+            return false;
+        }
+        if (rs.s.putManifest(key, testMeta(200), &x.s, null)) |_| {
+            _ = try rs.t.putManifest(key, testMeta(200), &x.t, null);
+        } else |err| switch (err) {
+            error.Crashed => return true,
+            error.TooLarge => {
+                rs.dropStream();
+                return false;
+            },
+            else => return err,
+        }
+        if (rs.latest[x.k]) |old| gpa.free(old);
+        rs.latest[x.k] = x.body;
+        rs.codes[x.k] = 200;
+        x.body = &.{};
+        x.s.deinit(gpa);
+        x.t.deinit(gpa);
+        rs.stream = null;
+        rs.streams_done += 1;
+        return false;
     }
 
     /// A store, an update or a tombstone of a random key, on both: whether
@@ -2680,9 +3276,16 @@ const RunState = struct {
         const t = rs.t;
         const rand = rs.rand;
         const run = rs.run;
+        if (rs.stream != null and rand.boolean()) return rs.streamStep();
         const k = rand.uintLessThan(usize, keys_in_run);
         var key_buf: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buf, "GET http://c/{d}", .{k});
+        if (rs.stream == null and rand.uintLessThan(u32, 100) < run.stream_pct) {
+            const b = try gpa.alloc(u8, 1024 + rand.uintLessThan(usize, 160 * 1024));
+            rand.bytes(b);
+            rs.stream = .{ .k = k, .body = b, .piece = 4096 + rand.uintLessThan(usize, 48 * 1024) };
+            return rs.streamStep();
+        }
         const o = rand.uintLessThan(u32, 100);
         const update_pct = if (rs.racing_now) 50 else run.update_pct;
         if (update_pct + run.tombstone_pct <= o or rs.latest[k] == null) {
@@ -2807,6 +3410,9 @@ fn crashRun(run: CrashRun) !Outcome {
         }
         if (!crashed and !clean) continue;
         if (crashed) crashes += 1;
+        // A stream does not outlive a crash; a clean restart keeps it (what
+        // it lists is on disk, and positions go on).
+        if (crashed) rs.dropStream();
         out.forced_checkpoints += s.forced_checkpoints.load(.monotonic);
         s.close();
         s_slot = null;
@@ -2826,6 +3432,8 @@ fn crashRun(run: CrashRun) !Outcome {
     }
     out.race_ops = rs.race_ops;
     out.race_updates = rs.race_updates;
+    out.streams_done = rs.streams_done;
+    out.streams_lost = rs.streams_lost;
     if (!out.agreed) return out;
     try testing.expect(10 <= crashes);
     if (0 < run.update_pct) try testing.expect(20 <= rs.updates);
@@ -2859,7 +3467,11 @@ fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const 
             // Its record, or its body's, where a torn record may have
             // reached.
             const body = try t.refOf(key, x);
-            const in_range = from <= x.off and x.off < to or if (body) |b| from <= b.off and b.off < to else false;
+            var in_range = from <= x.off and x.off < to or if (body) |b| from <= b.off and b.off < to else false;
+            // An object in fragments: any of them.
+            if (try t.get(arena, key)) |tf| for (tf.frags) |f| {
+                if (from <= f.off and f.off < to) in_range = true;
+            };
             if (in_range) {
                 // A clean restart may stop at what an earlier crash tore,
                 // but drops nothing new.
@@ -2895,6 +3507,33 @@ fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const 
         if (sf.meta.code != codes[k]) return false;
     }
     return true;
+}
+
+test "crash runs with objects in fragments: every hit whole, a stream cut short a miss" {
+    var done: usize = 0;
+    var lost: usize = 0;
+    for ([_]u64{ 31, 32, 33, 34 }) |seed| {
+        const o = try crashRun(.{ .seed = seed, .stream_pct = 20 });
+        try testing.expect(o.agreed);
+        done += o.streams_done;
+        lost += o.streams_lost;
+    }
+    try testing.expect(40 <= done and 10 <= lost);
+    // Racing checkpoints too: a manifest is filed by its first fragment's
+    // position, not through the key's entry, so none is lost to a race.
+    for ([_]u64{ 21, 22, 23, 24 }) |seed| {
+        const o = try crashRun(.{ .seed = seed, .racing = true, .stream_pct = 20 });
+        try testing.expect(o.agreed);
+        try testing.expect(o.lost <= o.race_updates);
+    }
+    // Negative control: replay passes over manifests, and an object the
+    // twin has, written since the last checkpoint, is a miss.
+    var failed = false;
+    for ([_]u64{ 31, 32, 33, 34 }) |seed| {
+        const c = try crashRun(.{ .seed = seed, .stream_pct = 20, .hooks = .{ .replay_skip_manifests = true } });
+        if (!c.agreed) failed = true;
+    }
+    try testing.expect(failed);
 }
 
 test "operations racing a checkpoint's copy: no hit is stale, and only updates are lost" {

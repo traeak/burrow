@@ -1,7 +1,8 @@
 # A smaller index for large stores
 
 Status: steps 1 to 6 built (the table is the index and the checkpoint,
-and a hand-over passes it); 7 planned. Written for the target hardware: 64- or
+and a hand-over passes it), and 7A (objects in fragments, in the
+store); 7B and 7C planned. Written for the target hardware: 64- or
 128-core EPYC, 512 GB to 1 TB of RAM, 12 or more 14 TB NVMe drives,
 400 Gb/s Ethernet. A lost index entry (a miss, never a wrong object) is
 acceptable; the average object size there is still to be measured on
@@ -178,9 +179,12 @@ most half a lap. Storing larger objects needs:
 
 - **Streaming writes:** an object's records written as its bytes
   arrive, not after it is whole in memory.
-- **Fragments**, as ATS's, but with one index entry an object: the
-  first record's header lists the fragments' places, so a large object
-  costs about 14 B of index where ATS spends 10 B a MiB.
+- **Fragments**, as ATS's, but with one index entry an object: a
+  record lists the fragments' places, so a large object costs about
+  14 B of index where ATS spends 10 B a MiB. Not the first record, as
+  first planned: with one log and other records written between a
+  stream's pieces, their places are known only once they are written.
+  The list is a **manifest** written after the fragments (step 7A).
 
 This is its own step, after the table, and it decides what average
 object size the stores are formatted for.
@@ -497,7 +501,79 @@ and the end-to-end checks run with `BURROW_IO=uring` and
    gets huge pages only where `shmem_enabled` allows them (`advise` or
    `always`; it is `never` here, and anonymous memory was not
    madvised either).
-7. **Streaming writes and fragments** for large objects.
+7. **Streaming writes and fragments** for large objects, in three:
+   - **7A, in the store** (built). Two record kinds (record version 2,
+     superblock version 5: stores are formatted again). A `fragment`
+     is a piece of an object's body, with no key, metadata or index
+     entry (`Store.putFragment`, written at the head as the piece
+     arrives, other records between). A `manifest`, written after
+     them (`Store.putManifest`), holds the key, the metadata and as its
+     body the fragments' list (offset, seq, length and CRC each, 24 B),
+     and takes the object's one index entry. Built on `update`: the
+     manifest names its first fragment as an update names its body
+     (`body_seq`, `body_off`; `body_at` is the object's length), and
+     the object lives while that fragment does (the oldest: the others
+     with it), a miss after, its entry left to the sweep. A manifest is
+     filed only if its first fragment is live, and through the same
+     cancel flag as `putUnless`; a passed table refuses fragments too.
+     A stream whose next piece would write over its first fragment is
+     refused (`TooLarge`) before a byte of it is written. A lookup reads
+     the list (its CRC checked) and checks it: every fragment placed
+     behind the manifest, in order of seq and position, their lengths
+     the object's (`Found.frags`). `BodyReader` reads across them,
+     each fragment's header (kind, seq, length, CRC against the list's)
+     checked before its body is read and its CRC as its last byte is,
+     and `pieceLeft` says how much of the current fragment is left, so
+     that a caller can check a piece whole before sending it. Replay
+     takes a fragment whole (its CRC) and files nothing; a manifest
+     whole, filed if its first fragment is live (one before the
+     checkpoint's head included). A stream cut short by a crash has no
+     manifest: a miss.
+     Tests, in `store.zig`: an object in fragments, other records
+     between them and a checkpoint in their middle, reads back whole, a
+     fragment at a time, after a clean restart and after a crash
+     (control, `replay_skip_manifests`: the one written since the
+     checkpoint is gone); one whose first fragments are before the
+     checkpoint's head is replayed after a crash (control: gone); a
+     damaged fragment fails the read at that piece, the pieces before it
+     whole, and the object is dropped (control, `verify_bodies` off: the
+     damaged byte is read); a manifest whose list fails its CRC is a
+     miss, counted corrupt (control, `skip_header_check`: found); a
+     manifest canceled is not filed (replay files it: the tier must
+     write a tombstone or a newer record after any write it cancels, as
+     it does for an object; an obligation for 7B); an object is
+     a miss once its first fragment is written over, its manifest still
+     live (control, `manifest_live_by_own_pos`: found, and its read
+     fails on the first fragment's header); a stream that would write
+     over its own first fragment is refused and the fragment stays
+     (control, `no_stream_lap_check`: written over); crash runs with
+     objects in fragments (a fragment an operation, others between them,
+     crashes armed in fragments and manifests): the crashing store and
+     its twin agree after every restart, every hit read back whole
+     (seeds 31 to 34: 215 objects written whole, 178 streams cut short),
+     control `replay_skip_manifests`: every seed disagrees; and with
+     checkpoints raced (seeds 21 to 24), no disagreement, and no entry
+     lost but to an update, as in step 5C.
+   - **7B, streaming writes** (planned). The tier takes a stream (a key,
+     then pieces, then the metadata) beside `keep`, and the handler
+     feeds it a fill's bytes as they arrive, for a storable 200 too
+     large for memory. Fed from the filler's side, copying out: a store
+     never delays a response, so a full queue abandons the stream (as it
+     drops a store), and so do a drop or keep of the key, `freeze`,
+     `stop` and `quiesce`, which never wait for one. The tier's queue
+     holds pieces, not objects.
+   - **7C, serving large hits** (planned). A hit in fragments is not
+     read whole or promoted to memory: it is sent a fragment at a time,
+     each checked before its bytes go out. A failure after the head is
+     sent ends the response as incomplete (RFC 9112 §8; RST_STREAM in
+     h2, RFC 9113 §8.1), which changes what fast-restart step 4 says of
+     disk reads. Range (RFC 9110 §14), HEAD and a 304 need the manifest
+     only. `rewriteIfOld` cannot hold such a body: a stream from the
+     store, or none.
+   Still to decide: the largest object written to disk and its config
+   key (ZON and JSON); a 304 for an object in fragments (a new manifest
+   over the same fragments, or a drop); bodies of unknown length; a
+   fill abandoned when its last client leaves.
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the
 table.

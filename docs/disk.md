@@ -82,7 +82,7 @@ in use. A device's length comes from `BLKGETSIZE64`. A
 store may be smaller than its device; I/O is buffered, as for files.
 
 ```
-superblock (4 KiB)   magic "BURROWD1", version (2), store id (128 bits,
+superblock (4 KiB)   magic "BURROWD1", version (5), store id (128 bits,
                      random at format), block size (4096), region
                      offsets, the avg object size the checkpoints were
                      sized for, set id (128 bits), label (the cache
@@ -94,7 +94,8 @@ log                  records, appended at the head, wrapping at the end
 A record starts on a 4 KiB boundary:
 
 ```
-header   magic, version, kind (object | update | tombstone | pad),
+header   magic, version (2), kind (object | update | tombstone | pad |
+         fragment | manifest),
          store id, seq (u64, +1 per record, never reused),
          key length, metadata length, body length,
          body reference (update only: the seq and offset of the record
@@ -108,6 +109,12 @@ metadata burrow's stored fields: code, origin code, request and response
 body     contiguous
 pad      to 4 KiB
 ```
+
+An object written in pieces (docs/index-size.md, step 7A) is
+`fragment` records, each a piece of its body with no key or metadata,
+then a `manifest`: the key, the metadata, and as its body the
+fragments' list (offset, seq, length, CRC). Only the manifest has an
+index entry; the object lives while its first fragment does.
 
 The label says which cache the store is for (`-format-disk -cache NAME`;
 none, the default cache). The config's `.disk.name` may leave it to the
