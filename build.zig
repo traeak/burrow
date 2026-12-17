@@ -70,6 +70,22 @@ pub fn build(b: *std.Build) void {
     });
     b.step("bench-reads", "Build the read cache microbenchmark").dependOn(&b.addInstallArtifact(bench_reads, .{}).step);
 
+    // Loading rules: a rules file alone, and a config of 500 rules
+    // (tools/bench-rules/load.zig); built only by this step.
+    const bench_load = b.addExecutable(.{
+        .name = "bench-load",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench-rules/load.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burrow", .module = mod },
+            },
+            .link_libc = true,
+        }),
+    });
+    b.step("bench-load", "Build the rules load benchmark").dependOn(&b.addInstallArtifact(bench_load, .{}).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

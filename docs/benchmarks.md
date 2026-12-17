@@ -118,6 +118,46 @@ header 40 times reads it 40 times without the cache. heavy-1k repeats 8
 reads, which saves about 0.1 µs, under what bench.sh's CPU per request
 resolves.
 
+## Loading rules
+
+`tools/bench-rules/load.zig` times loading rules: a file alone, as a
+reload loads each file (`File.load`: parsing, checking and lowering to
+plans), then whole config generations (`Live.loadFrom`) of 500 remap
+rules that each name their own copy of a file, or all name one copy. The
+files are those of zig_dsl's load benchmark, `ats` written `burrow`:
+the doc example's remap rules (3 rules), a 40-branch table on X-Tenant
+(route40) and 400 independent ifs (flat400).
+
+```sh
+zig build bench-load -Doptimize=ReleaseFast && taskset -c 2 zig-out/bin/bench-load
+```
+
+On the Ryzen AI Max+ 395 above, burrow 835475a with `load.zig`, pinned to
+one CPU. The file alone is the best of 200 loads; a config, the best of 7.
+In 5 rounds, burrow's harness took turns with zig_dsl's `bench.zig` (ATS
+130de8dbf), which times zig_dsl's loader on the same files; medians:
+
+| File | burrow, file alone | zig_dsl's loader | burrow, per file in a config |
+|---|---|---|---|
+| example | 6.6 µs | 7.4 µs | 8.4 µs |
+| route40 | 40.7 µs | 46.5 µs | 43.5 µs |
+| flat400 | 387-431 µs | 491 µs | 408 µs |
+
+- **Per rule:** about 1.0 µs, on route40 and flat400. On example and
+  route40 burrow's loader takes 11-12% less than zig_dsl's, in every
+  round; each program uses its own allocator.
+- **flat400 alone** depends on the memory the allocator already holds:
+  431 µs timed first thing, 387 µs after the harness's second of untimed
+  loads (two runs). The smaller files don't move.
+- **A config:** 500 rules each naming its own route40 file load in 22 ms,
+  each its own flat400 file in 204 ms; per file, reading it included,
+  that is about what the file costs alone. A file named by several rules
+  is loaded once: 500 rules naming one flat400 file load in 0.8 ms, and
+  500 naming no rules file in 0.3 ms.
+- **ATS**, in a run a day earlier on this machine, loads 500 remap
+  instances of zig_dsl at 98 µs each for route40 and 622 µs for flat400
+  (header_rewrite 80 and 610 µs), since each instance loads its own copy.
+
 ## Variation between runs
 
 Keep `--work` on tmpfs (the default is under `$TMPDIR` or `/tmp`). With it
