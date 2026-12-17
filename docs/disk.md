@@ -132,8 +132,12 @@ to serve the response), so the index holds only a hash.
   its directory: past that, the writer evicts the oldest early.
 - **Write order:** the live records' (seq, offset), oldest first. As the
   head moves over `[p, p + n)`, the records starting there leave the front
-  of the queue and the index, and `oldest_live` (the oldest live seq)
-  moves on.
+  of the queue and the index, and the write limit moves on.
+- **Positions:** a record's position is how far the head had moved since
+  the store was formatted when it was written; it only grows, and names
+  the record (docs/index-size.md). The write limit `pos_limit` is the
+  position below which records may be overwritten: a lap behind the end
+  of what the writer is about to write.
 
 ## Writing
 
@@ -141,7 +145,7 @@ The writer takes a record off the queue and lays it out in an aligned
 buffer. Then, as cyclone-d's writer does (its slice D):
 
 1. Under the index lock: the records in `[head, head + n)` leave the
-   queue and the index, and `oldest_live` moves past them. This is the
+   queue and the index, and `pos_limit` moves past them. This is the
    write limit: it is published before the write.
 2. Without the lock: the write.
 3. Under the lock: the new record enters the index (replacing the key's
@@ -153,15 +157,16 @@ A lookup copies the entry under the lock. The first read takes the
 header, key and metadata, and checks magic, store id, seq, header CRC and
 the key string. Then the whole body is read (it is at most
 `max_object_bytes`, and a hit becomes an object in memory anyway), and
-after every read the reader checks `seq >= oldest_live` again (an atomic
-load), as cyclone's `stillValid` does after each read. Its CRC is checked
+after every read the reader checks `pos_limit <= pos` again (an atomic
+load, the record's position against the write limit), as cyclone's
+`stillValid` does after each read. Its CRC is checked
 before anything is sent. A record the writer reached, or that fails a
 check, is a miss (and a damaged one is dropped from the index), so a
 client never gets other bytes than the object's, after a power cut too.
 
 `verify_bodies = false` skips the body's CRC (it was about two thirds of
 the CPU a 256 KiB disk hit spends outside the kernel). The header, key,
-metadata and the `oldest_live` check stay, so a lapped or torn record is
+metadata and the write-limit check stay, so a lapped or torn record is
 still a miss; what gets through is damage inside a body whose header
 checks, including the power-cut case below.
 

@@ -329,17 +329,15 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   a checkpoint, then nothing (no periodic checkpoint, none at exit).
   Then it says `stores`, and the successor's tiers open them (until
   then they serve from memory and the parents, as in step 2).
-- The successor publishes each store's write limit (`oldest_live`: the
-  seq below which records may be overwritten) in the page before it
-  writes over a record, as the writer moves it before writing within
-  one burrow. The old burrow's `stillValid` checks its own limit and
-  the successor's: a read the successor reaches is a miss (a find) or
-  `Overwritten` (a body being read), never the successor's bytes. A
-  successor that starts a store over (no checkpoint checks) publishes
-  "everything", as its seqs start again. Beside it, the successor
-  publishes the same limit by position, which the old burrow compares
-  (docs/index-size.md, step 3): a store's positions count from its
-  format, so both burrows agree on them.
+- The successor publishes each store's write limit (`pos_limit`: the
+  position below which records may be overwritten; positions are the
+  store's, so both burrows count them alike, docs/index-size.md step 3)
+  in the page before it writes over a record, as the writer moves it
+  before writing within one burrow. The old burrow's `stillValid` checks
+  its own limit and the successor's: a read the successor reaches is a
+  miss (a find) or `Overwritten` (a body being read), never the
+  successor's bytes. A successor that starts a store over (no checkpoint
+  checks) publishes "everything", as its positions start again.
 - A disk hit is read whole and checked before it is sent, so what the
   old burrow sends from its stores is never cut midway by this: a read
   overwritten is a miss, fetched from the parent.

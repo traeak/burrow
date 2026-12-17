@@ -67,7 +67,7 @@ block   key:  the cache key, generation and block index
   block is filed under the hash of (key, generation, index). At 1 MiB a
   block, a 1 TB store holds about 1 M blocks, about 60 MB of index.
 - **Checks:** a block read checks what any record read checks (store id,
-  seq, CRCs, `oldest_live` after each read) and also its key's
+  seq, CRCs, the write limit after each read) and also its key's
   generation and index. A block that fails is a miss, never other bytes.
 
 ## Several stores

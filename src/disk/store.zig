@@ -5,7 +5,7 @@
 //! checkpoint at a time; the writer takes it to write one before its head
 //! passes the last one's), then `lock` (the index, the write order, the
 //! head; held for no I/O). Readers take `lock` only to copy an entry, and
-//! check `oldest_live` (an atomic) after every read.
+//! check `pos_limit` (an atomic) after every read.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -225,9 +225,11 @@ pub const Entry = struct {
     body_off: u64,
 };
 
-/// An entry and the position of its body's record (`Store.take`).
+/// An entry, with the positions of its record and its body's
+/// (`Store.take`).
 pub const Placed = struct {
     entry: Entry,
+    pos: u64,
     body_pos: u64,
 };
 
@@ -448,15 +450,12 @@ pub const Hooks = struct {
     skip_recheck: bool = false,
     /// Readers skip the header CRC and key checks (a negative control).
     skip_header_check: bool = false,
-    /// The writer moves `oldest_live` after writing, not before (a
-    /// negative control for the write limit).
+    /// The writer moves the write limit after writing, not before (a
+    /// negative control).
     late_write_limit: bool = false,
-    /// The writer leaves `pos_limit` where it is (a negative control for
-    /// positions, docs/index-size.md step 2).
+    /// The writer leaves `pos_limit` where it is (a negative control: no
+    /// record is ever taken for written over).
     stale_pos_limit: bool = false,
-    /// `written_over` follows `oldest_live`: records evicted early, past
-    /// `max_entries`, taken for written over (a negative control).
-    over_as_written: bool = false,
     /// An open starts positions at the head's place in the log, not at
     /// the checkpoint's: laps before the open are not counted, as when
     /// positions were each process's own, before docs/index-size.md step
@@ -583,20 +582,16 @@ pub const OpenOptions = struct {
 
 /// A store's write limits, as one burrow publishes them to another across
 /// a hand-over (`OpenOptions.publish_limit`, `Store.setPeerLimit`): in a
-/// page both map, so plain atomics, zero for none. Stored in this order
-/// and loaded in the reverse, as within one burrow (`limit`, `checkPos`).
+/// page both map, so plain atomics, zero for none.
 pub const WriteLimits = extern struct {
-    /// `oldest_live`: records with a lower seq may have been written over.
-    oldest: std.atomic.Value(u64) = .init(0),
-    /// `pos_limit`, the same by position: positions are the store's, not
-    /// the process's (`Store.pos`), so both burrows' agree.
+    /// `pos_limit`: records at a lower position may have been written
+    /// over. Positions are the store's, not the process's (`Store.pos`),
+    /// so both burrows' agree.
     pos: std.atomic.Value(u64) = .init(0),
-    /// `written_over`: by seq, records written over only.
-    over: std.atomic.Value(u64) = .init(0),
 
     comptime {
         // Two builds map the page: its layout is fixed.
-        std.debug.assert(@sizeOf(WriteLimits) == 24 and @offsetOf(WriteLimits, "pos") == 8 and @offsetOf(WriteLimits, "over") == 16);
+        std.debug.assert(@sizeOf(WriteLimits) == 8);
     }
 };
 
@@ -627,18 +622,13 @@ pub const Store = struct {
     /// replay goes on from it, so it is the store's, not the process's:
     /// two burrows of a hand-over agree on it.
     pos: u64 = 0,
-    /// Records with a lower seq may have been overwritten: the write limit,
-    /// moved before the writer overwrites them.
-    oldest_live: std.atomic.Value(u64) = .init(1),
-    /// docs/index-size.md, step 2: a record's position is how far the
-    /// head had moved when it was written (`headPos`). Records below
-    /// `pos_limit` may have been written over. `written_over` is the same
-    /// by seq, moved for records written over only (`oldest_live` passes
-    /// those evicted early too, past `max_entries`). A record whose
-    /// position and seq disagree is counted in `pos_mismatches`.
+    /// The write limit (docs/index-size.md, steps 2 and A): a record's
+    /// position is how far the head had moved when it was written
+    /// (`headPos`), and records below `pos_limit` may have been written
+    /// over. Moved before the writer writes over them. A record evicted
+    /// early (past `max_entries`) leaves the index but is not written
+    /// over: a read of it already begun goes on.
     pos_limit: std.atomic.Value(u64) = .init(0),
-    written_over: std.atomic.Value(u64) = .init(1),
-    pos_mismatches: std.atomic.Value(u64) = .init(0),
     /// docs/index-size.md, step 4: the table that will take the maps'
     /// place, kept beside them (under `lock`) and compared at each
     /// lookup (`tableCheck`); the maps decide. Null if it could not be
@@ -699,7 +689,7 @@ pub const Store = struct {
         // Mapped, not allocated: what it takes grows as it fills.
         s.table = Table.init(sb.max_entries, sb.log_start, sb.logLen()) catch null;
         try s.recover();
-        s.publish(s.oldest_live.load(.acquire), s.pos_limit.load(.acquire), s.written_over.load(.acquire));
+        s.publish(s.pos_limit.load(.acquire));
         return s;
     }
 
@@ -707,13 +697,8 @@ pub const Store = struct {
     /// clean shutdown): what is written since the last one is replayed
     /// when it is opened again.
     pub fn close(s: *Store) void {
-        // In tests, every store checks that no record's position said
-        // other than its seq (docs/index-size.md, step 2).
-        // Not with replay's seq check removed: it takes records from the
-        // lap before as new, their seqs out of their positions' order.
-        if (builtin.is_test and !s.hooks.stale_pos_limit and !s.hooks.over_as_written and !s.hooks.replay_skip_seq and s.pos_mismatches.load(.monotonic) != 0)
-            @panic("disk store: a record's position and its seq disagree");
-        // And that the table never named another record than the maps.
+        // In tests, every store checks that the table never named another
+        // record than the maps.
         if (builtin.is_test and !s.hooks.table_skips_updates and !s.hooks.table_wrong_off and s.table_counts.wrong.load(.monotonic) != 0)
             @panic("disk store: the table and the maps name different records");
         // Nor refused an entry the maps took (but from a checkpoint not
@@ -841,7 +826,7 @@ pub const Store = struct {
     pub const PutError = error{ TooLarge, OutOfMemory, Crashed } || Io.File.WritePositionalError || Io.File.SyncError;
 
     /// Writes `key`'s object at the head, replacing any older record of
-    /// it. Returns its seq. One writer at a time.
+    /// it. Returns its record's position. One writer at a time.
     pub fn put(s: *Store, key: []const u8, meta: Meta, body: []const u8) PutError!u64 {
         return (try s.putUnless(key, meta, body, null)).?;
     }
@@ -868,9 +853,10 @@ pub const Store = struct {
         h.seq = seq;
         const rec = try format.buildRecord(s.gpa, h, key, meta_bytes, body);
         defer s.gpa.free(rec);
-        try s.writeAt(rec, seq, probe.prefixLen() + body.len / 2);
+        try s.writeAt(rec, probe.prefixLen() + body.len / 2);
+        const pos = s.headPos();
         if (!try s.fileRecord(keyHash(key), seq, n, cancel)) return null;
-        return seq;
+        return pos;
     }
 
     /// Sets `hash`'s entry (under `lock`), noting the one it replaces for a
@@ -954,15 +940,16 @@ pub const Store = struct {
         return filed;
     }
 
-    /// Whether `key`'s entry has seq `seq` and the record holding its body
-    /// is among the next `window` bytes the writer will write over (a
-    /// pad's included): the oldest part of the log, soon evicted.
-    pub fn nearEviction(s: *Store, key: []const u8, seq: u64, window: u64) bool {
+    /// Whether `key`'s entry is the record at position `pos` and the
+    /// record holding its body is among the next `window` bytes the
+    /// writer will write over (a pad's included): the oldest part of the
+    /// log, soon evicted.
+    pub fn nearEviction(s: *Store, key: []const u8, pos: u64, window: u64) bool {
         const hash = keyHash(key);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         const e = s.indexGet(hash) orelse return false;
-        if (e.seq != seq) return false;
+        if (s.posOf(e.off) != pos) return false;
         const ahead = if (e.body_off >= s.head) e.body_off - s.head else s.sb.log_end - s.head + (e.body_off - s.sb.log_start);
         return ahead < window;
     }
@@ -972,16 +959,17 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         const e = s.indexGet(keyHash(key)) orelse return null;
-        return .{ .entry = e, .body_pos = s.posOf(e.body_off) };
+        return .{ .entry = e, .pos = s.posOf(e.off), .body_pos = s.posOf(e.body_off) };
     }
 
-    /// The seq of `key`'s entry, if it has one.
-    pub fn entrySeq(s: *Store, key: []const u8) ?u64 {
+    /// The position of `key`'s entry's record, if it has one: which
+    /// record it is (positions only grow).
+    pub fn entryPos(s: *Store, key: []const u8) ?u64 {
         const hash = keyHash(key);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         const e = s.indexGet(hash) orelse return null;
-        return e.seq;
+        return s.posOf(e.off);
     }
 
     /// Drops `key`'s entry, if any: it is no longer served from here.
@@ -996,20 +984,20 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         const e = s.removeEntry(hash) orelse return null;
-        return .{ .entry = e, .body_pos = s.posOf(e.body_off) };
+        return .{ .entry = e, .pos = s.posOf(e.off), .body_pos = s.posOf(e.body_off) };
     }
 
     /// Where `p`'s body is (an entry of `key`, live or taken), read from
     /// its record and checked; null if it is gone or does not check.
     pub fn refOf(s: *Store, key: []const u8, p: Placed) !?BodyRef {
         const e = p.entry;
-        if (!s.liveAt(e.body_seq, p.body_pos) or s.sb.logLen() / 2 < e.len) return null;
+        if (!s.stillValid(p.body_pos) or s.sb.logLen() / 2 < e.len) return null;
         const n: usize = @intCast(@min(e.len, max_prefix + format.header_len));
         const buf = try s.gpa.alloc(u8, n);
         defer s.gpa.free(buf);
         const got = try s.file.readPositionalAll(s.io, buf, e.off);
         const h = format.checkPrefix(buf[0..got], s.sb.store_id) catch return null;
-        if (!s.liveAt(e.body_seq, p.body_pos)) return null;
+        if (!s.stillValid(p.body_pos)) return null;
         if (h.seq != e.seq or !std.mem.eql(u8, buf[format.header_len..][0..h.key_len], key)) return null;
         return switch (h.kind) {
             .object => .{ .seq = e.seq, .pos = p.body_pos, .off = e.off, .at = e.off + h.prefixLen(), .len = h.body_len, .crc = h.body_crc },
@@ -1036,9 +1024,10 @@ pub const Store = struct {
         h.seq = seq;
         const rec = try format.buildRecord(s.gpa, h, key, meta_bytes, "");
         defer s.gpa.free(rec);
-        try s.writeAt(rec, seq, probe.prefixLen() / 2);
+        try s.writeAt(rec, probe.prefixLen() / 2);
+        const pos = s.headPos();
         if (!try s.fileUpdate(keyHash(key), seq, n, ref.seq, ref.pos, ref.off, cancel)) return null;
-        return seq;
+        return pos;
     }
 
     /// Files an update written (or replayed) at the head: in the index if
@@ -1048,8 +1037,7 @@ pub const Store = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         try s.order.append(s.gpa, .{ .seq = seq, .off = s.head, .hash = hash });
-        if (body_pos) |p| s.checkPos(body_seq, p);
-        const live = body_seq >= s.oldest_live.load(.acquire) and body_seq < seq;
+        const live = if (body_pos) |p| s.pos_limit.load(.acquire) <= p and body_seq < seq else false;
         const filed = live and if (cancel) |c| !c.load(.acquire) else true;
         if (filed) {
             try s.setEntry(hash, .{ .seq = seq, .off = s.head, .len = n, .body_seq = body_seq, .body_off = body_off });
@@ -1076,9 +1064,10 @@ pub const Store = struct {
         h.seq = seq;
         const rec = try format.buildRecord(s.gpa, h, key, "", "");
         defer s.gpa.free(rec);
-        try s.writeAt(rec, seq, probe.prefixLen() / 2);
+        try s.writeAt(rec, probe.prefixLen() / 2);
+        const pos = s.headPos();
         s.fileTombstone(keyHash(key), seq, n) catch |err| return err;
-        return seq;
+        return pos;
     }
 
     fn fileTombstone(s: *Store, hash: KeyHash, seq: u64, n: u64) !void {
@@ -1108,11 +1097,11 @@ pub const Store = struct {
     }
 
     /// The write limit, then the write: the records `rec` overwrites (and
-    /// any over the index's size) leave the index, and `oldest_live` moves
+    /// any over the index's size) leave the index, and `pos_limit` moves
     /// past them, before a byte of it is written. `torn` is how much of it
     /// a `record_body` crash writes.
-    fn writeAt(s: *Store, rec: []const u8, seq: u64, torn: u64) !void {
-        if (!s.hooks.late_write_limit) s.limit(s.head, s.head + rec.len, seq);
+    fn writeAt(s: *Store, rec: []const u8, torn: u64) !void {
+        if (!s.hooks.late_write_limit) s.limit(s.head, s.head + rec.len);
         if (s.crashAt(.record_header)) {
             try s.file.writePositionalAll(s.io, rec[0..40], s.head);
             return error.Crashed;
@@ -1123,23 +1112,20 @@ pub const Store = struct {
         }
         if (!s.crashAt(.lose_record)) try s.file.writePositionalAll(s.io, rec, s.head);
         if (s.hooks.after_write) |cb| cb.f(cb.ctx);
-        if (s.hooks.late_write_limit) s.limit(s.head, s.head + rec.len, seq);
+        if (s.hooks.late_write_limit) s.limit(s.head, s.head + rec.len);
     }
 
     /// Drops the records starting in `[from, to)` and, past the index's
-    /// size, the oldest; then `oldest_live` is the oldest left, or `seq`.
-    fn limit(s: *Store, from: u64, to: u64, seq: u64) void {
+    /// size, the oldest; then moves the write limit past `[from, to)`.
+    fn limit(s: *Store, from: u64, to: u64) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         std.debug.assert(from == s.head);
-        // By seq, the records written over (not those evicted early).
-        var over_to: u64 = 0;
         while (s.front < s.order.items.len) {
             const f = s.order.items[s.front];
             const in_range = f.off >= from and f.off < to;
             const over = s.order.items.len - s.front >= s.sb.max_entries;
             if (!in_range and !over) break;
-            if (in_range) over_to = f.seq + 1;
             // The key's entry goes with its record, or with the record
             // holding its body (an update's).
             if (s.index.get(f.hash)) |e| if (e.seq == f.seq or (e.body_seq == f.seq and !s.hooks.keep_orphan_updates)) {
@@ -1154,15 +1140,10 @@ pub const Store = struct {
             s.order.shrinkRetainingCapacity(rest);
             s.front = 0;
         }
-        const oldest = if (s.front < s.order.items.len) s.order.items[s.front].seq else seq;
-        // In this order (`checkPos` loads in the reverse): `oldest_live`,
-        // then the position limit, then `written_over`. The records a lap
-        // behind from the head to `to` are written over.
-        s.oldest_live.store(oldest, .release);
+        // The records a lap behind from the head to `to` are written over.
         if (!s.hooks.stale_pos_limit) _ = s.pos_limit.fetchMax(s.headPos() - s.sb.logLen() + (to - from), .acq_rel);
-        _ = s.written_over.fetchMax(if (s.hooks.over_as_written) oldest else over_to, .acq_rel);
         if (s.table) |*t| _ = t.sweepTo(s.headPos(), s.pos_limit.load(.acquire));
-        s.publish(oldest, s.pos_limit.load(.acquire), s.written_over.load(.acquire));
+        s.publish(s.pos_limit.load(.acquire));
     }
 
     /// The head's position: `pos`, plus two laps so that a record a lap
@@ -1179,34 +1160,10 @@ pub const Store = struct {
         return s.headPos() - behind;
     }
 
-    /// Counts in `pos_mismatches` a record whose position says other than
-    /// its seq about being written over: written over by its seq and not
-    /// by its position, or by its position while live by its seq. Loads in
-    /// the reverse of the order `limit` stores in, so a reader without
-    /// `lock` sees no mismatch that is not there.
-    /// Against the limits of the burrow this one handed the store to too,
-    /// if any: its positions are this one's (`pos`).
-    fn checkPos(s: *Store, seq: u64, pos: u64) void {
-        if (mismatch(seq, pos, s.written_over.load(.acquire), s.pos_limit.load(.acquire), s.oldest_live.load(.acquire)))
-            _ = s.pos_mismatches.fetchAdd(1, .monotonic);
-        if (s.peer_limit.load(.acquire)) |p| {
-            if (mismatch(seq, pos, p.over.load(.acquire), p.pos.load(.acquire), p.oldest.load(.acquire)))
-                _ = s.pos_mismatches.fetchAdd(1, .monotonic);
-        }
-    }
-
-    fn mismatch(seq: u64, pos: u64, over_seq: u64, pos_limit: u64, oldest: u64) bool {
-        const by_pos = pos < pos_limit;
-        return (seq < over_seq and !by_pos) or (by_pos and oldest <= seq);
-    }
-
-    /// `limit` for the burrow that handed the store over (`publish_limit`),
-    /// in the order `checkPos` loads the reverse of.
-    fn publish(s: *Store, oldest: u64, pos_limit: u64, over: u64) void {
+    /// `limit` for the burrow that handed the store over (`publish_limit`).
+    fn publish(s: *Store, pos_limit: u64) void {
         const p = s.publish_limit orelse return;
-        _ = p.oldest.fetchMax(oldest, .acq_rel);
         _ = p.pos.fetchMax(pos_limit, .acq_rel);
-        _ = p.over.fetchMax(over, .acq_rel);
     }
 
     /// Reads are checked against `limits` too, from now on (null: no
@@ -1227,7 +1184,7 @@ pub const Store = struct {
         }
         try s.room(block);
         const seq = s.next_seq;
-        s.limit(s.head, s.sb.log_end, seq);
+        s.limit(s.head, s.sb.log_end);
         var b: [block]u8 align(block) = @splat(0);
         var h: Header = .{ .kind = .pad, .store_id = s.sb.store_id, .seq = seq, .key_len = 0, .meta_len = 0, .body_len = 0 };
         h.header_crc = format.headerCrc(h, "", "");
@@ -1611,7 +1568,6 @@ pub const Store = struct {
         // burrow wrote it (unless the hook starts them where the open is).
         s.pos = if (s.hooks.pos_from_open) s.head - s.sb.log_start else b.c.head_pos;
         s.ckpt_pos = s.pos;
-        s.oldest_live.store(if (s.order.items.len > 0) s.order.items[0].seq else s.next_seq, .release);
         // Every record loaded is at most a lap behind the head.
         s.pos_limit.store(s.headPos() - s.sb.logLen(), .release);
         // The table beside the maps (step 4), filled from them as built
@@ -1682,7 +1638,7 @@ pub const Store = struct {
             if (done + n > lap) break .{ .why = .end_of_lap, .reach = 0 };
             switch (hd.kind) {
                 .pad => {
-                    s.limit(h, s.sb.log_end, hd.seq);
+                    s.limit(h, s.sb.log_end);
                     s.lock.lockUncancelable(s.io);
                     defer s.lock.unlock(s.io);
                     done += s.sb.log_end - h;
@@ -1695,7 +1651,7 @@ pub const Store = struct {
                     defer s.gpa.free(body);
                     if (try s.file.readPositionalAll(s.io, body, h + prefix_len) != body.len) break .{ .why = .bad_body, .reach = n };
                     if (!s.hooks.replay_skip_crc and format.Crc.hash(body) != hd.body_crc) break .{ .why = .bad_body, .reach = n };
-                    s.limit(h, h + n, hd.seq);
+                    s.limit(h, h + n);
                     _ = try s.fileRecord(keyHash(prefix[format.header_len..][0..hd.key_len]), hd.seq, n, null);
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
@@ -1703,7 +1659,7 @@ pub const Store = struct {
                 // As the writer filed them: an update only if its body's
                 // record is still live once it is written.
                 .update => {
-                    s.limit(h, h + n, hd.seq);
+                    s.limit(h, h + n);
                     const hash = keyHash(prefix[format.header_len..][0..hd.key_len]);
                     // Only over the body the key's entry has: the write
                     // order holds that body's record, so its eviction
@@ -1713,13 +1669,13 @@ pub const Store = struct {
                     const cur = s.index.get(hash);
                     const known = if (cur) |c| c.body_seq == hd.body_seq and c.body_off == hd.body_off else false;
                     const skip: std.atomic.Value(bool) = .init(!known and !s.hooks.replay_trust_updates);
-                    const body_pos = if (known) s.posOf(cur.?.body_off) else null;
+                    const body_pos = if (known or s.hooks.replay_trust_updates) s.posOf(hd.body_off) else null;
                     _ = try s.fileUpdate(hash, hd.seq, n, hd.body_seq, body_pos, hd.body_off, &skip);
                     done += n;
                     if (s.head == s.sb.log_end) s.head = s.sb.log_start;
                 },
                 .tombstone => {
-                    s.limit(h, h + n, hd.seq);
+                    s.limit(h, h + n);
                     const hash = keyHash(prefix[format.header_len..][0..hd.key_len]);
                     if (s.hooks.replay_skip_tombstones) {
                         _ = try s.fileUpdate(hash, hd.seq, n, 0, null, 0, null);
@@ -1736,7 +1692,7 @@ pub const Store = struct {
         if (stop.reach > 0) {
             s.recovery.dropped_from = s.head;
             s.recovery.dropped_to = @min(s.head + stop.reach, s.sb.log_end);
-            s.limit(s.recovery.dropped_from, s.recovery.dropped_to, s.next_seq);
+            s.limit(s.recovery.dropped_from, s.recovery.dropped_to);
         }
     }
 
@@ -1745,7 +1701,7 @@ pub const Store = struct {
     fn startOver(s: *Store) !void {
         // Seqs and positions start again: to the burrow that handed it
         // over, every record it reads may be overwritten.
-        s.publish(std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64));
+        s.publish(std.math.maxInt(u64));
         s.pos = 0;
         s.ckpt_pos = 0;
         s.io.random(&s.sb.store_id);
@@ -1760,26 +1716,20 @@ pub const Store = struct {
 
     // ------------------------------------------------------------ reading
 
-    /// Whether the record `seq` can still be trusted: the writer has not
+    /// Whether the record at position `pos` can still be trusted: no
+    /// writer, this burrow's or the one it handed the store to, has
     /// reached it. Checked after every read.
-    pub fn stillValid(s: *const Store, seq: u64) bool {
+    pub fn stillValid(s: *const Store, pos: u64) bool {
         if (s.hooks.skip_recheck) return true;
-        if (s.peer_limit.load(.acquire)) |p| if (seq < p.oldest.load(.acquire)) return false;
-        return s.oldest_live.load(.acquire) <= seq;
-    }
-
-    /// `stillValid`, given the record's position too: compared with its
-    /// seq (`checkPos`), which still decides.
-    pub fn liveAt(s: *Store, seq: u64, pos: u64) bool {
-        if (!s.hooks.skip_recheck) s.checkPos(seq, pos);
-        return s.stillValid(seq);
+        if (s.peer_limit.load(.acquire)) |p| if (pos < p.pos.load(.acquire)) return false;
+        return s.pos_limit.load(.acquire) <= pos;
     }
 
     pub const Found = struct {
-        seq: u64,
-        /// The record holding the body (`seq`, or an update's body's), and
-        /// its position.
-        body_seq: u64,
+        /// The entry's record's position: which record it is.
+        pos: u64,
+        /// The position of the record holding the body (the entry's, or an
+        /// update's body's).
         body_pos: u64,
         hash: KeyHash,
         meta: Meta,
@@ -1795,11 +1745,11 @@ pub const Store = struct {
     /// (then dropped). Metadata strings are allocated with `arena`.
     pub fn get(s: *Store, arena: std.mem.Allocator, key: []const u8) GetError!?Found {
         const hash = keyHash(key);
-        const e, const body_pos = blk: {
+        const e, const pos, const body_pos = blk: {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
             const e = s.indexGet(hash) orelse return null;
-            break :blk .{ e, s.posOf(e.body_off) };
+            break :blk .{ e, s.posOf(e.off), s.posOf(e.body_off) };
         };
         // Header, key and metadata: usually within the first read.
         var buf = try arena.alloc(u8, @intCast(@min(e.len, 16 * 1024)));
@@ -1809,7 +1759,7 @@ pub const Store = struct {
         while (true) {
             // The body's record is the older one (an update's): checking it
             // checks both.
-            if (!s.liveAt(e.body_seq, body_pos)) return null;
+            if (!s.stillValid(body_pos)) return null;
             // Less than a header: the store ends early.
             if (got < format.header_len) return s.damaged(hash, e.seq);
             h = s.checkPrefix(buf[0..got]) catch |err| switch (err) {
@@ -1841,8 +1791,7 @@ pub const Store = struct {
             else => return s.damaged(hash, e.seq),
         };
         return .{
-            .seq = e.seq,
-            .body_seq = e.body_seq,
+            .pos = pos,
             .body_pos = body_pos,
             .hash = hash,
             .meta = meta,
@@ -1868,6 +1817,14 @@ pub const Store = struct {
         return null;
     }
 
+    fn dropIfPos(s: *Store, hash: KeyHash, pos: u64) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.index.get(hash)) |e| if (s.posOf(e.off) == pos) {
+            _ = s.removeEntry(hash);
+        };
+    }
+
     fn dropIfSeq(s: *Store, hash: KeyHash, seq: u64) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
@@ -1878,16 +1835,15 @@ pub const Store = struct {
 
     /// Reads a found object's body, in pieces as the caller sends it.
     pub fn bodyReader(s: *Store, f: Found) BodyReader {
-        return .{ .store = s, .seq = f.seq, .body_seq = f.body_seq, .body_pos = f.body_pos, .hash = f.hash, .at = f.body_off, .end = f.body_off + f.body_len, .want_crc = f.body_crc };
+        return .{ .store = s, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .at = f.body_off, .end = f.body_off + f.body_len, .want_crc = f.body_crc };
     }
 };
 
 pub const BodyReader = struct {
     store: *Store,
-    /// The entry's record, and the one holding the body (and its
-    /// position).
-    seq: u64,
-    body_seq: u64,
+    /// The positions of the entry's record and of the one holding the
+    /// body.
+    pos: u64,
     body_pos: u64,
     hash: KeyHash,
     at: u64,
@@ -1914,13 +1870,13 @@ pub const BodyReader = struct {
         if (r.at == r.end or dest.len == 0) return 0;
         const n: usize = @intCast(@min(dest.len, r.end - r.at));
         const got = try r.store.file.readPositionalAll(r.store.io, dest[0..n], r.at);
-        if (!r.store.liveAt(r.body_seq, r.body_pos)) return error.Overwritten;
+        if (!r.store.stillValid(r.body_pos)) return error.Overwritten;
         if (got != n) return error.Truncated;
         const verify = r.store.verify_bodies and !r.store.hooks.skip_header_check;
         if (verify) r.crc.update(dest[0..n]);
         r.at += n;
         if (verify and r.at == r.end and r.crc.final() != r.want_crc) {
-            r.store.dropIfSeq(r.hash, r.seq);
+            r.store.dropIfPos(r.hash, r.pos);
             _ = r.store.corrupt.fetchAdd(1, .monotonic);
             return error.BodyCorrupt;
         }
@@ -2080,15 +2036,35 @@ test "the index's and the write order's memory is what they allocate" {
     }
 }
 
-test "a record's position says it is written over when its seq does" {
-    // docs/index-size.md, step 2. Records written over four laps or more,
-    // wraps that leave a pad, updates whose bodies are a lap back (all
-    // counted), the store reopened after a checkpoint and after a close
-    // without one (replayed, as after a crash); objects found before the
-    // writer reached them checked again and again, each check comparing
-    // the record's position with its seq (`checkPos`). The control leaves
-    // the position limit where it is: records written over still look
-    // live by their positions.
+/// A record a test holds: its position, and the seq its header had then.
+const Held = struct {
+    pos: u64,
+    seq: u64,
+
+    fn of(s: *Store, pos: u64) !Held {
+        var hb: [format.header_len]u8 = undefined;
+        _ = try s.file.readPositionalAll(s.io, &hb, s.sb.log_start + pos % s.sb.logLen());
+        const h = Header.decode(&hb) catch return .{ .pos = pos, .seq = 0 };
+        return .{ .pos = pos, .seq = h.seq };
+    }
+
+    /// Whether a head at `head` has written over any of it: the writer
+    /// goes on in positions, a lap past each record before it is there
+    /// again.
+    fn reached(h: Held, head: u64, lap: u64) bool {
+        return h.pos + lap < head;
+    }
+};
+
+test "a record is valid until the writer reaches it, by its position" {
+    // docs/index-size.md, steps 2 and A. Records written over four laps
+    // or more, wraps that leave a pad, updates whose bodies are a lap back
+    // (all counted), the store reopened after a checkpoint and after a
+    // close without one (replayed, as after a crash); objects found before
+    // the writer reached them checked again and again: `stillValid` until
+    // the head is a lap past the record's position, and its header on
+    // disk unchanged while it is. The control leaves the position limit
+    // where it is: records written over still look valid.
     const gpa = testing.allocator;
     for ([_]bool{ false, true }) |control| {
         var t = try T.init(1 << 20, 4096);
@@ -2099,13 +2075,15 @@ test "a record's position says it is written over when its seq does" {
         const arena = arena_state.allocator();
         var prng: std.Random.DefaultPrng = .init(11);
         const r = prng.random();
-        var held: std.ArrayList(Store.Found) = .empty;
+        var held: std.ArrayList(Held) = .empty;
         defer held.deinit(gpa);
         // Records of one to three blocks: wraps that leave a pad.
         const body: [11000]u8 = @splat('b');
         var key_buf: [32]u8 = undefined;
         var checked_over: usize = 0;
-        var mismatches: u64 = 0;
+        var wrong: usize = 0;
+        // Taken for valid with another record's header where it was.
+        var stale: usize = 0;
         var laps: u64 = 0;
         var pads: usize = 0;
         var lap_back_updates: usize = 0;
@@ -2127,14 +2105,19 @@ test "a record's position says it is written over when its seq does" {
                 // Wrapped from short of the log's end: a pad.
                 pads += @intFromBool(t.store.head < head and head < t.store.sb.log_end);
                 if (try t.store.get(arena, k)) |f| {
-                    if (held.items.len < 200) try held.append(gpa, f) else held.items[r.uintLessThan(usize, held.items.len)] = f;
+                    const h = try Held.of(&t.store, f.body_pos);
+                    if (held.items.len < 200) try held.append(gpa, h) else held.items[r.uintLessThan(usize, held.items.len)] = h;
                 }
-                for (held.items) |f| checked_over += @intFromBool(!t.store.liveAt(f.body_seq, f.body_pos));
+                for (held.items) |h| {
+                    const valid = t.store.stillValid(h.pos);
+                    checked_over += @intFromBool(!valid);
+                    wrong += @intFromBool(valid != !h.reached(t.store.headPos(), t.store.sb.logLen()));
+                    if (valid and h.seq != (try Held.of(&t.store, h.pos)).seq) stale += 1;
+                }
             }
             // What is held is checked across the reopen too: positions
             // are the store's (step 3).
             if (round == 0) try t.store.checkpoint();
-            mismatches += t.store.pos_mismatches.load(.monotonic);
             laps = t.store.pos / t.store.sb.logLen();
             // Closed without a checkpoint after round 1: replayed, as after a crash.
             t.store.close();
@@ -2143,7 +2126,8 @@ test "a record's position says it is written over when its seq does" {
         }
         try testing.expect(4 <= laps and 0 < pads and 0 < lap_back_updates);
         try testing.expect(1000 < checked_over);
-        try testing.expectEqual(control, 0 < mismatches);
+        try testing.expectEqual(control, 0 < wrong);
+        try testing.expectEqual(control, 0 < stale);
     }
 }
 
@@ -2301,52 +2285,24 @@ test "across a hand-over, the successor's positions are the first burrow's" {
         var next = try Store.openFile(gpa, testing.io, .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limits, .hooks = .{ .pos_from_open = control } });
         defer next.close();
         // The successor writes a lap and a half, over all of it; the first
-        // checks what it holds as it goes.
+        // checks what it holds as it goes: valid until the successor's
+        // head (in the store's positions) is a lap past it.
         const start = next.pos;
         var over: usize = 0;
+        var wrong: usize = 0;
         while (next.pos < start + lap + lap / 2) : (i += 1) {
             _ = try next.put(try std.fmt.bufPrint(&key_buf, "GET http://b/{d}", .{i}), testMeta(200), body[0..r.random().uintLessThan(usize, body.len)]);
-            for (held.items) |p| over += @intFromBool(!t.store.liveAt(p.entry.seq, p.body_pos));
+            // The store's head: the first burrow's, frozen, and what the
+            // successor wrote since (whatever it counts from).
+            const store_head = t.store.headPos() + (next.pos - start);
+            for (held.items) |p| {
+                const valid = t.store.stillValid(p.body_pos);
+                over += @intFromBool(!valid);
+                wrong += @intFromBool(valid != !(Held{ .pos = p.body_pos, .seq = 0 }).reached(store_head, lap));
+            }
         }
-        // All of it written over, most found so on the way.
-        for (held.items) |p| try testing.expect(!t.store.liveAt(p.entry.seq, p.body_pos));
-        try testing.expect(held.items.len * 10 < over);
-        // Taken, so that the control's count does not fail the close.
-        const mismatches = t.store.pos_mismatches.swap(0, .monotonic);
-        try testing.expectEqual(control, 0 < mismatches);
-    }
-}
-
-test "a record evicted early, past max_entries, is dead by its seq and not written over" {
-    // A store sized for few objects (64 KiB on average) filled with small
-    // ones, less than a lap: past `max_entries` the oldest leave the index
-    // before the writer reaches them. Their seqs say they are gone, their
-    // positions that they are not written over, and `written_over`
-    // agrees. The control takes them for written over by seq
-    // (`over_as_written`): their positions disagree.
-    const gpa = testing.allocator;
-    for ([_]bool{ false, true }) |control| {
-        var t = try T.init(4 << 20, 64 * 1024);
-        defer t.deinit();
-        t.store.hooks.over_as_written = control;
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        var held: std.ArrayList(Store.Found) = .empty;
-        defer held.deinit(gpa);
-        var key_buf: [32]u8 = undefined;
-        for (0..400) |i| {
-            const k = try std.fmt.bufPrint(&key_buf, "GET http://e/{d}", .{i});
-            _ = try t.store.put(k, testMeta(200), "x");
-            if (i < 40) try held.append(gpa, (try t.store.get(arena_state.allocator(), k)).?);
-        }
-        try testing.expect(t.store.sb.max_entries < 400 and t.store.pos < t.store.sb.logLen());
-        var early: usize = 0;
-        for (held.items) |f| {
-            const gone = !t.store.liveAt(f.body_seq, f.body_pos);
-            early += @intFromBool(gone and t.store.pos_limit.load(.monotonic) <= f.body_pos);
-        }
-        try testing.expectEqual(held.items.len, early);
-        try testing.expectEqual(control, 0 < t.store.pos_mismatches.load(.monotonic));
+        if (!control) try testing.expect(held.items.len * 10 < over);
+        try testing.expectEqual(control, 0 < wrong);
     }
 }
 
@@ -3344,7 +3300,7 @@ test "an update serves new metadata with the old body, and goes with that body" 
         const e = t.store.lookup("GET http://u").?;
         const ref = (try t.store.refOf("GET http://u", e)).?;
         const head = t.store.head;
-        _ = (try t.store.putUpdate("GET http://u", testMeta(299), ref, null)).?;
+        const upos = (try t.store.putUpdate("GET http://u", testMeta(299), ref, null)).?;
         // One block: the body is not written again.
         try testing.expectEqual(head + block, t.store.head);
         {
@@ -3361,13 +3317,13 @@ test "an update serves new metadata with the old body, and goes with that body" 
         // Over the body's record, not the update's: records of a block.
         const filler: [100]u8 = @splat('f');
         var i: usize = 0;
-        while (t.store.oldest_live.load(.acquire) <= ref.seq) : (i += 1) {
+        while (t.store.stillValid(ref.pos)) : (i += 1) {
             var key_buf: [32]u8 = undefined;
             _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://f/{d}", .{i % 50}), testMeta(200), &filler);
             if (i > 2000) return error.NeverLapped;
         }
         // The update's own record is still there; the body's is not.
-        try testing.expect(t.store.oldest_live.load(.acquire) <= ref.seq + 1);
+        try testing.expect(t.store.stillValid(upos));
         // Negative control: kept, the entry outlives the body it refers to.
         try testing.expectEqual(control, t.store.index.contains(keyHash("GET http://u")));
     }
@@ -3416,12 +3372,12 @@ test "an update replayed over a body no checkpoint knows is not filed" {
         // Fill until the body's record is gone.
         const filler: [100]u8 = @splat('f');
         var i: usize = 0;
-        while (t.store.oldest_live.load(.acquire) <= ref.seq) : (i += 1) {
+        while (t.store.stillValid(ref.pos)) : (i += 1) {
             var key_buf: [32]u8 = undefined;
             _ = try t.store.put(try std.fmt.bufPrint(&key_buf, "GET http://f/{d}", .{i % 50}), testMeta(200), &filler);
             if (i > 2000) break;
         }
-        const evicted = t.store.oldest_live.load(.acquire) > ref.seq;
+        const evicted = !t.store.stillValid(ref.pos);
         // Negative control: replay files it with nothing to drop it when
         // its body goes (the body's record is not in the write order):
         // the entry outlives its body.

@@ -301,13 +301,50 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      own tests cover it. The table is on in every build meanwhile: 15 B
      an object beside the maps, a fill at open, and a probe under the
      lock at each lookup.
-   - **In their place**, with step 5. Two changes come with it: a key
-     that does not match its record becomes a miss, the entry left
-     (today it is dropped and counted damaged, which would let one
-     key's lookup drop another's); and `disk_set.nodeOf` takes only bits
-     every table keeps, which changes which store of a set owns a key.
-5. **The checkpoint is the table**, written a chunk at a time; the crash
-   tests allow for lost entries.
+   - **In their place**: steps 5A to 5C.
+5. **The checkpoint is the table**, in three steps, each whole on its
+   own:
+   - **5A. Position decides** (built): a 16-bit seq cannot name a
+     record, so position takes seq's place outside the store. Whether a
+     record may be read is its position against the write limit
+     (`stillValid(pos)`, the reads, `refOf`, an update's body when it is
+     filed); a hit is the record's position (`Found.pos`, the tier's
+     `Hit.from.pos`, `entryPos`, `nearEviction`); a put returns the
+     position. `oldest_live`, `written_over`, `checkPos` and
+     `pos_mismatches` are gone, and `WriteLimits` is the position limit
+     alone (8 bytes). A record evicted early (past `max_entries`) leaves
+     the index but is not written over, so a read of it already begun
+     goes on. Seq stays inside the store (headers, replay, the
+     checkpoint). Tests: objects held over 7 laps, with pads, updates a
+     lap back and reopens after a checkpoint and by replay, are valid
+     exactly until the head is a lap past them, and their headers on
+     disk unchanged while valid: 104,935 checks of records written over,
+     none wrong (control, the limit left where it is: 70,896 wrong and
+     as many headers changed under a valid record); across a hand-over,
+     266 records checked 70,884 times as the successor writes over them,
+     none wrong (control, the successor counting positions from its
+     open: 70,884 wrong). The step 2 test of records evicted early (dead
+     by seq, not by position) goes: nothing decides by seq now.
+   - **5B. The table decides**, the maps beside it as the answer to
+     check it against (the shadow, turned round). A record of another
+     key, whole, is a miss and its entry stays; one that does not check
+     is dropped. An update's body comes from its header. A read sized
+     from the rounded length stops at the log's end. Replay files an
+     update only if the key's entry leads to that body (its record, or
+     an update naming the same body): a body live by position is not
+     enough (a tombstone between the body and a canceled update).
+     `disk_set.nodeOf` and `retain` go by the tag's bits, which moves
+     which store of a set owns a key.
+   - **5C. The checkpoint is the table**: chunks of whole buckets, a
+     multiple of 4 KiB, each with a CRC that names the checkpoint's
+     generation, so a slot torn between two is refused; the header
+     last, after a sync. At load, the whole table is swept at the
+     checkpoint's head before replay (a chunk copied late holds entries
+     of records written after that head, which replay may not reach).
+     The maps, the write order and its walk go; a count of entries is
+     kept (`count` feeds the stats). The crash tests split: exact (no
+     hit is stale or invalidated) and bounded (entries lost: none when
+     no bucket fills and no write races the checkpoint).
 6. **The table in a memfd**, passed at handover.
 7. **Streaming writes and fragments** for large objects.
 

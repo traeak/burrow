@@ -73,7 +73,7 @@ pub const Options = struct {
     rewrite_window_pct: u8 = 25,
     /// A negative control: a hit that queues a rewrite is returned as
     /// read from the store (which `promote` then refuses).
-    rewrite_hit_as_seq: bool = false,
+    rewrite_hit_as_read: bool = false,
     /// A negative control: a freshen that cancels a pending write is still
     /// written as an update over the entry it took.
     update_over_canceled: bool = false,
@@ -412,8 +412,8 @@ pub const DiskTier = struct {
     pub const Hit = struct {
         obj: *CacheObj,
         from: union(enum) {
-            /// Read from the store: the record's seq.
-            seq: u64,
+            /// Read from the store: the record's position.
+            pos: u64,
             /// Answered from the queue.
             job: *Job,
         },
@@ -458,7 +458,7 @@ pub const DiskTier = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         if (t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes / 2) return hit;
-        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.seq, window)) return hit;
+        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.pos, window)) return hit;
         const job = t.gpa.create(Job) catch return hit;
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
@@ -479,7 +479,7 @@ pub const DiskTier = struct {
         t.queued_bytes += bytes;
         _ = t.counters.rewrites.fetchAdd(1, .monotonic);
         t.cond.signal(t.io);
-        if (t.opts.rewrite_hit_as_seq) return hit;
+        if (t.opts.rewrite_hit_as_read) return hit;
         return .{ .obj = obj, .from = .{ .job = job } };
     }
 
@@ -494,7 +494,7 @@ pub const DiskTier = struct {
         defer t.mutex.unlock(t.io);
         const current = t.opts.skip_promote_check or switch (hit.from) {
             .job => |job| t.pending.get(hash) == job,
-            .seq => |seq| t.pending.get(hash) == null and t.store.entrySeq(key) == seq,
+            .pos => |pos| t.pending.get(hash) == null and t.store.entryPos(key) == pos,
         };
         if (!current) return;
         mem.add(key, hit.obj) catch {};
@@ -546,9 +546,8 @@ pub const DiskTier = struct {
             obj.release();
             return t.readFailed();
         }
-        const seq = f.seq;
         _ = t.counters.hits.fetchAdd(1, .monotonic);
-        return .{ .obj = obj, .from = .{ .seq = seq } };
+        return .{ .obj = obj, .from = .{ .pos = f.pos } };
     }
 
     pub const Stats = struct {
@@ -569,9 +568,6 @@ pub const DiskTier = struct {
         /// lookup can wait for one), in microseconds.
         checkpoint_longest_hold_us: u64,
         removed: u64,
-        /// docs/index-size.md, step 2: records whose position said other
-        /// than their seq (0).
-        pos_mismatches: u64,
         /// What the store's index takes in memory, and its write order
         /// (`Store.memory`; docs/index-size.md).
         index_bytes: u64,
@@ -617,7 +613,6 @@ pub const DiskTier = struct {
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
             .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
             .removed = c.removed.load(.monotonic),
-            .pos_mismatches = t.store.pos_mismatches.load(.monotonic),
             .index_bytes = mem.index_bytes,
             .order_bytes = mem.order_bytes,
             .table_bytes = mem.table_bytes,
@@ -1081,7 +1076,7 @@ test "a disk hit read before a newer store or a drop never lands in memory after
             try waitWritten(t, 1);
             const hit = (try t.find("GET:http://p")).?;
             defer hit.obj.release();
-            try testing.expectEqual(.seq, std.meta.activeTag(hit.from));
+            try testing.expectEqual(.pos, std.meta.activeTag(hit.from));
             t.promote("GET:http://p", hit, &mem);
             const in_mem = mem.get("GET:http://p");
             defer if (in_mem) |o| o.release();
@@ -1253,16 +1248,16 @@ test "a freshened object is written as an update over the stored body" {
     }
 }
 
-/// Keeps filler objects until `key`'s record (seq `seq`) is within the
+/// Keeps filler objects until `key`'s record (pos `pos`) is within the
 /// rewrite window ahead of the writer. Returns how many are written.
-fn fillUntilNear(t: *DiskTier, key: []const u8, seq: u64, written: u64) !u64 {
+fn fillUntilNear(t: *DiskTier, key: []const u8, pos: u64, written: u64) !u64 {
     const filler: [32 * 1024]u8 = @splat('f');
     const o = try testObj(&filler, 200);
     defer o.release();
     const window = t.store.sb.logLen() / 100 * 25;
     var n = written;
     var i: usize = 0;
-    while (!t.store.nearEviction(key, seq, window)) : (i += 1) {
+    while (!t.store.nearEviction(key, pos, window)) : (i += 1) {
         if (i > 1000) return error.NeverNear;
         var key_buf: [32]u8 = undefined;
         t.keep(try std.fmt.bufPrint(&key_buf, "GET:http://fill/{d}", .{i}), o);
@@ -1272,14 +1267,14 @@ fn fillUntilNear(t: *DiskTier, key: []const u8, seq: u64, written: u64) !u64 {
     return n;
 }
 
-/// Keeps filler objects until the record `seq` is overwritten.
-fn fillPast(t: *DiskTier, seq: u64, written: u64) !void {
+/// Keeps filler objects until the record `pos` is overwritten.
+fn fillPast(t: *DiskTier, pos: u64, written: u64) !void {
     const filler: [32 * 1024]u8 = @splat('g');
     const o = try testObj(&filler, 200);
     defer o.release();
     var n = written;
     var i: usize = 0;
-    while (t.store.oldest_live.load(.acquire) <= seq) : (i += 1) {
+    while (t.store.pos_limit.load(.acquire) <= pos) : (i += 1) {
         if (i > 1000) return error.NeverPast;
         var key_buf: [32]u8 = undefined;
         t.keep(try std.fmt.bufPrint(&key_buf, "GET:http://past/{d}", .{i}), o);
@@ -1298,8 +1293,8 @@ test "a hit about to be overwritten is written again" {
         defer a.release();
         t.keep("GET:http://hot", a);
         try waitWritten(t, 1);
-        const seq = t.store.entrySeq("GET:http://hot").?;
-        var n = try fillUntilNear(t, "GET:http://hot", seq, 1);
+        const pos = t.store.entryPos("GET:http://hot").?;
+        var n = try fillUntilNear(t, "GET:http://hot", pos, 1);
         // In the oldest quarter: rewritten (with the window at 0, not).
         const hit = (try t.find("GET:http://hot")).?;
         hit.obj.release();
@@ -1308,7 +1303,7 @@ test "a hit about to be overwritten is written again" {
             n += 1;
             try waitWritten(t, n);
         }
-        try fillPast(t, seq, n);
+        try fillPast(t, pos, n);
         const got = try t.lookup("GET:http://hot");
         defer if (got) |o| o.release();
         // Negative control: never rewritten, it was overwritten.
@@ -1323,14 +1318,14 @@ test "a hit that queues a rewrite is promoted to memory" {
         defer tt.deinit();
         var mem: MemCache = .init(testing.allocator, testing.io, 1 << 20);
         defer mem.deinit();
-        const t = try tt.open(.{ .checkpoint_interval_s = 0, .rewrite_hit_as_seq = control });
+        const t = try tt.open(.{ .checkpoint_interval_s = 0, .rewrite_hit_as_read = control });
         defer t.stop();
         const a = try testObj("hot object", 200);
         defer a.release();
         t.keep("GET:http://hot", a);
         try waitWritten(t, 1);
-        const seq = t.store.entrySeq("GET:http://hot").?;
-        _ = try fillUntilNear(t, "GET:http://hot", seq, 1);
+        const pos = t.store.entryPos("GET:http://hot").?;
+        _ = try fillUntilNear(t, "GET:http://hot", pos, 1);
         const hit = (try t.find("GET:http://hot")).?;
         defer hit.obj.release();
         try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
@@ -1377,8 +1372,8 @@ test "a freshen or a drop during a rewrite lasts through a crash" {
                 defer a.release();
                 t.keep("GET:http://hot", a);
                 try waitWritten(t, 1);
-                const seq = t.store.entrySeq("GET:http://hot").?;
-                const n = try fillUntilNear(t, "GET:http://hot", seq, 1);
+                const pos = t.store.entryPos("GET:http://hot").?;
+                const n = try fillUntilNear(t, "GET:http://hot", pos, 1);
                 var during: DuringRewrite = .{ .t = t, .obj = if (freshen) v2 else null };
                 t.store.hooks.after_write = .{ .ctx = &during, .f = DuringRewrite.hook };
                 const hit = (try t.find("GET:http://hot")).?;
