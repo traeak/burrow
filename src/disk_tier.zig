@@ -77,7 +77,8 @@ pub const Options = struct {
     /// A negative control: a freshen that cancels a pending write is still
     /// written as an update over the entry it took.
     update_over_canceled: bool = false,
-    /// A negative control: `drop` queues no tombstone.
+    /// A negative control: `drop` queues no tombstone, nor a stream cut
+    /// short that took an older object's place.
     no_tombstones: bool = false,
     /// A negative control: tombstones wait behind the objects queued
     /// before them, and `awaitTombstone` does not wait.
@@ -88,6 +89,22 @@ pub const Options = struct {
     /// A negative control: an update refers to the stored body whatever
     /// body the freshened object has.
     skip_body_check: bool = false,
+    /// The largest object written as it arrives, in fragments
+    /// (docs/index-size.md, step 7B; `beginStream`): one too large for
+    /// memory. 0: none. Never more than half the store's log.
+    max_streamed_bytes: u64 = 0,
+    /// A stream's bytes are queued, and written, this many at a time: a
+    /// fragment each.
+    stream_piece_bytes: usize = 1 << 20,
+    /// A negative control: a stream begun while another of the key is
+    /// being written cancels it (else the first one is kept).
+    stream_replaces: bool = false,
+    /// A negative control: streams may fill the whole queue (else half,
+    /// so that they never keep whole objects out).
+    stream_whole_queue: bool = false,
+    /// A negative control: a newer write or a drop of a key leaves its
+    /// stream going (`cancelLocked`).
+    no_stream_cancel: bool = false,
 };
 
 pub const Counters = struct {
@@ -115,6 +132,153 @@ pub const Counters = struct {
     /// or was not the object's.
     updates_whole: std.atomic.Value(u64) = .init(0),
     tombstones: std.atomic.Value(u64) = .init(0),
+    /// Objects begun as streams (`beginStream`), and those of them
+    /// written whole (their manifests filed), cut short (a full queue,
+    /// the fill failing or given up, too long for the log, a stop), and
+    /// refused (another stream of the key under way).
+    streams: std.atomic.Value(u64) = .init(0),
+    streams_written: std.atomic.Value(u64) = .init(0),
+    streams_abandoned: std.atomic.Value(u64) = .init(0),
+    streams_refused: std.atomic.Value(u64) = .init(0),
+    /// Lookups that found an object in fragments: misses until such
+    /// objects are served from the store (docs/index-size.md, step 7C).
+    fragmented_misses: std.atomic.Value(u64) = .init(0),
+};
+
+/// An object written to the store as it arrives (docs/index-size.md,
+/// step 7B): too large for memory, it is never whole anywhere. A fill
+/// begins it (`DiskTier.beginStream`), `feed`s it every byte as they
+/// come, and then calls `finish` or `abandon`, once. None of them waits
+/// on the disk: the bytes are copied out and queued a piece at a time
+/// (`Options.stream_piece_bytes`), and the writer writes each as a
+/// fragment, then the manifest. Cut short (the queue too full, the tier
+/// stopping, the key kept or dropped meanwhile, the fill failing), the
+/// rest is not written, and no manifest: a miss, as before it began.
+pub const Stream = struct {
+    tier: *DiskTier,
+    key: []u8,
+    hash: KeyHash,
+    /// The object's length, as its response said.
+    total: u64,
+    /// The filler's: bytes fed, and the piece being filled.
+    fed: u64 = 0,
+    buf: []u8 = &.{},
+    used: usize = 0,
+    /// The writer's: the fragments written.
+    st: disk.store.Stream = .{},
+    /// Nothing more of it is written, and no manifest filed: set by
+    /// `cancelLocked` (a newer write or a drop of the key), or as it is
+    /// cut short (`endLocked`).
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// Beginning, it took the key's entry or canceled a write of it:
+    /// cut short, it queues a tombstone, or replay could bring the
+    /// older object back.
+    took_old: bool,
+    /// The filler's reference, and one for each job of it queued; under
+    /// the tier's `mutex`.
+    refs: u32 = 1,
+
+    /// The fill's next bytes.
+    pub fn feed(s: *Stream, bytes: []const u8) void {
+        const t = s.tier;
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (s.cancel.load(.acquire)) return;
+            if (s.buf.len == 0) s.buf = t.gpa.alloc(u8, t.opts.stream_piece_bytes) catch return s.cutShort();
+            const n = @min(rest.len, s.buf.len - s.used);
+            @memcpy(s.buf[s.used..][0..n], rest[0..n]);
+            s.used += n;
+            s.fed += n;
+            rest = rest[n..];
+            if (s.used == s.buf.len) s.queuePiece();
+        }
+    }
+
+    /// The fill is whole: its last piece queued, then the manifest, with
+    /// `obj`'s status and fields (if every byte it declared was fed).
+    /// The stream is the tier's from here.
+    pub fn finish(s: *Stream, obj: *CacheObj) void {
+        const t = s.tier;
+        if (s.used != 0) s.queuePiece();
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        defer s.releaseLocked();
+        // Fewer bytes than its Content-Length said: incomplete, never
+        // used as the whole (RFC 9111 §3.3).
+        if (s.cancel.load(.acquire) or s.fed != s.total or t.stopping.load(.acquire)) return s.endLocked();
+        const job = t.gpa.create(Job) catch return s.endLocked();
+        job.* = .{ .key = &.{}, .hash = s.hash, .kind = .manifest, .obj = obj.retain(), .bytes = 0, .stream = s };
+        s.refs += 1;
+        t.queue.append(&job.node);
+        t.cond.signal(t.io);
+    }
+
+    /// The fill failed, or was given up: nothing more written, no
+    /// manifest. The stream is the tier's from here.
+    pub fn abandon(s: *Stream) void {
+        const t = s.tier;
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        s.endLocked();
+        s.releaseLocked();
+    }
+
+    fn cutShort(s: *Stream) void {
+        const t = s.tier;
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        s.endLocked();
+    }
+
+    /// Queues the piece filled, unless the stream has ended, the tier is
+    /// stopping, or the queue would pass half its bytes (all of them with
+    /// `stream_whole_queue`): then the stream is cut short.
+    fn queuePiece(s: *Stream) void {
+        const t = s.tier;
+        const n = s.used;
+        const piece = s.buf;
+        s.buf = &.{};
+        s.used = 0;
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        const room = if (t.opts.stream_whole_queue) t.opts.queue_bytes else t.opts.queue_bytes / 2;
+        const cut = s.cancel.load(.acquire) or t.stopping.load(.acquire) or room < t.queued_bytes + n;
+        const job = if (cut) null else t.gpa.create(Job) catch null;
+        if (job == null) {
+            t.gpa.free(piece);
+            if (!s.cancel.load(.acquire)) _ = t.counters.dropped.fetchAdd(1, .monotonic);
+            return s.endLocked();
+        }
+        job.?.* = .{ .key = &.{}, .hash = s.hash, .kind = .piece, .obj = null, .bytes = n, .stream = s, .piece = piece };
+        s.refs += 1;
+        t.queue.append(&job.?.node);
+        t.queued_bytes += n;
+        t.cond.signal(t.io);
+    }
+
+    /// Cut short, if not already ended: no longer the key's stream, and
+    /// a tombstone queued if it took an older one's place.
+    fn endLocked(s: *Stream) void {
+        const t = s.tier;
+        if (s.cancel.swap(true, .acq_rel)) return;
+        if (t.streams.get(s.hash) == s) _ = t.streams.swapRemove(s.hash);
+        _ = t.counters.streams_abandoned.fetchAdd(1, .monotonic);
+        if (s.took_old and !t.opts.no_tombstones) _ = t.queueTombstone(s.hash, s.key);
+    }
+
+    fn releaseLocked(s: *Stream) void {
+        s.refs -= 1;
+        if (s.refs != 0) return;
+        const t = s.tier;
+        // Ended without filing or cutting it short (its manifest's job
+        // failed before the store): the key's stream no more.
+        if (t.streams.get(s.hash) == s) _ = t.streams.swapRemove(s.hash);
+        const gpa = t.gpa;
+        gpa.free(s.buf);
+        s.st.deinit(gpa);
+        gpa.free(s.key);
+        gpa.destroy(s);
+    }
 };
 
 /// A write waiting, or being written.
@@ -141,8 +305,12 @@ pub const Job = struct {
     bytes: u64,
     /// A tombstone's number, in the order queued (`awaitTombstone`).
     ticket: u64 = 0,
+    /// A stream's piece or manifest (its key the stream's), and a
+    /// piece's bytes (`bytes` of them; owned).
+    stream: ?*Stream = null,
+    piece: []u8 = &.{},
 
-    pub const Kind = enum { object, update, tombstone };
+    pub const Kind = enum { object, update, tombstone, piece, manifest };
 };
 
 /// What `cancelLocked` took away.
@@ -174,6 +342,8 @@ pub const DiskTier = struct {
     tombs_cond: Io.Condition = .init,
     /// Each key's newest job, queued or being written.
     pending: Pending = .empty,
+    /// The streams being written, by key: at most one a key.
+    streams: std.AutoArrayHashMapUnmanaged(KeyHash, *Stream) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
     /// `freeze` called: nothing is written from then on, by the stop
     /// either.
@@ -239,8 +409,15 @@ pub const DiskTier = struct {
             std.debug.print("burrow: disk: checkpoint at shutdown: {s}\n", .{@errorName(err)});
         };
         t.pending.deinit(t.gpa);
+        t.streams.deinit(t.gpa);
         t.store.close();
         t.gpa.destroy(t);
+    }
+
+    /// Tests: `quiesce`, for what is queued to be written before the
+    /// counters are read.
+    fn quiesceForTest(t: *DiskTier) void {
+        t.quiesce();
     }
 
     /// Nothing more queued; what is queued is written, and the writer
@@ -332,6 +509,45 @@ pub const DiskTier = struct {
         t.cond.signal(t.io);
     }
 
+    /// A stream for `key`, an object of `len` bytes too large for memory,
+    /// to be written as it arrives (`Stream`), or null: streams off or the
+    /// object too large (`Options.max_streamed_bytes`, half the log), the
+    /// tier stopping, or another stream of the key under way (the first is
+    /// kept: a second fill of a large object starts while the first is
+    /// still coming). What the store has for the key is dropped, as for a
+    /// `keep`.
+    pub fn beginStream(t: *DiskTier, key: []const u8, len: u64) ?*Stream {
+        if (!t.streamable(len)) return null;
+        const hash = disk.store.keyHash(key);
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.stopping.load(.acquire)) return null;
+        if (!t.opts.stream_replaces and t.streams.contains(hash)) {
+            _ = t.counters.streams_refused.fetchAdd(1, .monotonic);
+            return null;
+        }
+        const s = t.gpa.create(Stream) catch return null;
+        const own = t.gpa.dupe(u8, key) catch {
+            t.gpa.destroy(s);
+            return null;
+        };
+        t.streams.ensureUnusedCapacity(t.gpa, 1) catch {
+            t.gpa.free(own);
+            t.gpa.destroy(s);
+            return null;
+        };
+        const was = t.cancelLocked(hash, key);
+        s.* = .{ .tier = t, .key = own, .hash = hash, .total = len, .took_old = was.any() };
+        t.streams.putAssumeCapacity(hash, s);
+        _ = t.counters.streams.fetchAdd(1, .monotonic);
+        return s;
+    }
+
+    /// Whether an object of `len` bytes may be streamed to the store.
+    pub fn streamable(t: *const DiskTier, len: u64) bool {
+        return len != 0 and len <= t.opts.max_streamed_bytes and len <= t.store.sb.logLen() / 2;
+    }
+
     fn dropOnOom(t: *DiskTier, hash: KeyHash, key: []const u8, was: Canceled) void {
         _ = t.counters.dropped.fetchAdd(1, .monotonic);
         if (was.any()) _ = t.queueTombstone(hash, key);
@@ -396,6 +612,12 @@ pub const DiskTier = struct {
     fn cancelLocked(t: *DiskTier, hash: KeyHash, key: []const u8) Canceled {
         var was: Canceled = .{};
         if (t.pending.fetchSwapRemove(hash)) |kv| {
+            kv.value.cancel.store(true, .release);
+            _ = t.counters.canceled.fetchAdd(1, .monotonic);
+            was.job = true;
+        }
+        // A stream's manifest may be on its way to the disk too.
+        if (t.opts.no_stream_cancel) {} else if (t.streams.fetchSwapRemove(hash)) |kv| {
             kv.value.cancel.store(true, .release);
             _ = t.counters.canceled.fetchAdd(1, .monotonic);
             was.job = true;
@@ -513,6 +735,13 @@ pub const DiskTier = struct {
             _ = t.counters.misses.fetchAdd(1, .monotonic);
             return null;
         };
+        if (f.frags.len != 0) {
+            // Not read whole into memory: served from the store a piece at
+            // a time, once that is built (docs/index-size.md, step 7C).
+            _ = t.counters.fragmented_misses.fetchAdd(1, .monotonic);
+            _ = t.counters.misses.fetchAdd(1, .monotonic);
+            return null;
+        }
         if (f.body_len > t.opts.max_body) return t.readFailed();
         const m = f.meta;
         // The body is read into the object itself: no copy after.
@@ -582,6 +811,11 @@ pub const DiskTier = struct {
         updates: u64,
         updates_whole: u64,
         tombstones: u64,
+        streams: u64,
+        streams_written: u64,
+        streams_abandoned: u64,
+        streams_refused: u64,
+        fragmented_misses: u64,
         /// What opening the store found.
         recovery: disk.store.Recovery,
     };
@@ -616,6 +850,11 @@ pub const DiskTier = struct {
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),
             .tombstones = c.tombstones.load(.monotonic),
+            .streams = c.streams.load(.monotonic),
+            .streams_written = c.streams_written.load(.monotonic),
+            .streams_abandoned = c.streams_abandoned.load(.monotonic),
+            .streams_refused = c.streams_refused.load(.monotonic),
+            .fragmented_misses = c.fragmented_misses.load(.monotonic),
             .recovery = t.store.recovery,
         };
     }
@@ -647,6 +886,7 @@ pub const DiskTier = struct {
                     t.tombs_done = @max(t.tombs_done, job.ticket);
                     t.tombs_cond.broadcast(t.io);
                 }
+                if (job.stream) |s| s.releaseLocked();
             }
             t.freeJob(job);
         }
@@ -654,6 +894,7 @@ pub const DiskTier = struct {
 
     fn freeJob(t: *DiskTier, job: *Job) void {
         if (job.obj) |o| o.release();
+        t.gpa.free(job.piece);
         t.gpa.free(job.key);
         t.gpa.destroy(job);
     }
@@ -665,6 +906,7 @@ pub const DiskTier = struct {
             const job: *Job = @alignCast(@fieldParentPtr("node", node));
             t.queued_bytes -= job.bytes;
             if (t.pending.get(job.hash) == job) _ = t.pending.swapRemove(job.hash);
+            if (job.stream) |s| s.releaseLocked();
             t.freeJob(job);
         };
         t.tombs_done = t.tombs_queued;
@@ -681,11 +923,17 @@ pub const DiskTier = struct {
             _ = t.counters.tombstones.fetchAdd(1, .monotonic);
             return;
         }
+        if (job.kind == .piece) return t.writePiece(job);
         var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
         defer arena_state.deinit();
         const obj = job.obj.?;
         const req = diskRequestFields(arena_state.allocator(), obj.req_fields, obj.resp_fields) catch {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+            if (job.stream) |s| {
+                t.mutex.lockUncancelable(t.io);
+                defer t.mutex.unlock(t.io);
+                s.endLocked();
+            }
             return;
         };
         const meta: disk.Meta = .{
@@ -698,6 +946,7 @@ pub const DiskTier = struct {
             .req_fields = req,
             .resp_fields = obj.resp_fields,
         };
+        if (job.kind == .manifest) return t.writeManifest(job.stream.?, meta);
         if (job.kind == .update) update: {
             // The body the update refers to must still be the key's, and
             // the object's (else written whole).
@@ -721,6 +970,50 @@ pub const DiskTier = struct {
             return;
         };
         if (filed != null) _ = t.counters.written.fetchAdd(1, .monotonic);
+    }
+
+    /// A stream's piece, as a fragment; a stream cut short or canceled
+    /// writes nothing more.
+    fn writePiece(t: *DiskTier, job: *Job) void {
+        const s = job.stream.?;
+        if (s.cancel.load(.acquire)) return;
+        t.store.putFragment(&s.st, job.piece[0..@intCast(job.bytes)]) catch |err| {
+            // Too long for the log (its first fragment would be written
+            // over): not an error of the disk.
+            if (err != error.TooLarge) {
+                _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+                std.debug.print("burrow: disk: writing a piece of {s}: {s}\n", .{ s.key, @errorName(err) });
+            }
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            s.endLocked();
+        };
+    }
+
+    /// A stream's manifest, filed unless the stream was canceled (by a
+    /// newer write or a drop of the key, which then write a tombstone:
+    /// replay files a manifest on disk, canceled or not).
+    fn writeManifest(t: *DiskTier, s: *Stream, meta: disk.Meta) void {
+        if (s.cancel.load(.acquire)) return;
+        const filed = t.store.putManifest(s.key, meta, &s.st, &s.cancel) catch |err| {
+            // Too long for the log, as for a piece: not an error of the
+            // disk.
+            if (err != error.TooLarge) {
+                _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+                std.debug.print("burrow: disk: writing the manifest of {s}: {s}\n", .{ s.key, @errorName(err) });
+            }
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            s.endLocked();
+            return;
+        };
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.streams.get(s.hash) == s) _ = t.streams.swapRemove(s.hash);
+        if (filed != null) {
+            _ = t.counters.written.fetchAdd(1, .monotonic);
+            _ = t.counters.streams_written.fetchAdd(1, .monotonic);
+        }
     }
 
     fn checkpointLoop(t: *DiskTier) void {
@@ -889,6 +1182,226 @@ fn waitWritten(t: *DiskTier, n: u64) !void {
         try testing.io.sleep(.fromMilliseconds(5), .awake);
     }
     return error.NeverWritten;
+}
+
+// docs/index-size.md, step 7B: objects written as they arrive.
+
+fn streamOpts() Options {
+    return .{ .checkpoint_interval_s = 0, .max_streamed_bytes = 1 << 20, .stream_piece_bytes = 16 * 1024 };
+}
+
+fn streamBody() [100 * 1024 + 17]u8 {
+    var b: [100 * 1024 + 17]u8 = undefined;
+    for (&b, 0..) |*x, i| x.* = @truncate(i * 7 + i / 251);
+    return b;
+}
+
+/// Feeds `body` in uneven bites; all of it, or `short` bytes less.
+fn feedAll(s: *Stream, body: []const u8, short: usize) void {
+    var at: usize = 0;
+    const end = body.len - short;
+    while (at < end) {
+        const n = @min(7001, end - at);
+        s.feed(body[at..][0..n]);
+        at += n;
+    }
+}
+
+/// What the store has for `key`: its body read through the fragments
+/// (null if not an object in fragments), or error.NotFound.
+fn readStreamed(t: *DiskTier, key: []const u8) !?[]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const f = try t.store.get(arena_state.allocator(), key) orelse return error.NotFound;
+    if (f.frags.len == 0) return null;
+    var r = t.store.bodyReader(f);
+    const out = try testing.allocator.alloc(u8, @intCast(r.remaining()));
+    errdefer testing.allocator.free(out);
+    var at: usize = 0;
+    while (at < out.len) at += try r.read(out[at..]);
+    return out;
+}
+
+test "a stream is written in fragments, and read back after a restart; a lookup of it misses, until step 7C" {
+    // Control: streams off (`max_streamed_bytes` 0): none begins.
+    var off = try TestTier.init();
+    defer off.deinit();
+    {
+        var o = streamOpts();
+        o.max_streamed_bytes = 0;
+        const t = try off.open(o);
+        defer t.stop();
+        try testing.expectEqual(null, t.beginStream("GET:http://big/1", 1000));
+    }
+    var tt = try TestTier.init();
+    defer tt.deinit();
+    const body = streamBody();
+    {
+        const t = try tt.open(streamOpts());
+        defer t.stop();
+        // Past half the log: refused.
+        try testing.expectEqual(null, t.beginStream("GET:http://big/0", t.store.sb.logLen() / 2 + 1));
+        const s = t.beginStream("GET:http://big/1", body.len).?;
+        feedAll(s, &body, 0);
+        const meta = try testObj("", 200);
+        defer meta.release();
+        s.finish(meta);
+        try waitWritten(t, 1);
+        try testing.expectEqual(1, t.counters.streams_written.load(.monotonic));
+    }
+    const t = try tt.open(streamOpts());
+    defer t.stop();
+    const got = (try readStreamed(t, "GET:http://big/1")).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &body, got);
+    try testing.expectEqual(null, try t.lookup("GET:http://big/1"));
+    try testing.expectEqual(1, t.counters.fragmented_misses.load(.monotonic));
+}
+
+test "a stream fed short, or abandoned, leaves no manifest, and the key's older object stays gone after a crash" {
+    // Control: no tombstone for the stream cut short (`no_tombstones`):
+    // the older object comes back.
+    for ([_]bool{ false, true }) |control| for ([_]bool{ false, true }) |abandon| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const body = streamBody();
+        {
+            var o = streamOpts();
+            o.no_tombstones = control;
+            o.no_stop_checkpoint = true;
+            const t = try tt.open(o);
+            defer t.stop();
+            const old = try testObj("the old one", 200);
+            defer old.release();
+            t.keep("GET:http://big/1", old);
+            try waitWritten(t, 1);
+            try t.store.checkpoint();
+            const s = t.beginStream("GET:http://big/1", body.len).?;
+            feedAll(s, &body, 100);
+            if (abandon) s.abandon() else s.finish(old);
+            try testing.expectEqual(1, t.counters.streams_abandoned.load(.monotonic));
+        }
+        const t = try tt.open(streamOpts());
+        defer t.stop();
+        if (control) {
+            try testing.expectEqual(null, try readStreamed(t, "GET:http://big/1"));
+        } else try testing.expectError(error.NotFound, readStreamed(t, "GET:http://big/1"));
+    };
+}
+
+test "a stream is canceled by a newer object or a drop of the key, and stays gone after a crash" {
+    // Control: streams are left going (`no_stream_cancel`): the manifest
+    // is filed over the newer object, or after the drop.
+    for ([_]bool{ false, true }) |control| for ([_]bool{ false, true }) |by_drop| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const body = streamBody();
+        {
+            var o = streamOpts();
+            o.no_stream_cancel = control;
+            o.no_stop_checkpoint = true;
+            const t = try tt.open(o);
+            defer t.stop();
+            const s = t.beginStream("GET:http://big/1", body.len).?;
+            feedAll(s, &body, 1000);
+            const newer = try testObj("newer", 200);
+            defer newer.release();
+            if (by_drop) t.awaitTombstone(t.drop("GET:http://big/1")) else t.keep("GET:http://big/1", newer);
+            s.feed(body[body.len - 1000 ..]);
+            s.finish(newer);
+        }
+        const t = try tt.open(streamOpts());
+        defer t.stop();
+        const got = readStreamed(t, "GET:http://big/1");
+        if (control) {
+            const g = (try got).?;
+            testing.allocator.free(g);
+        } else if (by_drop) {
+            try testing.expectError(error.NotFound, got);
+        } else {
+            try testing.expectEqual(null, try got);
+            const o = (try t.lookup("GET:http://big/1")).?;
+            defer o.release();
+            try testing.expectEqualStrings("newer", o.body);
+        }
+    };
+}
+
+test "a second stream of a key is refused while the first is written" {
+    // Control: it replaces the first (`stream_replaces`), whose manifest
+    // is then not filed.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var o = streamOpts();
+        o.stream_replaces = control;
+        const t = try tt.open(o);
+        defer t.stop();
+        const body = streamBody();
+        const meta = try testObj("", 200);
+        defer meta.release();
+        const first = t.beginStream("GET:http://big/1", body.len).?;
+        feedAll(first, &body, 0);
+        const second = t.beginStream("GET:http://big/1", body.len);
+        try testing.expectEqual(control, second != null);
+        if (second) |s2| s2.abandon();
+        first.finish(meta);
+        t.quiesceForTest();
+        try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.streams_written.load(.monotonic));
+        try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.streams_refused.load(.monotonic));
+    }
+}
+
+test "a stream that would fill more than half the queue is cut short" {
+    // Control: streams may fill all of it (`stream_whole_queue`).
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var o = streamOpts();
+        o.stream_whole_queue = control;
+        o.queue_bytes = 16 * 1024;
+        const t = try tt.open(o);
+        defer t.stop();
+        const body = streamBody();
+        const meta = try testObj("", 200);
+        defer meta.release();
+        // One piece: the whole queue's bytes.
+        const s = t.beginStream("GET:http://big/1", 16 * 1024).?;
+        s.feed(body[0 .. 16 * 1024]);
+        s.finish(meta);
+        t.quiesceForTest();
+        try testing.expectEqual(@as(u64, if (control) 1 else 0), t.counters.streams_written.load(.monotonic));
+        try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.dropped.load(.monotonic));
+    }
+}
+
+test "a stream under way when the tier freezes writes nothing more, and is not found by the successor" {
+    // Control: not frozen: written.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const body = streamBody();
+        {
+            const t = try tt.open(streamOpts());
+            defer t.stop();
+            const meta = try testObj("", 200);
+            defer meta.release();
+            const s = t.beginStream("GET:http://big/1", body.len).?;
+            feedAll(s, body[0 .. body.len / 2], 0);
+            if (!control) try testing.expect(t.freeze());
+            feedAll(s, body[body.len / 2 ..], 0);
+            s.finish(meta);
+            if (!control) try testing.expectEqual(1, t.counters.streams_abandoned.load(.monotonic));
+        }
+        const t = try tt.open(streamOpts());
+        defer t.stop();
+        const got = readStreamed(t, "GET:http://big/1");
+        if (control) {
+            const g = (try got).?;
+            defer testing.allocator.free(g);
+            try testing.expectEqualSlices(u8, &body, g);
+        } else try testing.expectError(error.NotFound, got);
+    }
 }
 
 test "a store is opened only for the cache its label names" {

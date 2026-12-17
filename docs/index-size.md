@@ -1,8 +1,8 @@
 # A smaller index for large stores
 
 Status: steps 1 to 6 built (the table is the index and the checkpoint,
-and a hand-over passes it), and 7A (objects in fragments, in the
-store); 7B and 7C planned. Written for the target hardware: 64- or
+and a hand-over passes it), 7A (objects in fragments, in the store) and
+7B (streaming writes); 7C planned. Written for the target hardware: 64- or
 128-core EPYC, 512 GB to 1 TB of RAM, 12 or more 14 TB NVMe drives,
 400 Gb/s Ethernet. A lost index entry (a miss, never a wrong object) is
 acceptable; the average object size there is still to be measured on
@@ -554,14 +554,53 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      control `replay_skip_manifests`: every seed disagrees; and with
      checkpoints raced (seeds 21 to 24), no disagreement, and no entry
      lost but to an update, as in step 5C.
-   - **7B, streaming writes** (planned). The tier takes a stream (a key,
-     then pieces, then the metadata) beside `keep`, and the handler
-     feeds it a fill's bytes as they arrive, for a storable 200 too
-     large for memory. Fed from the filler's side, copying out: a store
-     never delays a response, so a full queue abandons the stream (as it
-     drops a store), and so do a drop or keep of the key, `freeze`,
-     `stop` and `quiesce`, which never wait for one. The tier's queue
-     holds pieces, not objects.
+   - **7B, streaming writes** (built). A response too large for memory
+     and shared through a window (a storable 200 to a GET, of known
+     length, with a strong validator: `Request.shareable`) is written
+     to disk as it arrives, if `.disk.max_streamed_bytes` (off by
+     default; at most half the store's log) takes its length.
+     `DiskTier.beginStream` takes the key's place (as `keep` does,
+     under the variant's key for one with Vary, RFC 9111 §4.1); the fill
+     feeds the `Stream` every byte as it reads it, copied out into
+     pieces (`stream_piece_bytes`, 1 MiB) queued for the writer, each
+     a fragment, and its end queues the manifest. A store never delays a
+     response: a piece that would take the queue past half its bytes
+     cuts the stream short (counted `dropped`), as does the tier
+     stopping or freezing, the fill failing, or no client left to read
+     it (the fill is given up). A stream cut short writes nothing more,
+     files no manifest, and queues a tombstone if it took an older
+     object's place; a `keep` or `drop` of the key cancels it as a
+     pending write (and writes the tombstone a canceled manifest needs,
+     replay filing it). One stream a key: a second fill of the object
+     (one started when the first is no longer joinable) does not stream,
+     and the first is kept. What a windowed revalidation supersedes is
+     dropped before the stream begins, not after (`dropSuperseded`,
+     which would cancel it). Until 7C a lookup that finds such an object
+     is a miss (`fragmented_misses`): it is not read whole into memory.
+     Not streamed: a response of unknown length (no fill), and one not
+     shared through a window (passed on to its one client). Counters:
+     `streams`, `streams_written`, `streams_abandoned`,
+     `streams_refused`, `fragmented_misses`.
+     Tests, in `disk_tier.zig`, each with its control: a stream written
+     in fragments reads back byte for byte after a restart, and a lookup
+     of it misses (control: streams off, none begins); fed short or
+     abandoned, no manifest, and the key's older object stays gone after
+     a crash (control, `no_tombstones`: it comes back); canceled by a
+     newer object or a drop, gone after a crash (control,
+     `no_stream_cancel`: the manifest is filed); a second stream of a
+     key refused (control, `stream_replaces`: the first is never
+     filed); a piece past half the queue cuts it short (control,
+     `stream_whole_queue`); a stream under way when the tier freezes
+     writes nothing more and the successor finds nothing (control: not
+     frozen, found). `tools/check-disk.sh`, both backends: a 3 MiB
+     object, over memory's limit, is streamed, counted on disk, and found
+     in fragments after a restart (control: `max_streamed_bytes` 0,
+     nothing streamed or found); a revalidation that brings a large 200
+     streams it (control, `BURROW_TEST_STREAM_DROP_AFTER`: the
+     superseded copy dropped after the stream began cancels it); a fill
+     that fails mid-body abandons its stream and leaves nothing; a
+     response with Vary is kept as a variant (its record and itself),
+     found after a restart.
    - **7C, serving large hits** (planned). A hit in fragments is not
      read whole or promoted to memory: it is sent a fragment at a time,
      each checked before its bytes go out. A failure after the head is
@@ -570,10 +609,12 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      disk reads. Range (RFC 9110 §14), HEAD and a 304 need the manifest
      only. `rewriteIfOld` cannot hold such a body: a stream from the
      store, or none.
-   Still to decide: the largest object written to disk and its config
-   key (ZON and JSON); a 304 for an object in fragments (a new manifest
-   over the same fragments, or a drop); bodies of unknown length; a
-   fill abandoned when its last client leaves.
+   Decided in 7B: the largest object streamed is `.disk.max_streamed_bytes`
+   (0, off, by default, until 7C serves what it writes); a body of
+   unknown length is not streamed; a fill given up when its last client
+   leaves gives up its stream. Still to decide, in 7C: a 304 for an
+   object in fragments (a new manifest over the same fragments, or a
+   drop).
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the
 table.

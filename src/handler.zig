@@ -21,6 +21,11 @@ const handover = @import("handover.zig");
 
 /// The successor this burrow hands over to, while it drains: every
 /// invalidation is sent to it too (`NamedCache.drop`).
+/// Tests (tools/check-disk.sh): a negative control, `dropSuperseded`
+/// drops what a streamed response supersedes after the stream began as
+/// well, canceling it.
+pub var test_drop_after_stream: bool = false;
+
 pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
@@ -762,8 +767,10 @@ const Request = struct {
     /// After a validation, a response that may not be stored supersedes
     /// the stored one, which must not be served again, stale or not.
     fn dropSuperseded(cache: *const NamedCache, key: []const u8, obj: *CacheObj) void {
-        // A shared response too large to keep is not stored either.
-        if ((obj.storable and !obj.windowed()) or serverFailed(obj.origin_code)) return;
+        // A shared response too large to keep is not stored either,
+        // unless it is written to disk as it arrives: that dropped it
+        // before it began (`startFill`).
+        if ((obj.storable and !obj.windowed()) or (obj.streamed and !test_drop_after_stream) or serverFailed(obj.origin_code)) return;
         cache.drop(key);
     }
 
@@ -1296,8 +1303,14 @@ const Request = struct {
         }, len, window);
         errdefer obj.release();
         // As `store` decides, at the head. A windowed object is never
-        // stored: what it supersedes is dropped (`dropSuperseded`).
+        // stored in memory: what it supersedes is dropped
+        // (`dropSuperseded`), and it is written to disk as it arrives if
+        // the cache's tier takes it (docs/index-size.md, step 7B).
         const add = !obj.windowed() and (replaces == .memory or cache.admit(key));
+        const set: ?*DiskSet = if (obj.windowed()) if (cache.disk) |slot| slot.get() else null else null;
+        // Under memory's admission rules, as what `keep` writes: the
+        // disk holds what memory would have kept.
+        const streams = if (set) |d| d.streamable(len) and (replaces == .memory or cache.admit(key)) else false;
 
         const job = try h.gpa.create(FillJob);
         errdefer h.gpa.destroy(job);
@@ -1319,6 +1332,19 @@ const Request = struct {
             .add = add,
             .hold = if (lease) |l| l.publish(obj) else null,
         };
+        if (streams) {
+            // What it supersedes, first: `dropSuperseded` after would
+            // cancel the stream.
+            if (replaces == .memory) cache.drop(key);
+            obj.streamed = true;
+            // Under the key a `keep` would use: a variant's own, for one
+            // with Vary (RFC 9111 §4.1). Not streamed if that fails.
+            if (cache.variantKey(r.arena, key, obj) catch null) |at| {
+                job.stream = set.?.beginStream(at, len);
+            } else if (http.get(obj.resp_fields, "Vary") == null) {
+                job.stream = set.?.beginStream(key, len);
+            }
+        }
         got.stream = null;
         got.throttler = null;
         // On its own task, so no client (the author's included) sets the
@@ -1351,6 +1377,9 @@ const Request = struct {
         add: bool,
         /// The flight collapsed requests join, open until the fill ends.
         hold: ?thread.Getter.Hold,
+        /// Written to disk as it comes (docs/index-size.md, step 7B):
+        /// finished or abandoned as the fill ends.
+        stream: ?*@import("disk_tier.zig").Stream = null,
 
         fn run(j: *FillJob) void {
             const io = j.h.io;
@@ -1380,9 +1409,14 @@ const Request = struct {
                     failure = error.ParentFailed;
                     break;
                 }
+                // Copied out before the ring can be written over.
+                if (j.stream) |s| s.feed(dest[0..n]);
                 filled += n;
                 f.add(n);
             }
+            // Whole, its manifest; else the stream is given up (the
+            // parent failed, or no client is left to read it).
+            if (j.stream) |s| if (failure == null) s.finish(j.obj) else s.abandon();
             b.destroy(j.pool);
             if (j.throttler) |t| t.release(io);
             if (failure) |err| {

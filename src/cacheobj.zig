@@ -50,6 +50,11 @@ pub const CacheObj = struct {
     /// first `Fill.wait` bytes are there yet. A windowed fill (one too
     /// large to keep) never has its whole body here at all.
     fill: ?*Fill = null,
+    /// Too large to keep, it is written to disk as it arrives
+    /// (docs/index-size.md, step 7B), and what it supersedes was dropped
+    /// before that began: not again after (`dropSuperseded`), which would
+    /// cancel it.
+    streamed: bool = false,
 
     /// A body being filled by one task while others read what has come.
     ///

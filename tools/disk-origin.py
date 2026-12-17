@@ -3,10 +3,17 @@
 
     disk-origin.py serve PORT LOG   serve /o/N, logging each request to LOG
     disk-origin.py body N           print /o/N's body
+    disk-origin.py large N          print /l/N's body
 
 /o/N is a deterministic body of a length that depends on N, cacheable for
 an hour. /s/N is fresh for two seconds, with an ETag: a request with it in
-If-None-Match gets a 304 (logged as such). Any POST is answered 200 (so it
+If-None-Match gets a 304 (logged as such). /l/N is a body of about 3 MiB,
+larger than burrow's memory takes, with a strong ETag (so shared through
+a window, and streamed to disk); /v/N is it with Vary: Accept-Encoding;
+/x/N says it is that long and closes a third of the way. /g/N is small
+and fresh for a second, with an ETag; asked again with it, it answers
+/l/N's body, with another ETag (a revalidation that brings a large
+response). Any POST is answered 200 (so it
 invalidates, RFC 9111 4.4).
 """
 import hashlib
@@ -20,6 +27,16 @@ def body(n):
     block = hashlib.sha256(b"object %d" % n).digest()
     while len(out) < size:
         out += block
+        block = hashlib.sha256(block).digest()
+    return bytes(out[:size])
+
+
+def large(n):
+    size = 3 * 1024 * 1024 + n * 1013
+    out = bytearray()
+    block = hashlib.sha256(b"large %d" % n).digest()
+    while len(out) < size:
+        out += block * 64
         block = hashlib.sha256(block).digest()
     return bytes(out[:size])
 
@@ -55,6 +72,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b)
             return
         self.record()
+        if self.path[:3] in ("/l/", "/v/", "/x/"):
+            b = large(int(self.path[3:]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("ETag", '"l%s"' % self.path[3:])
+            self.send_header("Cache-Control", "max-age=3600")
+            if self.path.startswith("/v/"):
+                self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            if self.path.startswith("/x/"):
+                self.wfile.write(b[: len(b) // 3])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            self.wfile.write(b)
+            return
+        if self.path.startswith("/g/"):
+            n = self.path[3:]
+            if self.headers.get("If-None-Match") == '"g%s"' % n:
+                b = large(int(n))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(b)))
+                self.send_header("ETag", '"G%s"' % n)
+                self.send_header("Cache-Control", "max-age=3600")
+                self.end_headers()
+                self.wfile.write(b)
+                return
+            b = b"small %s" % n.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("ETag", '"g%s"' % n)
+            self.send_header("Cache-Control", "max-age=1")
+            self.end_headers()
+            self.wfile.write(b)
+            return
         if not self.path.startswith("/o/"):
             self.send_error(404)
             return
@@ -79,6 +131,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def main():
     if sys.argv[1] == "body":
         sys.stdout.buffer.write(body(int(sys.argv[2])))
+        return
+    if sys.argv[1] == "large":
+        sys.stdout.buffer.write(large(int(sys.argv[2])))
         return
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), Handler)
     srv.log = sys.argv[3]

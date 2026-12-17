@@ -7,7 +7,8 @@
 # 304, written as an update, and read back after a restart; a store is
 # opened only for the cache its label names; the newest checkpoint (the
 # index's table, docs/index-size.md, step 5C) damaged, the older one is
-# taken and replayed from. Negative controls: restarted on an empty store,
+# taken and replayed from; an object too large for memory is streamed to
+# disk (docs/index-size.md, step 7B). Negative controls: restarted on an empty store,
 # the same check fails; both checkpoints damaged, the store starts over.
 #
 # BURROW_TEST_DEVICE=/dev/X puts the main store on that block device (its
@@ -65,7 +66,7 @@ write_config() { # store [checkpoint interval] [disk name]
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",
     .remap_rules_file = "$T/remap.zon",
-    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field },
+    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field, .max_streamed_bytes = ${streamed:-0} },
 }
 ZON
 }
@@ -287,6 +288,100 @@ fetch_all
 [ "$(origin_gets)" -eq $((before + n)) ] || { echo "FAIL: control: a store started over served objects" >&2; exit 1; }
 stop
 echo "ok: control: both checkpoints damaged, the store starts over and all $n come from the origin"
+
+# Too large for memory (docs/index-size.md, step 7B): written to disk as it
+# arrives, in fragments, and found there after a restart (a miss still,
+# counted, until step 7C serves such objects). Control: streams off
+# (max_streamed_bytes 0), nothing is streamed or found.
+large_check() { # max_streamed_bytes, expected streams written
+    streamed=$1
+    "$burrow" -format-disk "$T/large-$1" 64M -avg-object 16K > /dev/null
+    write_config "$T/large-$1"
+    start
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/l/1"
+    python3 "$here/disk-origin.py" large 1 > "$T/want"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /l/1 differs from the origin's" >&2; exit 1; }
+    i=0
+    until [ "$2" -le "$(stat streams_written)" ] && [ "$2" -le "$(stat streams)" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: /l/1 was not streamed to disk" >&2; exit 1; }
+        sleep 0.1
+    done
+    sleep 0.3
+    [ "$(stat streams)" -eq "$2" ] || { echo "FAIL: $(stat streams) stream(s) begun, not $2" >&2; exit 1; }
+    [ "$(stat objects)" -eq "$2" ] || { echo "FAIL: $(stat objects) object(s) on disk, not $2" >&2; exit 1; }
+    stop
+    start
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/l/1"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /l/1 differs from the origin's after a restart" >&2; exit 1; }
+    [ "$(stat fragmented_misses)" -eq "$2" ] || { echo "FAIL: after a restart, $(stat fragmented_misses) lookup(s) found /l/1 in fragments, not $2" >&2; exit 1; }
+    stop
+    streamed=0
+}
+large_check 8388608 1
+echo "ok: an object too large for memory is streamed to disk, and found there after a restart"
+large_check 0 0
+echo "ok: control: streams off, nothing streamed or found"
+
+# A stream begun by a revalidation is not canceled by dropping what it
+# supersedes (dropped before it began); a fill that fails mid-body leaves
+# no object, its stream abandoned; one with Vary is kept as a variant
+# (its record and itself: two objects). Control: the superseded copy
+# dropped after the stream began as well (BURROW_TEST_STREAM_DROP_AFTER):
+# it is canceled, and nothing written.
+reval_check() { # expected streams written; env for burrow
+    streamed=8388608
+    "$burrow" -format-disk "$T/reval-$1" 64M -avg-object 16K > /dev/null
+    write_config "$T/reval-$1"
+    if [ "$1" -eq 0 ]; then
+        BURROW_TEST_STREAM_DROP_AFTER=1 start
+    else
+        start
+    fi
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/g/2"
+    sleep 1.5
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/g/2"
+    python3 "$here/disk-origin.py" large 2 > "$T/want"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /g/2 after its revalidation differs from the origin's" >&2; exit 1; }
+    sleep 0.5
+    [ "$(stat streams)" -eq 1 ] || { echo "FAIL: $(stat streams) stream(s) begun by the revalidation, not 1" >&2; exit 1; }
+    [ "$(stat streams_written)" -eq "$1" ] || { echo "FAIL: $(stat streams_written) stream(s) written after the revalidation, not $1" >&2; exit 1; }
+    stop
+    streamed=0
+}
+reval_check 1
+echo "ok: a revalidation that brings a large response streams it to disk"
+reval_check 0
+echo "ok: control: dropping the superseded copy after the stream began cancels it"
+
+streamed=8388608
+"$burrow" -format-disk "$T/cut" 64M -avg-object 16K > /dev/null
+write_config "$T/cut"
+start
+curl -s -o /dev/null "http://127.0.0.1:$bport/x/3" || true
+i=0
+until [ 1 -le "$(stat streams_abandoned)" ]; do
+    i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: a fill cut short did not abandon its stream" >&2; exit 1; }
+    sleep 0.1
+done
+[ "$(stat streams_written)" -eq 0 ] && [ "$(stat objects)" -eq 0 ] || { echo "FAIL: a fill cut short left $(stat objects) object(s) on disk" >&2; exit 1; }
+echo "ok: a fill that fails mid-body abandons its stream, and leaves nothing on disk (control: /l/1 above, written)"
+curl -sf -o "$T/got" -H 'Accept-Encoding: gzip' "http://127.0.0.1:$bport/v/4"
+python3 "$here/disk-origin.py" large 4 > "$T/want"
+cmp -s "$T/got" "$T/want" || { echo "FAIL: /v/4 differs from the origin's" >&2; exit 1; }
+i=0
+until [ 1 -le "$(stat streams_written)" ]; do
+    i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: /v/4 was not streamed" >&2; exit 1; }
+    sleep 0.1
+done
+sleep 0.3
+[ "$(stat objects)" -eq 2 ] || { echo "FAIL: /v/4 left $(stat objects) object(s) on disk, not its record and itself" >&2; exit 1; }
+stop
+start
+curl -sf -o /dev/null -H 'Accept-Encoding: gzip' "http://127.0.0.1:$bport/v/4"
+[ "$(stat fragmented_misses)" -eq 1 ] || { echo "FAIL: after a restart, /v/4's variant was not found in fragments" >&2; exit 1; }
+stop
+streamed=0
+echo "ok: a streamed response with Vary is kept as a variant, found after a restart"
 
 # Negative control: on an empty store the origin is asked for every one.
 write_config "$T/empty"

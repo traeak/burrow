@@ -253,6 +253,8 @@ pub fn main(init: std.process.Init) !void {
     // Listening sockets passed in (systemd socket activation): used for
     // the ports they listen on; the others are bound here.
     var why_passed: []const u8 = "";
+    // Tests (the control of tools/check-disk.sh's streamed revalidation).
+    burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
     var passed = burrow.listen.Passed.fromEnv(init.environ_map, &why_passed) catch fatal("{s}", .{why_passed});
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
     const http_l = burrow.listen.listenOrTake(&passed, addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
@@ -612,6 +614,7 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         .checkpoint_interval_s = dc.checkpoint_interval_s,
         .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
         .verify_bodies = dc.verify_bodies,
+        .max_streamed_bytes = dc.max_streamed_bytes,
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,
         .cache_name_given = dc.name != null,

@@ -33,9 +33,14 @@ Exactly what the memory cache stores: an object passed to `MemCache.add`
 (through `NamedCache.keep`), with its whole body in memory (at most
 `max_object_bytes`). An object memory does not keep whole is not
 written, and the key's older copy here is dropped. A response too
-large to keep (`windowed`) is never stored, here as in memory. So a
-record's length is known before its first byte is written, and one writer
-writes one record at a time.
+large to keep (`windowed`) is not stored in memory, and here only as it
+arrives, if `.disk.max_streamed_bytes` takes it (off by default;
+docs/index-size.md, step 7B): copied out of the fill a piece at a time,
+each piece written as a `fragment` record, then a `manifest`. Such an
+object is found here, but a miss until step 7C serves it. A response not
+shared through a window (no strong validator, or a range) is passed on
+and not stored. Otherwise a record's length is known before its first
+byte is written, and one writer writes one record at a time.
 
 Stores go through a bounded queue (bytes) to one writer task
 (`io.concurrent`). When the queue is full the store is dropped and counted:

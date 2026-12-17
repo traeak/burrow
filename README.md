@@ -133,6 +133,7 @@ file named by two tiers. See
 | `queue_bytes` | Objects waiting to be written, for each store (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
+| `max_streamed_bytes` | The largest response written to disk as it arrives, in fragments (docs/index-size.md, step 7B): a storable 200 to a GET, of known length, too large for memory and shared through a window. 0 (the default): none. At most half the store. Until such objects are served from disk (step 7C) this only writes: a lookup of one misses. |
 | `verify_bodies` | Check every body read from the store against its CRC before sending it (default true). Off, a disk hit costs less CPU (256 KiB disk hits went from about 35k to 43k requests/s), but a body damaged on disk, or overwritten by a write torn in a power cut, is served as it reads. Record headers, keys and metadata are checked either way. |
 
 Lookups go to memory, then this tier, then the parents; a hit here is
@@ -947,7 +948,9 @@ one:
                 "write_errors": 0, "checkpoint_errors": 0,
                 "forced_checkpoints": 0, "checkpoint_longest_hold_us": 0,
                 "removed": 0, "rewrites": 0, "updates": 0,
-                "updates_whole": 0, "tombstones": 0,
+                "updates_whole": 0, "tombstones": 0, "streams": 0,
+                "streams_written": 0, "streams_abandoned": 0,
+                "streams_refused": 0, "fragmented_misses": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
                               "stop": "older_record", ... } },
       "disk_stores": [
@@ -1000,7 +1003,12 @@ requests are not counted.
   them, `updates` freshened objects written as new metadata over
   the stored body (`updates_whole` written whole instead, their body
   gone), `tombstones` invalidations written to last through a crash,
-  and `recovery` what opening the store found. With several stores,
+  `streams` responses too large for memory begun as streams to disk
+  (`max_streamed_bytes`), of them `streams_written` whole,
+  `streams_abandoned` cut short and `streams_refused` refused for
+  another of the key under way, `fragmented_misses` lookups that found
+  such an object (misses until they are served from disk), and
+  `recovery` what opening the store found. With several stores,
   `disk` adds them up (`checkpoint_longest_hold_us` the longest of
   them, `recovery` the first store's), and `disk_stores` has each
   store's own, with its path and store id. `admitted` and `refused` count the new responses that

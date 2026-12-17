@@ -183,6 +183,17 @@ pub const Disk = struct {
     /// bodies), but a body damaged on disk, or overwritten by a write torn
     /// in a power cut, is served as it reads.
     verify_bodies: bool = true,
+    /// The largest response written to disk as it arrives
+    /// (docs/index-size.md, step 7B): a storable 200 to a GET, of known
+    /// length, too large for memory (`max_object_bytes`), shared with the
+    /// requests collapsed onto its fetch. 0: none. A store takes at most
+    /// half its log; an object lives until its first bytes are written
+    /// over. Until such objects are served from disk (step 7C) this only
+    /// writes: a lookup of one is a miss, fetched from the parent and
+    /// written again. Each stream under way holds a piece of 1 MiB, and
+    /// streams take at most half of `queue_bytes` (under 2 MiB, none
+    /// is ever written).
+    max_streamed_bytes: u64 = 0,
 };
 
 /// Loads the config file `path`, ZON or JSON by its name (`formatOf`).
@@ -353,6 +364,18 @@ test "several disk tiers: .disks, or .disk as one; not both" {
     try std.testing.expectEqual(@as(usize, 0), (try diskTiers(&none)).len);
     const both = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" }, .disks = .{ .{ .path = \"/y\" } } }", &diag);
     try std.testing.expectError(error.BothDiskAndDisks, diskTiers(&both));
+}
+
+test "a disk tier's max_streamed_bytes, in ZON and in JSON; off unless given" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const zon = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\", .max_streamed_bytes = 4294967296 } }", &diag);
+    try std.testing.expectEqual(@as(u64, 4 << 30), zon.disk.?.max_streamed_bytes);
+    const json = try parseAs(Config, .json, a.allocator(), "{ \"disks\": [ { \"path\": \"/x\", \"max_streamed_bytes\": 4294967296 } ] }", &diag);
+    try std.testing.expectEqual(@as(u64, 4 << 30), (try diskTiers(&json))[0].max_streamed_bytes);
+    const none = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" } }", &diag);
+    try std.testing.expectEqual(@as(u64, 0), none.disk.?.max_streamed_bytes);
 }
 
 test "a JSON config loads, with defaults, as ZON does" {

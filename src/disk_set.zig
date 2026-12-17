@@ -607,6 +607,17 @@ pub const DiskSet = struct {
         set.of(key).freshen(key, obj);
     }
 
+    /// `DiskTier.beginStream`, on the key's store.
+    pub fn beginStream(set: *DiskSet, key: []const u8, len: u64) ?*disk_tier.Stream {
+        return set.of(key).beginStream(key, len);
+    }
+
+    /// Whether an object of `len` bytes may be streamed (`DiskTier.streamable`;
+    /// the stores' options are the same).
+    pub fn streamable(set: *DiskSet, len: u64) bool {
+        return set.tiers[0].streamable(len);
+    }
+
     pub fn drop(set: *DiskSet, key: []const u8) Ticket {
         const i = set.tierOf(key);
         return .{ .tier = i, .n = set.tiers[i].drop(key) };
