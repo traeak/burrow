@@ -513,6 +513,32 @@ hits read from the drive more than the table's (p99 345 ms, the slowest
 399), in one run. Not measured: a store on a block device, whose writes
 the kernel should not put in turn so.
 
+Spreading the write-out was tried, and not kept. Two changes to burrow
+dcbae6e: "early", a thread that every 100 ms starts the write-out of the
+records and table blocks written since (`sync_file_range`), not leaving
+them to the sync; and "paced", the table copied and written over 30 s of
+the 60, the next checkpoint 60 s from this one's start. The run above for
+270 s, twice each, the order turned round the second time; all requests
+from 60 s on, whatever the checkpoint was doing. A slow second is one
+whose median hit read from the drive took over 10 ms, of 210:
+
+| fill /s | version | slow seconds | drive hits p99, ms | p99.9, ms | longest sync, s |
+|---:|---|---:|---:|---:|---:|
+| 12,000 | as it is | 19, 74 | 91, 117 | 272, 519 | 5.7, 22.5 |
+|  | early | 94, 64 | 120, 116 | 171, 149 | 50.4, 61.7 |
+|  | paced | 90, 76 | 116, 118 | 160, 165 | 13.9, 31.3 |
+|  | both | 93, 44 | 115, 117 | 158, 156 | 0.0, 0.1 |
+| 5,000 | as it is | 0, 74 | 1.4, 242 | 51, 374 | 0.9, 49.8 |
+|  | both | 97, 50 | 263, 244 | 513, 427 | 50.7, 16.3 |
+
+Two runs of one version differ more than the versions do: the drive has
+slow spells, whenever it is written to, and the write-out's timing does
+not avoid them. At 12,000 a second both together did away with the long
+syncs and cut the slowest reads, but at 5,000 they did neither. Pacing
+also makes a checkpoint's head up to 30 s older when it is done, so a
+crash replays that much more. Fewer bytes written, or another drive, may
+do what spreading them did not; neither was tried.
+
 Not a quiet machine: another program used about one CPU and read the
 drive now and then (399 to 712 reads a second in all between
 checkpoints, the probe's 200 disk hits a second among them). The
