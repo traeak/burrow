@@ -489,14 +489,32 @@ log between checkpoints does the same (p50 49 to 54 ms, at that speed).
 The control, with no table to write beside the log, never fell to it.
 
 The checkpoint left out did more harm, to the store: writing its area
-whole, the first time the file has those blocks, it slowed the writer to
-about 2,000 records a second while it wrote (1,600 at the 5,000 fill).
-At 12,000 a second the queue reached its 64 MiB (`queue_bytes`) and 5,923
-objects were dropped, not kept on disk; at 5,000 it reached 29 MiB.
-Why was not looked into; no later checkpoint did it.
+whole, it slowed the writer to about 2,000 records a second while it
+wrote (1,600 at the 5,000 fill). At 12,000 a second the queue reached its
+64 MiB (`queue_bytes`) and 5,923 objects were dropped, not kept on disk;
+at 5,000 it reached 29 MiB. The checkpoint wrote a run of changed blocks
+in one call, up to 1 MiB, and the kernel runs an io_uring ring's buffered
+writes to one regular file one after another: a record waited for each.
+Later checkpoints have short runs. The same checkpoint with its calls
+capped, 22 s at 12,000 a second, two rounds each
+(`tools/bench-ckpt-latency.py W 800G 4K 12 22 12000`):
+
+| a call, at most | io_uring: dropped | most queued, MiB | threaded: dropped | most queued, MiB |
+|---|---:|---:|---:|---:|
+| 1 MiB | 5,588, 5,587 | 64, 64 | 0, 0 | 0, 0.1 |
+| 256 KiB | 0, 0 | 54, 56 | 0, 0 | 0, 2.2 |
+| 64 KiB | 0, 0 | 0.3, 5.0 | 0, 0 | 0, 0 |
+| 16 KiB | 0, 0 | 0.1, 0 | 0, 0 | 0.9, 9.3 |
+
+It is capped at 64 KiB now (`ckpt_run_blocks`), which took the whole
+checkpoint from 3.0 to 3.3 s there. The 270 s run again, capped: none
+dropped, at most 6.9 MiB queued. Its syncs (1.2, 1.3 and 3.0 s) slowed
+hits read from the drive more than the table's (p99 345 ms, the slowest
+399), in one run. Not measured: a store on a block device, whose writes
+the kernel should not put in turn so.
 
 Not a quiet machine: another program used about one CPU and read the
 drive now and then (399 to 712 reads a second in all between
-checkpoints, the probe's 200 disk hits a second among them). The control's p99s of about
-1 ms for hits in memory are likely its doing. No sync here was as long as
+checkpoints, the probe's 200 disk hits a second among them). The
+control's p99s of about 1 ms for hits in memory are likely its doing. No sync here was as long as
 the 22 s above.

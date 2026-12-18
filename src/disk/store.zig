@@ -390,6 +390,9 @@ pub const Hooks = struct {
     /// A checkpoint that fails leaves its area's blocks taken unmarked (a
     /// negative control): those it did not write stay as they were.
     ckpt_no_remark: bool = false,
+    /// A checkpoint writes a run of changed blocks in one call however
+    /// long (a negative control): the writer waits for all of it.
+    ckpt_long_writes: bool = false,
     /// The table's own (`Table.Hooks`), given to every table the store
     /// makes.
     table: Table.Hooks = .{},
@@ -631,6 +634,8 @@ pub const Store = struct {
     /// its area last had them), and checkpoints not written, nothing
     /// having changed since the last one.
     ckpt_blocks_written: std.atomic.Value(u64) = .init(0),
+    /// The most blocks one of their writes had.
+    ckpt_longest_write: std.atomic.Value(u64) = .init(0),
     ckpt_skipped: std.atomic.Value(u64) = .init(0),
     /// Checkpoints written; the last one's time, start to its header
     /// synced, and of that its two syncs (the first takes the records
@@ -1215,6 +1220,14 @@ pub const Store = struct {
     /// `lock` unless `Hooks.ckpt_hold_buckets` says fewer.
     const ckpt_write_buckets = 4096;
 
+    /// Blocks a checkpoint writes in one call, at most (64 KiB). The
+    /// kernel runs a ring's buffered writes to one regular file one after
+    /// another, so on io_uring the writer's next record waits for the
+    /// checkpoint's write: at 1 MiB each it wrote some 2,000 records a
+    /// second while an area was written whole, and its queue overflowed
+    /// (docs/benchmarks.md, "Latency during a checkpoint").
+    const ckpt_run_blocks = 16;
+
     comptime {
         std.debug.assert(ckpt_write_buckets % table_mod.buckets_per_block == 0);
     }
@@ -1304,7 +1317,7 @@ pub const Store = struct {
             var crashed = false;
             while (true) {
                 const next = it.next();
-                if (run_start) |r| if (next == null or next.? != prev + 1) {
+                if (run_start) |r| if (next == null or next.? != prev + 1 or (ckpt_run_blocks <= next.? - r and !s.hooks.ckpt_long_writes)) {
                     const from = r;
                     var upto = prev + 1;
                     if (crash_here and first + from <= half and half < first + upto and s.crashAt(.checkpoint_half)) {
@@ -1316,6 +1329,7 @@ pub const Store = struct {
                         const bytes = std.mem.sliceAsBytes(buf[from * bpb .. upto * bpb]);
                         try s.file.writePositionalAll(s.io, bytes, format.Checkpoint.tableAt(at) + (first + from) * block);
                         _ = s.ckpt_blocks_written.fetchAdd(upto - from, .monotonic);
+                        _ = s.ckpt_longest_write.fetchMax(upto - from, .monotonic);
                     }
                     if (crashed) return error.Crashed;
                     run_start = null;
@@ -3842,6 +3856,27 @@ test "a checkpoint written is counted with its time and its syncs' share; one sk
     try t.store.checkpoint();
     try testing.expectEqual(before + 1, t.store.ckpt_written.load(.monotonic));
     try testing.expectEqual(last, t.store.ckpt_last_us.load(.monotonic));
+}
+
+test "a checkpoint writes at most 64 KiB in one call; an area written whole holds what memory does" {
+    // Negative control: a run of blocks in one call however long
+    // (`ckpt_long_writes`).
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(64 << 20, 4096);
+        defer t.deinit();
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .ckpt_long_writes = control } });
+        try testing.expect(2 * Store.ckpt_run_blocks <= t.store.table.blockCount());
+        var kb: [32]u8 = undefined;
+        for (0..200) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://w/{d}", .{i}), testMeta(200), "body");
+        // The open's wrote one area whole; this one writes the other.
+        try t.store.checkpoint();
+        const longest = t.store.ckpt_longest_write.load(.monotonic);
+        if (control) {
+            try testing.expect(Store.ckpt_run_blocks < longest);
+        } else try testing.expectEqual(Store.ckpt_run_blocks, longest);
+        for (0..2) |area| try testing.expectEqual(0, try staleBlocks(&t.store, area));
+    }
 }
 
 test "a checkpoint writes only the blocks changed since its area last had them; reopened from it, every entry as it was" {

@@ -241,7 +241,8 @@ refused. Under writes it is still most of the table: about 1 −
 e^(−n/B) of its B blocks after n writes over the two intervals since the
 area's last (docs/benchmarks.md, "Checkpoints under a fill"). The
 order: the table's changed blocks copied 1 MiB at a time
-under the lock and written without it, the file synced
+under the lock and written without it, at most 64 KiB a call (on
+io_uring the writer's records wait for each), the file synced
 (the records before the head with it: they are on disk before a
 checkpoint is), then the header, synced (the order cyclone-d's periodic
 sync uses). The writer runs meanwhile: an entry copied after its key was

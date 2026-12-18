@@ -20,7 +20,8 @@ in it):
 put in the phase it overlaps: "sync" (a checkpoint's two syncs), else
 "write" (its blocks copied and written), else "between". The first
 checkpoint after the probe starts is left out, with its requests: it
-writes the area whole, or the preload's blocks. An INTERVAL of 3600 is
+writes the area whole, or the preload's blocks (stores dropped and the
+most queued, in the first line, do count it). An INTERVAL of 3600 is
 the control: the same fill without a checkpoint.
 
 usage: tools/bench-ckpt-latency.py WORKDIR SIZE AVG INTERVAL SECONDS RATE...
