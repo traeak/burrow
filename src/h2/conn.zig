@@ -67,6 +67,17 @@ pub const Options = struct {
     /// server going away as the connection opens, every stream refused
     /// for the client to retry elsewhere (§6.8). For tests of a client.
     go_away_at_start: bool = false,
+    /// Tests: called as the writer is given up, before it passes to the
+    /// next waiting for it (`unlockOut`).
+    before_pass: ?Hook = null,
+    /// A negative control: the writer goes to the newest waiting for it,
+    /// not the oldest.
+    newest_first: bool = false,
+
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, c: *Conn) void,
+    };
 };
 
 /// Each stream's receive window: SETTINGS_INITIAL_WINDOW_SIZE's initial
@@ -631,6 +642,7 @@ pub const Conn = struct {
     }
 
     fn unlockOut(c: *Conn) void {
+        if (c.options.before_pass) |h| h.f(h.ctx, c);
         c.mutex.lockUncancelable(c.io);
         c.writing = false;
         c.applyRest();
@@ -644,6 +656,16 @@ pub const Conn = struct {
         std.debug.assert(c.write_held);
         const w = c.write_queue orelse {
             c.write_held = false;
+            return;
+        };
+        if (c.options.newest_first) if (w.next != null) {
+            var prev = w;
+            while (prev.next.?.next != null) prev = prev.next.?;
+            const newest = prev.next.?;
+            prev.next = null;
+            c.write_queue_tail = prev;
+            newest.granted = true;
+            newest.cond.signal(c.io);
             return;
         };
         c.write_queue = w.next;
@@ -1197,6 +1219,27 @@ const TestServer = struct {
     conn: ?*Conn = null,
     /// Holds the writer until every "/big" waits for it (`holdWriter`).
     holder: ?Io.Future(anyerror!void) = null,
+    /// The connection's options.
+    opts: Options = .{},
+    /// "/big" bodies sent whole.
+    big_done: std.atomic.Value(u32) = .init(0),
+    /// Set once every "/big" waits for the writer: from then on each
+    /// gives it up only once the others wait for it (`beforePass`).
+    pace: std.atomic.Value(bool) = .init(false),
+
+    /// While the "/big" bodies are sent (`pace`): the writer passes on
+    /// only once every other "/big" stream not yet done waits for it, so
+    /// its queue decides the order, not which task the scheduler runs
+    /// first (a stream that has just written must queue again).
+    fn beforePass(ctx: *anyopaque, c: *Conn) void {
+        const t: *TestServer = @ptrCast(@alignCast(ctx));
+        if (!t.pace.load(.acquire)) return;
+        for (0..5000) |_| {
+            const active = big_streams - t.big_done.load(.acquire);
+            if (active <= writeWaiters(c) + 1) return;
+            testing.io.sleep(.fromMilliseconds(1), .awake) catch return;
+        }
+    }
 
     /// Takes the connection's writer, lets the "/big" streams answer, and
     /// gives the writer up once each waits for it: from then on its queue
@@ -1207,7 +1250,10 @@ const TestServer = struct {
         defer c.unlockOut();
         t.big_go.set(testing.io);
         for (0..5000) |_| {
-            if (big_streams <= writeWaiters(c)) return;
+            if (big_streams <= writeWaiters(c)) {
+                if (t.opts.before_pass != null) t.pace.store(true, .release);
+                return;
+            }
             try testing.io.sleep(.fromMilliseconds(1), .awake);
         }
         return error.TestStreamsNeverWaited;
@@ -1230,6 +1276,7 @@ const TestServer = struct {
             if (t.big_arrived.fetchAdd(1, .acq_rel) + 1 == big_streams) t.holder = try io.concurrent(holdWriter, .{t});
             try t.big_go.wait(io);
             try ex.respond(200, null, &.{}, body, true);
+            _ = t.big_done.fetchAdd(1, .acq_rel);
         } else if (std.mem.eql(u8, target, "/echo")) {
             var body: Io.Writer.Allocating = .init(arena);
             const r = try ex.bodyReader();
@@ -1274,7 +1321,7 @@ const TestServer = struct {
         var draining: std.atomic.Value(bool) = .init(false);
         var payload: [frame.min_max_frame_size]u8 = undefined;
         var c: Conn = undefined;
-        try c.init(testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = t, .call = serve }, &draining, &payload, .{});
+        try c.init(testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = t, .call = serve }, &draining, &payload, t.opts);
         defer c.deinit();
         t.conn = &c;
         c.run();
@@ -1408,12 +1455,16 @@ test "streams are served at once, bodies read and written, fields as HTTP/1.1 pa
     try task.await(io);
 }
 
-test "streams with bodies to send take turns at the writer" {
+/// The "/big" streams' DATA as the client gets it: the longest run of one
+/// stream's frames once all have begun, and how many had begun when the
+/// first ended.
+fn takeTurns(newest_first: bool) !struct { longest: usize, begun_at_first_end: usize } {
     const io = testing.io;
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try addr.listen(io, .{});
     defer listener.deinit(io);
     var server: TestServer = .{};
+    server.opts = .{ .before_pass = .{ .ctx = &server, .f = TestServer.beforePass }, .newest_first = newest_first };
     var task = try io.concurrent(TestServer.run, .{ &server, &listener });
     defer _ = task.cancel(io) catch {};
 
@@ -1430,7 +1481,9 @@ test "streams with bodies to send take turns at the writer" {
 
     // Windows that hold every body whole, and the bodies sent once all
     // the streams have started: flow control and the tasks' start do not
-    // make the streams take turns, the writer does.
+    // make the streams take turns, the writer does. Each gives the writer
+    // up only once the others wait for it (`TestServer.beforePass`), so
+    // its queue decides, not which task the scheduler runs first.
     try cl.out.interface.writeAll(frame.preface);
     try frame.writeSettings(&cl.out.interface, &.{.{ .id = .initial_window_size, .value = 1 << 24 }});
     try frame.writeWindowUpdate(&cl.out.interface, 0, 1 << 30);
@@ -1440,6 +1493,7 @@ test "streams with bodies to send take turns at the writer" {
     var got: [n]usize = @splat(0);
     var started: usize = 0;
     var ended: usize = 0;
+    var begun_at_first_end: usize = 0;
     var last: u31 = 0;
     var run: usize = 0;
     var longest: usize = 0;
@@ -1453,12 +1507,9 @@ test "streams with bodies to send take turns at the writer" {
                 got[i] += d.data.len;
                 if (h.stream == last) run += 1 else run = 1;
                 last = h.stream;
-                // Once all have something to send, no stream holds the
-                // writer for long (a mutex gave one body whole).
                 if (started == n) longest = @max(longest, run);
                 if (h.flags & frame.flags.end_stream != 0) {
-                    // None ends before every one has started.
-                    try testing.expectEqual(n, started);
+                    if (ended == 0) begun_at_first_end = started;
                     ended += 1;
                 }
             },
@@ -1467,7 +1518,20 @@ test "streams with bodies to send take turns at the writer" {
         }
     }
     for (got) |g| try testing.expectEqual(big_body_len, g);
-    try testing.expect(longest <= 4);
     stream.close(io);
     try task.await(io);
+    return .{ .longest = longest, .begun_at_first_end = begun_at_first_end };
+}
+
+test "streams with bodies to send take turns at the writer" {
+    // The writer goes to the oldest waiting for it: every stream begins
+    // before any ends, and none holds it for long (a mutex gave one body
+    // whole).
+    const fair = try takeTurns(false);
+    try testing.expectEqual(big_streams, fair.begun_at_first_end);
+    try testing.expectEqual(1, fair.longest);
+    // Negative control: given to the newest waiting, two streams pass the
+    // writer between them, and end before the others begin.
+    const newest = try takeTurns(true);
+    try testing.expect(newest.begun_at_first_end < big_streams);
 }
