@@ -370,3 +370,55 @@ both changes below, run one after the other (all scenarios, `--rounds
   stream for each frame, not one for 64). So does the p50: streams now
   end together rather than one after another (1 MiB h2s 13.2 ms against
   7.7; h2 9.7 against 8.6).
+
+## Checkpoints under a fill
+
+`tools/bench-ckpt-fill.sh`: how much of the index's table a checkpoint
+writes while burrow is filled at a steady rate (docs/index-size.md, "The
+checkpoint is the table"). A checkpoint writes only the table's 4 KiB
+blocks changed since its area last had them, and the areas A and B take
+turns, so an area's blocks gather the changes of two intervals. Each
+checkpoint is a step of `checkpoint_blocks` in `/_stats`, read every
+second; the two the open writes whole are left out.
+
+On an AMD Ryzen AI Max+ 395 (16 cores, 32 threads), Linux 7.3, burrow
+687fe30, ReleaseFast: a 1 GiB store file formatted for 4K objects (a
+table of 976 blocks), checkpoints every 10 s, filled for 200 s at each
+rate with 128 KiB objects under keys of their own (h2load, four
+`tools/bench-origin.py` behind it), every request a write; the log comes
+round after about 8,000. `tools/bench-ckpt-fill.sh W 1G 4K 131072 10 200
+10 25 50 100 200`. Each row is the mean of its checkpoints (97 in all);
+w₂ the writes in the two intervals before one (h2load gives each of its
+4 clients a whole rate, so 10 a second is 8). The fits are 1 − e^(−x/B):
+x the writes of one interval (what docs/index-size.md's figures assumed
+before), or of two.
+
+| fill /s | log round | checkpoints | w₂ | table written | one interval | two intervals | changes a write |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 10 | no | 23 | 152 | 15.2% | 7.1% | 14.5% | 1.05 |
+| 25 | no | 19 | 455 | 38.9% | 19.7% | 37.3% | 1.05 |
+| 50 | no | 15 | 915 | 62.5% | 35.8% | 60.8% | 1.05 |
+| 50 | yes | 4 | 899 | 64.3% | 34.6% | 60.2% | 1.12 |
+| 100 | no | 6 | 1918 | 87.4% | 60.6% | 86.0% | 1.05 |
+| 100 | yes | 12 | 1908 | 90.6% | 60.2% | 85.8% | 1.21 |
+| 200 | no | 2 | 3833 | 98.6% | 84.4% | 98.0% | 1.08 |
+| 200 | yes | 16 | 3825 | 99.2% | 84.3% | 98.0% | 1.23 |
+
+"Changes a write" is c in 1 − e^(−c·w₂/B), from what was written. A
+write's own entry is one change, in a bucket of its own; the few beyond
+are entries cleared besides. Once the log has come round some writes also
+drop an entry (the sweep), but far from every one: an entry the write
+limit has passed stays in the table, dead by its position, until a later
+put or sweep takes its slot. Checkpoints at one rate wrote within 1 to 3%
+of each other.
+
+Scaled by writes per block, a 14 TB store at 64K (795,000 blocks) with
+60 s intervals writes, each checkpoint:
+
+| writes /s | before the log comes round | after |
+|---:|---:|---:|
+| 1,000 | 15% | 17% |
+| 10,000 | 80% | 84% |
+| 40,000 | 99.8% | 99.9% |
+
+This counts blocks only: not how long a checkpoint takes.

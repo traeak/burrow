@@ -172,10 +172,15 @@ whole directory of a changed stripe.
   whole-table checkpoint rewrote it a minute later.
 - The interval is still the store's choice, not a fixed 60 s: a block
   changed is written, however little changed in it, so a checkpoint
-  writes about 1 − e^(−n/B) of the table's B blocks after n changes
-  (n writes, each its own bucket, and the sweep's). At 64K, a 14 TB
-  store's table is 795,000 blocks: 60 s of 1,000 writes a second writes
-  7% of it, of 10,000 a second 53%, of 40,000 a second 95%.
+  writes about 1 − e^(−n/B) of the table's B blocks after n changes.
+  The areas take turns, so n is the changes of two intervals, not one:
+  an area's bits gather from its last checkpoint, two back. Measured
+  (docs/benchmarks.md, "Checkpoints under a fill"), a write changes 1.05
+  blocks before the log has come round and about 1.2 after (an entry
+  dropped now and then besides its own). At 64K, a 14 TB store's table
+  is 795,000 blocks: with 60 s intervals, 1,000 writes a second writes
+  15 to 17% of it, 10,000 a second 80 to 84%, 40,000 a second all of it
+  but 0.2%.
 
 ### The table in a memfd
 
