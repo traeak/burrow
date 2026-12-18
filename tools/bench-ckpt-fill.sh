@@ -1,22 +1,26 @@
 #!/bin/sh
-# How much of the index's table a checkpoint writes under a steady fill
-# (docs/index-size.md, "The checkpoint is the table"): only the blocks
-# changed since the checkpoint's area last had them. For each RATE, a
+# How much of the index's table a checkpoint writes under a steady fill,
+# and how long it takes (docs/index-size.md, "The checkpoint is the
+# table"): only the blocks changed since the checkpoint's area last had
+# them are written. For each RATE, a
 # store of SIZE is formatted for AVG, and burrow (checkpoints every
 # INTERVAL s) is filled for SECONDS at RATE writes a second, each an
 # object of OBJ bytes under a key of its own (h2load, four
 # tools/bench-origin.py behind it). /_stats is read every second; each
-# checkpoint is a step of checkpoint_blocks. One line a checkpoint
+# checkpoint is a step of checkpoints_written. One line a checkpoint
 # written (not the open's two, which write their areas whole):
-#   rate  t_s  blocks  table_blocks  frac  w1  w2  wrapped
+#   rate  t_s  blocks  table_blocks  frac  w1  w2  wrapped  ms  sync_ms
 # frac is blocks / table_blocks; w1 and w2 the writes in the one and two
 # intervals before it (an area's blocks wait two: the areas take turns);
 # wrapped whether the log had come round (each write then also drops an
-# entry: a second change).
+# entry: a second change); ms the checkpoint's time, start to its header
+# synced, and sync_ms of it in its two syncs (the first takes the records
+# written since the last checkpoint with it).
 #
 # usage: tools/bench-ckpt-fill.sh WORKDIR SIZE AVG OBJ INTERVAL SECONDS RATE...
-#   (needs h2load; BURROW=path runs another burrow binary.) WORKDIR is
-#   removed at the end.
+#   (needs h2load; BURROW=path runs another burrow binary; CLIENTS h2load
+#   clients, 4 by default, each given RATE / CLIENTS a second.) The store
+#   is a file in WORKDIR, which is removed at the end.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 burrow=${BURROW:-$here/../zig-out/bin/burrow}
@@ -62,7 +66,7 @@ for rate in "$@"; do
         sleep 1
     done ) &
     sp=$!
-    clients=4
+    clients=${CLIENTS:-4}
     per=$((rate * secs / clients))
     hs=
     for k in $(seq 0 $((clients - 1))); do
@@ -89,28 +93,27 @@ for line in open(path):
         d = [c for c in json.loads(js)["caches"] if c["name"] == ""][0]["disk"]
     except Exception:
         continue
-    rows.append((int(t) / 1000, d["written"], d["checkpoint_blocks"], d["table_bytes"] // 4096))
-# A checkpoint: checkpoint_blocks rising over consecutive samples.
-steps = []
-i = 1
-while i < len(rows):
-    if rows[i - 1][2] < rows[i][2]:
-        j = i
-        while j + 1 < len(rows) and rows[j][2] < rows[j + 1][2]:
-            j += 1
-        steps.append((rows[i - 1], rows[j]))
-        i = j + 1
-    else:
-        i += 1
-ends = [s[1] for s in steps]
-for k, (a, b) in enumerate(steps):
-    if k < 2:
-        continue  # the open's two: whole
+    rows.append((int(t) / 1000, d["written"], d["checkpoint_blocks"], d["table_bytes"] // 4096,
+                 d["checkpoints_written"], d["checkpoint_last_us"], d["checkpoint_last_sync_us"]))
+def written_at(t):
+    for p, r in zip(rows, rows[1:]):
+        if t <= r[0]:
+            return p[1] + (r[1] - p[1]) * max(0.0, t - p[0]) / max(0.001, r[0] - p[0])
+    return rows[-1][1]
+
+# A checkpoint: a sample whose checkpoints_written rose (the open's is
+# before the first; the next, into the other area, is whole too). Its
+# blocks are copied as it starts, so w1 and w2 count writes from start
+# to start, not to the end of a checkpoint that may take seconds.
+ends = [r for p, r in zip(rows, rows[1:]) if p[4] < r[4]]
+began = [written_at(r[0] - r[5] / 1e6) for r in ends]
+for k in range(2, len(ends)):
+    a, b = ends[k - 1], ends[k]
     blocks = b[2] - a[2]
     table = b[3]
-    w1 = a[1] - ends[k - 1][1]
-    w2 = a[1] - ends[k - 2][1]
+    w1 = round(began[k] - began[k - 1])
+    w2 = round(began[k] - began[k - 2])
     wrapped = int(log < a[1] * obj)
-    print(f"{rate} {a[0]:.0f} {blocks} {table} {blocks / table:.3f} {w1} {w2} {wrapped}")
+    print(f"{rate} {b[0]:.0f} {blocks} {table} {blocks / table:.3f} {w1} {w2} {wrapped} {b[5] / 1000:.1f} {b[6] / 1000:.1f}")
 PY
 done

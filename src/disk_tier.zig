@@ -909,6 +909,12 @@ pub const DiskTier = struct {
         /// nothing having changed since the last.
         checkpoint_blocks: u64,
         checkpoints_skipped: u64,
+        /// Checkpoints written; the last one's time (start to its header
+        /// synced) and its syncs' share; the longest one's. Microseconds.
+        checkpoints_written: u64,
+        checkpoint_last_us: u64,
+        checkpoint_last_sync_us: u64,
+        checkpoint_longest_us: u64,
         removed: u64,
         /// What the store's index takes in memory: its table's mapping
         /// (`Store.memory`; docs/index-size.md), and the entries it
@@ -954,6 +960,10 @@ pub const DiskTier = struct {
             .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
             .checkpoint_blocks = t.store.ckpt_blocks_written.load(.monotonic),
             .checkpoints_skipped = t.store.ckpt_skipped.load(.monotonic),
+            .checkpoints_written = t.store.ckpt_written.load(.monotonic),
+            .checkpoint_last_us = t.store.ckpt_last_us.load(.monotonic),
+            .checkpoint_last_sync_us = t.store.ckpt_last_sync_us.load(.monotonic),
+            .checkpoint_longest_us = t.store.ckpt_longest_us.load(.monotonic),
             .removed = c.removed.load(.monotonic),
             .table_bytes = mem.table_bytes,
             .table_refused = t.store.refused.load(.monotonic),

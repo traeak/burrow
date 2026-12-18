@@ -175,12 +175,14 @@ whole directory of a changed stripe.
   writes about 1 − e^(−n/B) of the table's B blocks after n changes.
   The areas take turns, so n is the changes of two intervals, not one:
   an area's bits gather from its last checkpoint, two back. Measured
-  (docs/benchmarks.md, "Checkpoints under a fill"), a write changes 1.05
-  blocks before the log has come round and about 1.2 after (an entry
-  dropped now and then besides its own). At 64K, a 14 TB store's table
-  is 795,000 blocks: with 60 s intervals, 1,000 writes a second writes
-  15 to 17% of it, 10,000 a second 80 to 84%, 40,000 a second all of it
-  but 0.2%.
+  (docs/benchmarks.md, "Checkpoints under a fill"), a write changes 1.00
+  to 1.05 blocks before the log has come round and about 1.2 after (an
+  entry dropped now and then besides its own). At 64K, a 14 TB store's
+  table is 795,000 blocks: with 60 s intervals, 1,000 writes a second
+  writes 14 to 17% of it, 10,000 a second 78 to 84%, 40,000 a second all
+  of it but 0.2%. On a table that size a checkpoint took about 1 s at
+  1,000 writes a second and up to 24 s at 12,000, most of it the sync
+  that takes the records with it (a consumer NVMe drive).
 
 ### The table in a memfd
 

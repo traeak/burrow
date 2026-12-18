@@ -951,6 +951,8 @@ one:
                 "write_errors": 0, "checkpoint_errors": 0,
                 "forced_checkpoints": 0, "checkpoint_longest_hold_us": 0,
                 "checkpoint_blocks": 0, "checkpoints_skipped": 0,
+                "checkpoints_written": 0, "checkpoint_last_us": 0,
+                "checkpoint_last_sync_us": 0, "checkpoint_longest_us": 0,
                 "removed": 0, "rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0, "streams": 0,
                 "streams_written": 0, "streams_abandoned": 0,
@@ -1006,7 +1008,11 @@ requests are not counted.
   pointless, `checkpoint_longest_hold_us` the longest a checkpoint kept
   lookups waiting, `checkpoint_blocks` the table blocks (4 KiB)
   checkpoints wrote (only those changed since the area last had them),
-  `checkpoints_skipped` checkpoints not written for nothing changed, `rewrites` hits written again before the writer reached
+  `checkpoints_skipped` checkpoints not written for nothing changed,
+  `checkpoints_written` those written, `checkpoint_last_us` how long
+  the last one took (`checkpoint_last_sync_us` of it in its two syncs,
+  the first taking the records written since the one before with it)
+  and `checkpoint_longest_us` the longest, `rewrites` hits written again before the writer reached
   them, `updates` freshened objects written as new metadata over
   the stored body (`updates_whole` written whole instead, their body
   gone), `tombstones` invalidations written to last through a crash,

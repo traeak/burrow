@@ -632,6 +632,13 @@ pub const Store = struct {
     /// having changed since the last one.
     ckpt_blocks_written: std.atomic.Value(u64) = .init(0),
     ckpt_skipped: std.atomic.Value(u64) = .init(0),
+    /// Checkpoints written; the last one's time, start to its header
+    /// synced, and of that its two syncs (the first takes the records
+    /// written since the last with it); the longest one's. Microseconds.
+    ckpt_written: std.atomic.Value(u64) = .init(0),
+    ckpt_last_us: std.atomic.Value(u64) = .init(0),
+    ckpt_last_sync_us: std.atomic.Value(u64) = .init(0),
+    ckpt_longest_us: std.atomic.Value(u64) = .init(0),
     /// What the last checkpoint this store wrote held: the table's
     /// `changes`, the head's position, the next seq and the write limit.
     /// Null until one is written.
@@ -1249,6 +1256,7 @@ pub const Store = struct {
             };
         }
         if (s.crashAt(.checkpoint_copied)) return error.Crashed;
+        const started = Io.Clock.awake.now(s.io);
         const at = if (c.gen % 2 == 1) s.sb.checkpoint_a else s.sb.checkpoint_b;
         // Only the blocks changed since this area was last written
         // (`Table.dirty`); the others hold what memory does. A failure
@@ -1327,17 +1335,30 @@ pub const Store = struct {
         }
         // The records before its head, and the buckets, are on disk before
         // the header that names them.
+        const sync1 = Io.Clock.awake.now(s.io);
         try s.file.sync(s.io);
+        const synced1 = Io.Clock.awake.now(s.io);
         var hb: [block]u8 align(block) = @splat(0);
         c.encode(hb[0..format.checkpoint_header_len]);
         try s.file.writePositionalAll(s.io, &hb, at);
+        const sync2 = Io.Clock.awake.now(s.io);
         try s.file.sync(s.io);
+        const ended = Io.Clock.awake.now(s.io);
         written = true;
+        const total = microsBetween(started, ended);
+        _ = s.ckpt_written.fetchAdd(1, .monotonic);
+        s.ckpt_last_us.store(total, .monotonic);
+        s.ckpt_last_sync_us.store(microsBetween(sync1, synced1) + microsBetween(sync2, ended), .monotonic);
+        _ = s.ckpt_longest_us.fetchMax(total, .monotonic);
         s.ckpt_gen = c.gen;
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         s.ckpt_pos = c.head_pos;
         s.ckpt_last = .{ .changes = changes, .pos = c.head_pos, .next_seq = c.next_seq, .limit_ahead = c.limit_ahead };
+    }
+
+    fn microsBetween(a: Io.Timestamp, b: Io.Timestamp) u64 {
+        return @intCast(@max(0, a.durationTo(b).toMicroseconds()));
     }
 
     /// The next checkpoint's header, as things are now (under `lock`).
@@ -3804,6 +3825,23 @@ test "a successor that took the table writes both areas whole first" {
             try testing.expect(2 * next.table.blockCount() <= next.ckpt_blocks_written.load(.monotonic));
         }
     }
+}
+
+test "a checkpoint written is counted with its time and its syncs' share; one skipped is not" {
+    var t = try T.init(64 << 20, 4096);
+    defer t.deinit();
+    const before = t.store.ckpt_written.load(.monotonic);
+    _ = try t.store.put("GET http://timed", testMeta(200), "body");
+    try t.store.checkpoint();
+    try testing.expectEqual(before + 1, t.store.ckpt_written.load(.monotonic));
+    const last = t.store.ckpt_last_us.load(.monotonic);
+    try testing.expect(0 < last);
+    try testing.expect(t.store.ckpt_last_sync_us.load(.monotonic) <= last);
+    try testing.expect(last <= t.store.ckpt_longest_us.load(.monotonic));
+    // Nothing changed: skipped, neither counted nor timed.
+    try t.store.checkpoint();
+    try testing.expectEqual(before + 1, t.store.ckpt_written.load(.monotonic));
+    try testing.expectEqual(last, t.store.ckpt_last_us.load(.monotonic));
 }
 
 test "a checkpoint writes only the blocks changed since its area last had them; reopened from it, every entry as it was" {

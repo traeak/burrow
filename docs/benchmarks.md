@@ -421,4 +421,32 @@ Scaled by writes per block, a 14 TB store at 64K (795,000 blocks) with
 | 10,000 | 80% | 84% |
 | 40,000 | 99.8% | 99.9% |
 
-This counts blocks only: not how long a checkpoint takes.
+How long they take, on the same machine with the store a file on its
+NVMe drive (a YMTC PC41Q 2 TB, ext4): a plain 6 GB write and fsync runs
+at 2.9 GB/s, the next at 0.8 GB/s, the drive's write cache full. 4 KiB
+objects from 8 h2load clients (`CLIENTS=8`), before the log comes round,
+burrow with this section's last revision (`checkpoint_last_us` in
+`/_stats`); ms is each checkpoint's start to its header synced, and in
+brackets its two syncs' share. The first sync takes the records written
+since the last checkpoint with it: at 12,000 a second and 60 s, some
+3 GB beside the table's.
+
+| store, interval | fill /s | table written | checkpoint ms (syncs) |
+|---|---:|---:|---:|
+| 64 GiB, 10 s (62,416 blocks, 244 MiB) | 1,000 | 26 to 28% | 144 to 160 (53 to 65) |
+|  | 4,000 | 67 to 73% | 307 to 363 (128 to 157) |
+|  | 12,000 | 95 to 98% | 325 to 599 (62 to 329) |
+| 800 GiB, 60 s (780,191 blocks, 3.0 GiB) | 1,000 | 14 to 14.5% | 817 to 1,143 (36 to 428) |
+|  | 5,000 | 50 to 55% | 2,172 to 2,499 (36 to 227) |
+|  | 12,000 | 86 to 92% | 3,256 to 24,181 (911 to 22,126) |
+
+The last checkpoint of each rate came after the fill had ended (the
+lowest shares). The 800 GiB store's table is about a 14 TB store's at 64K, and its 1,000
+a second wrote what the two-interval fit says with one change a write
+(14.5%). With 4 KiB objects a write changed 1.00 blocks, not the 1.05
+above. At 12,000 a second the syncs took up to 22 s of a 24 s
+checkpoint, the drive writing some 6 GB of table and records at a few
+hundred MB/s; the fill kept its rate meanwhile, and the next checkpoint
+waits its interval from the end of this one. The whole-table checkpoint
+the first after the open writes into the other area is not in the
+table.
