@@ -1387,11 +1387,17 @@ test "a stream is written in fragments, and read back after a restart; a hit on 
     defer t.stop();
     var mem: MemCache = .init(testing.allocator, testing.io, 1 << 20);
     defer mem.deinit();
+    // The writer is held before the rewrite is filed, so that it is still
+    // pending at `promote` (else the hit is refused).
+    var gate: Gate = .{};
+    t.store.hooks.after_write = .{ .ctx = &gate, .f = Gate.hook };
+    defer gate.open.store(true, .release);
     {
         const small = (try t.find("GET:http://small/1")).?;
         defer small.obj.release();
         try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
         t.promote("GET:http://small/1", small, &mem);
+        gate.open.store(true, .release);
         const in_mem = mem.get("GET:http://small/1").?;
         in_mem.release();
     }
@@ -2139,10 +2145,17 @@ test "a hit that queues a rewrite is promoted to memory" {
         try waitWritten(t, 1);
         const pos = t.store.entryPos("GET:http://hot").?;
         _ = try fillUntilNear(t, "GET:http://hot", pos, 1);
+        // The writer is held once the rewrite's record is written, before
+        // it is filed: a rewrite done before `promote` would leave the key
+        // changed since the hit, and the hit refused.
+        var gate: Gate = .{};
+        t.store.hooks.after_write = .{ .ctx = &gate, .f = Gate.hook };
+        defer gate.open.store(true, .release);
         const hit = (try t.find("GET:http://hot")).?;
         defer hit.obj.release();
         try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
         t.promote("GET:http://hot", hit, &mem);
+        gate.open.store(true, .release);
         const in_mem = mem.get("GET:http://hot");
         defer if (in_mem) |o| o.release();
         // Negative control: returned as read from the store, the hit is
