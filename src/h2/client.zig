@@ -65,6 +65,10 @@ pub const Options = struct {
     /// watchdog renews it while the parent acknowledges data.
     write_deadline: ?*Deadline = null,
     write_ms: u32 = 60_000,
+    /// A negative control: `awaitSettings` returns once the parent's
+    /// first SETTINGS is read, before it is applied (after a pause, so a
+    /// request opened then goes out under the defaults).
+    settle_before_apply: bool = false,
 };
 
 pub const Error = error{
@@ -309,7 +313,8 @@ pub const Conn = struct {
         c.mutex.unlock(c.io);
     }
 
-    /// Waits for the parent's first SETTINGS: whether it speaks HTTP/2.
+    /// Waits for the parent's first SETTINGS, applied: whether it speaks
+    /// HTTP/2.
     /// `error.Closed` if the connection ended first (`failure` says why).
     pub fn awaitSettings(c: *Conn) error{ Closed, Canceled }!void {
         c.mutex.lockUncancelable(c.io);
@@ -381,10 +386,13 @@ pub const Conn = struct {
             };
             if (first) {
                 first = false;
-                c.mutex.lockUncancelable(c.io);
-                c.settled = true;
-                c.cond.broadcast(c.io);
-                c.mutex.unlock(c.io);
+                if (c.options.settle_before_apply) {
+                    c.mutex.lockUncancelable(c.io);
+                    c.settled = true;
+                    c.cond.broadcast(c.io);
+                    c.mutex.unlock(c.io);
+                    c.io.sleep(.fromMilliseconds(200), .awake) catch {};
+                }
             }
             c.dispatch(f) catch |err| switch (err) {
                 error.ConnectionError => return,
@@ -488,6 +496,11 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         const old = c.peer.initial_window_size;
         c.peer.apply(s);
+        // `awaitSettings` returns once the first is applied, not read:
+        // what is sent after it keeps to the parent's limits. (Before them,
+        // §6.5.3 and §6.9.2 let a client go by the defaults; the parent
+        // must allow for that, but burrow waits so as not to rely on it.)
+        c.settled = true;
         c.encoder.setPeerLimit(c.peer.header_table_size);
         // §6.9.2: a new initial window changes every stream's by the
         // difference.
@@ -2086,6 +2099,26 @@ test "SETTINGS: the parent's stream limit and windows, a window changed mid-stre
     s2.close();
     tc.stream.shutdown(io, .both) catch {};
     try server.await(io);
+}
+
+test "awaitSettings returns with the parent's SETTINGS in effect" {
+    for ([_]bool{ false, true }) |control| {
+        const io = testing.io;
+        var listener = try loopback();
+        defer listener.deinit(io);
+        var tc: TestConn = .{ .io = io };
+        // The parent's SETTINGS: a window of 100 bytes.
+        var server = try rawOpen(&tc, &listener, .settings, .{ .settle_before_apply = control });
+        defer _ = server.cancel(io) catch {};
+        defer tc.close();
+        try tc.conn.awaitSettings();
+        tc.conn.mutex.lockUncancelable(io);
+        const window = tc.conn.peer.initial_window_size;
+        tc.conn.mutex.unlock(io);
+        // Negative control: settled before it is applied, the window is
+        // still the default.
+        try testing.expectEqual(@as(u32, if (control) 65535 else 100), window);
+    }
 }
 
 fn headOf(s: *Stream) Error!u16 {
