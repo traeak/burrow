@@ -142,7 +142,8 @@ read whole and checked before it is sent, and kept in memory if
 admission allows; one stored in fragments (`max_streamed_bytes`) is
 sent a fragment (1 MiB) at a time, each read whole and checked first,
 and a fragment that fails its check cuts the response short (the
-connection closed, or the h2 stream reset). `-avg-object` (default 64K) sizes the
+connection closed, or the h2 stream reset), unless it is the first one
+needed: then nothing has been sent, and the request is a miss. `-avg-object` (default 64K) sizes the
 index: a store holds at most SIZE / BYTES objects, oldest written going
 first. A request that invalidates a key (a POST, say) is answered once
 the store's record of that is written, so a crash does not undo it; a

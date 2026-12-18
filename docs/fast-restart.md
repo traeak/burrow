@@ -347,7 +347,8 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   overwritten is a miss, fetched from the parent. Not a hit in fragments
   (docs/index-size.md, step 7C): it is sent a fragment at a time, and a
   fragment the successor overwrites (`Overwritten`) cuts the response
-  short after the fragments before it, as a damaged one does.
+  short after the fragments before it, as a damaged one does; only the
+  first one the answer needs, read before the head, is a miss.
 - From `ready` on, what the old burrow stores (a keep, or the drop of
   an object no longer storable) is sent to the successor as a drop, as
   its invalidations are (step 1): after the freeze it no longer reaches

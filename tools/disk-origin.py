@@ -4,7 +4,9 @@
     disk-origin.py serve PORT LOG   serve /o/N, logging each request to LOG
     disk-origin.py body N           print /o/N's body
     disk-origin.py large N          print /l/N's body
-    disk-origin.py damage STORE N   flip a byte of /l/N's body in STORE, at 1.5 MiB
+    disk-origin.py damage STORE N [AT]
+                                    flip a byte of /l/N's body in STORE, at AT
+                                    (1.5 MiB; a multiple of 2 KiB)
 
 /o/N is a deterministic body of a length that depends on N, cacheable for
 an hour. /s/N is fresh for two seconds, with an ETag: a request with it in
@@ -157,9 +159,9 @@ def main():
         sys.stdout.buffer.write(large(int(sys.argv[2])))
         return
     if sys.argv[1] == "damage":
-        # In the second fragment (pieces of 1 MiB): the first is sent
-        # whole before the damage is found.
-        at = 1536 * 1024
+        # By default in the second fragment (pieces of 1 MiB): the first
+        # is sent whole before the damage is found.
+        at = int(sys.argv[4]) if 4 < len(sys.argv) else 1536 * 1024
         needle = large(int(sys.argv[3]))[at : at + 4096]
         with open(sys.argv[2], "r+b") as f:
             data = f.read()

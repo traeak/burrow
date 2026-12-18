@@ -10,7 +10,8 @@
 # taken and replayed from; an object too large for memory is streamed to
 # disk (docs/index-size.md, step 7B) and served from it a fragment at a
 # time (step 7C): whole, in ranges, to HEAD, a conditional and h2, cut
-# short where a fragment is damaged, and kept on disk through a 304.
+# short where a fragment is damaged (a miss if it is the first one
+# needed), and kept on disk through a 304.
 # Negative controls: restarted on an empty store, the same check fails;
 # both checkpoints damaged, the store starts over; and each 7B and 7C
 # section's own.
@@ -404,6 +405,76 @@ damage_check true
 echo "ok: a damaged fragment cuts the response short after the fragments before it, in HTTP/1.1 and h2"
 damage_check false
 echo "ok: control: bodies unchecked, the damaged byte is sent"
+
+# The first fragment an answer needs is read before its head is sent: if it
+# is damaged, the hit is a miss, fetched whole from the origin, and kept
+# again. /l/1 and /l/2 (over h2) damaged in their first fragment, as is
+# /r/6, stale (asked for whole, not validated); /l/3 in its second, where a
+# range of it starts (passed on to the origin, which ignores Range: a 200). A range of /l/1 past the damage still comes from
+# disk. Control (BURROW_TEST_NO_FIRST_READ): found only once the answer has
+# begun, each ends with nothing sent (curl: 52, an empty reply, the head
+# still buffered; 92 in h2).
+first_check() { # checked | control
+    streamed=8388608
+    "$burrow" -format-disk "$T/first-$1" 64M -avg-object 16K > /dev/null
+    write_config "$T/first-$1"
+    start
+    for p in l/1 l/2 l/3 r/6; do curl -sf -o /dev/null "http://127.0.0.1:$bport/$p"; done
+    i=0
+    until [ 4 -le "$(stat streams_written)" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: the four large objects were not streamed" >&2; exit 1; }
+        sleep 0.1
+    done
+    stop
+    for k in 1 2 6; do python3 "$here/disk-origin.py" damage "$T/first-$1" $k 524288; done
+    python3 "$here/disk-origin.py" damage "$T/first-$1" 3
+    for k in 1 2 3 6; do python3 "$here/disk-origin.py" large $k > "$T/want$k"; done
+    sleep 1.5 # /r/6 stale
+    if [ "$1" = control ]; then BURROW_TEST_NO_FIRST_READ=1 start; else start; fi
+    : > "$T/origin.log"
+    curl -sf -r 2097152-2097251 -o "$T/got" "http://127.0.0.1:$bport/l/1"
+    slice "$T/want1" 2097152 2097252 > "$T/want-r"
+    cmp -s "$T/got" "$T/want-r" || { echo "FAIL: a range of /l/1 past its damaged fragment differs" >&2; exit 1; }
+    [ ! -s "$T/origin.log" ] && [ "$(stat read_failures)" -eq 0 ] || { echo "FAIL: a range past the damaged fragment was not served from disk" >&2; exit 1; }
+    # curl makes no file for an empty reply: none is left from before.
+    rm -f "$T/got1" "$T/got2" "$T/got3" "$T/got6"
+    c1=0; curl -s -o "$T/got1" "http://127.0.0.1:$bport/l/1" || c1=$?
+    c2=0; curl -s --http2-prior-knowledge -o "$T/got2" "http://127.0.0.1:$bport/l/2" || c2=$?
+    c3=0; code=$(curl -s -r 1500000-1599999 -o "$T/got3" -w '%{http_code}' "http://127.0.0.1:$bport/l/3") || c3=$?
+    c6=0; curl -s -o "$T/got6" "http://127.0.0.1:$bport/r/6" || c6=$?
+    [ "$(stat read_failures)" -eq 4 ] || { echo "FAIL: $1: $(stat read_failures) read failure(s), not 4" >&2; exit 1; }
+    if [ "$1" = control ]; then
+        [ "$c1 $c2 $c3 $c6" = "52 92 52 52" ] || { echo "FAIL: control: curl ended with $c1 $c2 $c3 $c6, not 52 92 52 52" >&2; exit 1; }
+        for k in 1 2 3 6; do
+            [ ! -s "$T/got$k" ] || { echo "FAIL: control: bytes of $k's damaged fragment were sent" >&2; exit 1; }
+        done
+    else
+        [ "$c1 $c2 $c3 $c6 $code" = "0 0 0 0 200" ] || { echo "FAIL: first fragment damaged: curl ended with $c1 $c2 $c3 $c6, the range with $code" >&2; exit 1; }
+        for k in 1 2 3 6; do
+            cmp -s "$T/got$k" "$T/want$k" || { echo "FAIL: first fragment damaged: $k's answer differs" >&2; exit 1; }
+        done
+        for p in l/1 l/2 r/6; do
+            [ "$(grep -c "^GET /$p" "$T/origin.log")" -eq 1 ] && grep -q "^GET /$p$" "$T/origin.log" || { cat "$T/origin.log" >&2; echo "FAIL: /$p was not fetched whole, once" >&2; exit 1; }
+        done
+        [ "$(stat requests.disk_hit)" -eq 1 ] && [ "$(stat requests.miss)" -eq 4 ] || { echo "FAIL: $(stat requests.disk_hit) disk hit(s) and $(stat requests.miss) miss(es), not 1 and 4" >&2; exit 1; }
+        i=0
+        until [ 3 -le "$(stat streams_written)" ]; do
+            i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: what was fetched again was not streamed again" >&2; exit 1; }
+            sleep 0.1
+        done
+        curl -sf -o "$T/got1" "http://127.0.0.1:$bport/l/1"
+        cmp -s "$T/got1" "$T/want1" && [ "$(grep -c '^GET /l/1$' "$T/origin.log")" -eq 1 ] || { echo "FAIL: /l/1, fetched again, is not served from disk" >&2; exit 1; }
+    fi
+    stop
+    streamed=0
+}
+slice() { # file, from, to (exclusive): those bytes of it
+    python3 -c 'import sys; sys.stdout.buffer.write(open(sys.argv[1], "rb").read()[int(sys.argv[2]):int(sys.argv[3])])' "$1" "$2" "$3"
+}
+first_check checked
+echo "ok: a hit whose first fragment needed is damaged is a miss, fetched whole and kept again"
+first_check control
+echo "ok: control: not read first, each request gets no answer"
 
 # A large object revalidated (step 7C): the parent's 304 is answered from
 # the fragments, whose manifest is written again with the 304's fields;

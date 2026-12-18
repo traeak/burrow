@@ -654,9 +654,11 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      does not hold such a body: it goes when its first fragment is
      written over. Counters: `fragmented_hits` (in `hits`) and
      `fragmented_updates` (in `updates`).
-     What this leaves: the head goes out before the first fragment is
-     read, so a first fragment that fails is a 200 cut short, not a
-     miss fetched from the parent as a small object's failed read is; a
+     The first fragment an answer needs (a range's own) is read before
+     the head is sent, and before a stale object is validated
+     (`Request.readFirst`): if it fails, the hit is a miss, fetched
+     whole from the parent as after a small object's failed read.
+     What this leaves: a later fragment that fails cuts the response; a
      hit being sent when the writer reaches its first fragment is cut
      there (every fragment's read checks that one, and such hits are not
      written again); and each large hit being sent holds one fragment's
@@ -680,7 +682,11 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      origin asked again); a fragment damaged on disk sends the first
      fragment and then cuts the response short, curl's 18 in HTTP/1.1
      and 92 (stream reset) in h2 (control: `verify_bodies` false, each
-     sent whole with its one damaged byte); a large object revalidated
+     sent whole with its one damaged byte); the first fragment needed
+     damaged (whole, over h2, for a range, and stale), each is fetched
+     again and kept again, and a range past the damage still comes from
+     disk (control, `BURROW_TEST_NO_FIRST_READ`: each ends with
+     nothing sent); a large object revalidated
      is answered from its fragments and stays on disk, revalidated again
      after a restart and never fetched whole twice (control,
      `BURROW_TEST_NO_REMANIFEST`: dropped, fetched whole again); a Vary

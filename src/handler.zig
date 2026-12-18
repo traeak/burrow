@@ -27,6 +27,9 @@ const handover = @import("handover.zig");
 /// drops what a streamed response supersedes after the stream began as
 /// well, canceling it.
 pub var test_drop_after_stream: bool = false;
+/// Tests (tools/check-disk.sh): a negative control, a hit in fragments is
+/// answered without reading the first one it needs (`Request.readFirst`).
+pub var test_no_first_read: bool = false;
 
 pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
@@ -591,6 +594,15 @@ const Request = struct {
     origin_timeouts: rules_host.OriginTimeouts = .{},
     status_sent: u16 = 0,
     result: Result = .none,
+    /// The fragment last read of a hit in the disk tier's store
+    /// (`diskPiece`): the first one is read before the head is sent.
+    disk_piece: DiskPiece = .{},
+
+    const DiskPiece = struct {
+        buf: []u8 = &.{},
+        /// What `buf` holds, checked; null: nothing.
+        held: ?struct { tier: *const anyopaque, pos: u64, seq: u64, bytes: []const u8 } = null,
+    };
 
     /// Whether the connection stays open after the response being sent:
     /// decided as it starts, so a response sent once a shutdown has begun
@@ -651,6 +663,7 @@ const Request = struct {
 
     fn run(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
+        defer r.freeDiskPiece();
         // burrow is a reverse proxy and never tunnels (RFC 9110 §9.3.6):
         // 501, "not capable of supporting it for any resource" (§15.6.2).
         // The connection closes, since a client may already be sending
@@ -710,6 +723,10 @@ const Request = struct {
         if (try cache.lookup(r.arena, key, r.fields, &from_disk)) |obj| mem: {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
+            // In fragments, and the first one needed cannot be read: a
+            // miss, as a small object's failed read is. Before a stale
+            // one is validated too: a 304 would leave no body to send.
+            if (obj.on_disk) |od| if (!try r.readFirst(obj, od)) break :mem;
             const reuse = switch (rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic)) {
                 // RFC 5861 §3: served stale, while a task of its own
                 // validates it; or, where that cannot be done, validated
@@ -745,6 +762,7 @@ const Request = struct {
                         return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
                     }
                     r.result = .miss;
+                    r.freeDiskPiece();
                     return r.sendRelay(rule, rl, false);
                 },
             };
@@ -2178,6 +2196,8 @@ const Request = struct {
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
         if (obj.on_disk) |od| return r.sendContent(obj.stored(), .{ .disk = od }, age);
+        // Read for a stale hit that a whole response replaced.
+        r.freeDiskPiece();
         if (obj.fill != null and !obj.complete()) return r.sendContent(obj.stored(), .{ .filling = obj }, age);
         return r.sendContent(obj.stored(), .{ .memory = obj.body }, age);
     }
@@ -2353,13 +2373,12 @@ const Request = struct {
 
     /// Bytes `range` of a body in the disk tier's store, in fragments
     /// (docs/index-size.md, step 7C): each fragment the range touches read
-    /// whole and checked before any of it is sent. A read that fails after
-    /// the head is sent cuts the response short and closes the connection
-    /// (RFC 9112 §8); in h2 the stream is reset (RFC 9113 §8.1).
+    /// whole and checked before any of it is sent, the first before the
+    /// head was (`readFirst`). A read that fails after that cuts the
+    /// response short and closes the connection (RFC 9112 §8); in h2 the
+    /// stream is reset (RFC 9113 §8.1).
     fn writeFromDisk(r: *Request, bw: *Body, od: *const OnDisk, range: rfc.ByteRange) !void {
         if (range.end <= range.start) return;
-        const buf = r.h.gpa.alloc(u8, od.longestFragment()) catch return r.diskCut();
-        defer r.h.gpa.free(buf);
         var start: u64 = 0;
         for (od.frags, 0..) |f, i| {
             const end = start + f.len;
@@ -2367,12 +2386,64 @@ const Request = struct {
             start = end;
             if (end <= range.start) continue;
             if (range.end <= from) break;
-            const piece = od.readFragment(i, buf) catch return r.diskCut();
+            const piece = r.diskPiece(od, i) catch return r.diskCut();
             const lo: usize = @intCast(@max(from, range.start) - from);
             const hi: usize = @intCast(@min(end, range.end) - from);
             r.armWrite();
             try passOn(bw.writer(), piece[lo..hi]);
         }
+    }
+
+    /// Reads the first fragment the answer to this request needs of `obj`,
+    /// a hit in fragments, before its head is sent. False if it cannot be
+    /// read (damaged, or overwritten since the lookup): the hit is a miss.
+    /// An answer with no bytes of the body (HEAD, a 304, a 416) needs none.
+    fn readFirst(r: *Request, obj: *const CacheObj, od: *const OnDisk) !bool {
+        if (test_no_first_read or !std.mem.eql(u8, r.method, "GET")) return true;
+        const s = obj.stored();
+        if (rfc.notModified(r.method, r.fields, s)) return true;
+        const at = switch (try rfc.rangePlan(r.arena, r.method, r.fields, s, od.len)) {
+            .full => 0,
+            .unsatisfiable => return true,
+            .partial => |ranges| ranges[0].start,
+        };
+        var end: u64 = 0;
+        for (od.frags, 0..) |f, i| {
+            end += f.len;
+            if (end <= at) continue;
+            _ = r.diskPiece(od, i) catch |err| switch (err) {
+                error.DiskReadFailed => {
+                    r.freeDiskPiece();
+                    return false;
+                },
+                error.OutOfMemory => return err,
+            };
+            break;
+        }
+        return true;
+    }
+
+    /// Fragment `i` of `od`, read whole and checked: the one held, if it
+    /// is that one (by its position and seq, which no other has: a 304's
+    /// object has the fragments of the one it freshened).
+    fn diskPiece(r: *Request, od: *const OnDisk, i: usize) error{ OutOfMemory, DiskReadFailed }![]const u8 {
+        const p = &r.disk_piece;
+        const f = od.frags[i];
+        if (p.held) |h| if (h.tier == @as(*const anyopaque, od.tier) and h.pos == f.pos and h.seq == f.seq) return h.bytes;
+        p.held = null;
+        const need = od.longestFragment();
+        if (p.buf.len < need) {
+            r.freeDiskPiece();
+            p.buf = try r.h.gpa.alloc(u8, need);
+        }
+        const bytes = try od.readFragment(i, p.buf);
+        p.held = .{ .tier = od.tier, .pos = f.pos, .seq = f.seq, .bytes = bytes };
+        return bytes;
+    }
+
+    fn freeDiskPiece(r: *Request) void {
+        r.h.gpa.free(r.disk_piece.buf);
+        r.disk_piece = .{};
     }
 
     /// Bytes `range` of a shared body (`CacheObj.Fill.windowed`): from
