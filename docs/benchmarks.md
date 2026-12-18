@@ -371,6 +371,56 @@ both changes below, run one after the other (all scenarios, `--rounds
   end together rather than one after another (1 MiB h2s 13.2 ms against
   7.7; h2 9.7 against 8.6).
 
+## Table lookups in shared memory
+
+A store's table lives in a memfd (docs/index-size.md, step 6), in 4 KiB
+pages unless the system gives shared memory huge ones. What that costs a
+lookup, measured on strix-agent (2026-12-18, `tools/bench-table.zig`,
+src/disk/table.zig as at dcbae6e): the table alone, filled to the load it
+is sized for, random keys, each chosen by the result before it, on one
+thread. "After other work" is one lookup after 64 MiB of other memory has
+been read, so that the caches and the TLB hold none of the table. Medians
+of three runs, in ns; 3.3 GB is a 14 TB store's table at the default 64K.
+
+| Table | Memory | Hit | Miss | Put | Hit, after other work |
+| --- | --- | --- | --- | --- | --- |
+| 0.2 GB | memfd, 4 KiB pages | 185 | 191 | 247 | 570 |
+| | memfd, 2 MiB | 175 | 182 | 231 | 540 |
+| | anonymous, 4 KiB | 185 | 195 | 248 | 570 |
+| | anonymous, 2 MiB | 175 | 173 | 228 | 540 |
+| 0.8 GB | memfd, 4 KiB pages | 200 | 203 | 274 | 610 |
+| | memfd, 2 MiB | 188 | 187 | 266 | 570 |
+| | anonymous, 4 KiB | 207 | 204 | 267 | 580 |
+| | anonymous, 2 MiB | 198 | 199 | 263 | 600 |
+| 3.3 GB | memfd, 4 KiB pages | 214 | 219 | 281 | 590 |
+| | memfd, 2 MiB | 231 | 213 | 254 | 490 |
+| | anonymous, 4 KiB | 205 | 210 | 274 | 610 |
+| | anonymous, 2 MiB | 187 | 189 | 245 | 590 |
+| 8 GB | memfd, 4 KiB pages | 230 | 253 | 276 | 620 |
+| | memfd, 2 MiB | 216 | 221 | 278 | 500 |
+| | anonymous, 4 KiB | 220 | 256 | 291 | 640 |
+| | anonymous, 2 MiB | 191 | 191 | 255 | 530 |
+
+- **Shared memory itself costs nothing to speak of:** in 4 KiB pages the
+  memfd and anonymous memory differ by no more than runs of one do.
+- **Huge pages save tens of nanoseconds**, at most about 120 in any row,
+  where a hit's read from the drive takes tens of microseconds or more.
+  Nothing here calls for changing `shmem_enabled`.
+- **A bigger table is little slower:** 40 times the size, a quarter more.
+
+Not a quiet machine: another program used about one of its 32 CPUs in
+most runs, and runs of one row differ by up to 55 ns in the hit column
+(3.3 GB in 2 MiB pages: 182 to 237), so a gap of 10 to 20 ns in one row
+means little. Not measured: a table of 13 GB or more (too little memory
+free), a server with more than one memory node, and burrow itself with
+huge pages.
+
+`shmem_enabled` is `never` there and changing it needs root, so the
+2 MiB memfd was made with `MADV_COLLAPSE`, which works under `never` but
+only on a mapping aligned to 2 MiB. The address burrow's own `mmap` got
+was not, and the same call on it failed (`EINVAL`, both times tried).
+Whether `advise` would give burrow's mapping huge pages was not tried.
+
 ## Checkpoints under a fill
 
 `tools/bench-ckpt-fill.sh`: how much of the index's table a checkpoint

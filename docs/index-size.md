@@ -527,10 +527,10 @@ and the end-to-end checks run with `BURROW_IO=uring` and
    successor's load, 350 ms, and its checkpoint, 600 ms). A table's size
    is fixed by the format, so a full one costs the same; at a 40 GB table
    (14 TB at 4 KiB) that would be about 80 s without (extrapolated, not
-   measured), and no more than the mapping with. Not measured: lookups in shared memory. Shared memory
-   gets huge pages only where `shmem_enabled` allows them (`advise` or
-   `always`; it is `never` here, and anonymous memory was not
-   madvised either).
+   measured), and no more than the mapping with. Lookups in shared
+   memory cost about what they do in anonymous memory, and huge pages,
+   which shared memory gets only where `shmem_enabled` allows them,
+   save little (docs/benchmarks.md, "Table lookups in shared memory").
 7. **Streaming writes and fragments** for large objects, in three:
    - **7A, in the store** (built). Two record kinds (record version 2,
      superblock version 5: stores are formatted again). A `fragment`
