@@ -182,7 +182,9 @@ whole directory of a changed stripe.
   writes 14 to 17% of it, 10,000 a second 78 to 84%, 40,000 a second all
   of it but 0.2%. On a table that size a checkpoint took about 1 s at
   1,000 writes a second and up to 24 s at 12,000, most of it the sync
-  that takes the records with it (a consumer NVMe drive).
+  that takes the records with it (a consumer NVMe drive). Meanwhile hits
+  in memory are as fast as ever, but disk hits read from that drive took
+  some 50 ms (docs/benchmarks.md, "Latency during a checkpoint").
 
 ### The table in a memfd
 

@@ -4,6 +4,7 @@ GET /obj/SIZE/N      SIZE bytes, cacheable for an hour, with a strong ETag
 GET /nostore/SIZE/N  SIZE bytes, Cache-Control: no-store
 GET /rN/NAME.ts      1 KiB, as /obj/1024/: the path heavy-1k's rules match
 GET /count           how many object requests it has answered (text)
+POST, any path       204, so a cache drops what it has for the path
 
 Bodies are made once per size and reused. HTTP/1.1, kept alive.
 """
@@ -62,6 +63,11 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(b)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(204)
+        self.end_headers()
 
     def log_message(self, *a):
         pass

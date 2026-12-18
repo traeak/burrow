@@ -450,3 +450,53 @@ hundred MB/s; the fill kept its rate meanwhile, and the next checkpoint
 waits its interval from the end of this one. The whole-table checkpoint
 the first after the open writes into the other area is not in the
 table.
+
+### Latency during a checkpoint
+
+`tools/bench-ckpt-latency.py`: the same fill (4 KiB objects, 8 h2load
+clients, the 800 GiB store of 780,191 table blocks, 60 s intervals, the
+log not round), with a probe asking beside it for 200 hits in memory, 200
+disk hits from the page cache, 200 disk hits read from the drive and 100
+misses a second, and 20 POSTs a second to stored objects (each answered
+once the store's record of the invalidation is written). Every request is
+due at a set time and timed from it, so a stall counts in all it held up.
+The same machine and drive, burrow 95b63fe, ReleaseFast. The control is
+the fill at 12,000 a second with no checkpoint (an interval of 3600 s).
+"Sync" is a checkpoint's two syncs, "between" all but the checkpoints;
+the first checkpoint, which writes the area whole, is left out.
+
+`tools/bench-ckpt-latency.py W 800G 4K 60 270 12000`, and with
+`3600 150 12000`, `60 200 5000` and `60 200 1000`. p50 / p99 / max, ms:
+
+| fill /s, phase | memory | page cache | drive | miss | POST |
+|---|---:|---:|---:|---:|---:|
+| 12,000, no checkpoint | 0.11 / 0.91 / 15 | 0.13 / 0.90 / 65 | 0.18 / 1.95 / 118 | 0.20 / 1.21 / 8 | 0.23 / 1.29 / 8 |
+| 12,000, between | 0.11 / 0.17 / 42 | 0.13 / 0.33 / 119 | 0.20 / 95 / 198 | 0.21 / 0.39 / 87 | 0.24 / 0.46 / 87 |
+| 12,000, sync (1.4, 4.2, 2.7 s) | 0.11 / 0.16 / 1 | 0.12 / 74 / 123 | 3.0 / 114 / 129 | 0.20 / 0.40 / 1 | 0.23 / 0.42 / 10 |
+| 5,000, between | 0.11 / 0.45 / 1 | 0.13 / 0.21 / 1 | 0.19 / 94 / 195 | 0.19 / 0.33 / 6 | 0.21 / 0.46 / 1 |
+| 5,000, sync (5.3, 11.2 s) | 0.11 / 0.39 / 25 | 0.13 / 0.20 / 120 | 54 / 127 / 182 | 0.19 / 0.28 / 70 | 0.21 / 15 / 100 |
+| 1,000, between | 0.12 / 0.20 / 1 | 0.14 / 0.22 / 36 | 0.21 / 0.40 / 103 | 0.34 / 0.49 / 7 | 0.37 / 0.59 / 2 |
+| 1,000, sync (0.5, 0.3 s) | 0.11 / 0.30 / 1 | 0.13 / 0.21 / 1 | 0.47 / 2.6 / 4 | 0.33 / 0.57 / 1 | 0.36 / 0.45 / 1 |
+
+While a checkpoint copied and wrote its blocks, before its syncs, every
+kind's p99 was under 1.2 ms. No request failed, and none took over 0.2 s.
+
+What a long sync slows is reading the drive: in the 11.2 s one, half of
+the disk hits read from it took over 56 ms. It is the drive rather than
+the checkpoint: those are the seconds it writes at about 280 MB/s (its
+fast write cache used up, it seems), and the kernel's own writing of the
+log between checkpoints does the same (p50 49 to 54 ms, at that speed).
+The control, with no table to write beside the log, never fell to it.
+
+The checkpoint left out did more harm, to the store: writing its area
+whole, the first time the file has those blocks, it slowed the writer to
+about 2,000 records a second while it wrote (1,600 at the 5,000 fill).
+At 12,000 a second the queue reached its 64 MiB (`queue_bytes`) and 5,923
+objects were dropped, not kept on disk; at 5,000 it reached 29 MiB.
+Why was not looked into; no later checkpoint did it.
+
+Not a quiet machine: another program used about one CPU and read the
+drive now and then (399 to 712 reads a second in all between
+checkpoints, the probe's 200 disk hits a second among them). The control's p99s of about
+1 ms for hits in memory are likely its doing. No sync here was as long as
+the 22 s above.
