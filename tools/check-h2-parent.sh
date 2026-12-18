@@ -60,10 +60,10 @@ class H(http.server.BaseHTTPRequestHandler):
         p = self.path.strip("/").split("/")
         if p[0] == "len": self.out(200, [("Cache-Control", "no-store")], b"x" * int(p[1]))
         elif p[0] == "cached":
-            # Fresh for a second; then revalidated with its ETag.
+            # Fresh for three seconds; then revalidated with its ETag.
             tag = '"v1"'
-            if self.headers.get("If-None-Match") == tag: self.out(304, [("ETag", tag), ("Cache-Control", "max-age=1")])
-            else: self.out(200, [("ETag", tag), ("Cache-Control", "max-age=1")], b"cached body")
+            if self.headers.get("If-None-Match") == tag: self.out(304, [("ETag", tag), ("Cache-Control", "max-age=3")])
+            else: self.out(200, [("ETag", tag), ("Cache-Control", "max-age=3")], b"cached body")
         else: self.out(404, [], b"nope")
     do_HEAD = do_GET
     def do_POST(self):
@@ -164,10 +164,21 @@ expect "http2 over http (prior knowledge): $burst_n at once" "$(burst p.test $bu
 h2conns "http2 over http: a connection per thread at most" $pport
 get() { curl -s --max-time 5 -H "Host: $1" "http://127.0.0.1:$cport$2"; }
 expect "a cacheable response over h2" "$(get h.test /cached)" "cached body"
+# Ages count in whole seconds, so under max-age=1 a second ending between
+# these two requests made the next one stale already.
+hits=$(stat 's["requests"]["mem_hit"]')
 expect "then a hit" "$(get h.test /cached)" "cached body"
-sleep 1.5
-expect "then revalidated (304 over h2)" "$(get h.test /cached)" "cached body"
-expect "counted as revalidated" "$(stat 's["requests"]["mem_revalidated"]')" "1"
+expect "counted as a hit" "$(stat 's["requests"]["mem_hit"]')" "$((hits + 1))"
+# Asked until it has gone stale and one request revalidates it.
+revalidated=0; body="cached body"; i=0
+while [ "$revalidated" = 0 ] && [ "$body" = "cached body" ] && [ $i -lt 50 ]; do
+  sleep 0.2
+  body=$(get h.test /cached)
+  revalidated=$(stat 's["requests"]["mem_revalidated"]')
+  i=$((i + 1))
+done
+expect "then revalidated (304 over h2)" "$body" "cached body"
+expect "counted as revalidated" "$revalidated" "1"
 expect "a POST over h2" "$(curl -s --max-time 5 -H 'Host: p.test' --data-binary posted http://127.0.0.1:$cport/post)" "got posted"
 
 # --- idle HTTP/2 connections close; a parent's restart is ridden out ---
