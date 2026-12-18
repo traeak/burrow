@@ -252,7 +252,13 @@ be.
 On start: the newest checkpoint whose header, store id and blocks
 check, its table read whole and swept at its head (an entry of a record
 written after the head, dead there, is cleared before the head passes
-it again), then the records after its head. A record is taken only if its magic, store id and
+it again), then the records after its head. The header keeps the write
+limit too, where it was past a lap behind the head (`limit_ahead`):
+the records a torn write may have reached, dropped at a recovery, stay
+dead at the opens after it until the head passes them. Without it an
+open after a clean stop took them for live again; a record's header
+check caught most, but an object in fragments was served from a first
+fragment written over, and cut short at its CRC. A record is taken only if its magic, store id and
 CRCs check (the body's too, which replay reads) and its seq is the next
 one; it applies as the writer applied it, evicting what it overwrote.
 A header's lengths are not trusted before its CRC is checked: key and

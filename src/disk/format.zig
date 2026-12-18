@@ -226,10 +226,10 @@ pub const Superblock = struct {
 // ---------------------------------------------------------------- checkpoints
 
 pub const checkpoint_magic = "BCkp";
-/// Version 3: the table (docs/index-size.md, step 5C). burrow has never
-/// been deployed, so there is no reading an older version: such a store
-/// is formatted again.
-pub const checkpoint_version: u16 = 3;
+/// Version 3: the table (docs/index-size.md, step 5C); 4: the header's
+/// `limit_ahead`. burrow has never been deployed, so there is no reading
+/// an older version: such a store is formatted again.
+pub const checkpoint_version: u16 = 4;
 
 /// A checkpoint's header, at the start of its area (A or B). The table's
 /// buckets follow from the next block, as they are in memory, a block of
@@ -253,6 +253,11 @@ pub const Checkpoint = struct {
     /// position (docs/index-size.md) goes on from it, in whichever burrow
     /// opens the store next. The lap is `head_pos / logLen`.
     head_pos: u64 = 0,
+    /// How far the write limit was past a lap behind the head: records
+    /// a torn write may have reached, where replay stopped, are dead
+    /// (`Store.limit`), and stay so at the next open, until the head
+    /// passes them. At most a lap.
+    limit_ahead: u64 = 0,
 
     pub const DecodeError = error{ NotACheckpoint, UnknownVersion, BadCheckpoint };
 
@@ -265,6 +270,7 @@ pub const Checkpoint = struct {
         put(u64, out, 32, c.head);
         put(u64, out, 40, c.next_seq);
         put(u64, out, 48, c.buckets);
+        put(u64, out, 56, c.limit_ahead);
         put(u64, out, 64, c.head_pos);
         put(u32, out, checkpoint_header_len - 4, Crc.hash(out[0 .. checkpoint_header_len - 4]));
     }
@@ -285,6 +291,7 @@ pub const Checkpoint = struct {
             .next_seq = get(u64, b, 40),
             .buckets = get(u64, b, 48),
             .head_pos = get(u64, b, 64),
+            .limit_ahead = get(u64, b, 56),
         };
     }
 
@@ -529,7 +536,7 @@ test "superblock round trip, and what it refuses" {
 }
 
 test "checkpoint header round trip" {
-    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .buckets = 3, .head_pos = 5 << 40 };
+    const c: Checkpoint = .{ .store_id = @splat(9), .gen = 5, .head = 1 << 20, .next_seq = 77, .buckets = 3, .head_pos = 5 << 40, .limit_ahead = 3 * 4096 };
     var b: [checkpoint_header_len]u8 = undefined;
     c.encode(&b);
     try testing.expectEqual(c, try Checkpoint.decode(&b));

@@ -379,6 +379,10 @@ pub const Hooks = struct {
     replay_skip_seq: bool = false,
     /// Checkpoints are loaded without checking their blocks' CRCs.
     skip_checkpoint_check: bool = false,
+    /// An open takes the write limit a lap behind the checkpoint's head,
+    /// not where the checkpoint had it (a negative control: records a
+    /// torn write reached, dropped at the last recovery, come back).
+    forget_limit_ahead: bool = false,
     /// The writer passes the last checkpoint's head without writing one.
     no_forced_checkpoint: bool = false,
     /// Recovery goes on from the seq replay stopped at.
@@ -1267,7 +1271,7 @@ pub const Store = struct {
         // The head sits where its position says (`loadCheckpoint` refuses
         // one that does not).
         if (builtin.is_test) std.debug.assert((s.head - s.sb.log_start) % s.sb.logLen() == s.pos % s.sb.logLen());
-        return .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .buckets = s.table.buckets.len, .head_pos = s.pos };
+        return .{ .store_id = s.sb.store_id, .gen = s.ckpt_gen + 1, .head = s.head, .next_seq = s.next_seq, .buckets = s.table.buckets.len, .head_pos = s.pos, .limit_ahead = s.pos_limit.load(.acquire) -| (s.headPos() - s.sb.logLen()) };
     }
 
     /// The checkpoint at `at`, its table read into `table`, checked and
@@ -1283,6 +1287,7 @@ pub const Store = struct {
         // The head's position puts it where it is in the log (at the end
         // of the log is at its start, a lap on).
         if ((c.head - s.sb.log_start) % s.sb.logLen() != c.head_pos % s.sb.logLen()) return null;
+        if (s.sb.logLen() < c.limit_ahead) return null;
         if (c.buckets == 0) return c;
         const t = &s.table;
         if (c.buckets != t.buckets.len) return null;
@@ -1293,7 +1298,7 @@ pub const Store = struct {
         }
         // Checked and swept in parts, on `threads` threads.
         const head = s.posFrom(c) + 2 * s.sb.logLen();
-        var l: Loading = .{ .t = t, .gen = c.gen, .check = !s.hooks.skip_checkpoint_check, .sweep = !s.hooks.no_load_sweep, .head = head, .limit = head - s.sb.logLen(), .blocks = t.blockCount(), .parts = s.partsFor(t.blockCount()) };
+        var l: Loading = .{ .t = t, .gen = c.gen, .check = !s.hooks.skip_checkpoint_check, .sweep = !s.hooks.no_load_sweep, .head = head, .limit = head - s.sb.logLen() + s.limitAhead(c), .blocks = t.blockCount(), .parts = s.partsFor(t.blockCount()) };
         forEach(s.threads, l.parts, &l, Loading.part);
         if (l.bad.load(.monotonic)) {
             try s.clearTable();
@@ -1325,6 +1330,12 @@ pub const Store = struct {
             _ = l.used.fetchAdd(used, .monotonic);
         }
     };
+
+    /// How far past a lap behind its head checkpoint `c`'s write limit
+    /// was (unless the hook forgets it).
+    fn limitAhead(s: *const Store, c: format.Checkpoint) u64 {
+        return if (s.hooks.forget_limit_ahead) 0 else c.limit_ahead;
+    }
 
     /// An empty table in place of one that did not load.
     fn clearTable(s: *Store) !void {
@@ -1391,8 +1402,9 @@ pub const Store = struct {
         // Positions go on from the checkpoint's.
         s.pos = s.posFrom(c);
         s.ckpt_pos = s.pos;
-        // Every record the table holds is at most a lap behind the head.
-        s.pos_limit.store(s.headPos() - s.sb.logLen(), .release);
+        // Every record the table holds is at most a lap behind the head,
+        // and past where a torn write may have reached.
+        s.pos_limit.store(s.headPos() - s.sb.logLen() + s.limitAhead(c), .release);
         s.ckpt_gen = c.gen;
         s.recovery = .{ .gen = c.gen };
         try s.replay();
@@ -3615,6 +3627,58 @@ test "recovery negative controls: each check, removed, lets the crash show" {
     // Without the checkpoint before the head passes the last one's, replay
     // finds its start overwritten.
     try testing.expect(!(try crashRun(.{ .seed = 8, .points = &.{}, .checkpoints = false, .crash_pct = 1, .steps = 2000, .hooks = .{ .no_forced_checkpoint = true } })).agreed);
+}
+
+test "records a torn write reached stay dead after the next checkpoint and a clean restart" {
+    // An object in fragments, a lap old, its first fragment just ahead
+    // of the head; a write there torn by a crash; recovery drops the
+    // object. Negative control (`forget_limit_ahead`): the open after
+    // the next clean stop takes it for live, its first fragment written
+    // over.
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        t.store.close();
+        const hooks: Hooks = .{ .forget_limit_ahead = control };
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = hooks });
+        const gpa = testing.allocator;
+        const body = try gpa.alloc(u8, 3 * 8192);
+        defer gpa.free(body);
+        for (body, 0..) |*c, i| c.* = @truncate(i *% 7 + 1);
+        _ = try putStreamed(&t.store, "GET http://big", body, 8192, null);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const big = (try t.store.get(arena_state.allocator(), "GET http://big")).?;
+        try testing.expectEqual(3, big.frags.len);
+        const first = big.frags[0].pos;
+        const lap = t.store.sb.logLen();
+        var kb: [32]u8 = undefined;
+        var i: usize = 0;
+        while (t.store.headPos() + block < first + lap) : (i += 1) {
+            _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://fill/{d}", .{i % 50}), testMeta(200), "fill");
+        }
+        try testing.expect(t.store.lookup("GET http://big") != null);
+        // Torn half way through its 16 KiB body: past the first fragment's
+        // first block.
+        t.store.hooks.crash = .record_body;
+        try testing.expectError(error.Crashed, t.store.put("GET http://torn", testMeta(200), body[0 .. 16 * 1024]));
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = hooks });
+        try testing.expect(t.store.recovery.dropped_from < t.store.recovery.dropped_to);
+        try testing.expect(try t.store.get(arena_state.allocator(), "GET http://big") == null);
+        // A clean stop, after the open's checkpoint.
+        t.store.close();
+        t.store = try Store.open(gpa, testing.io, t.tmp.dir, "store", .{ .hooks = hooks });
+        try testing.expectEqual(0, t.store.recovery.replayed_bytes);
+        _ = arena_state.reset(.retain_capacity);
+        const found = try t.store.get(arena_state.allocator(), "GET http://big");
+        if (!control) {
+            try testing.expect(found == null);
+        } else {
+            var r = t.store.bodyReader(found.?);
+            try testing.expectError(error.BodyCorrupt, readAll(gpa, &r));
+        }
+    }
 }
 
 test "a checkpoint torn between two generations is refused" {
