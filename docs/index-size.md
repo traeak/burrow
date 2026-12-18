@@ -187,7 +187,8 @@ most half a lap. Storing larger objects needs:
   The list is a **manifest** written after the fragments (step 7A).
 
 This is its own step, after the table, and it decides what average
-object size the stores are formatted for.
+object size the stores are formatted for (measured below, "What
+`-avg-object` costs").
 
 ## Steps
 
@@ -661,6 +662,54 @@ and the end-to-end checks run with `BURROW_IO=uring` and
    7C: a 304 for an object in fragments writes a new manifest over the
    same fragments (not a drop), and `max_streamed_bytes` stays 0, off,
    by default.
+
+## What `-avg-object` costs
+
+Measured on strix-agent (2026-12-17; burrow 5476a6e, ReleaseFast, one
+NVMe drive, `tools/bench-avg-object.sh`). The table is a store's size
+divided by `-avg-object` entries at 15.2 B each (21 slots of 12 B in a
+256 B bucket, at most 80% full), held in memory and written whole at
+every checkpoint. A 14 TB store, a sparse file (the log empty: only the
+checkpoints are written), its table empty; medians of three runs:
+
+| `-avg-object` | table | checkpoint | load, warm | load, cold | cold start |
+|---|---|---|---|---|---|
+| 1M | 0.20 GB | 0.30 s | 0.11 s | 0.13 s | 0.33 s |
+| 256K | 0.81 GB | 1.06 s | 0.34 s | 0.55 s | 1.6 s |
+| 64K | 3.3 GB | 4.0 s | 1.45 s | 2.0 s | 5.3 s |
+| 16K | 13 GB | 9.1 s | 4.0 s | 6.2 s | 14.5 s |
+| 4K (16K's × 4, not run) | 52 GB | ~37 s | ~16 s | ~25 s | ~58 s |
+
+Checkpoint is a stop's time, SIGTERM to exit, nearly all of it the
+closing checkpoint. Load is the open's own (warm from the page cache,
+cold with the store's pages dropped), and cold start burrow's start to
+its tier open: the load, then the whole-table checkpoint every open
+writes (2.1 s of 64K's 5.3). 4K was not run: 52 GB of table and 104 GB
+of checkpoint areas did not fit beside what the host had running. The
+host was not idle (load 1 to 4; 16K's warm loads ranged from 3.6 to
+5.9 s).
+
+- **Full tables load slower, checkpoint the same.** A 128 GB store at
+  16K, 6 million objects in it (72% of its entries): load 65 ms
+  against 49 ms empty, checkpoint unchanged. The loads above are low
+  by about a third for a full store.
+- **Too large an `-avg-object` keeps fewer objects.** A store holds at
+  most its table's slots, 1.25 × size / `-avg-object` objects, however
+  much log is free. 400,000 objects of 4 KiB (8 KiB of log each: a
+  record is whole 4 KiB blocks) into 4 GB stores: formatted for 4K, all
+  kept (80% of the store); for 64K, 82,000 (16%); for 256K, 20,000
+  (4%). The sizes are assumed: production's are still to be measured.
+- **On the target hardware** (12 drives of 14 TB, 512 GB to 1 TB of
+  RAM): the tables take 39 GB at 64K, 156 GB at 16K, about 625 GB at
+  4K. And a checkpoint writes the whole table every
+  `checkpoint_interval_s` (60 s), changed or not: 4.7 TB a day a drive
+  at 64K (0.33 of a 14 TB drive's writes a day), 18.7 TB at 16K (more
+  than a drive rated for one write a day).
+
+So 64K stays the default, and writing the table at every checkpoint
+whole ("The checkpoint is the table": "a later step if that is not
+enough") is not enough at 64K or below: a checkpoint should write only
+the blocks that changed, or the interval grow with the table.
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the
 table.
