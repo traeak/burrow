@@ -39,6 +39,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
+tools/check-targets.sh             # request targets and Host: no client picks the parent
 tools/check-rules-keys.sh          # rules' cache keys without some parameters, and parent keys
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
@@ -517,6 +518,20 @@ with 400, never forwarded.
 
 `CONNECT` gets 501 and the connection is closed: burrow is a reverse proxy
 and does not tunnel.
+
+burrow asks only the parents its rules name, whatever a client sends. A
+request target may be a path (`/a?b`) or a whole URL (`http://host/a?b`,
+whose host then counts in place of the Host field's, RFC 9112 §3.2.2).
+Anything else, a Host field that is not a host and port, two of them, or
+none in HTTP/1.1 gets 400 and the connection is closed; a whole URL of
+another scheme than the connection's gets 421. A rule's `from` must be
+`http://` or `https://` and a host, with a port and path if any, and
+matches that host and port whole: `http://www.example.com` is not a match
+for `www.example.com.other.test`, nor for `www.example.com:8080` (a port
+that is the scheme's own may be given or left out, on either side). Past
+the host, `from` is a literal prefix. What follows it goes after the
+parent's URL, always as a path: a `/` is put between where neither has
+one.
 
 ## HTTPS parents
 

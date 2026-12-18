@@ -7,6 +7,7 @@ pub const chash = @import("chash.zig");
 pub const rendezvous = @import("rendezvous.zig");
 pub const config = @import("config.zig");
 pub const remap = @import("remap.zig");
+pub const target = @import("target.zig");
 pub const cacheobj = @import("cacheobj.zig");
 pub const memcache = @import("memcache.zig");
 pub const thread = @import("thread.zig");

@@ -11,6 +11,7 @@ const Body = exchange.Body;
 const Field = http.Field;
 const rfc = @import("rfc.zig");
 const remap = @import("remap.zig");
+const target_mod = @import("target.zig");
 const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
@@ -385,10 +386,14 @@ pub const Handler = struct {
         // response starts.
         var fields: std.ArrayList(Field) = .empty;
         var host: []const u8 = "";
+        var hosts: usize = 0;
         var it = ex.fields();
         while (it.next()) |f| {
             const copy: Field = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
-            if (std.ascii.eqlIgnoreCase(f.name, "Host") and host.len == 0) host = copy.value;
+            if (std.ascii.eqlIgnoreCase(f.name, "Host")) {
+                hosts += 1;
+                host = copy.value;
+            }
             if (std.ascii.eqlIgnoreCase(f.name, "X-Request-Id")) {
                 // The client's first id, if it is one that can be
                 // logged and passed on; any other is dropped.
@@ -402,9 +407,33 @@ pub const Handler = struct {
         if (r.request_id.len == 0) r.request_id = h.ids.take(try arena.create([access_log.Ids.len]u8));
         try fields.append(arena, .{ .name = "X-Request-Id", .value = r.request_id });
         r.fields = fields.items;
-        const target = try arena.dupe(u8, ex.target());
-        r.target = target;
-        r.from_uri = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
+        r.target = try arena.dupe(u8, ex.target());
+        // CONNECT's target is an authority, and no rule is for it (`run`).
+        if (!std.mem.eql(u8, r.method, "CONNECT")) {
+            // RFC 9112 §3.2: 400 for an HTTP/1.1 request without a Host
+            // field, or any with two or an invalid one. The connection
+            // closes: what else it carries is not to be trusted.
+            const asked = if (1 < hosts or (hosts == 0 and ex.needsHost()))
+                error.BadTarget
+            else
+                target_mod.resolve(arena, scheme, r.method, r.target, host);
+            if (asked) |u| {
+                r.target = u.target;
+                r.from_uri = u.url;
+                if (u.host) |h1| r.fields = try http.set(arena, r.fields, "Host", h1);
+            } else |err| {
+                r.keep_alive = false;
+                deadline.arm(.write, g.client_timeouts.write_ms);
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadTarget => try r.sendError(400),
+                    // RFC 9110 §15.5.20.
+                    error.Misdirected => try r.sendError(421),
+                }
+                return false;
+            }
+        }
+        const target = r.target;
         // The connection keeps its marks between requests: each response
         // starts from its own rule's, or none (no rule, the stats).
         const marked_rule = if (g.stats_path.len == 0 or !std.mem.eql(u8, pathOf(target), g.stats_path))
@@ -513,7 +542,10 @@ const Request = struct {
     /// first hook that runs.
     rules_req: ?*rules_host.Msg = null,
     rules_url: ?*rules_host.ClientUrl = null,
+    /// The path and query asked for (origin form, `target.Asked`); as
+    /// sent, for CONNECT or a target refused.
     target: []const u8 = "",
+    /// The whole URL asked for, as rules are matched (`target.Asked.url`).
     from_uri: []const u8 = "",
     fields: []const Field = &.{},
     body: ?[]const u8 = null,
@@ -1781,7 +1813,7 @@ const Request = struct {
     fn mappedUri(r: *Request, rule: *const remap.Rule, base: []const u8, keep_query: bool) ![]const u8 {
         _ = rule;
         var uri = switch (r.mapped) {
-            .suffix => |sfx| try std.mem.concat(r.arena, u8, &.{ base, sfx }),
+            .suffix => |sfx| try remap.join(r.arena, base, sfx),
             .path => |p| try std.mem.concat(r.arena, u8, &.{ originOf(base), p }),
         };
         if (!keep_query) {
@@ -1804,7 +1836,7 @@ const Request = struct {
             const m = try r.arena.create(rules_host.Msg);
             m.* = try .init(r.arena, r.fields, 0);
             const u = try r.arena.create(rules_host.ClientUrl);
-            const base = try std.mem.concat(r.arena, u8, &.{ rule.to[0].url, r.from_uri[rule.from.len..] });
+            const base = try remap.join(r.arena, rule.to[0].url, r.from_uri[rule.from.len..]);
             u.* = rules_host.ClientUrl.parse(base) orelse return error.BadRuleUrl;
             r.rules_req = m;
             r.rules_url = u;
@@ -1977,20 +2009,21 @@ const Request = struct {
         got.generated = true;
     }
 
-    /// The response to `url` for `setBodyFrom`, if a 200 with a body of
+    /// The response to `asked` for `setBodyFrom`, if a 200 with a body of
     /// at most `max_object_bytes`, the most burrow holds of a response in
     /// memory, from a parent of the remap rule it matches. Neither the
     /// cache nor that rule's rules take part, so a page under the same
     /// rules can't fetch itself; nor its throttler, which this request may
     /// hold.
-    fn fetchBodyFrom(r: *Request, url: []const u8) ?parent.Response {
+    fn fetchBodyFrom(r: *Request, asked: []const u8) ?parent.Response {
         const g = r.g;
+        const url = target_mod.normalize(r.arena, asked) catch return null;
         const rule = g.rules.find(url) orelse return null;
         const authority = url[(std.mem.indexOf(u8, url, "://") orelse return null) + 3 ..];
         const target = authority[std.mem.indexOfAny(u8, authority, "/?") orelse authority.len ..];
         const q = std.mem.indexOfScalar(u8, target, '?');
         const to = rule.parent(target[0 .. q orelse target.len], if (q) |i| target[i + 1 ..] else "", 0, rule.firstParent());
-        const uri = std.mem.concat(r.arena, u8, &.{ to.url, url[rule.from.len..] }) catch return null;
+        const uri = remap.join(r.arena, to.url, url[rule.from.len..]) catch return null;
         var opts = g.parent_options;
         opts.max_body = @intCast(@min(g.max_object_bytes, std.math.maxInt(usize)));
         opts.timeout_ms = to.timeout_ms;

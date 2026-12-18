@@ -9,6 +9,7 @@ const chash = @import("chash.zig");
 const config = @import("config.zig");
 const parent = @import("parent.zig");
 const rendezvous = @import("rendezvous.zig");
+const target = @import("target.zig");
 
 /// How a rule picks a request's parent: by hashing its URL on ATS's ring
 /// (`consistent_hash`: the parent ATS would pick) or by rendezvous
@@ -95,7 +96,7 @@ pub const Rule = struct {
     /// after `from`, without the query unless `query_string.cache` (as ATS
     /// keys on the URL after its own remap).
     pub fn cacheUrl(r: *const Rule, arena: std.mem.Allocator, from_uri: []const u8) ![]const u8 {
-        var uri = try std.mem.concat(arena, u8, &.{ r.to[0].url, from_uri[r.from.len..] });
+        var uri = try join(arena, r.to[0].url, from_uri[r.from.len..]);
         if (!r.query_string.cache) {
             if (std.mem.indexOfScalar(u8, uri, '?')) |i| uri = uri[0..i];
         }
@@ -153,7 +154,7 @@ pub const Rule = struct {
 
     /// The URI to request from `to`.
     pub fn parentUri(r: *const Rule, arena: std.mem.Allocator, to: *const To, from_uri: []const u8) ![]const u8 {
-        var uri = try std.mem.concat(arena, u8, &.{ to.url, from_uri[r.from.len..] });
+        var uri = try join(arena, to.url, from_uri[r.from.len..]);
         if (!r.query_string.remap) {
             if (std.mem.indexOfScalar(u8, uri, '?')) |i| uri = uri[0..i];
         }
@@ -176,9 +177,10 @@ pub const Rules = struct {
     stats_allow: []const Cidr = &.{},
     stats_deny: []const Cidr = &.{},
 
-    /// The first rule whose `from` prefixes `uri` (`scheme://host/path?q`).
+    /// The first rule whose `from` prefixes `uri` (`scheme://host/path?q`,
+    /// its host as `target.resolve` or `target.normalize` gives it).
     pub fn find(rs: *const Rules, uri: []const u8) ?*const Rule {
-        for (rs.rules) |*r| if (std.mem.startsWith(u8, uri, r.from)) return r;
+        for (rs.rules) |*r| if (prefixes(r.from, uri)) return r;
         return null;
     }
 
@@ -190,6 +192,32 @@ pub const Rules = struct {
         for (rs.rules) |*r| if (r.ring) |*ring| @constCast(ring).deinit(gpa);
     }
 };
+
+/// Whether `from` prefixes `uri`, its host and port whole: a `from` that
+/// ends with them (`http://a.test`) is no prefix of a longer name
+/// (`http://a.test.evil.test/`) or of another port (`http://a.test:81/`).
+/// What is left of `uri` would otherwise go on from the parent's host.
+fn prefixes(from: []const u8, uri: []const u8) bool {
+    if (!std.mem.startsWith(u8, uri, from)) return false;
+    if (from.len == uri.len or hasPath(from)) return true;
+    return uri[from.len] == '/' or uri[from.len] == '?';
+}
+
+/// Whether `url` goes on past its authority.
+fn hasPath(url: []const u8) bool {
+    const sep = std.mem.indexOf(u8, url, "://") orelse return false;
+    return std.mem.indexOfAny(u8, url[sep + 3 ..], "/?#") != null;
+}
+
+/// `base` (a `to` URL) with `rest`, what follows a rule's `from`, after
+/// it. The host stays `base`'s whatever `rest` is: where `base` ends
+/// with it and `rest` starts neither a path nor a query, a slash goes
+/// between (`from` `http://a/v1` or `http://a/`, asked for `/v1@b/` or
+/// `/@b/`).
+pub fn join(arena: std.mem.Allocator, base: []const u8, rest: []const u8) ![]const u8 {
+    const open = rest.len != 0 and rest[0] != '/' and rest[0] != '?' and !hasPath(base);
+    return std.mem.concat(arena, u8, &.{ base, if (open) "/" else "", rest });
+}
 
 fn allowedBy(allow: []const Cidr, deny: []const Cidr, ip: Ip) bool {
     for (deny) |n| if (n.contains(ip)) return false;
@@ -372,6 +400,10 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
         if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
         const ps = jr.parent_selection orelse j.parent_selection orelse
             return fail(diag, arena, "rule {s}: no parent_selection - must be set at the top level or in the rule", .{jr.name});
+        const from = target.normalize(arena, jr.from) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return fail(diag, arena, "rule {s}: from must be http:// or https://, a host, and a port and path if any: {s}", .{ jr.name, jr.from }),
+        };
         if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
         const range_miss = jr.range_miss orelse j.range_miss orelse .full;
         const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
@@ -398,7 +430,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
 
         r.* = .{
             .name = jr.name,
-            .from = jr.from,
+            .from = from,
             .certificate_file = jr.certificate_file,
             .certificate_key_file = jr.certificate_key_file,
             .connection_close = jr.connection_close,
@@ -554,6 +586,61 @@ test "rules" {
     try testing.expect(r.allowed(try Ip.parse("::1")));
     try testing.expect(rs.statsAllowed(try Ip.parse("127.0.0.1")));
     try testing.expect(!rs.statsAllowed(try Ip.parse("127.0.0.2")));
+}
+
+test "a rule's host is matched whole, and what follows from never changes the parent's" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, ar,
+        \\.{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin,
+        \\   .rules = .{
+        \\    .{ .name = "host", .from = "http://a.test", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .name = "slash", .from = "http://b.test/", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .name = "path", .from = "http://c.test/v1", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .name = "under", .from = "http://d.test/v1", .to = .{.{ .url = "http://p/base" }} },
+        \\    .{ .name = "port", .from = "http://e.test:80", .to = .{.{ .url = "http://p" }} },
+        \\} }
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    const found = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "http://a.test/x", "host", "http://p/x" },
+        .{ "http://a.test", "host", "http://p" },
+        .{ "http://b.test/x", "slash", "http://p/x" },
+        .{ "http://b.test/@evil.test/x", "slash", "http://p/@evil.test/x" },
+        .{ "http://c.test/v1/x", "path", "http://p/x" },
+        .{ "http://c.test/v1@evil.test/x", "path", "http://p/@evil.test/x" },
+        .{ "http://c.test/v1.evil.test/x", "path", "http://p/.evil.test/x" },
+        .{ "http://c.test/v1:81/x", "path", "http://p/:81/x" },
+        .{ "http://d.test/v1/x", "under", "http://p/base/x" },
+        .{ "http://d.test/v10", "under", "http://p/base0" },
+        .{ "http://e.test/x", "port", "http://p/x" },
+    };
+    for (found) |c| {
+        const r = rs.find(c[0]) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(c[1], r.name);
+        try testing.expectEqualStrings(c[2], try r.parentUri(ar, &r.to[0], c[0]));
+        try testing.expectEqualStrings(c[2], try r.cacheUrl(ar, c[0]));
+    }
+    for ([_][]const u8{ "http://a.test.evil.test/x", "http://a.test:81/x", "http://a.test@evil.test/x", "http://a.tests/", "http://a.test*", "https://a.test/x" }) |u|
+        try testing.expectEqual(null, rs.find(u));
+    // Negative control: put together as they are, the parent is another.
+    try testing.expectEqualStrings("http://p@evil.test/x", try std.mem.concat(ar, u8, &.{ "http://p", "http://c.test/v1@evil.test/x"["http://c.test/v1".len..] }));
+}
+
+test "a rule's from without a scheme and a host is refused, from ZON or JSON" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    for ([_][]const u8{ "", "a.test", "http://", "http:///x", "ftp://a.test", "http://u@a.test", "http://a.test:x" }) |from| {
+        const zon = try std.fmt.allocPrint(a.allocator(), ".{{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{{}}, .parent_selection = .round_robin, .rules = .{{.{{ .from = \"{s}\", .to = .{{.{{ .url = \"http://b\" }}}} }}}} }}", .{from});
+        const json = try std.fmt.allocPrint(a.allocator(), "{{ \"retry_num\": 0, \"timeout_ms\": 1, \"retry_codes\": [], \"parent_selection\": \"round_robin\", \"rules\": [{{ \"from\": \"{s}\", \"to\": [{{ \"url\": \"http://b\" }}] }}] }}", .{from});
+        for ([_]config.Format{ .zon, .json }, [_][]const u8{ zon, json }) |format, text| {
+            var diag: Diagnostic = .{};
+            try testing.expectError(error.InvalidRules, parseAs(testing.allocator, a.allocator(), format, text, &diag));
+            try testing.expect(std.mem.indexOf(u8, diag.message, "from must be") != null);
+        }
+    }
 }
 
 test "the example rules read the same in ZON and JSON" {

@@ -884,7 +884,9 @@ pub const Stream = struct {
         } else {
             if (scheme == null) return error.Malformed;
             const p = path orelse return error.Malformed;
+            // §8.3.1: a path from its slash on, or "*" for OPTIONS.
             if (p.len == 0) return error.Malformed;
+            if (p[0] != '/' and !(std.mem.eql(u8, p, "*") and std.mem.eql(u8, m, "OPTIONS"))) return error.Malformed;
             s.target = p;
         }
         // §8.3.1: the host comes from :authority, and a Host field that

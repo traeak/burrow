@@ -1,0 +1,174 @@
+#!/bin/sh
+# End-to-end check that a client cannot choose which server burrow asks
+# (src/target.zig, remap.join): a request target or Host that could be
+# read as another part of the parent's URL is refused (400), or asked of
+# the rule's own parent as a path. Two servers listen: the rules' parent,
+# and another one that only the rule "other" names. An answer from that
+# one to any other host's request is a problem. Also the absolute form a
+# client may send (RFC 9112 §3.2.2), and the Host field's rules (§3.2).
+#
+# usage: tools/check-targets.sh   (after `zig build`; needs python3, curl
+# with HTTP/2 and openssl. BURROW=path picks another binary; BURROW_IO is
+# passed on.)
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+burrow=${BURROW:-$here/../zig-out/bin/burrow}
+tmp=$(mktemp -d)
+port=18975  # plain HTTP
+sport=18976 # HTTPS
+oport=18977 # the rules' parent
+xport=18978 # the other server
+problems=0
+bpid=
+opid=
+cleanup() {
+  if [ -n "$bpid" ]; then kill "$bpid" 2>/dev/null || true; fi
+  if [ -n "$opid" ]; then kill "$opid" 2>/dev/null || true; fi
+  wait 2>/dev/null || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+ok() { echo "ok: $*"; }
+problem() {
+  echo "PROBLEM: $*"
+  problems=$((problems + 1))
+}
+expect() { # NAME GOT WANT
+  if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$3'"; fi
+}
+
+cd "$tmp"
+cat > servers.py <<'PY'
+# Answers "NAME PATH" on each port, "parent" on the first, "OTHER" on the second.
+import http.server, sys, threading
+def serve(port, name):
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def answer(self):
+            b = ("%s %s" % (name, self.path)).encode()
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            if self.command != "HEAD": self.wfile.write(b)
+        do_GET = do_OPTIONS = do_HEAD = answer
+        def log_message(self, *a): pass
+    http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+threading.Thread(target=serve, args=(int(sys.argv[1]), "parent"), daemon=True).start()
+serve(int(sys.argv[2]), "OTHER")
+PY
+cat > raw.py <<'PY'
+# raw.py PORT REQUEST: sends REQUEST as given (\r and \n unescaped) with an
+# empty line after it, and prints "STATUS BODY" ("closed" for no answer).
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
+s.settimeout(5)
+s.sendall(sys.argv[2].encode().decode("unicode_escape").encode("latin-1") + b"\r\nConnection: close\r\n\r\n")
+got = b""
+try:
+    while True:
+        b = s.recv(65536)
+        if not b: break
+        got += b
+except OSError: pass
+head, _, body = got.partition(b"\r\n\r\n")
+print(head.split()[1].decode() + " " + body.decode() if head else "closed")
+PY
+python3 -I servers.py $oport $xport &
+opid=$!
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=a.test -keyout key.pem -out cert.pem 2>/dev/null
+cat > remap.zon <<ZON
+.{
+    .retry_num = 0,
+    .timeout_ms = 5000,
+    .retry_codes = .{},
+    .parent_selection = .consistent_hash,
+    .rules = .{
+        .{ .name = "host", .from = "http://a.test", .query_string = .{ .remap = true, .cache = true }, .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "slash", .from = "http://b.test/", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "path", .from = "http://c.test/v1", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "named", .from = "http://d.test", .to = .{.{ .url = "http://127.0.0" }} },
+        .{ .name = "tls", .from = "https://a.test", .certificate_file = "$tmp/cert.pem", .certificate_key_file = "$tmp/key.pem", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "other", .from = "http://other.test", .to = .{.{ .url = "http://127.0.0.1:$xport" }} },
+    },
+}
+ZON
+cat > burrow.zon <<ZON
+.{
+    .port = $port,
+    .https_port = $sport,
+    .cert_file = "$tmp/cert.pem",
+    .key_file = "$tmp/key.pem",
+    .http2 = true,
+    .management_port = 0,
+    .remap_rules_file = "remap.zon",
+}
+ZON
+"$burrow" -cfg burrow.zon >> burrow.log 2>&1 &
+bpid=$!
+up=
+for _ in $(seq 50); do
+  if curl -s -o /dev/null "http://127.0.0.1:$port/" && curl -s -o /dev/null "http://127.0.0.1:$oport/" && curl -s -o /dev/null "http://127.0.0.1:$xport/"; then up=1; break; fi
+  sleep 0.1
+done
+if [ -z "$up" ]; then problem "burrow or the servers did not start"; cat burrow.log; exit 1; fi
+
+raw() { python3 -I raw.py $port "$1"; }
+ask() { raw "GET $2 HTTP/1.1\r\nHost: $1"; } # HOST TARGET
+h2() { # HOST TARGET
+  curl -s -m 5 --http2-prior-knowledge -H "Host: $1" --request-target "$2" -w ' %{http_code}' "http://127.0.0.1:$port/" || true
+}
+other="127.0.0.1:$xport"
+
+expect "a plain request" "$(ask a.test '/x?q=1')" "200 parent /x?q=1"
+# The control: an answer from the other server is seen as one.
+expect "control: a rule naming the other server gets its answer" "$(ask other.test /x)" "200 OTHER /x"
+
+# --- the target ---
+expect "target @other" "$(ask a.test "@$other/x")" "400 Bad Request"
+expect "target :y@other" "$(ask a.test ":y@$other/x")" "400 Bad Request"
+expect "target without a slash" "$(ask a.test x)" "400 Bad Request"
+expect "target .1:PORT, the rest of an address" "$(ask d.test ".1:$xport/x")" "400 Bad Request"
+expect "/@other is a path, after a from ending in a slash" "$(ask b.test "/@$other/x")" "200 parent /@$other/x"
+expect "/v1@other is a path, after a from ending in one" "$(ask c.test "/v1@$other/x")" "200 parent /@$other/x"
+expect "//other is a path" "$(ask a.test "//$other/x" | cut -c1-10)" "200 parent"
+
+# --- the Host field ---
+expect "Host a.test@other" "$(ask "a.test@$other" /x)" "400 Bad Request"
+expect "Host a.test:y@other" "$(ask "a.test:y@$other" /x)" "400 Bad Request"
+expect "Host going on from the rule's name" "$(ask a.test.evil.test /x)" "404 Not Found"
+expect "Host going on from the rule's name to an address" "$(ask "d.test.1:$xport" /x)" "404 Not Found"
+expect "Host with another port" "$(ask "a.test:$xport" /x)" "404 Not Found"
+expect "Host with the scheme's port" "$(ask a.test:80 /x)" "200 parent /x"
+expect "no Host, HTTP/1.1" "$(raw 'GET /x HTTP/1.1\r\nX-A: b')" "400 Bad Request"
+expect "no Host, HTTP/1.0" "$(raw 'GET /x HTTP/1.0\r\nX-A: b')" "404 Not Found"
+expect "two Hosts" "$(raw 'GET /x HTTP/1.1\r\nHost: a.test\r\nHost: a.test')" "400 Bad Request"
+
+# --- absolute form ---
+expect "absolute form" "$(ask a.test 'http://a.test/x?q=1')" "200 parent /x?q=1"
+expect "absolute form: its host, not the Host field's" "$(ask other.test http://a.test/x)" "200 parent /x"
+expect "absolute form without a path" "$(ask a.test http://a.test)" "200 parent /"
+expect "absolute form, as curl asks a proxy" "$(curl -s -m 5 -x "http://127.0.0.1:$port" http://a.test/x)" "parent /x"
+expect "absolute form, a host no rule names" "$(ask a.test "http://$other/x")" "404 Not Found"
+expect "absolute form, userinfo" "$(ask a.test "http://a.test@$other/x")" "400 Bad Request"
+expect "absolute form, https on a plain connection" "$(ask a.test https://a.test/x)" "421 Misdirected Request"
+expect "OPTIONS *" "$(raw 'OPTIONS * HTTP/1.1\r\nHost: a.test')" "404 Not Found"
+expect "CONNECT" "$(raw "CONNECT $other HTTP/1.1\r\nHost: $other")" "501 Not Implemented"
+
+# --- HTTP/2, and TLS ---
+expect "h2: a plain request" "$(h2 a.test /x)" "parent /x 200"
+expect "h2: :path @other, the stream reset" "$(h2 a.test "@$other/x")" " 000"
+expect "h2: :authority a.test@other" "$(h2 "a.test@$other" /x)" "Bad Request 400"
+expect "h2: /v1@other is a path" "$(h2 c.test "/v1@$other/x")" "parent /@$other/x 200"
+tls() { # TARGET
+  curl -s -k -m 5 --http1.1 --connect-to "a.test:443:127.0.0.1:$sport" --request-target "$1" -w ' %{http_code}' https://a.test/ || true
+}
+expect "TLS: a plain request" "$(tls /x)" "parent /x 200"
+expect "TLS: absolute form" "$(tls https://a.test/x)" "parent /x 200"
+expect "TLS: target @other" "$(tls "@$other/x")" "Bad Request 400"
+
+if grep -E 'panic|reached unreachable|Segmentation' burrow.log; then problem "burrow's log has a crash"; fi
+if [ $problems -ne 0 ]; then echo "$problems problem(s)"; exit 1; fi
+echo "all checks passed"

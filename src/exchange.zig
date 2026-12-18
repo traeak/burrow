@@ -35,6 +35,15 @@ pub const Exchange = union(enum) {
         };
     }
 
+    /// Whether the request must have a Host field (RFC 9112 §3.2): in
+    /// HTTP/1.1. HTTP/2 has `:authority` (RFC 9113 §8.3.1).
+    pub fn needsHost(x: *const Exchange) bool {
+        return switch (x.*) {
+            .h1 => |*e| e.request.head.version == .@"HTTP/1.1",
+            .h2 => false,
+        };
+    }
+
     /// The request's fields, in order. Their bytes last until a response
     /// starts.
     pub fn fields(x: *Exchange) FieldIterator {
