@@ -227,16 +227,22 @@ pub const Superblock = struct {
 
 pub const checkpoint_magic = "BCkp";
 /// Version 3: the table (docs/index-size.md, step 5C); 4: the header's
-/// `limit_ahead`. burrow has never been deployed, so there is no reading
-/// an older version: such a store is formatted again.
-pub const checkpoint_version: u16 = 4;
+/// `limit_ahead`; 5: each block stamped with the checkpoint that wrote
+/// it, a checkpoint writing only the blocks changed. burrow has never
+/// been deployed, so there is no reading an older version: such a store
+/// is formatted again.
+pub const checkpoint_version: u16 = 5;
 
 /// A checkpoint's header, at the start of its area (A or B). The table's
 /// buckets follow from the next block, as they are in memory, a block of
 /// them (`table.buckets_per_block`) to each CRC: the first bucket's
-/// `spare` holds the CRC of the generation and the block, that `spare`
-/// zero (`table.chunkCrc`), so a block of another checkpoint is refused.
-/// Written last, after the buckets are synced.
+/// `spare` holds the CRC of the block, that `spare` zero
+/// (`table.chunkCrc`), the second's and third's the generation of the
+/// checkpoint that wrote the block (`table.blockGen`). A checkpoint
+/// writes only the blocks changed since its area last had them, so its
+/// blocks are of its generation or older; one newer is of a checkpoint
+/// torn over this one, and refused. Written last, after the buckets are
+/// synced.
 pub const Checkpoint = struct {
     store_id: StoreId,
     /// +1 per checkpoint; the newest one that checks is used.

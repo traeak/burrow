@@ -883,6 +883,11 @@ pub const DiskTier = struct {
         /// The longest a checkpoint held the index lock at once (what a
         /// lookup can wait for one), in microseconds.
         checkpoint_longest_hold_us: u64,
+        /// Table blocks (4 KiB) checkpoints wrote: only those changed
+        /// since the area last had them. And checkpoints not written,
+        /// nothing having changed since the last.
+        checkpoint_blocks: u64,
+        checkpoints_skipped: u64,
         removed: u64,
         /// What the store's index takes in memory: its table's mapping
         /// (`Store.memory`; docs/index-size.md), and the entries it
@@ -926,6 +931,8 @@ pub const DiskTier = struct {
             .checkpoint_errors = c.checkpoint_errors.load(.monotonic),
             .forced_checkpoints = t.store.forced_checkpoints.load(.monotonic),
             .checkpoint_longest_hold_us = t.store.ckpt_longest_hold_us.load(.monotonic),
+            .checkpoint_blocks = t.store.ckpt_blocks_written.load(.monotonic),
+            .checkpoints_skipped = t.store.ckpt_skipped.load(.monotonic),
             .removed = c.removed.load(.monotonic),
             .table_bytes = mem.table_bytes,
             .table_refused = t.store.refused.load(.monotonic),

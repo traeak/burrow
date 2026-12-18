@@ -150,12 +150,32 @@ whole directory of a changed stripe.
   clears as written after the head) is not filed again: a miss (step
   5C). The crash tests allow for such losses only where a write raced
   the copy.
-- Written only when changed, and throttled, as ATS's sync (not built:
-  step 5C writes the whole table every `checkpoint_interval_s`). Even at 12 B
-  a full table is about 40 GB a 14 TB store at 4 KiB: the interval and
-  the replay it costs are set by the store's size, not a fixed 60 s;
-  writing only the chunks changed since the last checkpoint is a later
-  step if that is not enough.
+- Written only where changed (built after step 7, below "What
+  `-avg-object` costs"). Each area, A and B, has a bit a table block (4
+  KiB, 16 buckets) for a block changed since that area last had it
+  written: every change of a slot (a put, a take, the sweep, a dead
+  entry cleared by a find) sets the block's bit for both, under the
+  lock. A checkpoint copies only its area's blocks with the bit set,
+  clearing the bit in the same hold of the lock, and writes them in
+  runs. Every block written carries the generation of the checkpoint
+  that wrote it (in its second and third buckets' spare words), under
+  its CRC: an area's blocks are of its header's generation or older,
+  and one newer is of a later checkpoint torn over it, so the area is
+  refused and the open takes the other. After an open, and in a
+  successor that took the table, both areas are all to be written: what
+  they hold is not known until a checkpoint has written all of one. A
+  checkpoint that fails leaves its whole area to be written again. One
+  with nothing changed since the last (no change of a slot, the head
+  and next seq where they were) is not written at all. What this does
+  not catch: a block write the drive acknowledged and lost leaves the
+  block an older checkpoint wrote, whose generation and CRC check; a
+  whole-table checkpoint rewrote it a minute later.
+- The interval is still the store's choice, not a fixed 60 s: a block
+  changed is written, however little changed in it, so a checkpoint
+  writes about 1 − e^(−n/B) of the table's B blocks after n changes
+  (n writes, each its own bucket, and the sweep's). At 64K, a 14 TB
+  store's table is 795,000 blocks: 60 s of 1,000 writes a second writes
+  7% of it, of 10,000 a second 53%, of 40,000 a second 95%.
 
 ### The table in a memfd
 
@@ -710,6 +730,14 @@ So 64K stays the default, and writing the table at every checkpoint
 whole ("The checkpoint is the table": "a later step if that is not
 enough") is not enough at 64K or below: a checkpoint should write only
 the blocks that changed, or the interval grow with the table.
+
+Built since: a checkpoint writes only the blocks changed since its area
+last had them, and none at all if nothing changed ("The checkpoint is
+the table"). An idle store's checkpoints write nothing; a loaded one's
+write the share of blocks its writes reached, which at a full store's
+write rate is most of the table still: there the interval is what
+bounds the cost. The open's checkpoint, and the first into the other
+area, are still whole.
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the
 table.

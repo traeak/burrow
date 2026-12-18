@@ -423,7 +423,11 @@ To shorten the replay:
 
 - At 3 to 5 µs a record, the replay is a second or two, less than the
   open itself. Steps 1 to 3 come first.
-- If it still matters: **checkpoints written as deltas.** A checkpoint
+- If it still matters: **checkpoints written as deltas.** (Built
+  otherwise, docs/index-size.md, "The checkpoint is the table": the
+  table's checkpoint writes only the blocks changed since its area last
+  had them, in place, and no deltas to replay. What follows was the
+  plan for the old index.) A checkpoint
   writes the whole index (780 MB at 16 million entries), so it cannot
   run every few seconds. A delta records only the entries added and
   removed since the last checkpoint, so it is small and can be written

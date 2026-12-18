@@ -81,14 +81,11 @@ comptime {
 /// table is a whole number of them.
 pub const buckets_per_block: usize = @intCast(block / @sizeOf(Bucket));
 
-/// The CRC of a block of buckets in checkpoint `gen`: the generation,
-/// then the buckets, the first one's `spare` (where the CRC is kept on
-/// disk) taken as zero. A block of another checkpoint does not check.
-pub fn chunkCrc(gen: u64, chunk: *const [buckets_per_block]Bucket) u32 {
+/// The CRC of a block of buckets as a checkpoint holds it: the buckets,
+/// the first one's `spare` (where the CRC is kept) taken as zero, its
+/// generation (`blockGen`) among them.
+pub fn chunkCrc(chunk: *const [buckets_per_block]Bucket) u32 {
     var c = Crc.init();
-    var g: [8]u8 = undefined;
-    std.mem.writeInt(u64, &g, gen, .little);
-    c.update(&g);
     const bytes = std.mem.asBytes(chunk);
     c.update(bytes[0..252]);
     c.update(&[_]u8{ 0, 0, 0, 0 });
@@ -96,15 +93,21 @@ pub fn chunkCrc(gen: u64, chunk: *const [buckets_per_block]Bucket) u32 {
     return c.final();
 }
 
-/// Puts each block's CRC in its first bucket's `spare` (a copy of the
-/// table, to be written in checkpoint `gen`).
-pub fn seal(gen: u64, buckets: []Bucket) void {
-    std.debug.assert(buckets.len % buckets_per_block == 0);
-    var i: usize = 0;
-    while (i < buckets.len) : (i += buckets_per_block) {
-        const chunk = buckets[i..][0..buckets_per_block];
-        chunk[0].spare = chunkCrc(gen, chunk);
-    }
+/// The checkpoint a block was written in, kept in its second and third
+/// buckets' `spare`: a checkpoint writes only the blocks changed since
+/// its area last had them (docs/index-size.md, "The checkpoint is the
+/// table"), so its blocks are of its generation or older ones. One newer
+/// than its header's is of a checkpoint torn over it.
+pub fn blockGen(chunk: *const [buckets_per_block]Bucket) u64 {
+    return @as(u64, chunk[2].spare) << 32 | chunk[1].spare;
+}
+
+/// Stamps a block copied for checkpoint `gen`: its generation, then its
+/// CRC.
+pub fn stamp(gen: u64, chunk: *[buckets_per_block]Bucket) void {
+    chunk[1].spare = @truncate(gen);
+    chunk[2].spare = @truncate(gen >> 32);
+    chunk[0].spare = chunkCrc(chunk);
 }
 
 const Field = struct { shift: u7, len: u7 };
@@ -180,6 +183,16 @@ pub const Table = struct {
     /// sweep clears it): about the entries, for stats.
     used: usize = 0,
     hooks: Hooks = .{},
+    /// The blocks changed since each checkpoint area last had them written
+    /// (docs/index-size.md, "The checkpoint is the table"): a bit a block,
+    /// for area A ([0]) and B ([1]). Every change of a slot sets both
+    /// (under the store's lock); a checkpoint clears its area's bit as it
+    /// copies the block. All set at first: what an area holds is not known
+    /// until a checkpoint has written all of it.
+    dirty: [2]std.DynamicBitSetUnmanaged = .{ .{}, .{} },
+    /// Changes of a slot so far: a checkpoint with none since the last
+    /// one, and the head where it was, is not written.
+    changes: u64 = 0,
 
     pub const Hooks = struct {
         /// A full bucket gives up its newest live entry, not its oldest (a
@@ -188,6 +201,12 @@ pub const Table = struct {
         /// No sweep (a negative control): dead entries stay until a full
         /// bucket gives them up.
         no_sweep: bool = false,
+        /// Changes mark no block (`dirty`; a negative control): a
+        /// checkpoint writes only blocks an earlier one missed.
+        no_mark: bool = false,
+        /// The sweep's clears mark no block (a negative control): an
+        /// area keeps a dead entry until its lap comes round again.
+        no_mark_sweep: bool = false,
     };
 
     /// `BadEntry`: an offset that is no record's (outside the log, or
@@ -221,7 +240,7 @@ pub const Table = struct {
         }
         const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
         if (linux.errno(addr) != .SUCCESS) return error.OutOfMemory;
-        return at(addr, null, n, log_start, log_len);
+        return at(addr, null, n, log_start, log_len) orelse error.OutOfMemory;
     }
 
     /// The table of `n` buckets in the memfd `fd` (another burrow's,
@@ -247,12 +266,35 @@ pub const Table = struct {
         return at(addr, fd, n, log_start, log_len);
     }
 
-    fn at(addr: usize, fd: ?linux.fd_t, n: u64, log_start: u64, log_len: u64) Table {
+    fn at(addr: usize, fd: ?linux.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
         const p: [*]Bucket = @ptrFromInt(addr + page_len);
-        return .{ .buckets = p[0..n], .fd = fd, .page = @ptrFromInt(addr), .log_start = log_start, .log_len = log_len };
+        var t: Table = .{ .buckets = p[0..n], .fd = fd, .page = @ptrFromInt(addr), .log_start = log_start, .log_len = log_len };
+        const blocks: usize = @intCast((n + buckets_per_block - 1) / buckets_per_block);
+        for (&t.dirty, 0..) |*d, i| d.* = std.DynamicBitSetUnmanaged.initFull(std.heap.page_allocator, blocks) catch {
+            for (t.dirty[0..i]) |*e| e.deinit(std.heap.page_allocator);
+            _ = linux.munmap(@ptrFromInt(addr), mappedLen(n));
+            return null;
+        };
+        return t;
+    }
+
+    /// Notes that `b` changed: its block is to be written to both
+    /// checkpoint areas.
+    fn changed(t: *Table, b: *const Bucket) void {
+        t.changes += 1;
+        if (t.hooks.no_mark) return;
+        const i = (@intFromPtr(b) - @intFromPtr(t.buckets.ptr)) / @sizeOf(Bucket) / buckets_per_block;
+        t.dirty[0].set(i);
+        t.dirty[1].set(i);
+    }
+
+    /// Every block to be written to both areas, as after an open.
+    pub fn allDirty(t: *Table) void {
+        for (&t.dirty) |*d| d.setRangeValue(.{ .start = 0, .end = d.bit_length }, true);
     }
 
     pub fn deinit(t: *Table) void {
+        for (&t.dirty) |*d| d.deinit(std.heap.page_allocator);
         _ = linux.munmap(@ptrCast(t.page), mappedLen(t.buckets.len));
         if (t.fd) |fd| _ = linux.close(fd);
         t.* = undefined;
@@ -310,6 +352,7 @@ pub const Table = struct {
             if (e.pos < limit) {
                 s.* = .{};
                 t.used -= 1;
+                t.changed(b);
                 return null;
             }
             return e;
@@ -349,6 +392,7 @@ pub const Table = struct {
             const e = t.decode(s.*, head);
             if (s.get(f_tag) == tag) {
                 s.* = slot;
+                t.changed(b);
                 return .{ .how = .replaced, .old = if (limit <= e.pos) e else null };
             }
             if (e.pos < limit) {
@@ -361,6 +405,7 @@ pub const Table = struct {
                 pick_pos = e.pos;
             }
         }
+        t.changed(b);
         if (free) |s| {
             s.* = slot;
             t.used += 1;
@@ -386,6 +431,7 @@ pub const Table = struct {
             const e = t.decode(s.*, head);
             s.* = .{};
             t.used -= 1;
+            t.changed(b);
             return if (limit <= e.pos) e else null;
         }
         return null;
@@ -401,7 +447,10 @@ pub const Table = struct {
         const to = t.sweptAt(head);
         var cleared: usize = 0;
         while (t.swept != to) {
-            cleared += t.sweepBucket(&t.buckets[t.swept], head, limit);
+            const b = &t.buckets[t.swept];
+            const c = t.sweepBucket(b, head, limit);
+            if (c != 0 and !t.hooks.no_mark_sweep) t.changed(b);
+            cleared += c;
             t.swept += 1;
             if (t.swept == n) t.swept = 0;
         }
@@ -436,6 +485,7 @@ pub const Table = struct {
             if (live and keep(ctx, @intCast(s.get(f_tag)))) continue;
             s.* = .{};
             t.used -= 1;
+            t.changed(b);
             cleared += @intFromBool(live);
         };
         return cleared;
@@ -447,8 +497,8 @@ pub const Table = struct {
     }
 
     /// Blocks `[from, to)` of a table just read from checkpoint `gen`:
-    /// each checked against its CRC (unless `check` is off), its CRC
-    /// cleared, and (with `sweep`) its dead entries cleared, the head at
+    /// each checked against its CRC, and its generation (`blockGen`) no
+    /// newer than `gen` (unless `check` is off), those cleared, and (with `sweep`) its dead entries cleared, the head at
     /// `head`: an entry copied after the checkpoint's head, of a record
     /// written since, decodes as a lap or more behind it, and replay puts
     /// it back if it reaches the record. The slots used, or null if a
@@ -457,8 +507,9 @@ pub const Table = struct {
         var used: usize = 0;
         for (from..to) |k| {
             const chunk = t.buckets[k * buckets_per_block ..][0..buckets_per_block];
-            if (check and chunk[0].spare != chunkCrc(gen, chunk)) return null;
-            chunk[0].spare = 0;
+            const g = blockGen(chunk);
+            if (check and (g == 0 or gen < g or chunk[0].spare != chunkCrc(chunk))) return null;
+            for (chunk[0..3]) |*b| b.spare = 0;
             for (chunk) |*b| {
                 if (sweep) _ = t.sweepBucket(b, head, limit);
                 for (b.slots) |s| used += @intFromBool(s.used());
@@ -729,7 +780,7 @@ fn usedSlots(t: *const Table) usize {
     return n;
 }
 
-test "a block of buckets checks only in its checkpoint's generation" {
+test "a block of buckets checks under its checkpoint's generation or a later one, not an earlier one" {
     const log_start = 3 * block;
     const lap = 1000 * block;
     var t = try Table.initBuckets(2 * buckets_per_block, log_start, lap);
@@ -744,18 +795,23 @@ test "a block of buckets checks only in its checkpoint's generation" {
     var back = try Table.initBuckets(t.buckets.len, log_start, lap);
     defer back.deinit();
     @memcpy(copy, t.buckets);
-    seal(7, copy);
-    // Read back in its generation: every block checks, its CRC cleared.
+    stamp(7, copy[0..buckets_per_block]);
+    stamp(7, copy[buckets_per_block..][0..buckets_per_block]);
+    // Read back in its generation: every block checks, its CRC and
+    // generation cleared.
     @memcpy(back.buckets, copy);
     try testing.expectEqual(usedSlots(&t), back.loadPart(7, true, false, 0, 2, head, head - lap).?);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(t.buckets), std.mem.sliceAsBytes(back.buckets));
-    // In another, the blocks do not.
+    // Under a later checkpoint's header too: a block unchanged since.
     @memcpy(back.buckets, copy);
-    try testing.expectEqual(null, back.loadPart(8, true, false, 0, 2, head, head - lap));
+    try testing.expect(back.loadPart(9, true, false, 0, 2, head, head - lap) != null);
+    // Not under an earlier one's: written over it by a checkpoint torn.
+    @memcpy(back.buckets, copy);
+    try testing.expectEqual(null, back.loadPart(6, true, false, 0, 2, head, head - lap));
     // Nor one changed by a bit.
     @memcpy(back.buckets, copy);
     back.buckets[buckets_per_block + 3].slots[0].w[1] ^= 1;
     try testing.expectEqual(null, back.loadPart(7, true, false, 1, 2, head, head - lap));
     // Negative control: unchecked, both pass.
-    try testing.expect(back.loadPart(8, false, false, 0, 2, head, head - lap) != null);
+    try testing.expect(back.loadPart(6, false, false, 0, 2, head, head - lap) != null);
 }

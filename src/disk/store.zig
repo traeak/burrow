@@ -383,12 +383,22 @@ pub const Hooks = struct {
     /// not where the checkpoint had it (a negative control: records a
     /// torn write reached, dropped at the last recovery, come back).
     forget_limit_ahead: bool = false,
+    /// A checkpoint is skipped with the write limit moved since the last,
+    /// if nothing else moved (a negative control: the limit a failed write
+    /// raised is not kept).
+    ckpt_skip_ignores_limit: bool = false,
+    /// A checkpoint that fails leaves its area's blocks taken unmarked (a
+    /// negative control): those it did not write stay as they were.
+    ckpt_no_remark: bool = false,
+    /// The table's own (`Table.Hooks`), given to every table the store
+    /// makes.
+    table: Table.Hooks = .{},
     /// The writer passes the last checkpoint's head without writing one.
     no_forced_checkpoint: bool = false,
     /// Recovery goes on from the seq replay stopped at.
     no_seq_gap: bool = false,
-    /// A checkpoint copies this many buckets per hold of `lock` (0: a
-    /// write's worth, `ckpt_write_buckets`).
+    /// A checkpoint copies this many buckets per hold of `lock`, in whole
+    /// blocks, at least one (0: a write's worth, `ckpt_write_buckets`).
     ckpt_hold_buckets: usize = 0,
     /// Called between a checkpoint's holds of `lock`, `lock` not held
     /// (tests).
@@ -617,6 +627,15 @@ pub const Store = struct {
     ckpt_buf: ?[]align(block) u8 = null,
     /// The longest a checkpoint has held `lock` at once, in microseconds.
     ckpt_longest_hold_us: std.atomic.Value(u64) = .init(0),
+    /// Table blocks checkpoints wrote (each only the blocks changed since
+    /// its area last had them), and checkpoints not written, nothing
+    /// having changed since the last one.
+    ckpt_blocks_written: std.atomic.Value(u64) = .init(0),
+    ckpt_skipped: std.atomic.Value(u64) = .init(0),
+    /// What the last checkpoint this store wrote held: the table's
+    /// `changes`, the head's position, the next seq and the write limit.
+    /// Null until one is written.
+    ckpt_last: ?struct { changes: u64, pos: u64, next_seq: u64, limit_ahead: u64 } = null,
     recovery: Recovery = .{},
     /// What the store's set last ran with (`writeSetState`).
     set: format.SetState = .{},
@@ -670,6 +689,7 @@ pub const Store = struct {
         if (table_fd) |fd| _ = std.os.linux.close(fd);
         table_fd = null;
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .publish_limit = opts.publish_limit, .threads = @max(1, opts.threads), .table = table };
+        s.table.hooks = opts.hooks.table;
         errdefer s.freeMemory();
         if (seal) |c| try s.goOn(c) else try s.recover();
         s.publish(s.pos_limit.load(.acquire));
@@ -1213,39 +1233,91 @@ pub const Store = struct {
         if (s.ckpt_buf == null) s.ckpt_buf = try s.gpa.alignedAlloc(u8, .fromByteUnits(block), per_write * @sizeOf(table_mod.Bucket));
         const buf: []table_mod.Bucket = @alignCast(std.mem.bytesAsSlice(table_mod.Bucket, s.ckpt_buf.?));
         var c: format.Checkpoint = undefined;
+        var changes: u64 = undefined;
         {
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
             c = s.checkpointHeader();
+            changes = s.table.changes;
+            // Nothing changed since the last checkpoint (no record, no
+            // change of the table): it stands.
+            if (s.ckpt_last) |l| if (l.changes == changes and l.pos == c.head_pos and l.next_seq == c.next_seq and
+                (l.limit_ahead == c.limit_ahead or s.hooks.ckpt_skip_ignores_limit))
+            {
+                _ = s.ckpt_skipped.fetchAdd(1, .monotonic);
+                return;
+            };
         }
         if (s.crashAt(.checkpoint_copied)) return error.Crashed;
         const at = if (c.gen % 2 == 1) s.sb.checkpoint_a else s.sb.checkpoint_b;
-        const hold = if (s.hooks.ckpt_hold_buckets == 0) per_write else s.hooks.ckpt_hold_buckets;
+        // Only the blocks changed since this area was last written
+        // (`Table.dirty`); the others hold what memory does. A failure
+        // leaves the area not known: all of it is written next time.
+        const area: usize = if (c.gen % 2 == 1) 0 else 1;
+        var written = false;
+        defer if (!written and !s.hooks.ckpt_no_remark) {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            const d = &s.table.dirty[area];
+            d.setRangeValue(.{ .start = 0, .end = d.bit_length }, true);
+        };
+        const bpb = table_mod.buckets_per_block;
+        const hold_blocks = if (s.hooks.ckpt_hold_buckets == 0) per_write / bpb else @max(1, s.hooks.ckpt_hold_buckets / bpb);
         // A crash at `checkpoint_half` writes the blocks before this one.
-        const half = n / 2 / table_mod.buckets_per_block * table_mod.buckets_per_block;
+        const half = n / 2 / bpb;
         var done: usize = 0;
         while (done < n) {
             const len = @min(per_write, n - done);
-            var got: usize = 0;
-            while (got < len) {
+            const first = done / bpb;
+            const blocks = len / bpb;
+            var taken: std.StaticBitSet(ckpt_write_buckets / table_mod.buckets_per_block) = .empty;
+            var i: usize = 0;
+            while (i < blocks) {
                 if (s.hooks.between_chunks) |cb| cb.f(cb.ctx);
-                const k = @min(hold, len - got);
+                const to = @min(blocks, i + hold_blocks);
                 s.lock.lockUncancelable(s.io);
                 const t0 = Io.Clock.awake.now(s.io);
-                @memcpy(buf[got..][0..k], s.table.buckets[done + got ..][0..k]);
+                const d = &s.table.dirty[area];
+                while (i < to) : (i += 1) {
+                    if (!d.isSet(first + i)) continue;
+                    d.unset(first + i);
+                    taken.set(i);
+                    @memcpy(buf[i * bpb ..][0..bpb], s.table.buckets[(first + i) * bpb ..][0..bpb]);
+                }
                 const held: u64 = @intCast(@max(0, t0.durationTo(Io.Clock.awake.now(s.io)).toMicroseconds()));
                 s.lock.unlock(s.io);
                 _ = s.ckpt_longest_hold_us.fetchMax(held, .monotonic);
-                got += k;
             }
-            table_mod.seal(c.gen, buf[0..len]);
-            const bytes = std.mem.sliceAsBytes(buf[0..len]);
-            const where = format.Checkpoint.tableAt(at) + done * @sizeOf(table_mod.Bucket);
-            if (done <= half and half < done + len and s.crashAt(.checkpoint_half)) {
-                try s.file.writePositionalAll(s.io, bytes[0 .. (half - done) * @sizeOf(table_mod.Bucket)], where);
-                return error.Crashed;
+            // Written in runs of blocks taken.
+            const crash_here = first <= half and half < first + blocks;
+            var it = taken.iterator(.{});
+            var run_start: ?usize = null;
+            var prev: usize = 0;
+            var crashed = false;
+            while (true) {
+                const next = it.next();
+                if (run_start) |r| if (next == null or next.? != prev + 1) {
+                    const from = r;
+                    var upto = prev + 1;
+                    if (crash_here and first + from <= half and half < first + upto and s.crashAt(.checkpoint_half)) {
+                        upto = half - first;
+                        crashed = true;
+                    }
+                    if (from < upto) {
+                        for (from..upto) |k| table_mod.stamp(c.gen, buf[k * bpb ..][0..bpb]);
+                        const bytes = std.mem.sliceAsBytes(buf[from * bpb .. upto * bpb]);
+                        try s.file.writePositionalAll(s.io, bytes, format.Checkpoint.tableAt(at) + (first + from) * block);
+                        _ = s.ckpt_blocks_written.fetchAdd(upto - from, .monotonic);
+                    }
+                    if (crashed) return error.Crashed;
+                    run_start = null;
+                };
+                const k = next orelse break;
+                if (run_start == null) run_start = k;
+                prev = k;
             }
-            try s.file.writePositionalAll(s.io, bytes, where);
+            // No block taken at the half: the crash comes all the same.
+            if (crash_here and !taken.isSet(half - first) and s.crashAt(.checkpoint_half)) return error.Crashed;
             done += len;
         }
         if (s.hooks.ckpt_head_at_end) {
@@ -1260,10 +1332,12 @@ pub const Store = struct {
         c.encode(hb[0..format.checkpoint_header_len]);
         try s.file.writePositionalAll(s.io, &hb, at);
         try s.file.sync(s.io);
+        written = true;
         s.ckpt_gen = c.gen;
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         s.ckpt_pos = c.head_pos;
+        s.ckpt_last = .{ .changes = changes, .pos = c.head_pos, .next_seq = c.next_seq, .limit_ahead = c.limit_ahead };
     }
 
     /// The next checkpoint's header, as things are now (under `lock`).
@@ -1341,6 +1415,7 @@ pub const Store = struct {
     fn clearTable(s: *Store) !void {
         s.table.deinit();
         s.table = Table.init(s.sb.max_entries, s.sb.log_start, s.sb.logLen()) catch return error.OutOfMemory;
+        s.table.hooks = s.hooks.table;
     }
 
     /// The store's position at a checkpoint's head: the checkpoint's,
@@ -3677,6 +3752,189 @@ test "records a torn write reached stay dead after the next checkpoint and a cle
         } else {
             var r = t.store.bodyReader(found.?);
             try testing.expectError(error.BodyCorrupt, readAll(gpa, &r));
+        }
+    }
+}
+
+test "a checkpoint with only the write limit moved is written: the limit lasts" {
+    // A write that raised the limit and failed moves nothing else.
+    // Negative control (`ckpt_skip_ignores_limit`): the checkpoint is
+    // skipped, and the open after takes the limit a lap behind the head.
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(2 << 20, 4096);
+        defer t.deinit();
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .ckpt_skip_ignores_limit = control } });
+        _ = try t.store.put("GET http://k", testMeta(200), "body");
+        try t.store.checkpoint();
+        t.store.limit(t.store.head, t.store.head + 3 * block);
+        const raised = t.store.pos_limit.load(.acquire);
+        try t.store.checkpoint();
+        try testing.expectEqual(@as(u64, @intFromBool(control)), t.store.ckpt_skipped.load(.monotonic));
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
+        try testing.expectEqual(!control, t.store.pos_limit.load(.acquire) == raised);
+    }
+}
+
+test "a successor that took the table writes both areas whole first" {
+    // What the areas hold is the first burrow's last checkpoints, behind
+    // the table it passed. Negative control: the successor's table taken
+    // as written to both areas: they keep blocks the table has changed.
+    for ([_]bool{ false, true }) |control| {
+        const gpa = testing.allocator;
+        var t = try T.init(8 << 20, 4096);
+        defer t.deinit();
+        _ = try passFill(&t.store, "a", 300, 1);
+        const tfd = try dupFd(t.store.table.fd.?);
+        t.store.pass_table = true;
+        try testing.expect(t.store.passTable());
+        var next = try Store.openFile(gpa, testing.io, fileOf(try dupFd(t.store.file.handle)), .{ .table_fd = tfd });
+        defer next.close();
+        try testing.expect(next.recovery.passed);
+        if (control) for (&next.table.dirty) |*d| d.unsetAll();
+        try next.checkpoint();
+        _ = try next.put("GET http://after", testMeta(200), "body");
+        try next.checkpoint();
+        const stale = try staleBlocks(&next, 0) + try staleBlocks(&next, 1);
+        if (control) {
+            try testing.expect(0 < stale);
+        } else {
+            try testing.expectEqual(0, stale);
+            try testing.expect(2 * next.table.blockCount() <= next.ckpt_blocks_written.load(.monotonic));
+        }
+    }
+}
+
+test "a checkpoint writes only the blocks changed since its area last had them; reopened from it, every entry as it was" {
+    // Negative control: changes mark no block (`no_mark`): the
+    // checkpoints write nothing, and the keys put and taken since the
+    // open's are as the open's checkpoint had them.
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(64 << 20, 4096);
+        defer t.deinit();
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .table = .{ .no_mark = control } } });
+        const blocks = t.store.table.blockCount();
+        try testing.expect(32 <= blocks);
+        var kb: [32]u8 = undefined;
+        for (0..200) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://d/{d}", .{i}), testMeta(200), "body");
+        // After an open each area is written whole, once: the open's
+        // checkpoint, then the next.
+        const opened = t.store.ckpt_blocks_written.load(.monotonic);
+        try testing.expectEqual(blocks, opened);
+        try t.store.checkpoint();
+        try testing.expectEqual(2 * blocks, t.store.ckpt_blocks_written.load(.monotonic));
+        // Nothing changed: no checkpoint.
+        try t.store.checkpoint();
+        try testing.expectEqual(1, t.store.ckpt_skipped.load(.monotonic));
+        // A key put: the first area has the 200 to write as well.
+        _ = try t.store.put("GET http://d/200", testMeta(200), "body");
+        try t.store.checkpoint();
+        // Two keys put, two taken: only their blocks, in each area.
+        var before = t.store.ckpt_blocks_written.load(.monotonic);
+        for (201..203) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://d/{d}", .{i}), testMeta(200), "body");
+        for (0..2) |i| _ = t.store.take(try std.fmt.bufPrint(&kb, "GET http://d/{d}", .{i}));
+        try t.store.checkpoint();
+        const one = t.store.ckpt_blocks_written.load(.monotonic) - before;
+        _ = try t.store.put("GET http://d/1000", testMeta(200), "body");
+        before = t.store.ckpt_blocks_written.load(.monotonic);
+        try t.store.checkpoint();
+        const two = t.store.ckpt_blocks_written.load(.monotonic) - before;
+        if (control) {
+            try testing.expectEqual(0, one + two);
+        } else {
+            try testing.expect(1 <= one and one <= 5 and 1 <= two and two <= 5);
+        }
+        const gen = t.store.ckpt_gen;
+        // Closed without a checkpoint: opened from the last, nothing to
+        // replay since.
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
+        try testing.expectEqual(gen, t.store.recovery.gen);
+        var found: usize = 0;
+        for (0..203) |i| {
+            const there = t.store.lookup(try std.fmt.bufPrint(&kb, "GET http://d/{d}", .{i})) != null;
+            if (i < 2) {
+                if (!control) try testing.expect(!there);
+            } else found += @intFromBool(there);
+        }
+        if (control) {
+            try testing.expect(found < 201);
+        } else try testing.expectEqual(201, found);
+    }
+}
+
+/// Blocks of checkpoint area `area` (0: A) that differ from the table in
+/// memory, among those the area does not have marked to be written: none,
+/// if every change marks its block.
+fn staleBlocks(s: *Store, area: usize) !usize {
+    const at = if (area == 0) s.sb.checkpoint_a else s.sb.checkpoint_b;
+    const bpb = table_mod.buckets_per_block;
+    var b: [bpb]table_mod.Bucket align(block) = undefined;
+    var stale: usize = 0;
+    for (0..s.table.blockCount()) |i| {
+        if (s.table.dirty[area].isSet(i)) continue;
+        _ = try s.file.readPositionalAll(s.io, std.mem.asBytes(&b), format.Checkpoint.tableAt(at) + i * block);
+        for (b[0..3]) |*x| x.spare = 0;
+        if (!std.mem.eql(u8, std.mem.asBytes(&b), std.mem.sliceAsBytes(s.table.buckets[i * bpb ..][0..bpb]))) stale += 1;
+    }
+    return stale;
+}
+
+test "over laps of writes and checkpoints, an area's blocks not marked hold what memory does" {
+    // Negative control: the sweep's clears mark no block
+    // (`no_mark_sweep`): an area keeps entries memory has cleared.
+    for ([_]bool{ false, true }) |control| {
+        // A table of many blocks for its log, and keys never put again:
+        // their entries die as the writer laps them, and the sweep clears
+        // them a few buckets at a time, between checkpoints.
+        var t = try T.init(32 << 20, 4096);
+        defer t.deinit();
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .table = .{ .no_mark_sweep = control } } });
+        try testing.expect(16 <= t.store.table.blockCount());
+        const lap = t.store.sb.logLen();
+        var kb: [32]u8 = undefined;
+        var i: usize = 0;
+        var stale: usize = 0;
+        var checks: usize = 0;
+        while (t.store.headPos() < 5 * lap) : (i += 1) {
+            _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://l/{d}", .{i}), testMeta(200), "body");
+            if (i % 64 == 0) {
+                try t.store.checkpoint();
+                stale += try staleBlocks(&t.store, 0) + try staleBlocks(&t.store, 1);
+                checks += 1;
+            }
+        }
+        try testing.expect(20 <= checks);
+        if (control) try testing.expect(0 < stale) else try testing.expectEqual(0, stale);
+    }
+}
+
+test "a checkpoint that fails leaves its whole area to be written again" {
+    // Negative control: the blocks it took and did not write stay
+    // unmarked (`ckpt_no_remark`): the area keeps them as they were.
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(32 << 20, 4096);
+        defer t.deinit();
+        t.store.close();
+        t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{ .hooks = .{ .ckpt_no_remark = control } });
+        var kb: [32]u8 = undefined;
+        try t.store.checkpoint();
+        for (0..400) |i| _ = try t.store.put(try std.fmt.bufPrint(&kb, "GET http://f/{d}", .{i}), testMeta(200), "body");
+        const area: usize = @intCast((t.store.ckpt_gen + 1) % 2 ^ 1);
+        t.store.hooks.crash = .checkpoint_half;
+        try testing.expectError(error.Crashed, t.store.checkpoint());
+        const before = t.store.ckpt_blocks_written.load(.monotonic);
+        try t.store.checkpoint();
+        const again = t.store.ckpt_blocks_written.load(.monotonic) - before;
+        const stale = try staleBlocks(&t.store, area);
+        if (control) {
+            try testing.expect(again < t.store.table.blockCount() and 0 < stale);
+        } else {
+            try testing.expectEqual(t.store.table.blockCount(), again);
+            try testing.expectEqual(0, stale);
         }
     }
 }

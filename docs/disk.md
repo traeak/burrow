@@ -228,12 +228,17 @@ checks, including the power-cut case below.
 A checkpoint is the index's table as it is in memory (docs/index-size.md,
 step 5C), after a block holding its header: the head, the next seq and
 the head's position when the copy began, a generation, and the header's
-CRC. Each block of buckets (16) has a CRC of the generation and the
-block, kept in its first bucket's spare word, so a block of another
-checkpoint is refused. Formatting writes an empty one (generation 1, no
-buckets) in A. Each one after goes to the area the newest is not in, so
-a torn checkpoint leaves the one before it. The order: the table copied
-1 MiB at a time under the lock and written without it, the file synced
+CRC. Each block of buckets (16) carries the generation of the
+checkpoint that wrote it (its second and third buckets' spare words) and
+a CRC of the block, kept in its first bucket's spare word. Formatting
+writes an empty one (generation 1, no buckets) in A. Each one after goes
+to the area the newest is not in, so a torn checkpoint leaves the one
+before it. A checkpoint writes only the blocks changed since its area
+last had them (docs/index-size.md, "The checkpoint is the table"), so an
+area's blocks are of its header's generation or older: a block newer
+than its header is of a checkpoint torn over it, and the area is
+refused. The order: the table's changed blocks copied 1 MiB at a time
+under the lock and written without it, the file synced
 (the records before the head with it: they are on disk before a
 checkpoint is), then the header, synced (the order cyclone-d's periodic
 sync uses). The writer runs meanwhile: an entry copied after its key was

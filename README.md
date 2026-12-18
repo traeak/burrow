@@ -950,6 +950,7 @@ one:
                 "written": 1, "dropped": 0, "canceled": 0,
                 "write_errors": 0, "checkpoint_errors": 0,
                 "forced_checkpoints": 0, "checkpoint_longest_hold_us": 0,
+                "checkpoint_blocks": 0, "checkpoints_skipped": 0,
                 "removed": 0, "rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0, "streams": 0,
                 "streams_written": 0, "streams_abandoned": 0,
@@ -1003,7 +1004,9 @@ requests are not counted.
   overwritten while read, `dropped` objects not written for a full
   queue, `canceled` writes a newer store or an invalidation made
   pointless, `checkpoint_longest_hold_us` the longest a checkpoint kept
-  lookups waiting, `rewrites` hits written again before the writer reached
+  lookups waiting, `checkpoint_blocks` the table blocks (4 KiB)
+  checkpoints wrote (only those changed since the area last had them),
+  `checkpoints_skipped` checkpoints not written for nothing changed, `rewrites` hits written again before the writer reached
   them, `updates` freshened objects written as new metadata over
   the stored body (`updates_whole` written whole instead, their body
   gone), `tombstones` invalidations written to last through a crash,
