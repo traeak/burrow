@@ -70,6 +70,10 @@ pub const Options = struct {
     before_promote: ?disk.store.Hooks.Callback = null,
     /// A negative control: `promote` keeps a hit whatever changed since.
     skip_promote_check: bool = false,
+    /// A negative control: `promote` matches a hit answered from the queue
+    /// to the key's pending job by its address, not its number (a newer
+    /// job may have a finished one's address).
+    promote_by_address: bool = false,
     /// Tests: `stop` writes no checkpoint, as a crash would not.
     no_stop_checkpoint: bool = false,
     /// Hits whose body lies within this share of the log ahead of the
@@ -365,6 +369,10 @@ pub const Job = struct {
     /// piece's bytes (`bytes` of them; owned).
     stream: ?*Stream = null,
     piece: []u8 = &.{},
+    /// For a job in `pending`: its number, from 1 in the order queued. A
+    /// hit answered from it is matched by this, not by its address, which
+    /// a later job may be given once it is freed.
+    seq: u64 = 0,
 
     /// `remanifest`: an object in fragments freshened (`OnDisk`), its
     /// manifest written again over the same fragments.
@@ -400,6 +408,8 @@ pub const DiskTier = struct {
     tombs_cond: Io.Condition = .init,
     /// Each key's newest job, queued or being written.
     pending: Pending = .empty,
+    /// Jobs put in `pending` (`Job.seq`).
+    jobs_pending: u64 = 0,
     /// The streams being written, by key: at most one a key.
     streams: std.AutoArrayHashMapUnmanaged(KeyHash, *Stream) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -561,6 +571,7 @@ pub const DiskTier = struct {
             .obj = obj.retain(),
             .base = base,
             .bytes = bytes,
+            .seq = t.jobs_pending + 1,
         };
         t.pending.put(t.gpa, hash, job) catch {
             job.obj.?.release();
@@ -568,6 +579,7 @@ pub const DiskTier = struct {
             t.gpa.destroy(job);
             return t.dropOnOom(hash, key, was);
         };
+        t.jobs_pending += 1;
         t.queue.append(&job.node);
         t.queued_bytes += bytes;
         _ = t.counters.queued.fetchAdd(1, .monotonic);
@@ -701,13 +713,18 @@ pub const DiskTier = struct {
     /// for `promote`.
     pub const At = struct { pos: u64, body_pos: u64 };
 
+    /// The queued job a hit was answered from: its number (`Job.seq`),
+    /// and its address, which is only compared (the job may be freed by
+    /// then), and only by the `promote_by_address` control.
+    pub const Queued = struct { seq: u64, job: *const Job };
+
     pub const Hit = struct {
         obj: *CacheObj,
         from: union(enum) {
             /// Read from the store: the record's position, and its body's.
             pos: At,
             /// Answered from the queue.
-            job: *Job,
+            job: Queued,
         },
     };
 
@@ -722,7 +739,7 @@ pub const DiskTier = struct {
             defer t.mutex.unlock(t.io);
             if (t.pending.get(hash)) |job| {
                 _ = t.counters.queued_hits.fetchAdd(1, .monotonic);
-                return .{ .obj = job.obj.?.retain(), .from = .{ .job = job } };
+                return .{ .obj = job.obj.?.retain(), .from = .{ .job = .{ .seq = job.seq, .job = job } } };
             }
         }
         const hit = t.read(key) catch |err| switch (err) {
@@ -763,6 +780,7 @@ pub const DiskTier = struct {
             .hash = hash,
             .obj = obj.retain(),
             .bytes = bytes,
+            .seq = t.jobs_pending + 1,
         };
         t.pending.put(t.gpa, hash, job) catch {
             obj.release();
@@ -770,12 +788,13 @@ pub const DiskTier = struct {
             t.gpa.destroy(job);
             return hit;
         };
+        t.jobs_pending += 1;
         t.queue.append(&job.node);
         t.queued_bytes += bytes;
         _ = t.counters.rewrites.fetchAdd(1, .monotonic);
         t.cond.signal(t.io);
         if (t.opts.rewrite_hit_as_read) return hit;
-        return .{ .obj = obj, .from = .{ .job = job } };
+        return .{ .obj = obj, .from = .{ .job = .{ .seq = job.seq, .job = job } } };
     }
 
     /// Keeps a hit in `mem` (`MemCache.add`), unless the key has changed
@@ -790,7 +809,9 @@ pub const DiskTier = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         const current = t.opts.skip_promote_check or switch (hit.from) {
-            .job => |job| t.pending.get(hash) == job,
+            // By number: the job may be written and freed, and a newer
+            // store of the key given its address.
+            .job => |q| if (t.pending.get(hash)) |job| (if (t.opts.promote_by_address) job == q.job else job.seq == q.seq) else false,
             .pos => |at| t.pending.get(hash) == null and t.store.entryPos(key) == at.pos,
         };
         if (!current) return;
@@ -2161,6 +2182,105 @@ test "a hit that queues a rewrite is promoted to memory" {
         // Negative control: returned as read from the store, the hit is
         // refused (the key has a pending write).
         try testing.expectEqual(control, in_mem == null);
+    }
+}
+
+/// Hands the last block of a `Job`'s size freed to the next request for
+/// one, as an allocator may: a newer job at a finished one's address.
+const ReuseJobs = struct {
+    child: std.mem.Allocator,
+    held: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(r: *ReuseJobs) std.mem.Allocator {
+        return .{ .ptr = r, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn isJob(len: usize, a: std.mem.Alignment) bool {
+        return len == @sizeOf(Job) and a == std.mem.Alignment.of(Job);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const r: *ReuseJobs = @ptrCast(@alignCast(ctx));
+        if (isJob(len, a)) {
+            const p = r.held.swap(0, .acq_rel);
+            if (p != 0) return @ptrFromInt(p);
+        }
+        return r.child.rawAlloc(len, a, ret);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const r: *ReuseJobs = @ptrCast(@alignCast(ctx));
+        return r.child.rawResize(memory, a, new_len, ret);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const r: *ReuseJobs = @ptrCast(@alignCast(ctx));
+        return r.child.rawRemap(memory, a, new_len, ret);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ret: usize) void {
+        const r: *ReuseJobs = @ptrCast(@alignCast(ctx));
+        if (!isJob(memory.len, a)) return r.child.rawFree(memory, a, ret);
+        const p = r.held.swap(@intFromPtr(memory.ptr), .acq_rel);
+        if (p != 0) r.child.rawFree(@as([*]u8, @ptrFromInt(p))[0..memory.len], a, ret);
+    }
+
+    fn deinit(r: *ReuseJobs) void {
+        const p = r.held.swap(0, .acq_rel);
+        if (p != 0) r.child.rawFree(@as([*]u8, @ptrFromInt(p))[0..@sizeOf(Job)], .of(Job), 0);
+    }
+};
+
+test "a hit answered from a write since finished never lands in memory over a newer store whose job has its address" {
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var reuse: ReuseJobs = .{ .child = testing.allocator };
+        defer reuse.deinit();
+        var mem: MemCache = .init(testing.allocator, testing.io, 1 << 20);
+        defer mem.deinit();
+        const t = try DiskTier.open(reuse.allocator(), testing.io, tt.path, .{ .checkpoint_interval_s = 0, .promote_by_address = control });
+        defer t.stop();
+        const v1 = try testObj("version one", 200);
+        defer v1.release();
+        t.keep("GET:http://hot", v1);
+        try waitWritten(t, 1);
+        const pos = t.store.entryPos("GET:http://hot").?;
+        const n = try fillUntilNear(t, "GET:http://hot", pos, 1);
+        // Answered from the rewrite it queues; the rewrite is then written
+        // and its job freed.
+        const hit = (try t.find("GET:http://hot")).?;
+        defer hit.obj.release();
+        try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
+        const q = hit.from.job;
+        try waitWritten(t, n + 1);
+        for (0..400) |_| {
+            if (reuse.held.load(.acquire) == @intFromPtr(q.job)) break;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try testing.expectEqual(@intFromPtr(q.job), reuse.held.load(.acquire));
+        // A newer store of the key, kept in memory as well: the writer is
+        // held while it is pending, its job at the rewrite's address.
+        var gate: Gate = .{};
+        t.store.hooks.after_write = .{ .ctx = &gate, .f = Gate.hook };
+        defer gate.open.store(true, .release);
+        const v2 = try testObj("version two", 200);
+        defer v2.release();
+        t.keep("GET:http://hot", v2);
+        try mem.add("GET:http://hot", v2);
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            const job = t.pending.get(disk.store.keyHash("GET:http://hot")).?;
+            try testing.expectEqual(@intFromPtr(q.job), @intFromPtr(job));
+        }
+        t.promote("GET:http://hot", hit, &mem);
+        gate.open.store(true, .release);
+        const in_mem = mem.get("GET:http://hot").?;
+        defer in_mem.release();
+        // Negative control: matched by address, the old hit is taken for
+        // the newer job; version one is back in memory.
+        try testing.expectEqualStrings(if (control) "version one" else "version two", in_mem.body);
     }
 }
 
