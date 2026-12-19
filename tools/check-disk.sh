@@ -86,6 +86,12 @@ start() {
         if [ $i -gt 100 ]; then cat "$T/burrow.out" >&2; echo "burrow did not start" >&2; exit 1; fi
         sleep 0.1
     done
+    # It serves before its store is open, and says then what it found.
+    until grep -q ': open after' "$T/burrow.out"; do
+        i=$((i + 1))
+        if [ 200 -lt $i ]; then cat "$T/burrow.out" >&2; echo "the store did not open" >&2; exit 1; fi
+        sleep 0.1
+    done
 }
 
 stat() { # a field of the default cache's disk stats, or of requests
