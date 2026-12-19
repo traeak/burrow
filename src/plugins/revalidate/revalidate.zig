@@ -178,6 +178,9 @@ pub const Revalidate = struct {
         if (!v.accept) return &.{};
         var out: std.ArrayList(One) = .empty;
         var seen: usize = 0;
+        // Looked through without the lock, which every request takes.
+        var set = table.acquire(io);
+        defer if (set) |s| s.release(gpa);
         fields: for (sent) |value| {
             var it = std.mem.splitScalar(u8, value, ',');
             while (it.next()) |part| {
@@ -185,7 +188,7 @@ pub const Revalidate = struct {
                 if (wire.len == 0) continue;
                 if (seen == max_passed) break :fields;
                 seen += 1;
-                switch (try v.judge(arena, table, gpa, io, wire, now)) {
+                switch (try v.judge(arena, table, &set, gpa, io, wire, now)) {
                     .good => |time| try out.append(arena, .{ .wire = wire, .time = time }),
                     .expired => {},
                     .bad => {
@@ -199,15 +202,18 @@ pub const Revalidate = struct {
     }
 
     /// Good, with its time, if a key of the file's signed it. Whose an
-    /// expired one is does not matter.
-    fn judge(v: *const Revalidate, arena: std.mem.Allocator, table: *Table, gpa: std.mem.Allocator, io: std.Io, wire: []const u8, now: i64) error{OutOfMemory}!union(enum) { good: i64, expired, bad } {
+    /// expired one is does not matter. `set`, the table's, is made anew if
+    /// the rule is.
+    fn judge(v: *const Revalidate, arena: std.mem.Allocator, table: *Table, set: *?*Table.Set, gpa: std.mem.Allocator, io: std.Io, wire: []const u8, now: i64) error{OutOfMemory}!union(enum) { good: i64, expired, bad } {
         const p = try Parsed.of(arena, wire) orelse return .bad;
         if (p.expires < now) return .expired;
         if (now + max_ahead < p.time) return .bad;
-        if (!table.knows(io, &v.scope, wire)) {
+        if (if (set.*) |s| !s.knows(&v.scope, wire) else true) {
             _ = table.checked.fetchAdd(1, .monotonic);
             if (!verified(v.keys, p.signed, p.signature)) return .bad;
             try table.learn(gpa, io, &v.scope, wire, p.regex, p.time, p.expires, now);
+            if (set.*) |s| s.release(gpa);
+            set.* = table.acquire(io);
         }
         return .{ .good = p.time };
     }
@@ -272,6 +278,8 @@ pub const Table = struct {
         refs: std.atomic.Value(u32) = .init(1),
         scope: [32]u8,
         wire: []const u8,
+        /// `hashOf` these two.
+        hash: u64,
         /// Null: one PCRE2 does not take.
         regex: ?regex.Regex,
         time: i64,
@@ -285,15 +293,50 @@ pub const Table = struct {
         }
     };
 
-    /// The rules at one time. Never changed, so requests match without
-    /// the lock.
+    fn hashOf(scope: *const [32]u8, wire: []const u8) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        h.update(scope);
+        h.update(wire);
+        return h.final();
+    }
+
+    /// Rules by scope and wire text. The hash needs no secret: only rules
+    /// whose signature was good get in.
+    const Index = std.HashMapUnmanaged(*const Rule, void, struct {
+        pub fn hash(_: @This(), r: *const Rule) u64 {
+            return r.hash;
+        }
+        pub fn eql(_: @This(), a: *const Rule, b: *const Rule) bool {
+            return a == b;
+        }
+    }, std.hash_map.default_max_load_percentage);
+
+    /// The rules at one time. Never changed, so requests look them up and
+    /// match them without the lock.
     const Set = struct {
         refs: std.atomic.Value(u32) = .init(1),
         rules: []*Rule,
+        index: Index,
+
+        const Wanted = struct { scope: *const [32]u8, wire: []const u8 };
+        const ByText = struct {
+            pub fn hash(_: ByText, w: Wanted) u64 {
+                return hashOf(w.scope, w.wire);
+            }
+            pub fn eql(_: ByText, w: Wanted, r: *const Rule) bool {
+                return std.mem.eql(u8, r.wire, w.wire) and std.mem.eql(u8, &r.scope, w.scope);
+            }
+        };
+
+        /// Whether `wire` is one remembered, its signature checked then.
+        fn knows(s: *const Set, scope: *const [32]u8, wire: []const u8) bool {
+            return s.index.containsAdapted(@as(Wanted, .{ .scope = scope, .wire = wire }), ByText{});
+        }
 
         fn release(s: *Set, gpa: std.mem.Allocator) void {
             if (s.refs.fetchSub(1, .acq_rel) != 1) return;
             for (s.rules) |r| r.release(gpa);
+            s.index.deinit(gpa);
             gpa.free(s.rules);
             gpa.destroy(s);
         }
@@ -336,15 +379,6 @@ pub const Table = struct {
         return s;
     }
 
-    /// Whether `wire` is one remembered, its signature checked then.
-    fn knows(t: *Table, io: std.Io, scope: *const [32]u8, wire: []const u8) bool {
-        t.mutex.lockUncancelable(io);
-        defer t.mutex.unlock(io);
-        const s = t.set orelse return false;
-        for (s.rules) |r| if (std.mem.eql(u8, r.wire, wire) and std.mem.eql(u8, &r.scope, scope)) return true;
-        return false;
-    }
-
     /// Remembers a rule, also an older one of the same expression: edges
     /// send both, and one not remembered would have its signature checked
     /// each time. With no room, the oldest goes.
@@ -356,6 +390,7 @@ pub const Table = struct {
             rule.* = .{
                 .scope = scope.*,
                 .wire = try gpa.dupe(u8, wire),
+                .hash = hashOf(scope, wire),
                 .regex = regex.compile(pattern, false, &err) catch null,
                 .time = time,
                 .expires = expires,
@@ -385,7 +420,11 @@ pub const Table = struct {
         keep.appendAssumeCapacity(rule);
         const set = try gpa.create(Set);
         errdefer gpa.destroy(set);
-        set.* = .{ .rules = try gpa.dupe(*Rule, keep.items) };
+        var index: Index = .empty;
+        errdefer index.deinit(gpa);
+        try index.ensureTotalCapacity(gpa, @intCast(keep.items.len));
+        for (keep.items) |r| index.putAssumeCapacity(r, {});
+        set.* = .{ .rules = try gpa.dupe(*Rule, keep.items), .index = index };
         var newest: i64 = std.math.minInt(i64);
         for (set.rules) |r| {
             _ = r.refs.fetchAdd(1, .monotonic);
@@ -628,8 +667,9 @@ test "an edge's rules reach its parent, which remembers them" {
     // older rule either, when a newer of its expression is known.
     _ = try mid.take(a, &t, gpa, io, &.{d.passed}, 1000);
     try testing.expectEqual(as.u64(2), t.stats(io).learned);
+    // One that is new is checked once, also if it is there twice.
     const newer = try wireText(a, try f.signed("/x", 960, 2000));
-    _ = try mid.take(a, &t, gpa, io, &.{newer}, 1000);
+    try testing.expectEqual(as.usize(2), (try mid.take(a, &t, gpa, io, &.{ newer, newer }, 1000)).len);
     try testing.expectEqual(as.u64(3), t.checked.load(.monotonic));
     for (0..3) |_| _ = try mid.take(a, &t, gpa, io, &.{ newer, d.passed }, 1000);
     try testing.expectEqual(as.u64(3), t.checked.load(.monotonic));
@@ -699,8 +739,11 @@ test "a full table forgets the oldest, and a request carries a few" {
         try t.learn(gpa, io, &scope, wire, wire[0..std.mem.indexOfScalar(u8, wire, ' ').?], as.i64(10 + i), 2000, 1000);
     }
     try testing.expectEqual(as.u64(max_rules), t.stats(io).learned);
-    try testing.expect(!t.knows(io, &scope, "/0 2000 10 AAAA"));
-    try testing.expect(t.knows(io, &scope, "/1 2000 11 AAAA"));
+    const set = t.set.?;
+    try testing.expect(!set.knows(&scope, "/0 2000 10 AAAA"));
+    for (1..max_rules + 1) |i|
+        try testing.expect(set.knows(&scope, try std.fmt.allocPrint(a, "/{d} 2000 {d} AAAA", .{ i, 10 + i })));
+    try testing.expect(!set.knows(&@splat(2), "/1 2000 11 AAAA"));
     // Expired ones make room.
     try t.learn(gpa, io, &scope, "/n 9000 20 AAAA", "/n", 20, 9000, 2001);
     try testing.expectEqual(as.u64(1), t.stats(io).learned);

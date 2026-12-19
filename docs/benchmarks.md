@@ -402,6 +402,43 @@ the machine above, burrow at ccbc047, medians.
   burrow of that table (2e8a3e5) took 3.6-4.3 µs for it, and ccbc047
   3.4-4.1 µs, in turns, six rounds each.
 
+## Revalidation rules
+
+What revalidation rules ([docs/revalidate.md](revalidate.md)) add to a hit
+on 1 KiB in memory, when none is for its URL: `tools/bench-revalidate.sh
+--rounds 7`, on 4 CPUs (2 cores) of the machine above, medians.
+
+| Case | req/s | CPU per request | p99 |
+|---|---|---|---|
+| no rules | 753k | 4.1 µs | 0.13 ms |
+| **The response is newer than the rules** | | | |
+| 10 rules | 729k | 4.2 µs | 0.13 ms |
+| 1000 rules | 741k | 4.2 µs | 0.13 ms |
+| **It is older than the newest rule** | | | |
+| 10 rules | 674k | 4.6 µs | 0.15 ms |
+| 100 rules | 417k | 8.2 µs | 0.24 ms |
+| 1000 rules | 79k | 49 µs | 1.22 ms |
+| 1000 rules, patterns not anchored | 67k | 57 µs | 1.49 ms |
+| **At a mid that remembers 1000 rules** | | | |
+| response newer | 744k | 4.1 µs | 0.13 ms |
+| response newer, the request carries 1 rule | 631k | 5.2 µs | 0.25 ms |
+| response newer, the request carries 8 rules | 323k | 11.0 µs | 0.30 ms |
+| response older | 67k | 58 µs | 1.49 ms |
+
+- **A response newer than every rule** costs a comparison, however many
+  rules there are.
+- **A new rule makes all that is stored older than it.** Until a response is
+  fetched or validated again, each hit on it tries every pattern, 45 to 55
+  ns each. Up to a hundred or so that is little.
+- **Carried rules**: 2.3 of the 6.9 µs for 8 rules are for receiving the
+  field, 1.6 KB or so, which a burrow without rules spends as well.
+- **Remembered rules are found by hash.** Before, each was compared in turn
+  under a lock all requests share: 33k req/s with 1 carried rule and 4.6k
+  with 8, and no more than 35k and 4.8k on 12 CPUs. Now 12 CPUs do 652k and
+  573k, where h2load, not burrow, sets the limit (646k without rules).
+- The same case first and last in each round differs by 0.04 µs. Another
+  program kept one of the 32 CPUs busy throughout.
+
 ## Table lookups in shared memory
 
 A store's table lives in a memfd (docs/index-size.md, step 6), in 4 KiB

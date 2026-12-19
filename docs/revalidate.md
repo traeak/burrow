@@ -144,7 +144,8 @@ gives another time than now, `-expires` a time in place of `-for`.
   served if its own fields still allow it. A rule does not take content
   down.
 - **A response newer than every rule** costs a comparison. Patterns are
-  matched only for older ones, and for requests to a parent.
+  matched only for older ones, and for requests to a parent
+  ([what it costs](benchmarks.md#revalidation-rules)).
 - **A URL that cannot be matched**, over 4 KiB or one that takes the pattern
   too long, is taken to match.
 - **Clocks matter to the second.** A response fetched in the second the rule
