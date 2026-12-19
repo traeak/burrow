@@ -78,6 +78,66 @@ pub const SetState = struct {
     }
 };
 
+/// Written by an open with nothing to replay, in place of a checkpoint: an
+/// amendment to the newest one, generation `gen`. The seqs go on from
+/// `next_seq`, past any a record lost to a power cut may have, and the
+/// write limit from `limit_ahead`, both as in `Checkpoint`; its table and
+/// head stand. Replay from that checkpoint starts with them, and so
+/// follows the records written since the open. A later checkpoint has both
+/// in its own header, and the mark is then stale. Kept as `SetState` is,
+/// in two slots of block 0 written in turn: one torn leaves the other.
+pub const OpenMark = struct {
+    store_id: StoreId = @splat(0),
+    /// +1 per write, to tell the newer slot.
+    serial: u64 = 0,
+    /// The checkpoint amended (0: no mark).
+    gen: u64 = 0,
+    next_seq: u64 = 0,
+    limit_ahead: u64 = 0,
+
+    pub const slot_len = 512;
+    /// Between and after `SetState`'s.
+    pub const slots = [2]u64{ 2560, 3584 };
+    const magic = "BOpn";
+    const version: u16 = 1;
+    const crc_at = 56;
+
+    pub fn encode(m: OpenMark, out: *[slot_len]u8) void {
+        @memset(out, 0);
+        @memcpy(out[0..4], magic);
+        put(u16, out, 4, version);
+        @memcpy(out[8..24], &m.store_id);
+        put(u64, out, 24, m.serial);
+        put(u64, out, 32, m.gen);
+        put(u64, out, 40, m.next_seq);
+        put(u64, out, 48, m.limit_ahead);
+        put(u32, out, crc_at, Crc.hash(out[0..crc_at]));
+    }
+
+    /// The mark a slot holds, or null if it holds none that checks.
+    pub fn decode(b: *const [slot_len]u8) ?OpenMark {
+        if (!std.mem.eql(u8, b[0..4], magic)) return null;
+        if (get(u32, b, crc_at) != Crc.hash(b[0..crc_at])) return null;
+        if (get(u16, b, 4) != version) return null;
+        return .{ .store_id = b[8..24].*, .serial = get(u64, b, 24), .gen = get(u64, b, 32), .next_seq = get(u64, b, 40), .limit_ahead = get(u64, b, 48) };
+    }
+
+    /// Store `id`'s newer mark in block 0, or none.
+    pub fn read(block0: *const [block]u8, id: StoreId) OpenMark {
+        var newest: OpenMark = .{};
+        for (slots) |at| {
+            const m = decode(block0[@intCast(at)..][0..slot_len]) orelse continue;
+            if (std.mem.eql(u8, &m.store_id, &id) and newest.serial < m.serial) newest = m;
+        }
+        return newest;
+    }
+
+    /// The slot the mark after `m` goes in: the one `m` is not in.
+    pub fn nextSlot(m: OpenMark) u64 {
+        return slots[@intCast((m.serial + 1) % 2)];
+    }
+};
+
 /// A digest of a set's members: their store ids, in any order.
 pub fn membersDigest(ids: []const StoreId) u64 {
     // Order-free: the sum of each id's own hash.
@@ -604,4 +664,24 @@ test "set state: the newer slot that checks wins" {
     try std.testing.expectEqual(@as(u64, 2), SetState.read(&b).gen);
     try std.testing.expectEqual(membersDigest(&.{ @splat(1), @splat(2) }), membersDigest(&.{ @splat(2), @splat(1) }));
     try std.testing.expect(membersDigest(&.{@splat(1)}) != membersDigest(&.{ @splat(1), @splat(2) }));
+}
+
+test "an open's mark: the newer of two slots, one torn leaves the other, and only its own store's" {
+    for (OpenMark.slots) |m| for (SetState.slots) |st| {
+        try std.testing.expect(m + OpenMark.slot_len <= st or st + SetState.slot_len <= m);
+    };
+    for (OpenMark.slots) |m| try std.testing.expect(m % OpenMark.slot_len == 0 and m + OpenMark.slot_len <= block);
+    var b: [block]u8 = @splat(0);
+    const id: StoreId = @splat(3);
+    try std.testing.expectEqual(OpenMark{}, OpenMark.read(&b, id));
+    var m: OpenMark = .{ .store_id = id };
+    for (1..5) |g| {
+        const next: OpenMark = .{ .store_id = id, .serial = m.serial + 1, .gen = g, .next_seq = 100 * g, .limit_ahead = 4096 * g };
+        next.encode(b[@intCast(m.nextSlot())..][0..OpenMark.slot_len]);
+        m = next;
+        try std.testing.expectEqual(m, OpenMark.read(&b, id));
+    }
+    try std.testing.expectEqual(OpenMark{}, OpenMark.read(&b, @splat(4)));
+    b[@intCast(OpenMark.slots[@intCast(m.serial % 2)] + 40)] ^= 1;
+    try std.testing.expectEqual(3, OpenMark.read(&b, id).gen);
 }

@@ -653,6 +653,71 @@ if table_passed 1; then ok "the successor took the table passed: $(sed 's/.*obje
 if table_passed 2 BURROW_TEST_HANDOVER_NO_TABLE=1; then problem "control: without the tables passed, the successor still took one: the check does not see it"; else ok "control: without the tables passed, the successor loaded a checkpoint: $(sed 's/.*object(s); //' "$T/t-2.line")"; fi
 [ 8 -le "$t_hits" ] && ok "and served all 8 objects from disk" || problem "the successor served $t_hits of 8 objects from disk"
 
+# --- the successor killed (-9) at each stage ---------------------------
+# Before it says ready, and before it says serving (it has been told to
+# accept): the old burrow goes on, its disk hits too, and hands over
+# later. Once it serves, the old one drains and ends whatever becomes of
+# it, as a burrow that crashes: killed before the freeze, and after its
+# tier opened and stored an object, a burrow started then has every
+# object from disk. A known gap (docs/fast-restart.md, "Rules carried
+# over"): until one is started, nothing serves. The check says so, and
+# fails if that changes, to be rewritten then.
+sweep() { # LAST: GETs the origin saw for /p/ks/1 to LAST through burrow
+    n0=$(grep -c '^GET /p/ks/' "$T/origin.log" || true)
+    bad=0
+    for j in $(seq 1 "$1"); do curl -sf -o /dev/null "http://127.0.0.1:$port/p/ks/$j" || bad=$((bad + 1)); done
+    echo $(($(grep -c '^GET /p/ks/' "$T/origin.log" || true) - n0 + 100 * bad))
+}
+until_log() { i=0; until [ "$3" -lt "$(grep -c "$2" "$1" || true)" ]; do i=$((i + 1)); [ $i -lt 1500 ] || return 1; sleep 0.01; done; }
+written_to() { i=0; until [ "$1" -le "$(stat_of written)" ]; do i=$((i + 1)); [ $i -lt 1000 ] || return 1; sleep 0.01; done; }
+kill -TERM "$cur"; gone "$cur"
+start_burrow "$T/ks-fill.out"
+cur=$first
+got=$(sweep 8)
+[ "$got" = 8 ] && written_to 8 || problem "killed at each stage: the fill: $got GETs at the origin, not 8"
+for stage in ready serving; do
+    kill -TERM "$cur"; gone "$cur"
+    log="$T/ks-$stage.out"
+    start_burrow "$log" BURROW_TEST_SUCCESSOR_PAUSE=$stage
+    cur=$first
+    usr2 "$cur"
+    if until_log "$log" "waits before '$stage'" 0; then
+        next=$(sed -n "s/^burrow: test: successor \([0-9]*\) waits before.*/\1/p" "$log" | tail -n 1)
+        kill -9 "$next"
+        until_log "$log" 'did not serve' 0 || true
+        got=$(sweep 8)
+        [ "$got" = 0 ] && kill -0 "$cur" 2>/dev/null && [ "$(handed_over "$log")" = 0 ] && ok "a successor killed before it says $stage: the old burrow serves on, all 8 objects from disk" || problem "a successor killed before it says $stage: $got of 8 asked again (100 a failure): $(tail -n 2 "$log")"
+    else
+        problem "no successor waited before '$stage': $(tail -n 2 "$log")"
+    fi
+done
+# Once serving: before the stores are frozen, then with them its own.
+for stage in unfrozen open; do
+    kill -TERM "$cur"; gone "$cur"
+    log="$T/ks-$stage.out"
+    hook=; [ $stage = unfrozen ] && hook=BURROW_TEST_FREEZE_DELAY_MS=1000
+    start_burrow "$log" $hook
+    cur=$first
+    usr2 "$cur"
+    until_log "$log" '^burrow: handed over to' 0 || problem "$stage: no hand-over"
+    next=$(successor_of "$log")
+    echo "$next" >> "$T/pids"
+    last=8
+    if [ $stage = open ]; then
+        until_log "$log" 'open after' 1 || problem "the successor's tier did not open"
+        curl -sf -o /dev/null "http://127.0.0.1:$port/p/ks/9"
+        written_to 1 || problem "the successor wrote nothing"
+        last=9
+    fi
+    kill -9 "$next"
+    gone "$cur"
+    if curl -s -o /dev/null "http://127.0.0.1:$port/_stats"; then problem "the successor killed once it served ($stage): the port still answers: the known gap is closed, so check that here"; else echo "known gap: the successor killed once it served ($stage): nothing serves until a burrow is started"; fi
+    start_burrow "$T/ks-$stage-after.out"
+    cur=$first
+    got=$(sweep $last)
+    [ "$got" = 0 ] && ok "a successor killed once it served ($stage): a burrow started then has all $last objects from disk" || problem "a successor killed once it served ($stage): $got of $last asked again (100 a failure): $(grep "^burrow: disk '" "$T/ks-$stage-after.out")"
+done
+
 # Every burrow that ended checked its memory (a debug build).
 if grep -l 'leaked' "$T"/*.out; then problem "a burrow leaked memory: $(grep -h -m1 -A3 leaked "$T"/*.out | grep src/ | head -3)"; else ok "no burrow leaked memory"; fi
 

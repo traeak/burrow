@@ -20,8 +20,9 @@ in it):
 put in the phase it overlaps: "sync" (a checkpoint's two syncs), else
 "write" (its blocks copied and written), else "between". The first
 checkpoint after the probe starts is left out, with its requests: it
-writes the area whole, or the preload's blocks (stores dropped and the
-most queued, in the first line, do count it). An INTERVAL of 3600 is
+writes the area whole, or the preload's blocks; the second too if it is
+the second since the open, which writes the other area whole (stores
+dropped and the most queued, in the first line, do count them). An INTERVAL of 3600 is
 the control: the same fill without a checkpoint.
 
 usage: tools/bench-ckpt-latency.py WORKDIR SIZE AVG INTERVAL SECONDS RATE...
@@ -262,17 +263,18 @@ def report(rate, interval, got, rows, begin, io0, io1):
             t = r[1]["checkpoint_last_us"] / 1e6
             cps.append((r[0] - t, r[0] - r[1]["checkpoint_last_sync_us"] / 1e6, r[0], r[1]["checkpoint_blocks"]))
     start = begin
+    out = max(1, 2 - rows[0][1]["checkpoints_written"])
     for n, (a, s, e, blocks) in enumerate(cps):
         was = cps[n - 1][3] if 0 < n else rows[0][1]["checkpoint_blocks"]
-        print("checkpoint at %.0f s: %d blocks, %.1f s, %.1f s of it in syncs%s" % (a - begin, blocks - was, e - a, e - s, " (left out)" if n == 0 else ""))
+        print("checkpoint at %.0f s: %d blocks, %.1f s, %.1f s of it in syncs%s" % (a - begin, blocks - was, e - a, e - s, " (left out)" if n < out else ""))
     if cps:
-        start = cps[0][2]
+        start = cps[min(out, len(cps)) - 1][2]
 
     def phase(t0, t1):
-        for a, s, e, _ in cps[1:]:
+        for a, s, e, _ in cps[out:]:
             if s < t1 and t0 < e:
                 return "sync"
-        for a, s, e, _ in cps[1:]:
+        for a, s, e, _ in cps[out:]:
             if a < t1 and t0 < s:
                 return "write"
         return "between"

@@ -719,7 +719,8 @@ Checkpoint is a stop's time, SIGTERM to exit, nearly all of it the
 closing checkpoint. Load is the open's own (warm from the page cache,
 cold with the store's pages dropped), and cold start burrow's start to
 its tier open: the load, then the whole-table checkpoint every open
-writes (2.1 s of 64K's 5.3). 4K was not run: 52 GB of table and 104 GB
+wrote (2.1 s of 64K's 5.3; since, an open after a clean stop writes
+none, and 64K's cold start is 1.4 s: docs/fast-restart.md, step 3). 4K was not run: 52 GB of table and 104 GB
 of checkpoint areas did not fit beside what the host had running. The
 host was not idle (load 1 to 4; 16K's warm loads ranged from 3.6 to
 5.9 s).
@@ -751,7 +752,7 @@ last had them, and none at all if nothing changed ("The checkpoint is
 the table"). An idle store's checkpoints write nothing; a loaded one's
 write the share of blocks its writes reached, which at a full store's
 write rate is most of the table still: there the interval is what
-bounds the cost. The open's checkpoint, and the first into the other
+bounds the cost. The first checkpoint after an open, and the first into the other
 area, are still whole.
 
 docs/disk.md, "In memory" and "Checkpoints and recovery", describe the

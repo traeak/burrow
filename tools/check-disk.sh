@@ -217,6 +217,51 @@ curl -sf -o /dev/null "http://127.0.0.1:$bport/o/6"
 [ "$(origin_gets)" -eq $((before + 1)) ] || { echo "FAIL: /o/6 came back from disk after a SIGKILL" >&2; exit 1; }
 echo "ok: an invalidation outlasts a SIGKILL"
 
+# An open after a clean stop writes a mark, not a checkpoint
+# (docs/fast-restart.md, step 3). What is stored and invalidated after it,
+# with no checkpoint (interval 0), outlasts a SIGKILL. Control: the mark
+# not read, the replay stops short of both: the object stored is asked for
+# again, and the one invalidated is served from disk.
+after_mark() { # NEW-KEY INVALIDATED-KEY [control]
+    stop
+    write_config "$store" 0
+    start
+    grep -q '0 record(s) replayed.*replay [0-9]*, mark [0-9]*)' "$T/burrow.out" || { cat "$T/burrow.out" >&2; echo "FAIL: the open after a clean stop wrote no mark" >&2; exit 1; }
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$1"
+    curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/$2"
+    wait_written 1
+    i=0
+    until [ 1 -le "$(stat tombstones)" ]; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: no tombstone written" >&2; exit 1; }
+        sleep 0.1
+    done
+    kill -9 "$burrow_pid"
+    wait "$burrow_pid" 2>/dev/null || true
+    burrow_pid=
+    write_config "$store"
+    if [ -n "${3:-}" ]; then export BURROW_TEST_IGNORE_MARK=1; fi
+    start
+    unset BURROW_TEST_IGNORE_MARK
+    before=$(origin_gets)
+    curl -sf -o "$T/got" "http://127.0.0.1:$bport/o/$1"
+    new_gets=$(($(origin_gets) - before))
+    python3 "$here/disk-origin.py" body "$1" > "$T/want"
+    cmp -s "$T/got" "$T/want" || { echo "FAIL: /o/$1 differs from the origin's" >&2; exit 1; }
+    before=$(origin_gets)
+    curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$2"
+    gone_gets=$(($(origin_gets) - before))
+}
+after_mark $((n + 1)) 7
+[ "$new_gets" -eq 0 ] || { echo "FAIL: an object stored after the open's mark was lost to a SIGKILL" >&2; exit 1; }
+[ "$gone_gets" -eq 1 ] || { echo "FAIL: /o/7, invalidated after the open's mark, came back after a SIGKILL" >&2; exit 1; }
+echo "ok: stored and invalidated after an open that wrote a mark, both outlast a SIGKILL"
+after_mark $((n + 2)) 8 control
+[ "$new_gets" -eq 1 ] && [ "$gone_gets" -eq 0 ] || { echo "FAIL: control: the mark not read, $new_gets and $gone_gets GETs, not 1 and 0: the check does not see it" >&2; exit 1; }
+echo "ok: control: the mark not read, the object stored is lost and the one invalidated comes back"
+# Not left in the store as it was invalidated.
+curl -sf -o /dev/null -X POST --data x "http://127.0.0.1:$bport/o/8"
+curl -sf -o /dev/null "http://127.0.0.1:$bport/o/8"
+
 # A clean stop: checkpointed, nothing to replay.
 kill -TERM "$burrow_pid"
 wait "$burrow_pid" 2>/dev/null || true
@@ -254,11 +299,12 @@ stop
 # A checkpoint is the table (docs/index-size.md, step 5C), a CRC to each
 # block of it. The newest one's first block of table damaged: the open
 # takes the older one, and replays from its head to every object. With
-# interval 0 the two newest are the open's and the stop's, one record
-# (/o/$((n + 1))) between them.
+# interval 0 the two newest are the last two stops', one record
+# (/o/$((n + 3))) between them, after the mark of the open between (which
+# the older one is read with).
 write_config "$store" 0
 start
-curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$((n + 1))"
+curl -sf -o /dev/null "http://127.0.0.1:$bport/o/$((n + 3))"
 wait_written 1
 stop
 u64_at() { # the little-endian u64 at byte $1 of the store

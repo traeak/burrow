@@ -1,4 +1,4 @@
-# Fast restart (steps 1, 2 and 4 built, step 3 mostly; the rest planned)
+# Fast restart (steps 1 to 4 built, with two gaps; 5 and 6 not built)
 
 A restart should refuse no connections and lose no disk hits, whether it
 is planned (a new binary, or a config key a reload cannot change) or a
@@ -162,8 +162,10 @@ Built (src/disk_slot.zig, `openTier` in src/main.zig):
   never takes a store from under its successor.
 - **Not covered:** a crash (or kill -9) while a tier opens loses the
   noted keys, and the next start may serve the stores' older copies of
-  them (fetched again or invalidated in that window). Step 6, or
-  writing the list down as it grows, would close this.
+  them (fetched again or invalidated in that window). The window is the
+  open: the load (1.4 s for a 3.3 GB table, more for a larger one), any
+  replay, and any wait for a burrow that still has the stores. Writing the
+  list down as it grows would close it.
 
 ### Step 3: a faster open
 
@@ -293,23 +295,57 @@ Most requests miss even with every key filled: the origin gives its
 objects an hour (`max-age=3600`) and the fill took two, so most were
 stale by the time the load asked.
 
-Still planned, from the breakdown above, at 16 million entries:
+**Built: no checkpoint at the end of an open with nothing to replay**
+(after a clean stop). That checkpoint was not only a copy of what had
+just been loaded: before it, the open moves `next_seq` past every seq a
+torn tail could hold (records a power cut wrote out of order after the
+one replay stopped at), and the checkpoint made that durable. Writing
+the new `next_seq` alone would not do: a replay from the old checkpoint
+would stop at the jump, and lose what was written after the open. So the
+open writes a **mark** (`format.OpenMark`, 512 bytes in block 0, synced,
+in two slots written in turn): an amendment to the checkpoint it loaded,
+by generation, with the next seq and the write limit (records a torn
+write reached stay dead). A replay from that checkpoint starts with
+both, and so follows what was written since the open. The table is
+written by the first periodic checkpoint after something changes. With
+records replayed (after a crash), the open still writes a checkpoint: the
+next crash would replay them again.
 
-- **Skip the checkpoint at the end of an open**, 1.4 s of 2.1 now. It is
-  not only a copy of what was loaded: just before it, the open moves
-  `next_seq` past every seq a torn tail could hold (records a power
-  cut wrote out of order after the one replay stopped at), and the
-  checkpoint is what makes that durable. Without it, a crash before the
-  next checkpoint would reuse those seqs. So the skip needs a small
-  durable write of the new `next_seq` (a superblock field, or a
-  minimal checkpoint header) before the first put, not nothing.
-  Checked by the crash tests in `store.zig`, which kill at each step
-  and compare with a twin.
-- After a host crash: **replay with reads ahead.** The records are
-  applied in order, but their reads and body CRCs can run ahead on
-  other threads (or io_uring), so a replay from the device runs near
-  its sequential read rate. Only if a replay from the device measures
-  slow.
+Measured on strix-agent (ReleaseFast, `tools/bench-avg-object.sh`: a
+14 TB store, a sparse file, its table all but empty, its pages dropped
+first; the two builds in turn):
+
+| `-avg-object` (table) | | Before | After |
+| --- | --- | --- | --- |
+| 64K (3.3 GB), medians of 3 | start to the tier open | 4.4 s | 1.4 s |
+| | ... its end: the checkpoint, or the mark | 3.0 s | 1 ms |
+
+The whole-table write is moved, not gone: each area is still written
+whole once after an open, so the first two checkpoints under load are
+whole, where it was the open's and the first.
+
+Checked in `store.zig`: crash runs that crash in opens too (the mark
+torn, the checkpoint half written), compared with a twin after every
+open; what is stored and invalidated after a mark outlasts a crash
+(control: the mark not read, the one is lost and the other back);
+records a torn write reached stay dead (control: the mark without the
+limit); the marked checkpoint damaged, no seq is used again. And in
+`tools/check-disk.sh`, with a SIGKILL and the first control.
+
+**Not built: replay with reads ahead.** It was to be built only if a
+replay from the device measured slow. Measured on strix-agent (one
+store, killed, its pages dropped, two runs each):
+
+| Records | From the page cache | From the drive |
+| --- | --- | --- |
+| 200,000 of 4 KiB (1.6 GB of log) | 0.61 s | 0.97-1.0 s |
+| 13,556 of 64 KiB (0.9 GB) | 0.10-0.12 s | 0.42 s |
+
+That is 1.6 to 2.2 GB/s, the kernel reading ahead on its own, where the
+drive reads 3.4 GB/s at best: reads of our own could halve it at most. A
+replay covers one checkpoint interval of writes (60 s by default), so a
+store writing 400 MB/s has 24 GB to replay, 11 to 15 s from the drive. A
+shorter `checkpoint_interval_s` cuts that for less.
 
 ### Step 4: a planned restart passes the stores (built)
 
@@ -406,7 +442,13 @@ With step 2 the successor could also simply open the stores itself
 after the old one stops. Passing them is the faster path: it skips the
 stop's checkpoint and the open's load.
 
-### Step 5 (if measured worth it): warm memory from a key list
+### Step 5 (not built): warm memory from a key list
+
+Not built, by argument and not by a measurement: since step 4 the successor
+has the stores within about 0.1 s of starting, so what the old burrow's
+memory held is read from disk, not from the origin. It would save the
+origin something only for a cache with no disk tier, which has nowhere
+to read the keys' objects from. The plan:
 
 The old process sends its memory cache's keys, most recently used
 first, up to its byte size. The successor reads them from its stores,
@@ -416,7 +458,7 @@ memory, and an arena would fix their layout across versions, which is
 the opposite of what an upgrade needs. Built only if a large memory
 cache's refill (point 4 above) costs the origin.
 
-### Step 6: crash restarts
+### Step 6: crash restarts (nothing more to build)
 
 With steps 1 to 3, a crash costs a few seconds without the disk
 (served from memory, which is empty, and the parents), then the replay.
@@ -462,13 +504,16 @@ To shorten the replay:
 
 - One writer per store, always. The old process freezes before the
   successor opens.
-- If the successor dies after the freeze, the old process keeps serving
-  from its frozen stores and logs it. It still holds the listening
-  sockets (its copies), so it resumes accepting. It does not resume
-  writing, since the successor may have written: it serves without
-  keeps until it exits. A later successor then does a full recovery
-  (checkpoint and replay), not an open from the freeze's checkpoint,
-  because the frozen index may be out of date.
+- If the successor dies before it says `serving`, the old process goes on
+  as if nothing happened: it has frozen nothing. After that it does not
+  come back: it drains and ends, and the successor's death is any
+  burrow's crash, for whatever restarts burrow to handle (systemd's
+  `Restart=`, with socket activation to keep the port open). **A gap:**
+  started by hand with neither, nothing serves until burrow is started
+  again. The plan was for the old process, while it drains, to see the
+  successor gone and accept again, without keeps; not built. The stores
+  lose nothing: the next start replays what both
+  wrote.
 - Two processes hold two indexes (about 4.3 GB at 16 million entries)
   and two memory caches while the old one drains, up to
   `shutdown_timeout_ms`. The host needs that headroom, or the old
@@ -491,51 +536,63 @@ waits, its stores passed and not; several stores and tiers; the
 notifications to systemd; the old burrow's hits from its frozen store
 while the successor writes over part of it; a hand-over refused while
 the burrow before still drains; a keep on the old burrow after the
-freeze), each with its controls
+freeze; the successor killed (-9) before it says `ready`, before it says
+`serving`, once it serves with the stores not yet frozen, and once its
+tier is open and it has stored an object: in the first two the old
+burrow serves on, in the others a burrow started afterwards has every
+object from disk), each with its controls
 where one can fail, on both backends. Unit tests: a read the successor
 laps is cut short (control: without its limit, the successor's bytes
 are read); a successor starting a store over makes every record stale;
 a frozen tier writes nothing more, its stop included (control: an
 unfrozen one does).
 
-- Under load (tools/bench-restart.sh), a restart of each kind (by
-  hand, SIGUSR2 under systemd, a crash under systemd socket
-  activation): no request failed. Control: today's restart, which
-  fails some.
-- A take-over: every body the origin's, no disk hit turned into an
-  origin fetch.
+From the plan, and where each stands:
+
+- Under load (tools/bench-restart.sh), a restart of each kind (by hand,
+  SIGUSR2 under systemd, a crash under systemd socket activation), no
+  request failed; control: a stop and start, which fails some. **In
+  part:** the hand-over by SIGUSR2 and the control are in
+  check-handover.sh, a kill -9 under passed sockets in
+  check-socket-activation.sh. **Not checked:** systemd itself (no host
+  here runs it; a stand-in checks the protocol).
+- A take-over: every body the origin's, no disk hit turned into an origin
+  fetch. **In part:** bodies from the stores are checked while both
+  burrows have them; from the freeze on the old burrow's finds miss (step
+  4), so its last requests may go to the origin.
 - An invalidation through the old process while it drains, then a GET
-  through the successor: the GET goes to the origin. Also an
-  invalidation while a tier is still opening (step 2).
-- The successor killed (-9) at each stage: the old process keeps
-  serving. A cold start after it exits finds every store's objects.
-- The open's phases (load, index, sort, closing checkpoint, replay) at
-  16 million entries, before and after each change.
+  through the successor: the GET goes to the origin. **Built.** An
+  invalidation while a tier is still opening (step 2): **in part**, a key
+  fetched again meanwhile is dropped from the tier; a crash then is the
+  gap step 2 names.
+- The successor killed (-9) at each stage: the old process keeps serving.
+  **Until it says `serving`;** after that, the gap above.
+- The open's phases, before and after each change. **Built:** the open
+  logs them.
 
 ## Order
 
 1. Socket activation and the take-over of listening sockets (step 1):
    the most failures, removed for both kinds of restart.
 2. Serve before the disk is open (step 2).
-3. Open a set's stores in parallel, and load and index on several
-   threads (both built); skip the closing checkpoint, with its `next_seq`
-   write, if a shorter open still matters (step 3).
+3. Open a set's stores in parallel, load on several threads, and write a
+   mark, not a checkpoint, after a clean stop (step 3).
 4. Pass the stores on a planned restart (step 4).
-5. Delta checkpoints and replay with reads ahead (step 6, step 3's
-   last point).
-6. The key list (step 5), only if a measurement asks for it.
+5. Not built, for the reasons given in each: replay with reads ahead
+   (step 3), the key list (step 5), delta checkpoints (step 6; a
+   checkpoint writes only the blocks changed instead).
 
 ## Measuring
 
 - The single-store open times at the top came from a temporary
   subcommand, not kept. The open now logs its parts (`opened in ms:
-  load, replay, checkpoint`; load, index and sort before the
+  load, replay, checkpoint`, or `mark`; load, index and sort before the
   checkpoint was the table, docs/index-size.md step 5C), and `tools/time-open.sh`
   times it with `tools/latency-probe.py` running through it.
   `tools/fill-set.sh` makes a set of four stores to time.
   strix-agent keeps such a set of 6 million objects
-  (~/restart-bench/set4).
+  (~/restart-bench/set4), in an older store format: fill it again first.
 - `tools/bench-restart.sh WORKDIR [...]`: the load across a restart,
   with tools/restart-load.py.
 - strix-agent keeps the 16 million object store
-  (~/restart-bench/st64, 64 GiB) for before and after.
+  (~/restart-bench/st64, 64 GiB), of an older format too.

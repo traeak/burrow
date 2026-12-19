@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
     tuneMalloc(init.environ_map);
     // Before any store opens (`tierOptions`).
     test_no_remanifest = init.environ_map.get("BURROW_TEST_NO_REMANIFEST") != null;
+    test_ignore_mark = init.environ_map.get("BURROW_TEST_IGNORE_MARK") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where
@@ -305,6 +306,7 @@ pub fn main(init: std.process.Init) !void {
     if (predecessor) |*p| {
         predecessor_future = io.concurrent(burrow.handover.Predecessor.serve, .{ p, @as(*anyopaque, &handler), burrow.handler.Handler.dropFromPredecessor }) catch
             fatal("hand-over: cannot read the channel", .{});
+        testPause(io, init.environ_map, "ready");
         if (!p.sayReady(30_000)) fatal("hand-over: the burrow handing over did not say to accept", .{});
     }
     server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
@@ -338,6 +340,7 @@ pub fn main(init: std.process.Init) !void {
     // (and tells systemd this one is the service's main process now).
     // Else, systemd is told burrow is ready.
     if (predecessor) |*p| {
+        testPause(io, init.environ_map, "serving");
         p.sayServing();
         std.debug.print("burrow: serving; the burrow handing over stops accepting\n", .{});
     } else burrow.sd_notify.notify(init.environ_map, "READY=1");
@@ -612,6 +615,19 @@ var threads_io: ?Io = null;
 /// (`disk_tier.Options.no_remanifest`).
 var test_no_remanifest = false;
 
+/// Tests (tools/check-disk.sh): a negative control, the mark of an open
+/// that wrote no checkpoint not read (`disk.store.Hooks.ignore_mark`).
+var test_ignore_mark = false;
+
+/// Tests (tools/check-handover.sh): a successor waits at stage `at` if
+/// BURROW_TEST_SUCCESSOR_PAUSE names it, to be killed there.
+fn testPause(io: Io, env: *const std.process.Environ.Map, at: []const u8) void {
+    const want = env.get("BURROW_TEST_SUCCESSOR_PAUSE") orelse return;
+    if (!std.mem.eql(u8, want, at)) return;
+    std.debug.print("burrow: test: successor {d} waits before '{s}'\n", .{ std.os.linux.getpid(), at });
+    io.sleep(.fromMilliseconds(20_000), .awake) catch {};
+}
+
 fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: []const u8) burrow.disk_tier.Options {
     return .{
         .open_io = threads_io,
@@ -624,6 +640,7 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         .verify_bodies = dc.verify_bodies,
         .max_streamed_bytes = dc.max_streamed_bytes,
         .no_remanifest = test_no_remanifest,
+        .hooks = .{ .ignore_mark = test_ignore_mark },
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,
         .cache_name_given = dc.name != null,
@@ -647,7 +664,7 @@ fn sayOpened(t: *burrow.disk_set.DiskSet, dc: *const burrow.config.Disk) void {
             }
         }.f;
         if (rec.passed) std.debug.print("; table passed", .{});
-        if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, replay {d}, checkpoint {d})", .{ ms(rec.times.load_us), ms(rec.times.replay_us), ms(rec.times.checkpoint_us) });
+        if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, replay {d}, {s} {d})", .{ ms(rec.times.load_us), ms(rec.times.replay_us), if (rec.marked) "mark" else "checkpoint", ms(rec.times.checkpoint_us) });
         if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
         if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
         std.debug.print("\n", .{});

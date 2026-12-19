@@ -279,8 +279,11 @@ torn write. A torn record whose header checks has its length dropped from
 the index; one whose header does not, its first block. Records past it
 may still be on disk (a power cut keeps writes out of order), so their
 seqs are never used again: recovery moves the next seq on by a lap's
-worth of records (a record is at least a block) and writes a checkpoint
-before anything else is written. Without that, a record written later in
+worth of records (a record is at least a block) and makes that durable
+before anything else is written: with a checkpoint, or, when nothing was
+replayed, with a mark (`format.OpenMark`, two slots in block 0) that
+amends the checkpoint loaded: the next seq and the write limit to replay
+from it with (docs/fast-restart.md, step 3). Without that, a record written later in
 the lost record's place could be followed, at the next replay, by one
 kept from before, which would pass for the next.
 

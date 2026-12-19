@@ -8,7 +8,8 @@
 # object of OBJ bytes under a key of its own (h2load, four
 # tools/bench-origin.py behind it). /_stats is read every second; each
 # checkpoint is a step of checkpoints_written. One line a checkpoint
-# written (not the open's two, which write their areas whole):
+# written (not the first two after the open, which write their areas
+# whole):
 #   rate  t_s  blocks  table_blocks  frac  w1  w2  wrapped  ms  sync_ms
 # frac is blocks / table_blocks; w1 and w2 the writes in the one and two
 # intervals before it (an area's blocks wait two: the areas take turns);
@@ -101,8 +102,8 @@ def written_at(t):
             return p[1] + (r[1] - p[1]) * max(0.0, t - p[0]) / max(0.001, r[0] - p[0])
     return rows[-1][1]
 
-# A checkpoint: a sample whose checkpoints_written rose (the open's is
-# before the first; the next, into the other area, is whole too). Its
+# A checkpoint: a sample whose checkpoints_written rose (the first two,
+# one into each area, are whole: the open itself writes none). Its
 # blocks are copied as it starts, so w1 and w2 count writes from start
 # to start, not to the end of a checkpoint that may take seconds.
 ends = [r for p, r in zip(rows, rows[1:]) if p[4] < r[4]]
