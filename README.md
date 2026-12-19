@@ -805,6 +805,8 @@ HTTP/1.0 client gets the body delimited by the connection's close.
 
 ### Held requests
 
+[docs/live.md](docs/live.md) has an edge and a mid set up for this.
+
 A parent may accept a request and hold its answer back: a live video
 segment asked for before it exists, say. Every request for the URL
 waits on one parent request, at each tier, and all are answered when it
@@ -814,7 +816,8 @@ is. The stats endpoint's `waiting` says how many wait. For such a rule:
   tier towards the clients, so that the tier nearest the parent gives up
   first. `header_timeout_ms` must not cut it short. When time runs out,
   every request waiting gets the one 504.
-- **`retry_num = 0`**, or a hold that runs out is asked for again.
+- **No 504 in `retry_codes`**, or a hold that runs out is asked for
+  again; and `retry_num = 0` where there is no other parent to ask.
 - **A Content-Length** on the answer, for a body over 256 KiB to be sent
   on as it arrives; a chunked one is read whole first.
 - **`share_errors = true`** (remap.zon, the top level or a rule; default

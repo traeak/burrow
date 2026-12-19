@@ -1,0 +1,14 @@
+// A mid for live video (docs/live.md): edges before it, the origin behind.
+.{
+    .port = 8080,
+    .https_port = 0,
+    .management_port = 9900,
+    .stats_path = "/_stats",
+    .remap_rules_file = "conf/live/mid-remap.zon",
+    .request_cache_control = false,
+    .cache_size_bytes = 68719476736, // 64 GiB
+
+    // An edge sends one request for a segment, however many wait there.
+    .max_connections = 20000,
+    .parent_request_timeout_ms = 2000,
+}

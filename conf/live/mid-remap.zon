@@ -1,0 +1,25 @@
+// Live video at a mid (docs/live.md): the same URL in and out.
+.{
+    .parent_selection = .consistent_hash,
+    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
+
+    // Longer than the origin's 10 s, shorter than an edge's 20 s.
+    .timeout_ms = 15000,
+    .header_timeout_ms = 0,
+
+    // One origin: asking again would only wait again.
+    .retry_num = 0,
+    .retry_codes = .{},
+    .share_errors = true,
+
+    .rules = .{
+        .{
+            .name = "origin",
+            .from = "http://origin.example.net",
+            .allow = .{"10.0.0.0/8"}, // the edges
+            .query_string = .{ .remap = true, .cache = true },
+            .revalidate = "conf/live/mid-revalidate.zon",
+            .to = .{.{ .url = "http://origin.example.net" }},
+        },
+    },
+}

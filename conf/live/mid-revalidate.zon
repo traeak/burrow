@@ -1,0 +1,5 @@
+// A mid takes the rules its edges pass up (docs/revalidate.md).
+.{
+    .keys = .{.{ .alg = .es256, .public_key_file = "/etc/burrow/revalidate.pub" }},
+    .accept = true,
+}

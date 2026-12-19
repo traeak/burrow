@@ -1,0 +1,23 @@
+// An edge for live video (docs/live.md): HTTPS to players, mids behind it.
+.{
+    .port = 80,
+    .https_port = 443,
+    .cert_file = "/etc/burrow/live.pem",
+    .key_file = "/etc/burrow/live.key",
+    // Players waiting for a segment share connections.
+    .http2 = true,
+    .management_port = 9900,
+    .stats_path = "/_stats", // `waiting`: requests held now
+    .remap_rules_file = "conf/live/edge-remap.zon",
+
+    // A player's `no-cache` does not reach the origin.
+    .request_cache_control = false,
+    .cache_size_bytes = 17179869184, // 16 GiB: some minutes of every channel
+
+    // Over HTTP/1.1 each request held is a connection held. The process
+    // needs as many open files (`ulimit -n`, systemd's LimitNOFILE).
+    .max_connections = 20000,
+
+    // To connect to a mid: one that is gone is left for the next soon.
+    .parent_request_timeout_ms = 1000,
+}

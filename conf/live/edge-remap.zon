@@ -1,0 +1,37 @@
+// Live video at an edge (docs/live.md). The origin holds a request for a
+// segment that does not exist yet, for up to 10 s.
+.{
+    .parent_selection = .consistent_hash, // a segment's requests meet at one mid
+    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
+
+    // Longer than a mid's 15 s, so that the mid gives up first, and its
+    // one 504 answers everyone.
+    .timeout_ms = 20000,
+    .header_timeout_ms = 0, // the hold is before the response head
+
+    // Another mid if one is gone. No status is tried again: a mid's 504
+    // is a hold that ran out, and the next mid would wait as long.
+    .retry_num = 1,
+    .retry_codes = .{},
+
+    // A `no-store` 404 or 503 also goes to all who waited for it.
+    .share_errors = true,
+
+    .rules = .{
+        .{
+            .name = "live",
+            .from = "https://live.example.com",
+            .query_string = .{ .remap = true, .cache = true },
+            .revalidate = "conf/live/edge-revalidate.zon",
+            // .url_sig = "conf/live/keys.zon", // signed URLs (docs/url-sig.md)
+            // .cat = "conf/live/cat.zon", // or tokens (docs/cat.md)
+            //
+            // The origin's URL, asked for through a mid. http:// here, also
+            // if the mid asks the origin by https://.
+            .to = .{
+                .{ .url = "http://origin.example.net", .proxy_url = "http://mid1.example.net:8080" },
+                .{ .url = "http://origin.example.net", .proxy_url = "http://mid2.example.net:8080" },
+            },
+        },
+    },
+}
