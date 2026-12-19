@@ -59,6 +59,14 @@ PY
 o1=$(free_port) o2=$(free_port) o3=$(free_port) port=$(free_port)
 python3 -I "$T/origins.py" "$T/origins.log" "$o1" "$o2" "$o3" &
 opid=$!
+# Listening, before burrow asks: a refused connection is a 502.
+for p in "$o1" "$o2" "$o3"; do
+    i=0
+    until curl -s -o /dev/null "http://127.0.0.1:$p/"; do
+        i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: an origin did not start" >&2; exit 1; }
+        sleep 0.05
+    done
+done
 
 # k.test: the keys; c.test: the control, the same without them.
 cat > "$T/keys.zig" <<'ZIG'
