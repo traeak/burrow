@@ -1340,6 +1340,43 @@ test "a tier opening in the background: a key changed meanwhile is dropped from 
     }
 }
 
+test "a key changed while a tier opened is dropped by the next start, if a crash came before the tier opened" {
+    const DiskSlot = @import("disk_slot.zig").DiskSlot;
+    // Negative control: the keys noted in memory alone.
+    for ([_]bool{ false, true }) |control| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const a = try ts.add("a", 8);
+        const noted = try ts.path("noted");
+        {
+            const set = try ts.open(&.{a}, .{});
+            defer set.stop();
+            try keepWritten(set, "GET:http://k/changed", "old copy");
+            try keepWritten(set, "GET:http://k/same", "kept");
+        }
+        {
+            var slot: DiskSlot = .init(testing.allocator, testing.io);
+            defer slot.deinit();
+            if (!control) slot.load(noted, ts.set_id.?);
+            try testing.expect(slot.getOrNote("GET:http://k/changed") == null);
+        }
+        // Twice: the second finds it gone from the store, and no file.
+        for (0..2) |_| {
+            var slot: DiskSlot = .init(testing.allocator, testing.io);
+            defer slot.deinit();
+            if (!control) slot.load(noted, ts.set_id.?);
+            const set = try ts.open(&.{a}, .{});
+            defer set.stop();
+            try testing.expectEqual(DiskSlot.Published.published, slot.publish(set));
+            try testing.expectError(error.FileNotFound, ts.tmp.dir.statFile(testing.io, "noted", .{}));
+            var out: [64]u8 = undefined;
+            try testing.expectEqualStrings("kept", (try bodyOf(set, "GET:http://k/same", &out)).?);
+            const got = try bodyOf(set, "GET:http://k/changed", &out);
+            if (control) try testing.expectEqualStrings("old copy", got.?) else try testing.expectEqual(null, got);
+        }
+    }
+}
+
 test "a tier opening in the background that noted too much is emptied before its first find" {
     const DiskSlot = @import("disk_slot.zig").DiskSlot;
     for ([_]bool{ false, true }) |control| {

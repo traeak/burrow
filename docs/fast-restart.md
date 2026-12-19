@@ -1,4 +1,4 @@
-# Fast restart (steps 1 to 4 built, with two gaps; 5 and 6 not built)
+# Fast restart (steps 1 to 4 built, with one gap; 5 and 6 not built)
 
 A restart should refuse no connections and lose no disk hits, whether it
 is planned (a new binary, or a config key a reload cannot change) or a
@@ -154,18 +154,34 @@ Built (src/disk_slot.zig, `openTier` in src/main.zig):
 - A store another process holds (a burrow handing over that could not
   pass it, step 4) is waited for, not left out: leaving it out would
   move its keys to the others and empty it when it came back.
+- Each key noted is also written to a file, before the request that
+  changed it is answered: the state file's name and `.noted`, or
+  without a state file the store's. A burrow that crashes (or is killed,
+  -9) while a tier opens leaves it there. The next start notes those keys
+  from it, and drops them as the tier opens. The file goes once
+  each key has its tombstone (or the tier is emptied), so there is none
+  while a tier serves. Each record has a CRC. One torn at the end is cut
+  off before the next is written. A file of another set's is ignored.
+  The cost, on strix-agent: 64,000 misses of 1 KiB, each a new key, on 32
+  connections while the tier waited: 271,000 a second with the file,
+  274,000 without (means of 5 runs each). Written through the Io (a trip
+  through the ring with the slot's mutex held) it was 106,000.
 - Stopped while a tier waits with keys noted, burrow waits for it to
-  open and drop them before it ends; a second stop gives up, saying so.
+  open and drop them before it ends; a second stop gives up, and leaves
+  them to the next start, in the file.
 - A hand-over (SIGUSR2) while a tier is still opening is refused: the
   successor would not get the noted keys. Send it again once open.
 - A burrow that has handed over gives up a tier still opening, so it
   never takes a store from under its successor.
-- **Not covered:** a crash (or kill -9) while a tier opens loses the
-  noted keys, and the next start may serve the stores' older copies of
-  them (fetched again or invalidated in that window). The window is the
-  open: the load (1.4 s for a 3.3 GB table, more for a larger one), any
-  replay, and any wait for a burrow that still has the stores. Writing the
-  list down as it grows would close it.
+- **Not covered:** the next start may serve the stores' older copies of
+  keys changed while a tier opened, if
+  - the host goes down, not only burrow: the file is written, not
+    synced (tombstones are not either);
+  - the store is a block device and `.state` is not set: there is nowhere
+    to put the file. burrow says so as it starts; set `.state`;
+  - the file cannot be written (said once in the log; no request fails);
+  - they changed after the open failed or was given up, while burrow
+    finished its last requests.
 
 ### Step 3: a faster open
 
@@ -532,7 +548,8 @@ connections, HTTPS, h2 over TLS and cleartext, a kept h2 connection;
 connections the old burrow accepted whose first request (and TLS
 handshake) comes only as it drains; invalidations forwarded; a failed
 successor; the successor's files; a successor stopped while its tier
-waits, its stores passed and not; several stores and tiers; the
+waits, or killed (-9) there, after a key was fetched again and after one
+was invalidated, its stores passed and not; several stores and tiers; the
 notifications to systemd; the old burrow's hits from its frozen store
 while the successor writes over part of it; a hand-over refused while
 the burrow before still drains; a keep on the old burrow after the
@@ -562,9 +579,9 @@ From the plan, and where each stands:
   4), so its last requests may go to the origin.
 - An invalidation through the old process while it drains, then a GET
   through the successor: the GET goes to the origin. **Built.** An
-  invalidation while a tier is still opening (step 2): **in part**, a key
-  fetched again meanwhile is dropped from the tier; a crash then is the
-  gap step 2 names.
+  invalidation while a tier is still opening (step 2), and a key fetched
+  again then: **built**, a kill -9 before the tier opens included
+  (control: without the file of noted keys, the older copy is served).
 - The successor killed (-9) at each stage: the old process keeps serving.
   **Until it says `serving`;** after that, the gap above.
 - The open's phases, before and after each change. **Built:** the open

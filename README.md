@@ -417,7 +417,10 @@ accepts, the old one writes what it has queued and a checkpoint, then
 writes nothing more, and the new one's disk tiers open them while the
 old one still drains (its hits from them are checked against what the
 new one writes over, and are misses where it did). Keys changed
-meanwhile are dropped from a tier before it serves. If the new burrow cannot start (a config that no longer parses,
+meanwhile are dropped from a tier before it serves. Until then they are
+kept in a file too (`.state`'s name and `.noted`, or the store file's
+without `.state`), so that a crash does not lose them. A store on a
+block device has no such file unless `.state` is set. If the new burrow cannot start (a config that no longer parses,
 a store of another set), it is stopped, the old one goes on, and the
 log says why. While a disk tier is still opening, or while the burrow
 that handed over to this one still drains, `SIGUSR2` is refused (the

@@ -177,6 +177,8 @@ pub fn main(init: std.process.Init) !void {
         checkTier(io, arena, cfg, dc, where, name);
         const slot = try arena.create(burrow.disk_slot.DiskSlot);
         slot.* = .init(gpa, io);
+        // Tests (tools/check-handover.sh): the keys noted in memory alone.
+        if (init.environ_map.get("BURROW_TEST_NO_NOTED_FILE") == null) loadNoted(io, arena, dc, where, slot);
         try disk_slots.append(arena, slot);
         for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, name)) {
@@ -508,6 +510,23 @@ fn configNamesStore(cfgs: []const burrow.config.Disk, path: []const u8) bool {
     return false;
 }
 
+/// Gives `slot` its file of keys changed while the tier opens
+/// (`DiskSlot.load`): the state file's name and ".noted", or, with no
+/// state file, the store's. A block device has no file beside it.
+fn loadNoted(io: Io, arena: std.mem.Allocator, dc: *const burrow.config.Disk, where: []const u8, slot: *burrow.disk_slot.DiskSlot) void {
+    const paths = diskPaths(dc, where);
+    const beside = diskState(dc) orelse blk: {
+        const st = Io.Dir.cwd().statFile(io, paths[0], .{}) catch return;
+        if (st.kind == .file) break :blk paths[0];
+        std.debug.print("burrow: {s}: no .state: if burrow is killed while the tier opens, it may serve older copies of what changed meanwhile at the next start\n", .{where});
+        return;
+    };
+    const set_id = for (paths) |p| {
+        break (burrow.disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch continue).set_id;
+    } else return;
+    slot.load(std.fmt.allocPrint(arena, "{s}.noted", .{beside}) catch return, set_id);
+}
+
 /// Opens a disk tier in the background and makes it `slot`'s. A store
 /// another process holds (a burrow handing over to this one, which lets
 /// it go as it ends) is waited for: opening the set without it would
@@ -537,7 +556,9 @@ fn openTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cfg: burro
             // for a second stop.
             if (!slot.changedMeanwhile()) return slot.fail();
             if (burrow.signals.stopAgain()) {
-                std.debug.print("burrow: {s}: stopped again: keys changed while the tier opened are not dropped from it; it may serve them at the next start\n", .{where});
+                if (slot.path) |p| {
+                    std.debug.print("burrow: {s}: stopped again: keys changed while the tier opened are in '{s}', and dropped from it at the next start\n", .{ where, p });
+                } else std.debug.print("burrow: {s}: stopped again: keys changed while the tier opened are not dropped from it; it may serve them at the next start\n", .{where});
                 return slot.fail();
             }
             if (!said_stopping) std.debug.print("burrow: {s}: stopping: waiting for the tier to open, to drop the keys changed meanwhile (stop again not to)\n", .{where});

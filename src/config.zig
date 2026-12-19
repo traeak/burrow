@@ -165,6 +165,9 @@ pub const Disk = struct {
     /// (docs/disk.md, "Several stores"). Needed with `paths`, on a disk
     /// that is not one of the stores': a store not at its generation
     /// rejoins empty, and if the file is lost, every store does once.
+    /// With one `path` it is optional; for a block device, give it: the
+    /// keys changed while the tier opens are kept beside it (its name and
+    /// ".noted"), for the next start if burrow crashes then.
     state: []const u8 = "",
     /// Objects waiting to be written, in bytes, for each store; past it, a
     /// new object is not written (and the key's older copy on disk is

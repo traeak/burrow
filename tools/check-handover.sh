@@ -95,7 +95,7 @@ fi
 cat > "$T/burrow.zon" <<ZON
 .{ .port = $port, .https_port = 0, .management_port = 0, .stats_path = "/_stats",
    .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 67108864,
-   .disk = .{ .path = "$store", .checkpoint_interval_s = 1 } }
+   .disk = .{ .path = "$store", .state = "$T/store.state", .checkpoint_interval_s = 1 } }
 ZON
 
 start_burrow() { # LOG [env...]; waits for TIERS (default 1) tiers to open
@@ -281,8 +281,10 @@ if diff "$T/files-fresh" "$T/files-successor" > "$T/files.diff"; then ok "the su
 # successor fetches a key cached on disk again (noted), refuses a
 # hand-over, and is stopped. It waits for its tier, drops the key from it
 # and ends: a burrow started then does not serve the store's older copy.
-# Control: stopped twice, it does not wait, and the next start serves it.
-stopped_waiting() { # MODE (1: stop once; 0: twice) KEY
+# Stopped twice it does not wait, and killed (-9) it cannot: the next start
+# reads the key from the file it was noted in. Control: with no such file
+# (BURROW_TEST_NO_NOTED_FILE), the next start serves the older copy.
+stopped_waiting() { # MODE (1: stop once; 0: twice; 9: kill -9) KEY
     mode=$1 key=/p/$2
     curl -sf -o /dev/null "http://127.0.0.1:$port$key"
     sleep 1.5 # written to the store
@@ -301,7 +303,7 @@ stopped_waiting() { # MODE (1: stop once; 0: twice) KEY
     kill -USR2 "$next"
     sleep 0.2
     [ "$refused" -lt "$(grep -c 'hand-over refused: a disk tier is still opening' "$log" || true)" ] && ok "a successor refuses a hand-over while its tier opens" || problem "a successor handed over while its tier opened"
-    kill -TERM "$next"
+    if [ "$mode" = 9 ]; then kill -9 "$next"; else kill -TERM "$next"; fi
     [ "$mode" = 0 ] && { sleep 0.1; kill -TERM "$next"; }
     wait "$post" || true
     gone "$cur"; gone "$next"
@@ -320,9 +322,51 @@ for hook in BURROW_TEST_FREEZE_DELAY_MS=3000 BURROW_TEST_HANDOVER_NO_STORES=1; d
     start_burrow "$T/d-$k.out" $hook
     cur=$first log="$T/d-$k.out"
     if stopped_waiting 1 $((k + 1)); then ok "$how: a successor stopped while its tier waited dropped the key changed meanwhile from it"; else problem "$how: a successor stopped while its tier waited left the store's older copy to be served"; fi
-    if stopped_waiting 0 $((k + 2)); then problem "$how: control: stopped twice, the key was still dropped: the check does not see it"; else ok "$how: control: stopped twice, the store's older copy is served"; fi
+    for mode in 0 9; do
+        what="stopped twice"; [ $mode = 9 ] && what="killed (-9)"
+        if stopped_waiting $mode $((k + 2)); then ok "$how: a successor $what while its tier waited: the next start dropped the key changed meanwhile"; else problem "$how: a successor $what while its tier waited: the next start served the store's older copy"; fi
+        k=$((k + 1))
+    done
+    given=$hook hook="$hook BURROW_TEST_NO_NOTED_FILE=1"
+    kill -TERM "$cur"; gone "$cur"
+    start_burrow "$T/d-n$k.out" $hook
+    cur=$first log="$T/d-n$k.out"
+    for mode in 0 9; do
+        what="stopped twice"; [ $mode = 9 ] && what="killed (-9)"
+        if stopped_waiting $mode $((k + 2)); then problem "$how: control: $what with no file of the keys, the key was still dropped: the check does not see it"; else ok "$how: control: $what with no file of the keys, the store's older copy is served"; fi
+        k=$((k + 1))
+    done
+    hook=$given
     k=$((k + 3))
 done
+
+# The same of an invalidation: a POST through the successor, answered
+# while its tier waits, then a kill -9. Control as above.
+killed_after_post() { # KEY [ENV]: 0 if the next start went to the origin
+    kill -TERM "$cur"; gone "$cur"
+    log="$T/kp-$1.out" key=/p/kp$1
+    start_burrow "$log" BURROW_TEST_FREEZE_DELAY_MS=5000 ${2:-}
+    cur=$first
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    i=0
+    until [ 1 -le "$(stat_of written)" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+    usr2 "$cur"
+    i=0
+    until [ 0 -lt "$(handed_over "$log")" ]; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
+    next=$(successor_of "$log")
+    echo "$next" >> "$T/pids"
+    curl -sf -o /dev/null -X POST -d x "http://127.0.0.1:$port$key" || problem "$key: the POST failed"
+    [ "$(grep -c 'open after' "$log")" = 1 ] || problem "$key: the successor's tier opened before the POST was answered: nothing is checked"
+    kill -9 "$next"
+    gone "$cur"
+    start_burrow "$T/kp-$1-after.out" ${2:-}
+    cur=$first
+    before=$(gets "$key")
+    curl -sf -o /dev/null "http://127.0.0.1:$port$key"
+    [ "$before" -lt "$(gets "$key")" ]
+}
+if killed_after_post 1; then ok "invalidated while the successor's tier waited, then kill -9: the next start goes to the origin"; else problem "invalidated while the successor's tier waited, then kill -9: the next start served it"; fi
+if killed_after_post 2 BURROW_TEST_NO_NOTED_FILE=1; then problem "control: with no file of the keys the next start still went to the origin: the check does not see it"; else ok "control: with no file of the keys, the next start served the invalidated object"; fi
 
 # --- HTTPS and HTTP/2 across a hand-over --------------------------------
 # Clients: HTTPS (HTTP/1.1) and h2 over TLS a connection each; h2 with
