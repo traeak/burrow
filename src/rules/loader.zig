@@ -917,7 +917,17 @@ const Lowerer = struct {
                 return .{ .geo = .{ .db = db, .field = field } };
             }
         }
-        return self.fail(method_token, "a geolocation database has country(), continent(), asn() and asnName()", .{});
+        if (geoFlagNamed(method) != null) {
+            return self.fail(method_token, "{s}() is a test on its own, as in if (geo.{s}()), not a value", .{ method, method });
+        }
+        return self.fail(method_token, "a geolocation database has country(), continent(), asn(), asnName(), isAnon() and isTor()", .{});
+    }
+
+    /// The flag a geolocation database's test names.
+    fn geoFlagNamed(method: []const u8) ?plan.GeoFlag {
+        if (std.mem.eql(u8, method, "isAnon")) return .anonymous;
+        if (std.mem.eql(u8, method, "isTor")) return .tor;
+        return null;
     }
 
     fn sessionIndex(self: *const Lowerer, name: []const u8) ?usize {
@@ -1604,6 +1614,10 @@ const Lowerer = struct {
         if (try self.lowerDslFlag(call.ast.fn_expr, method_token, args)) |number| {
             return .{ .number_in = .{ .number = number, .lo = 1, .hi = 1 } };
         }
+        if (self.geoRef(subject_node)) |db| if (geoFlagNamed(method)) |flag| {
+            try self.expectArgs(method_token, args, 0);
+            return .{ .number_in = .{ .number = .{ .geo_flag = .{ .db = db, .flag = flag } }, .lo = 1, .hi = 1 } };
+        };
         // req.header("A") alone reads a value but tests nothing.
         if (self.tree.nodeTag(subject_node) == .identifier and self.stateRef(subject_node) == null and self.sessionRef(subject_node) == null) {
             return self.failNode(node, "a condition is a test such as req.header(\"X\").exists(), not a value", .{});
@@ -2025,7 +2039,7 @@ const Lowerer = struct {
             const max: u16 = switch (number) {
                 .session => |f| f.max(),
                 .random => |limit| limit - 1,
-                .http_cntl, .file_readable => 1,
+                .http_cntl, .file_readable, .geo_flag => 1,
                 .time => |f| f.range()[1],
                 .txn, .state, .geo_asn, .epoch => return .{ .number_in = .{ .number = number, .lo = 0, .hi = n, .greater = true } },
             };

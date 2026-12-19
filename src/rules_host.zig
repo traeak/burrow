@@ -701,6 +701,16 @@ pub const Host = struct {
         return db.uint(at, &.{"autonomous_system_number"});
     }
 
+    /// A flag of MaxMind's Anonymous IP databases, which leave out those
+    /// that are false.
+    pub fn geoFlag(h: *Host, read: plan.GeoFlagRead) Error!bool {
+        const db, const at = try h.geoEntry(read.db) orelse return false;
+        return db.boolean(at, &.{switch (read.flag) {
+            .anonymous => "is_anonymous",
+            .tor => "is_tor_exit_node",
+        }}) orelse false;
+    }
+
     fn geoEntry(h: *Host, index: u8) Error!?struct { *const mmdb.Db, mmdb.Entry } {
         const f = h.file orelse return error.HostFailure;
         if (f.geo_dbs.len <= index) return error.HostFailure;
@@ -1192,6 +1202,70 @@ test "burrow.geoDb reads databases beside the rules file, by the client's addres
         try std.testing.expectError(error.InvalidRules, File.load(a, path, bad_source, io, &registry, &diag));
         try std.testing.expectEqual(@as(usize, 3), diag.line);
         try std.testing.expect(std.mem.endsWith(u8, diag.message(), bad[1]));
+    }
+}
+
+test "isAnon and isTor read an anonymous-IP database by the client's address" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: stats.RuleCounters = .init(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A Tor exit node, and a VPN's address: false flags are left out.
+    const T = mmdb.testing;
+    var d: std.ArrayList(u8) = .empty;
+    try T.control(&d, arena, 7, 2);
+    try T.string(&d, arena, "is_anonymous");
+    try T.control(&d, arena, 14, 1);
+    try T.string(&d, arena, "is_tor_exit_node");
+    try T.control(&d, arena, 14, 1);
+    const vpn = d.items.len;
+    try T.control(&d, arena, 7, 2);
+    try T.string(&d, arena, "is_anonymous");
+    try T.control(&d, arena, 14, 1);
+    try T.string(&d, arena, "is_anonymous_vpn");
+    try T.control(&d, arena, 14, 1);
+    const db = try T.build(arena, &.{
+        .{ .addr = T.addr("198.51.100.0"), .prefix = 96 + 24, .entry = 0 },
+        .{ .addr = T.addr("203.0.113.0"), .prefix = 96 + 24, .entry = vpn },
+    }, d.items, 24, 4);
+    try tmp.dir.writeFile(io, .{ .sub_path = "anon.mmdb", .data = db });
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/t.zig", .{tmp.sub_path});
+    var diag: loader.Diagnostic = .{};
+    const f = try File.load(a, path,
+        \\const burrow = @import("burrow");
+        \\const anon = burrow.geoDb("anon.mmdb");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setHeader("X-Anon", "no");
+        \\    req.setHeader("X-Tor", "no");
+        \\    if (anon.isAnon()) {
+        \\        req.setHeader("X-Anon", "yes");
+        \\    }
+        \\    if (anon.isTor()) {
+        \\        req.setHeader("X-Tor", "yes");
+        \\    }
+        \\}
+    , io, &registry, &diag);
+    defer f.destroy(a);
+    for ([_]struct { ?[]const u8, []const u8, []const u8 }{
+        .{ "198.51.100.7", "yes", "yes" },
+        .{ "203.0.113.7", "yes", "no" },
+        .{ "192.0.2.7", "no", "no" },
+        .{ null, "no", "no" },
+    }) |c| {
+        errdefer std.debug.print("client: {s}\n", .{c[0] orelse "none"});
+        var req = try Msg.init(arena, &.{}, 0);
+        var host: Host = .{ .arena = arena, .now_s = 0, .client_ip = if (c[0]) |ip| .{ .bytes = T.addr(ip) } else null };
+        host.msgs[@backingInt(Target.client_request)] = &req;
+        try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .remap, &host));
+        const out = try req.fields(arena);
+        try std.testing.expectEqual(2, out.len);
+        try std.testing.expectEqualStrings(c[1], out[0].value);
+        try std.testing.expectEqualStrings(c[2], out[1].value);
     }
 }
 

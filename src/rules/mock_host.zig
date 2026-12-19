@@ -107,6 +107,8 @@ files_readable: [plan.max_checks]bool = @splat(false),
 /// plan.GeoText, and its ASN; null where the entry lacks one.
 geo_text: [plan.max_geo_dbs][@typeInfo(plan.GeoText).@"enum".field_names.len]?[]const u8 = @splat(@splat(null)),
 geo_asn: [plan.max_geo_dbs]?u64 = @splat(null),
+/// Each geolocation database's flags for the client.
+geo_flags: [plan.max_geo_dbs]std.EnumSet(plan.GeoFlag) = @splat(.empty),
 ip_source: plan.IpSource = .peer,
 /// Backs plugin_addr's text after setEffectiveAddress.
 effective_text: [64]u8 = undefined,
@@ -486,6 +488,11 @@ pub fn geoText(self: *MockHost, read: plan.GeoRead) Error!?[]const u8 {
 pub fn geoAsn(self: *MockHost, db: u8) Error!?u64 {
     try self.tick();
     return self.geo_asn[db];
+}
+
+pub fn geoFlag(self: *MockHost, read: plan.GeoFlagRead) Error!bool {
+    try self.tick();
+    return self.geo_flags[read.db].contains(read.flag);
 }
 
 pub fn setEffectiveAddress(self: *MockHost, address: plan.Address) Error!void {

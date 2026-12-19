@@ -3169,6 +3169,47 @@ test "geoDb reads the client's entry, missing where the database has none" {
     }
 }
 
+test "isAnon and isTor test the database they are read from, false where it has no flag" {
+    var rules = try loadOk(
+        \\const burrow = @import("burrow");
+        \\const country = burrow.geoDb("country.mmdb");
+        \\const anon = burrow.geoDb("GeoIP2-Anonymous-IP.mmdb");
+        \\
+        \\pub fn send_response(resp: burrow.ClientResponse) void {
+        \\    if (anon.isTor()) {
+        \\        resp.setHeader("X-Is", "tor");
+        \\    } else if (anon.isAnon() and !country.isAnon()) {
+        \\        resp.setHeader("X-Is", "anon");
+        \\    }
+        \\    if (!anon.isTor()) {
+        \\        resp.setHeader("X-Not-Tor", "1");
+        \\    }
+        \\}
+    );
+    defer rules.deinit();
+    const Flags = std.EnumSet(plan.GeoFlag);
+    for ([_]struct { Flags, Flags, ?[]const u8, bool }{
+        .{ .empty, .empty, null, true },
+        .{ .empty, .initOne(.anonymous), "anon", true },
+        .{ .empty, .initMany(&.{ .anonymous, .tor }), "tor", false },
+        .{ .initOne(.anonymous), .initOne(.anonymous), null, true },
+        // The other database's flag is not this one's.
+        .{ .initOne(.tor), .empty, null, true },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.geo_flags[0] = c[0];
+        host.geo_flags[1] = c[1];
+        var buf: [2][]const u8 = undefined;
+        var scratch: [256]u8 = undefined;
+        try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
+        const is = host.values(.client_response, "X-Is", &buf);
+        if (c[2]) |want| try testing.expectEqualStrings(want, is[0]) else try testing.expectEqual(0, is.len);
+        try testing.expectEqual(@as(usize, @intFromBool(c[3])), host.values(.client_response, "X-Not-Tor", &buf).len);
+    }
+}
+
 test "geolocation databases are checked when the rules load" {
     const head = "const burrow = @import(\"burrow\");\n";
     const geo = "const geo = burrow.geoDb(\"geo.mmdb\");\n";
@@ -3180,7 +3221,10 @@ test "geolocation databases are checked when the rules load" {
         .{ head ++ "const geo = burrow.geoDb(\"x\\x00y\");\n", 2, "burrow.geoDb takes the path of a MaxMind database" },
         .{ head ++ geo ++ "const other = burrow.geoDb(\"geo.mmdb\");\n", 3, "database \"geo.mmdb\" is already declared, as geo" },
         .{ head ++ geo ++ "const geo = burrow.counter(\"plugin.x\");\n", 3, "'geo' is already declared" },
-        .{ head ++ geo ++ remap ++ "    req.setHeader(\"X\", geo.city());\n}", 4, "a geolocation database has country(), continent(), asn() and asnName()" },
+        .{ head ++ geo ++ remap ++ "    req.setHeader(\"X\", geo.city());\n}", 4, "a geolocation database has country(), continent(), asn(), asnName(), isAnon() and isTor()" },
+        .{ head ++ geo ++ remap ++ "    if (geo.isTor(1)) {}\n}", 4, "takes 0 argument(s), not 1" },
+        .{ head ++ geo ++ remap ++ "    req.setHeader(\"X\", geo.isAnon());\n}", 4, "isAnon() is a test on its own" },
+        .{ head ++ geo ++ remap ++ "    if (geo.isTor().exists()) {}\n}", 4, "isTor() is a test on its own" },
         .{ head ++ geo ++ remap ++ "    req.setHeader(\"X\", geo.country(1));\n}", 4, "takes 0 argument(s), not 1" },
         .{ head ++ geo ++ remap ++ "    if (geo.asn().exists()) {}\n}", 4, "a number supports in(lo, hi), eql(n), lt(n) and gt(n)" },
         .{ head ++ geo ++ remap ++ "    if (geo.country()) {}\n}", 4, "a condition is a test" },

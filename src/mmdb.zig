@@ -158,6 +158,14 @@ pub const Db = struct {
         const h = valueAt(db.data, entry.offset, path) orelse return null;
         return asUint(db.data, h);
     }
+
+    /// The boolean at `path` in `entry`; null unless it is there and one.
+    /// Its size is its value, and it has no body.
+    pub fn boolean(db: *const Db, entry: Entry, path: []const []const u8) ?bool {
+        const h = valueAt(db.data, entry.offset, path) orelse return null;
+        if (h.kind != @backingInt(Kind.boolean) or 1 < h.size) return null;
+        return h.size == 1;
+    }
 };
 
 const Kind = enum(u8) {
@@ -558,6 +566,35 @@ test "fields are read by kind: text, numbers, and nothing for the wrong kind" {
     try t.expectEqual(@as(?[]const u8, null), db.text(e, &.{ "country_code", "x" }));
 }
 
+test "booleans: true, false, missing, and nothing for another kind" {
+    const gpa = t.allocator;
+    const T = testing;
+    var d: std.ArrayList(u8) = .empty;
+    defer d.deinit(gpa);
+    try T.control(&d, gpa, 7, 5);
+    try T.string(&d, gpa, "yes");
+    try T.control(&d, gpa, 14, 1);
+    try T.string(&d, gpa, "no");
+    try T.control(&d, gpa, 14, 0);
+    try T.string(&d, gpa, "one");
+    try T.uint(&d, gpa, 5, 1);
+    try T.string(&d, gpa, "bad");
+    try T.control(&d, gpa, 14, 2);
+    // Read past the booleans before it, which have no body.
+    try T.string(&d, gpa, "last");
+    try T.control(&d, gpa, 14, 1);
+    const nets = [_]T.Network{.{ .addr = T.addr("127.0.0.0"), .prefix = 96 + 8, .entry = 0 }};
+    const bytes = try T.build(gpa, &nets, d.items, 24, 4);
+    defer gpa.free(bytes);
+    const db = try Db.init(bytes);
+    const e = db.lookup(T.addr("127.0.0.1")).?;
+    for ([_]struct { []const u8, ?bool }{ .{ "yes", true }, .{ "no", false }, .{ "one", null }, .{ "bad", null }, .{ "last", true }, .{ "missing", null } }) |c| {
+        errdefer std.debug.print("field {s}\n", .{c[0]});
+        try t.expectEqual(c[1], db.boolean(e, &.{c[0]}));
+    }
+    try t.expectEqual(@as(?u64, null), db.uint(e, &.{"yes"}));
+}
+
 test "damaged files are refused or give nothing, never a read past the end" {
     const gpa = t.allocator;
     const data, _ = try sampleData(gpa);
@@ -593,6 +630,7 @@ test "damaged files are refused or give nothing, never a read past the end" {
                 _ = db.text(e, &.{ "country", "iso_code" });
                 _ = db.text(e, &.{ "continent", "code" });
                 _ = db.uint(e, &.{"autonomous_system_number"});
+                _ = db.boolean(e, &.{"is_tor_exit_node"});
             }
         }
         copy[i] = bytes[i];

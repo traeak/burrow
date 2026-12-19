@@ -764,6 +764,9 @@ pub const Number = union(enum) {
     /// The autonomous system number in the nth geolocation database's entry
     /// for the client's address; n < Plan.geo_count.
     geo_asn: u8,
+    /// 1 when the nth geolocation database flags the client's address, 0
+    /// when it does not (or has no entry for it).
+    geo_flag: GeoFlagRead,
     /// A part of the current UTC time, from the same instant time_in tests.
     time: TimeField,
     /// Seconds since 1970 in UTC, header_rewrite's %{NOW}, from the same
@@ -780,7 +783,7 @@ pub fn numberAvailable(hook: Hook, number: Number) bool {
             .next_hop_port => originAvailable(hook),
             else => true,
         },
-        .random, .session, .state, .http_cntl, .file_readable, .geo_asn, .time, .epoch => true,
+        .random, .session, .state, .http_cntl, .file_readable, .geo_asn, .geo_flag, .time, .epoch => true,
     };
 }
 
@@ -983,6 +986,18 @@ pub const GeoText = enum(u8) {
 /// A text field of the nth geolocation database's entry for the client's
 /// address; db < Plan.geo_count.
 pub const GeoRead = struct { db: u8, field: GeoText };
+
+/// What an anonymous-IP database says of an address, true or false.
+pub const GeoFlag = enum(u8) {
+    /// Any anonymous network: a VPN, a proxy, a hosting provider, Tor.
+    anonymous,
+    /// A Tor exit node.
+    tor,
+};
+
+/// A flag of the nth geolocation database's entry for the client's
+/// address; db < Plan.geo_count.
+pub const GeoFlagRead = struct { db: u8, flag: GeoFlag };
 
 /// Whether name may be a state's name, which the rules files of a request
 /// share it by: letters, digits and "._-", at most 64 of them.
@@ -2204,6 +2219,9 @@ fn validateNumber(plan: Plan, number: Number) ValidationError!void {
     if (number == .geo_asn and plan.geo_count <= number.geo_asn) {
         return error.GeoOutOfRange;
     }
+    if (number == .geo_flag and plan.geo_count <= number.geo_flag.db) {
+        return error.GeoOutOfRange;
+    }
 }
 
 /// The value text holds for field, a plain decimal number from 0 to its
@@ -2795,6 +2813,9 @@ test "validate checks number ranges and where the origin count is read" {
     const asn = [_]Op{.{ .number_in = .{ .number = .{ .geo_asn = 1 }, .lo = 15169, .hi = 15169 } }};
     try validate(.{ .hook = .read_response, .ops = &asn, .strings = &.{}, .parts = &.{}, .geo_count = 2 }, &diag);
     try expectInvalid(error.GeoOutOfRange, .{ .hook = .remap, .ops = &asn, .strings = &.{}, .parts = &.{}, .geo_count = 1 }, 0);
+    const tor = [_]Op{.{ .number_in = .{ .number = .{ .geo_flag = .{ .db = 1, .flag = .tor } }, .lo = 1, .hi = 1 } }};
+    try validate(.{ .hook = .read_response, .ops = &tor, .strings = &.{}, .parts = &.{}, .geo_count = 2 }, &diag);
+    try expectInvalid(error.GeoOutOfRange, .{ .hook = .remap, .ops = &tor, .strings = &.{}, .parts = &.{}, .geo_count = 1 }, 0);
     const country = [_]Op{.{ .cond = .{ .subject = .{ .geo = .{ .db = 0, .field = .country } }, .match = .{ .kind = .exists } } }};
     try validate(.{ .hook = .send_response, .ops = &country, .strings = &.{}, .parts = &.{}, .geo_count = 1 }, &diag);
     try expectInvalid(error.GeoOutOfRange, .{ .hook = .remap, .ops = &country, .strings = &.{}, .parts = &.{} }, 0);

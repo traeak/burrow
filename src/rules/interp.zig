@@ -60,6 +60,7 @@
 //!   fileReadable(index) Error!bool           (whether the indexth checked file is readable)
 //!   geoText(plan.GeoRead) Error!?[]const u8  (null when the database has no such field for the client)
 //!   geoAsn(db) Error!?u64                    (null when the database has no ASN for the client)
+//!   geoFlag(plan.GeoFlagRead) Error!bool     (false when the database has no such flag for the client)
 //!   setOriginTimeout(plan.OriginTimeout, u32) Error!void  (milliseconds)
 //!   stateGet(index) Error!?[]const u8        stateSet(index, ?value) Error!void
 //!     (the request's indexth declared state; stateSet copies the value)
@@ -1057,6 +1058,7 @@ fn Context(comptime Host: type) type {
                 .http_cntl => |c| @intFromBool(try self.host.httpCntl(c)),
                 .file_readable => |i| @intFromBool(try self.host.fileReadable(i)),
                 .geo_asn => |db| try self.host.geoAsn(db),
+                .geo_flag => |g| @intFromBool(try self.host.geoFlag(g)),
                 .time => |f| (try self.now()).get(f),
                 .epoch => (try self.now()).epoch,
             };

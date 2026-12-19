@@ -502,6 +502,8 @@ pub fn remap(req: burrow.ClientRequest) void {
 | `continent()` | The continent's two-letter code, such as `NA`. |
 | `asnName()` | The name of the autonomous system's organization. |
 | `asn()` | The autonomous system's number: a number, with the tests of [Request ids, counts and random numbers](#request-ids-counts-and-random-numbers), such as `asn.asn().eql(15169)`. |
+| `isAnon()` | A test on its own: the address is on an anonymous network (a VPN, a proxy, a hosting provider, Tor). |
+| `isTor()` | A test on its own: the address is a Tor exit node. |
 
 - **The address** is the one `req.clientIp()` gives, so after
   `setEffectiveAddress` it is that one (see [Client address](#client-address)).
@@ -517,6 +519,13 @@ pub fn remap(req: burrow.ClientRequest) void {
   `autonomous_system_number` and `autonomous_system_organization` in both.
   GeoLite2 has the country and the ASN in separate databases, so a rules
   file may declare up to 8.
+- **Anonymous addresses.** `isAnon()` and `isTor()` read
+  `is_anonymous` and `is_tor_exit_node`, which MaxMind's Anonymous IP
+  database has (the country and ASN databases have neither). They are
+  tests, not values: `if (anon.isTor())`. A database leaves out a flag
+  that is false, so an address it has no entry for, or a database without
+  the flags, is neither: a rules file that names the wrong database blocks
+  no one.
 - **The path** is a string literal. A relative one is from the rules
   file's directory, as for `burrow.file`.
 - **Opened when the rules load.** A database that won't open, or isn't a
