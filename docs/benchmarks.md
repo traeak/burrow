@@ -371,6 +371,37 @@ both changes below, run one after the other (all scenarios, `--rounds
   end together rather than one after another (1 MiB h2s 13.2 ms against
   7.7; h2 9.7 against 8.6).
 
+## Common Access Tokens
+
+What checking a token ([docs/cat.md](cat.md)) adds to a hit on 1 KiB in
+memory: `tools/bench-cat.sh --rounds 7 --perf`, on 4 CPUs (2 cores) of
+the machine above, burrow at ccbc047, medians.
+
+| Case | req/s | CPU per request | Over no token | p50 | p99 |
+|---|---|---|---|---|---|
+| no token | 758k | 4.0 µs | | 0.08 ms | 0.13 ms |
+| `hs256` | 546k | 6.1 µs | 2.1 µs | 0.11 ms | 0.19 ms |
+| `ps256`, RSA of 2048 bits | 116k | 33 µs | 29 µs | 0.54 ms | 0.85 ms |
+| `es256` | 50k | 78 µs | 74 µs | 1.27 ms | 1.91 ms |
+| `es256`, and a DPoP proof | 23k | 173 µs | 169 µs | 2.79 ms | 4.53 ms |
+
+- **It is the signature.** libcrypto has 93% of burrow's own CPU time
+  with `es256` and 82% with `ps256`. `openssl speed`, on the same CPUs
+  as busy, verifies 57k `es256` and 189k RSA signatures a second: 70 µs
+  and 21 µs of CPU each. The rest of the check is 2 µs, as `hs256` has
+  it.
+- **`ps256` is checked in two fifths of the time `es256` takes**, with
+  a longer token. An issuer that can choose, for a busy site, has that or
+  `hs256`.
+- **The latencies are of a saturated burrow** (64 connections, no pause
+  between requests); they are mostly waiting for a CPU.
+- The same case first and last in each round differs by 0.04 µs. Another
+  program kept one of the 32 CPUs busy throughout.
+- **Compare within this table only.** hit-1k above, the same request,
+  was 2.8 µs. The machine was slower this time, not burrow: that day the
+  burrow of that table (2e8a3e5) took 3.6-4.3 µs for it, and ccbc047
+  3.4-4.1 µs, in turns, six rounds each.
+
 ## Table lookups in shared memory
 
 A store's table lives in a memfd (docs/index-size.md, step 6), in 4 KiB

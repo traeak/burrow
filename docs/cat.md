@@ -183,9 +183,10 @@ proofs for `https` fail.
    database already.
 3. **DPoP** (built) (`cnf`, `catdpop`; RFC 9449): a token bound to a key its client
    must prove it has. Required by the document. `Authorization` too.
-4. **Cost**: measure a hit with a token beside one without. A signature
-   check is tens of microseconds, many times a memory hit. If it shows,
-   keep the tokens already checked, by their hash, until they expire.
+4. **Cost** (measured: [benchmarks](benchmarks.md#common-access-tokens)):
+   2 µs of CPU for `hs256`, 29 µs for `ps256`, 74 µs for `es256`, and 95
+   µs more for a proof. Accepted as what protecting content costs:
+   tokens already checked are not kept.
 5. **Optional claims**, if an issuer sends them: `catif` (where a refused
    client is sent), `catr` (renewal), the other geographic ones,
    `catalpn`, `catreplay`.
