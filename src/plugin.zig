@@ -38,6 +38,32 @@ pub const Error = error{InvalidPlugin};
 /// Copies loaded, for unique memfd names.
 var loads: std.atomic.Value(u64) = .init(0);
 
+/// Tests: a negative control, `close` leaves what std.debug knows.
+pub var test_keep_debug_info: bool = false;
+
+/// dlclose, with what std.debug knows of the loaded libraries forgotten.
+/// It keeps their address ranges and where their unwind tables are, and
+/// never finds that one was unloaded: a later library loaded over part of
+/// its range would be unwound by tables no longer mapped. Every allocation
+/// of a Debug build's allocator takes a stack trace, so that crashed burrow
+/// after a reload. Under std.debug's own lock, so that no other thread
+/// finds the library again, or uses its tables, while it goes.
+fn close(handle: *anyopaque) void {
+    if (std.debug.SelfInfo == void or test_keep_debug_info) {
+        _ = std.c.dlclose(handle);
+        return;
+    }
+    const io = std.Options.debug_io;
+    const known = std.debug.getSelfDebugInfo() catch unreachable;
+    known.rwlock.lockUncancelable(io);
+    defer known.rwlock.unlock(io);
+    known.deinit(io);
+    known.modules = .empty;
+    known.ranges = .empty;
+    known.unwind_cache = null;
+    _ = std.c.dlclose(handle);
+}
+
 /// One loaded copy of a plugin library.
 pub const Library = struct {
     gpa: std.mem.Allocator,
@@ -88,7 +114,7 @@ pub const Library = struct {
             diag.set("plugin '{s}': {s}", .{ path, dlerror() });
             return error.InvalidPlugin;
         };
-        errdefer _ = std.c.dlclose(handle);
+        errdefer close(handle);
         const sym = std.c.dlsym(handle, abi.symbol) orelse {
             diag.set("plugin '{s}': no {s} (bp.exportPlugin)", .{ path, abi.symbol });
             return error.InvalidPlugin;
@@ -126,7 +152,7 @@ pub const Library = struct {
 
     /// Unloads the copy: no instance of it may be left.
     pub fn unload(lib: *Library) void {
-        _ = std.c.dlclose(lib.handle);
+        close(lib.handle);
         // A library the loader keeps (one with thread-local destructors,
         // say) stays mapped; its memfd stays open, so its path is never
         // another's.

@@ -319,6 +319,79 @@ test "a config with plugins needs plugin_dir, and a plugin that loads" {
     try testing.expect(!mappedAny());
 }
 
+/// Whether std.debug knows a library at `address`.
+fn debugKnows(address: usize) bool {
+    const known = std.debug.getSelfDebugInfo() catch unreachable;
+    for (known.ranges.items) |r| if (r.start <= address and address < r.start + r.len) return true;
+    return false;
+}
+
+test "a stack trace through a plugin loaded over part of an unloaded one's range" {
+    if (std.debug.SelfInfo == void) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Options.debug_io;
+    const page = std.heap.page_size_min;
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    var diag: plugin.Diagnostic = .{};
+    const known = try std.debug.getSelfDebugInfo();
+
+    // Control: what std.debug knows is kept (`test_keep_debug_info`): it
+    // still has the library once unloaded. (No trace is taken through the
+    // next one then: that is the crash.)
+    for ([_]bool{ true, false }) |control| {
+        plugin.test_keep_debug_info = control;
+        defer plugin.test_keep_debug_info = false;
+        const lib = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+        const at = @intFromPtr(lib.desc);
+        _ = known.getModuleName(io, at) catch {};
+        try testing.expect(debugKnows(at));
+        const start = try known.getModuleSlide(io, at);
+        var end = start;
+        for (known.ranges.items) |r| if (known.modules.items[r.module_index].load_offset == start) {
+            end = @max(end, r.start + r.len);
+        };
+        lib.unload();
+        try testing.expectEqual(control, debugKnows(at));
+        if (control) continue;
+
+        // The first copy below a gap held, the second with it given back:
+        // the kernel places each as high as it fits, so they overlap.
+        const gap = 64 * page;
+        const size = std.mem.alignForward(usize, end - start, page);
+        const room = try std.posix.mmap(null, size + gap, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        const held: []align(page) u8 = @alignCast(room[size..]);
+        std.posix.munmap(@alignCast(room[0..size]));
+        const first = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+        try traceThrough(first);
+        first.unload();
+        std.posix.munmap(held);
+        const second = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+        defer second.unload();
+        try traceThrough(second);
+    }
+}
+
+/// Runs `lib`'s remap hook with an allocator that takes a stack trace: the
+/// hook sets a state, which is copied.
+fn traceThrough(lib: *plugin.Library) !void {
+    const a = testing.allocator;
+    var diag: plugin.Diagnostic = .{};
+    const inst = try plugin.Instance.init(a, lib, "one", &diag);
+    defer inst.deinit(a);
+    const set: rules_host.Set = .{ .steps = &.{.{ .plugin = inst }} };
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    var r: Req = undefined;
+    try r.init(arena_state.allocator(), &.{.{ .name = "Host", .value = "h" }});
+    // Empty: its first allocation, made for the hook, reaches `a`.
+    var hook_arena: std.heap.ArenaAllocator = .init(a);
+    defer hook_arena.deinit();
+    r.host.arena = hook_arena.allocator();
+    try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .remap, &r.host));
+    try testing.expect(hook_arena.queryCapacity() != 0);
+}
+
 /// Whether any plugin copy is still loaded.
 fn mappedAny() bool {
     var buf: [256 * 1024]u8 = undefined;
