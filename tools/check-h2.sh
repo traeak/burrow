@@ -159,7 +159,7 @@ fi
 # --- on: frame by frame ---
 
 if python3 -I "$here/check-h2.py" cases $port > cases.out; then ok "$(tail -1 cases.out) frame-level cases"
-else grep PROBLEM cases.out || true; problem "frame-level cases: $(tail -1 cases.out)"; fi
+else grep "^FAIL" cases.out || true; problem "frame-level cases: $(tail -1 cases.out)"; fi
 stop
 
 # --- timeouts (1 s), and a shutdown ---
@@ -167,12 +167,12 @@ stop
 config true 1000
 start
 if python3 -I "$here/check-h2.py" timeouts $port > timeouts.out; then ok "$(tail -1 timeouts.out) timeout cases"
-else grep PROBLEM timeouts.out || true; problem "timeout cases: $(tail -1 timeouts.out)"; fi
+else grep "^FAIL" timeouts.out || true; problem "timeout cases: $(tail -1 timeouts.out)"; fi
 stop
 config true
 start
 if python3 -I "$here/check-h2.py" drain $port $bpid > drain.out; then ok "$(tail -1 drain.out) shutdown cases"
-else grep PROBLEM drain.out || true; problem "shutdown cases: $(tail -1 drain.out)"; fi
+else grep "^FAIL" drain.out || true; problem "shutdown cases: $(tail -1 drain.out)"; fi
 for _ in $(seq 20); do kill -0 "$bpid" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$bpid" 2>/dev/null; then problem "burrow still running after the shutdown"; else ok "burrow exited"; bpid=; fi
 

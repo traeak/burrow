@@ -123,8 +123,20 @@ def cases():
     case("max frame size under 16384", PROTOCOL, last_goaway(fs))
     c = C(); c.send(WindowUpdateFrame(0, window_increment=2**31 - 1)); fs, _ = c.frames(goaway)
     case("connection window over 2^31-1", FLOW, last_goaway(fs))
-    c = C(); c.send(c.req(1, path="/len/100000")); c.send(WindowUpdateFrame(1, window_increment=2**31 - 1)); fs, _ = c.frames(rst(1))
+    # §6.9.1: over the maximum only while the window has something left: a
+    # request whose body is awaited, so that no response has used it.
+    c = C(); c.send(c.req(1, path="/post", method="POST", end=False, extra=[("content-length", "5")]), WindowUpdateFrame(1, window_increment=2**31 - 1)); fs, _ = c.frames(rst(1))
     case("stream window over 2^31-1", FLOW, rst_code(fs, 1))
+    # All 65535 used, the same increment makes it 2^31-1: allowed.
+    c = C(); c.send(c.req(1, path="/len/100000")); got = 0
+    def used(f):
+        nonlocal got
+        if isinstance(f, DataFrame): got += len(f.data)
+        return got == 65535
+    c.frames(used); first = got
+    c.send(WindowUpdateFrame(1, window_increment=2**31 - 1), WindowUpdateFrame(0, window_increment=100000)); fs, _ = c.frames(ended(1))
+    got = first + sum(len(f.data) for f in fs if isinstance(f, DataFrame))
+    case("stream window to 2^31-1 exactly, once used up", (65535, 100000, None), (first, got, rst_code(fs, 1)))
     c = C(); c.send(b"\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x00"); fs, _ = c.frames(lambda f: isinstance(f, (RstStreamFrame, GoAwayFrame)))
     case("WINDOW_UPDATE of 0 (idle stream: connection error)", PROTOCOL, last_goaway(fs))
     c = C(); c.send(c.req(1, end=False), b"\x00\x00\x04\x08\x00\x00\x00\x00\x01\x00\x00\x00\x00"); fs, _ = c.frames(rst(1))
