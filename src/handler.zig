@@ -177,9 +177,7 @@ pub const NamedCache = struct {
         // neither the keep nor the drop reaches them; the successor drops
         // its copy (the stores' older one, which it may have opened), and
         // fetches the key again.
-        if (handing_over.load(.acquire)) |succ| {
-            if (!succ.forwardDrop(c.name, key)) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
-        }
+        c.elsewhere(key, disk);
         // Memory holds whole bodies only: one in fragments stays on disk,
         // and what memory had for the key goes.
         if (obj.on_disk != null) return c.mem.remove(key);
@@ -191,20 +189,32 @@ pub const NamedCache = struct {
     /// the request that dropped it is answered only when a crash can no
     /// longer bring it back.
     fn drop(c: *const NamedCache, key: []const u8) void {
-        c.dropHere(key);
         // Handing over: the successor drops it too before this is
         // answered, or it could serve it.
-        if (handing_over.load(.acquire)) |succ| {
-            if (!succ.forwardDrop(c.name, key)) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
-        }
+        c.elsewhere(key, c.dropHere(key));
     }
 
-    fn dropHere(c: *const NamedCache, key: []const u8) void {
+    /// The tier it was dropped from, if open.
+    fn dropHere(c: *const NamedCache, key: []const u8) ?*DiskSet {
         // While the tier opens, noted: dropped from it as it opens.
-        const d = (c.disk orelse return c.mem.remove(key)).getOrNote(key) orelse return c.mem.remove(key);
-        const tombstone = d.drop(key);
+        const disk = if (c.disk) |slot| slot.getOrNote(key) else null;
+        const tombstone: DiskSet.Ticket = if (disk) |d| d.drop(key) else .{};
         c.mem.remove(key);
-        d.awaitTombstone(tombstone);
+        if (disk) |d| d.awaitTombstone(tombstone);
+        return disk;
+    }
+
+    /// `key` changed here, in `disk` (null: no tier, or noted). Handing
+    /// over, the successor drops it too. If it does not say so, or this
+    /// burrow took over from it since (`disk`, frozen, is the tier no
+    /// more), the key is noted: the stores' copy is older.
+    fn elsewhere(c: *const NamedCache, key: []const u8, disk: ?*DiskSet) void {
+        // In this order: a take-over changes the tier, then `handing_over`.
+        if (handing_over.load(.acquire)) |succ| {
+            if (succ.forwardDrop(c.name, key)) return;
+            if (!succ.died()) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
+            if (c.disk) |slot| slot.note(key);
+        } else if (disk != null) if (c.disk) |slot| if (slot.get() != disk) slot.note(key);
     }
 
     /// The object stored for a request for `key` with fields `req`: the
@@ -228,8 +238,8 @@ pub const NamedCache = struct {
         const hit = try d.find(key) orelse return null;
         from_disk.* = true;
         // Into memory only (the disk has it), unless the key changed
-        // while it was read.
-        if (c.admit(key)) d.promote(key, hit, c.mem);
+        // while it was read (or the tier did: memory was emptied).
+        if (c.admit(key) and c.disk.?.get() == d) d.promote(key, hit, c.mem);
         return hit.obj;
     }
 };
@@ -244,8 +254,6 @@ pub const Handler = struct {
     getter: thread.Getter,
     /// Connections to the parents.
     pool: *parent.Pool,
-    /// Shutting down: every response closes its connection.
-    draining: std.atomic.Value(bool) = .init(false),
     /// Bounds reads of parent bodies passed on as they arrive.
     watchdog: ?*watchdog.Watchdog = null,
     /// Bodies being read into memory on their own (`Request.FillJob`):
@@ -278,6 +286,10 @@ pub const Handler = struct {
         /// being served included.
         session_id: u64 = 0,
         requests: u64 = 0,
+        /// Shutting down: every response on it closes it.
+        draining: *const std.atomic.Value(bool) = &never,
+
+        pub const never: std.atomic.Value(bool) = .init(false);
     };
 
     /// The current rules and settings, with a reference for the caller.
@@ -318,11 +330,10 @@ pub const Handler = struct {
     /// leaves cache `cache` (memory, and the disk tier or its notes).
     pub fn dropFromPredecessor(ctx: *anyopaque, cache: []const u8, key: []const u8) void {
         const h: *Handler = @ptrCast(@alignCast(ctx));
-        for (h.caches) |*c| if (std.mem.eql(u8, c.name, cache)) return c.dropHere(key);
-    }
-
-    pub fn isDraining(h: *const Handler) bool {
-        return h.draining.load(.acquire);
+        for (h.caches) |*c| if (std.mem.eql(u8, c.name, cache)) {
+            _ = c.dropHere(key);
+            return;
+        };
     }
 
     pub fn cacheFor(h: *const Handler, name: []const u8) ?*const NamedCache {
@@ -353,7 +364,8 @@ pub const Handler = struct {
             .mark = mark,
             .session_word = client.session_word,
             .request_id = "",
-            .keep_alive = ex.clientKeepAlive() and !g.connection_close and !h.isDraining(),
+            .keep_alive = ex.clientKeepAlive() and !g.connection_close and !client.draining.load(.acquire),
+            .draining = client.draining,
             .txn_id = h.next_txn_id.fetchAdd(1, .monotonic),
             .session_id = client.session_id,
             .txn_count = client.requests,
@@ -509,6 +521,8 @@ const Result = stats.Result;
 /// One request in flight.
 const Request = struct {
     h: *Handler,
+    /// Its connection's (`Client.draining`).
+    draining: *const std.atomic.Value(bool) = &Handler.Client.never,
     /// The rules and settings this request uses throughout.
     g: *Live,
     arena: std.mem.Allocator,
@@ -609,7 +623,7 @@ const Request = struct {
     /// closes its connection (RFC 9112 §9.6), even for a request that came
     /// in before.
     fn keepAlive(r: *Request) bool {
-        if (r.h.isDraining()) r.keep_alive = false;
+        if (r.draining.load(.acquire)) r.keep_alive = false;
         return r.keep_alive;
     }
 

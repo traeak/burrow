@@ -181,7 +181,9 @@ Built (src/disk_slot.zig, `openTier` in src/main.zig):
     to put the file. burrow says so as it starts; set `.state`;
   - the file cannot be written (said once in the log; no request fails);
   - they changed after the open failed or was given up, while burrow
-    finished its last requests.
+    finished its last requests;
+  - the config's `.state` changed with the hand-over, and the old burrow
+    takes over again (step 4): it looks beside its own.
 
 ### Step 3: a faster open
 
@@ -375,9 +377,9 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   A file passed keeps its lock and, for a device, its exclusive open:
   both belong to the open file description, which both now hold.
 - The freeze comes **after** the successor says `serving`, not before
-  it starts: from `serving` on the hand-over cannot fail back, so the
-  old burrow never has to resume writing stores the successor may have
-  written. The freeze runs beside the drain: what is queued is written,
+  it starts: until then the hand-over can fail back with nothing to undo.
+  A set once frozen is never written again: taking over, the old burrow
+  opens the stores anew (below). The freeze runs beside the drain: what is queued is written,
   a checkpoint, then nothing (no periodic checkpoint, none at exit).
   Since docs/index-size.md, step 6, the table is passed instead of the
   checkpoint (its memfd passed with the store, sealed at the freeze):
@@ -413,7 +415,31 @@ src/disk_set.zig, `openFile` and the limits in src/disk/store.zig):
   successors): `BURROW_TEST_HANDOVER_NO_FORWARD` (nothing forwarded),
   `BURROW_TEST_HANDOVER_NO_STORES` (no store passed: the successor
   waits for them by path, as when there are more than 64) and
-  `BURROW_TEST_FREEZE_DELAY_MS` (the freeze delayed).
+  `BURROW_TEST_FREEZE_DELAY_MS` (the freeze delayed);
+  `BURROW_TEST_NO_TAKE_OVER` and `BURROW_TEST_TAKE_OVER_KEEP_MEMORY`
+  (the controls of taking over again).
+- **Taking over again.** If the successor dies (the channel ends, and it
+  had not said `stopping`, as it does when told to stop) while the old
+  burrow still drains or freezes, the old one accepts again:
+  - Its listening sockets stayed open, so connections made meanwhile
+    wait in the backlog, and are answered. Those on the successor are
+    lost with it. Connections from before still close after their
+    request.
+  - It empties its memory caches: the successor does not say what it
+    invalidated or fetched anew, and they could serve the older copy
+    (RFC 9111 §4.4).
+  - It makes sure the successor is dead, finishes the freeze, and opens
+    the stores anew from its own descriptors, by checkpoint and replay
+    as after a crash (the table passed may have been half changed). The
+    frozen sets stay for the reads already begun, behind the write
+    limits, and are freed when burrow ends. Until a tier is open it
+    serves without it, noting keys as at a start (step 2): with them
+    what the successor had noted (its file), and what it did not confirm.
+  - A store that fails to open now ends no burrow, as it would at a
+    start: the tier stays off, changes are noted, the log says so.
+  - It keeps its own config, not the successor's.
+  - It refuses SIGUSR2 until the connections from before have ended.
+  - A successor that hangs but does not end is not taken over from.
 - Changed from the plan: the successor publishes its write limit, not
   its head. The limit is what readers within one burrow already check
   against, so the old burrow's check is the same one.
@@ -521,15 +547,14 @@ To shorten the replay:
 - One writer per store, always. The old process freezes before the
   successor opens.
 - If the successor dies before it says `serving`, the old process goes on
-  as if nothing happened: it has frozen nothing. After that it does not
-  come back: it drains and ends, and the successor's death is any
-  burrow's crash, for whatever restarts burrow to handle (systemd's
-  `Restart=`, with socket activation to keep the port open). **A gap:**
-  started by hand with neither, nothing serves until burrow is started
-  again. The plan was for the old process, while it drains, to see the
-  successor gone and accept again, without keeps; not built. The stores
-  lose nothing: the next start replays what both
-  wrote.
+  as if nothing happened: it has frozen nothing. After that, while it
+  still drains, it takes over again (step 4). **What is left of the
+  gap:** the old process ends with its last request, often within
+  milliseconds, and a successor that dies after that is any burrow's
+  crash, for whatever restarts burrow to handle (systemd's `Restart=`,
+  with socket activation to keep the port open). Started by hand with
+  neither, nothing serves until burrow is started again. The stores lose
+  nothing: the next start replays what both wrote.
 - Two processes hold two indexes (about 4.3 GB at 16 million entries)
   and two memory caches while the old one drains, up to
   `shutdown_timeout_ms`. The host needs that headroom, or the old
@@ -555,9 +580,10 @@ while the successor writes over part of it; a hand-over refused while
 the burrow before still drains; a keep on the old burrow after the
 freeze; the successor killed (-9) before it says `ready`, before it says
 `serving`, once it serves with the stores not yet frozen, and once its
-tier is open and it has stored an object: in the first two the old
-burrow serves on, in the others a burrow started afterwards has every
-object from disk), each with its controls
+tier is open: the old burrow serves on, or takes over again (the next
+request answered, what the successor invalidated not served, the rest
+from disk, and it hands over again); and once the old burrow has ended: a
+burrow started then has every object from disk), each with its controls
 where one can fail, on both backends. Unit tests: a read the successor
 laps is cut short (control: without its limit, the successor's bytes
 are read); a successor starting a store over makes every record stale;
@@ -583,7 +609,8 @@ From the plan, and where each stands:
   again then: **built**, a kill -9 before the tier opens included
   (control: without the file of noted keys, the older copy is served).
 - The successor killed (-9) at each stage: the old process keeps serving.
-  **Until it says `serving`;** after that, the gap above.
+  **Built,** as long as the old process has not ended; after that, the
+  gap above.
 - The open's phases, before and after each change. **Built:** the open
   logs them.
 

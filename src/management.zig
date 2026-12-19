@@ -71,7 +71,8 @@ pub const Management = struct {
         m.accept_future = try io.concurrent(acceptLoop, .{ m, io });
     }
 
-    /// Stops accepting, and ends the connections open.
+    /// Stops accepting, and ends the connections open. The socket stays
+    /// open: `start` accepts on it again.
     pub fn stop(m: *Management, io: Io) void {
         // Canceled, not shut down: the socket may be systemd's too
         // (see `Server.stopListening`).
@@ -79,7 +80,6 @@ pub const Management = struct {
             f.cancel(io);
             m.accept_future = null;
         }
-        m.listener.deinit(io);
         m.conns.cancel(io);
     }
 

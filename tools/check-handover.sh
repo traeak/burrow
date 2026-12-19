@@ -73,7 +73,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(n)
-        time.sleep(2)
+        if not self.headers.get("X-Quick"):
+            time.sleep(5 if "/hold" in self.path else 2)
         self.body(b"posted", "no-store")
 http.server.ThreadingHTTPServer.daemon_threads = True
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
@@ -281,8 +282,8 @@ if diff "$T/files-fresh" "$T/files-successor" > "$T/files.diff"; then ok "the su
 # successor fetches a key cached on disk again (noted), refuses a
 # hand-over, and is stopped. It waits for its tier, drops the key from it
 # and ends: a burrow started then does not serve the store's older copy.
-# Stopped twice it does not wait, and killed (-9) it cannot: the next start
-# reads the key from the file it was noted in. Control: with no such file
+# Stopped twice it does not wait, and killed (-9) it cannot (the old one
+# is killed with it, or it would take over again): the next start reads the key from the file it was noted in. Control: with no such file
 # (BURROW_TEST_NO_NOTED_FILE), the next start serves the older copy.
 stopped_waiting() { # MODE (1: stop once; 0: twice; 9: kill -9) KEY
     mode=$1 key=/p/$2
@@ -303,10 +304,11 @@ stopped_waiting() { # MODE (1: stop once; 0: twice; 9: kill -9) KEY
     kill -USR2 "$next"
     sleep 0.2
     [ "$refused" -lt "$(grep -c 'hand-over refused: a disk tier is still opening' "$log" || true)" ] && ok "a successor refuses a hand-over while its tier opens" || problem "a successor handed over while its tier opened"
-    if [ "$mode" = 9 ]; then kill -9 "$next"; else kill -TERM "$next"; fi
+    if [ "$mode" = 9 ]; then kill -9 "$next" "$cur"; else kill -TERM "$next"; fi
     [ "$mode" = 0 ] && { sleep 0.1; kill -TERM "$next"; }
     wait "$post" || true
     gone "$cur"; gone "$next"
+    if grep -q 'takes over again' "$log"; then problem "$key: the old burrow took over from a successor told to stop"; fi
     start_burrow "$T/d-$2.out" $hook
     cur=$first log="$T/d-$2.out"
     before=$(gets "$key")
@@ -357,7 +359,7 @@ killed_after_post() { # KEY [ENV]: 0 if the next start went to the origin
     echo "$next" >> "$T/pids"
     curl -sf -o /dev/null -X POST -d x "http://127.0.0.1:$port$key" || problem "$key: the POST failed"
     [ "$(grep -c 'open after' "$log")" = 1 ] || problem "$key: the successor's tier opened before the POST was answered: nothing is checked"
-    kill -9 "$next"
+    kill -9 "$next" "$cur" # both, or the old one takes over again
     gone "$cur"
     start_burrow "$T/kp-$1-after.out" ${2:-}
     cur=$first
@@ -700,12 +702,9 @@ if table_passed 2 BURROW_TEST_HANDOVER_NO_TABLE=1; then problem "control: withou
 # --- the successor killed (-9) at each stage ---------------------------
 # Before it says ready, and before it says serving (it has been told to
 # accept): the old burrow goes on, its disk hits too, and hands over
-# later. Once it serves, the old one drains and ends whatever becomes of
-# it, as a burrow that crashes: killed before the freeze, and after its
-# tier opened and stored an object, a burrow started then has every
-# object from disk. A known gap (docs/fast-restart.md, "Rules carried
-# over"): until one is started, nothing serves. The check says so, and
-# fails if that changes, to be rewritten then.
+# later. Once it serves, the old one takes over again if it still drains
+# (below); ended, it cannot: nothing serves until a burrow is started,
+# which then has every object from disk.
 sweep() { # LAST: GETs the origin saw for /p/ks/1 to LAST through burrow
     n0=$(grep -c '^GET /p/ks/' "$T/origin.log" || true)
     bad=0
@@ -735,32 +734,130 @@ for stage in ready serving; do
         problem "no successor waited before '$stage': $(tail -n 2 "$log")"
     fi
 done
-# Once serving: before the stores are frozen, then with them its own.
-for stage in unfrozen open; do
+# Once serving, its tier open, the old one ended.
+kill -TERM "$cur"; gone "$cur"
+log="$T/ks-gone.out"
+start_burrow "$log"
+cur=$first
+usr2 "$cur"
+until_log "$log" '^burrow: handed over to' 0 || problem "gone: no hand-over"
+next=$(successor_of "$log")
+echo "$next" >> "$T/pids"
+until_log "$log" 'open after' 1 || problem "the successor's tier did not open"
+curl -sf -o /dev/null "http://127.0.0.1:$port/p/ks/9"
+written_to 1 || problem "the successor wrote nothing"
+gone "$cur"
+kill -9 "$next"; gone "$next"
+if curl -s -o /dev/null "http://127.0.0.1:$port/_stats"; then problem "the successor killed, the old burrow ended: the port still answers"; else echo "known: the successor killed once the old burrow has ended: nothing serves until a burrow is started"; fi
+start_burrow "$T/ks-gone-after.out"
+cur=$first
+got=$(sweep 9)
+[ "$got" = 0 ] && ok "a successor killed once the old burrow ended: a burrow started then has all 9 objects from disk" || problem "a successor killed once the old burrow ended: $got of 9 asked again (100 a failure): $(grep "^burrow: disk '" "$T/ks-gone-after.out")"
+
+# --- the old burrow takes over again -----------------------------------
+# The successor killed (-9) while a request keeps the old burrow draining,
+# before the stores are frozen (WHEN unfrozen) or with the successor's tier
+# open. An object stored and then invalidated through the successor, which
+# does not say so to the old one: its copies in the old one's memory and
+# (unfrozen) in the stores must not be served. A second one (inval2) is
+# asked for only once the tier is open again, so that the stores could
+# serve it. Sets: t_first (the first
+# request after the kill, 0 if answered), t_inval, t_inval2 and t_held (1 if
+# the objects invalidated through the successor, and the one by the
+# request held, were fetched again), t_asked (of 8 others, how many the origin was
+# asked for again), t_ports (the HTTPS and management ports that answer).
+tsport=$(free_port) tmport=$(free_port)
+cat > "$T/remap.zon" <<ZON
+.{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
+   .rules = .{
+     .{ .name = "s", .from = "https://127.0.0.1:$tsport", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+     .{ .name = "o", .from = "http://127.0.0.1:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} } } }
+ZON
+cat > "$T/burrow.zon" <<ZON
+.{ .port = $port, .https_port = $tsport, .management_port = $tmport, .stats_path = "/_stats",
+   .cert_file = "$T/cert.pem", .key_file = "$T/key.pem",
+   .remap_rules_file = "$T/remap.zon", .cache_size_bytes = 67108864,
+   .disk = .{ .path = "$store", .state = "$T/store.state", .checkpoint_interval_s = 1 } }
+ZON
+asked_again() { # KEY: 1 if a GET of it went to the origin
+    n0=$(gets "$1")
+    curl -sf -o /dev/null "http://127.0.0.1:$port$1" || true
+    if [ "$n0" -lt "$(gets "$1")" ]; then echo 1; else echo 0; fi
+}
+take_over() { # NAME WHEN [ENV...]
+    tag=$1 when=$2; shift 2
     kill -TERM "$cur"; gone "$cur"
-    log="$T/ks-$stage.out"
-    hook=; [ $stage = unfrozen ] && hook=BURROW_TEST_FREEZE_DELAY_MS=1000
-    start_burrow "$log" $hook
+    log="$T/to-$tag.out"
+    delay=; [ "$when" = unfrozen ] && delay=BURROW_TEST_FREEZE_DELAY_MS=3000
+    start_burrow "$log" $delay "$@"
     cur=$first
+    w0=$(stat_of written)
+    for j in 1 2 3 4 5 6 7 8 inval inval2 hold; do curl -sf -o /dev/null "http://127.0.0.1:$port/p/to/$tag/$j"; done
+    written_to $((w0 + 11)) || problem "take-over ($tag): the fill was not written"
+    curl -s -o /dev/null -w '%{http_code}' -X POST -d x "http://127.0.0.1:$port/p/to/$tag/hold" > "$T/to-$tag.held" &
+    held=$!
+    sleep 0.3 # on its way to the origin
     usr2 "$cur"
-    until_log "$log" '^burrow: handed over to' 0 || problem "$stage: no hand-over"
+    until_log "$log" '^burrow: handed over to' 0 || problem "take-over ($tag): no hand-over"
     next=$(successor_of "$log")
     echo "$next" >> "$T/pids"
-    last=8
-    if [ $stage = open ]; then
-        until_log "$log" 'open after' 1 || problem "the successor's tier did not open"
-        curl -sf -o /dev/null "http://127.0.0.1:$port/p/ks/9"
-        written_to 1 || problem "the successor wrote nothing"
-        last=9
+    opened=1
+    if [ "$when" = open ]; then
+        until_log "$log" 'open after' 1 || problem "take-over ($tag): the successor's tier did not open"
+        opened=2
     fi
+    for j in inval inval2; do
+        curl -sf -o /dev/null -X POST -H 'X-Quick: 1' -d x "http://127.0.0.1:$port/p/to/$tag/$j" || problem "take-over ($tag): the POST failed"
+    done
+    [ "$(grep -c 'open after' "$log")" = $opened ] || problem "take-over ($tag): the successor's tier opened too soon"
     kill -9 "$next"
+    t_first=0
+    curl -sf -o /dev/null --max-time 10 "http://127.0.0.1:$port/_stats" || t_first=$?
+    [ "$t_first" = 0 ] || { wait "$held" || true; gone "$cur"; start_burrow "$T/to-$tag-after.out"; cur=$first; return 0; }
+    t_inval=$(asked_again "/p/to/$tag/inval")
+    kill -USR2 "$cur" # refused, whichever comes first: the tier opening, or the request held
+    t_refused=0; until_log "$log" 'hand-over refused' 0 && t_refused=1
+    until_log "$log" 'open after' $opened || problem "take-over ($tag): the tier did not open again: $(tail -n 3 "$log")"
+    t_inval2=$(asked_again "/p/to/$tag/inval2")
+    t_asked=0
+    for j in 1 2 3 4 5 6 7 8; do t_asked=$((t_asked + $(asked_again "/p/to/$tag/$j"))); done
+    t_ports=0
+    curl -sfk -o /dev/null "https://127.0.0.1:$tsport/p/to/$tag/1" && t_ports=$((t_ports + 1))
+    curl -s -o /dev/null "http://127.0.0.1:$tmport/" && t_ports=$((t_ports + 1))
+    wait "$held" || true
+    t_held=$(asked_again "/p/to/$tag/hold")
+}
+for when in unfrozen open; do
+    take_over $when $when
+    if [ "$t_first" = 0 ]; then
+        ok "the successor killed ($when) while the old burrow drains: the next request is answered"
+        [ "$t_inval$t_inval2" = 11 ] && ok "taken over ($when): objects invalidated through the successor are fetched again, before the tier opens and after" || problem "taken over ($when): an object invalidated through the successor was served (fetched again before the tier opened: $t_inval, after: $t_inval2)"
+        [ "$t_asked" = 0 ] && ok "taken over ($when): all 8 others served from disk" || problem "taken over ($when): $t_asked of 8 asked for again"
+        [ "$t_held" = 1 ] && [ "$(cat "$T/to-$when.held")" = 200 ] && ok "taken over ($when): the request held was answered, and what it invalidated is fetched again" || problem "taken over ($when): the request held: status $(cat "$T/to-$when.held"), its object fetched again: $t_held"
+        [ "$t_refused" = 1 ] && [ "$t_ports" = 2 ] && ok "taken over ($when): HTTPS and the management port answer; a hand-over waits for what came before" || problem "taken over ($when): $t_ports of 2 other ports answer, hand-over refused: $t_refused"
+    else problem "the successor killed ($when) while the old burrow drains: the next request failed (curl $t_first): $(tail -n 3 "$log")"; fi
+    # Invalidated since: not served by a burrow started later.
+    curl -sf -o /dev/null -X POST -H 'X-Quick: 1' -d x "http://127.0.0.1:$port/p/to/$when/1" || problem "taken over ($when): a POST failed"
+    # And it hands over again, to a successor with its stores.
+    was=$(handed_over "$log") opened=$(grep -c 'open after' "$log")
+    i=0
+    until [ "$was" -lt "$(handed_over "$log")" ]; do
+        kill -USR2 "$cur" 2>/dev/null || true
+        i=$((i + 1)); [ $i -lt 20 ] || break
+        until_log "$log" '^burrow: handed over to' "$was" && break
+    done
+    until_log "$log" 'open after' "$opened" || problem "taken over ($when): the next successor's tier did not open"
     gone "$cur"
-    if curl -s -o /dev/null "http://127.0.0.1:$port/_stats"; then problem "the successor killed once it served ($stage): the port still answers: the known gap is closed, so check that here"; else echo "known gap: the successor killed once it served ($stage): nothing serves until a burrow is started"; fi
-    start_burrow "$T/ks-$stage-after.out"
-    cur=$first
-    got=$(sweep $last)
-    [ "$got" = 0 ] && ok "a successor killed once it served ($stage): a burrow started then has all $last objects from disk" || problem "a successor killed once it served ($stage): $got of $last asked again (100 a failure): $(grep "^burrow: disk '" "$T/ks-$stage-after.out")"
+    cur=$(successor_of "$log")
+    echo "$cur" >> "$T/pids"
+    if [ "$was" -lt "$(handed_over "$log")" ] && [ "$(asked_again "/p/to/$when/2")" = 0 ] && [ "$(asked_again "/p/to/$when/1")" = 1 ]; then ok "taken over ($when): it hands over again, its objects and its invalidations with it"; else problem "taken over ($when): the next hand-over: $(tail -n 3 "$log")"; fi
 done
+take_over off open BURROW_TEST_NO_TAKE_OVER=1
+[ "$t_first" = 0 ] && problem "control: no take-over, and the request after the kill was answered: the check does not see it" || ok "control: with no take-over, the request after the kill fails (curl $t_first)"
+take_over memory open BURROW_TEST_TAKE_OVER_KEEP_MEMORY=1
+[ "$t_inval" = 0 ] && ok "control: memory kept, the object invalidated through the successor is served" || problem "control: memory kept, the invalidated object was still fetched again: the check does not see it"
+take_over nofile unfrozen BURROW_TEST_NO_NOTED_FILE=1
+[ "$t_inval2" = 0 ] && ok "control: with no file of the successor's keys, the stores' copy of the object it invalidated is served" || problem "control: with no file of the successor's keys, the object was still fetched again: the check does not see it"
 
 # Every burrow that ended checked its memory (a debug build).
 if grep -l 'leaked' "$T"/*.out; then problem "a burrow leaked memory: $(grep -h -m1 -A3 leaked "$T"/*.out | grep src/ | head -3)"; else ok "no burrow leaked memory"; fi

@@ -17,6 +17,8 @@ const Deadline = watchdog.Deadline;
 const tls = @import("tls.zig");
 const io_uring = @import("io_uring.zig");
 const h2 = @import("h2/conn.zig");
+const Successor = @import("handover.zig").Successor;
+const signals = @import("signals.zig");
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
@@ -24,13 +26,29 @@ const body_buffer_len = 64 * 1024;
 /// Each way, for TLS's ciphertext: a record and its header.
 const tls_buffer_len = 17 * 1024 + 512;
 
+/// The connections accepted between two drains: a burrow that takes over
+/// again from a dead successor accepts new ones, and those it was draining
+/// still close after their request.
+pub const Generation = struct {
+    draining: std.atomic.Value(bool) = .init(false),
+    active: std.atomic.Value(u32) = .init(0),
+};
+
 pub const Server = struct {
     handler: *Handler,
     listener: net.Server,
     /// HTTPS, if served: certificates from the current `Live`.
     tls_listener: ?net.Server = null,
     max_connections: u32,
+    /// Connections open, of every generation.
     active: std.atomic.Value(u32) = .init(0),
+    /// What connections accepted now belong to (changed only while
+    /// nothing accepts), and those before it.
+    gen: ?*Generation = null,
+    prior: ?*Generation = null,
+    first_gen: Generation = .{},
+    /// The listeners are open.
+    listening: bool = true,
     watchdog: watchdog.Watchdog,
     conns: Io.Group = .init,
     wd_future: ?Io.Future(void) = null,
@@ -81,6 +99,11 @@ pub const Server = struct {
             s.wd_future.?.cancel(io);
             s.wd_future = null;
         }
+        if (s.gen == null) s.gen = &s.first_gen;
+        try s.startAccepting(io);
+    }
+
+    fn startAccepting(s: *Server, io: Io) !void {
         s.accept_future = try io.concurrent(acceptLoop, .{ s, io, false });
         if (s.tls_listener != null) s.tls_accept_future = try io.concurrent(acceptLoop, .{ s, io, true });
     }
@@ -93,6 +116,9 @@ pub const Server = struct {
         /// still open.
         timed_out,
         aborted,
+        /// The successor died: this burrow is to take over again
+        /// (`acceptAgain`). Connections may be open.
+        successor_died,
     };
 
     /// Stops accepting, closes connections waiting for a request, and
@@ -101,20 +127,24 @@ pub const Server = struct {
     /// `abort()` returns true. Returns once every connection is closed, or
     /// at the limit; past it, connections are shut down, and those still
     /// open (waiting on a parent) are left to the caller, which should
-    /// exit.
-    pub fn drain(s: *Server, io: Io, timeout_ms: u32, abort: *const fn () bool) Drained {
+    /// exit. With `successor`, which accepts now, the listeners are left
+    /// open, and its death ends the drain early (not if this burrow was
+    /// told to stop).
+    pub fn drain(s: *Server, io: Io, timeout_ms: u32, abort: *const fn () bool, successor: ?*Successor) Drained {
         // Accepting stops first: a connection accepted meanwhile is
         // served, not closed (with a passed socket, those not accepted
         // wait for the next burrow).
-        stopListening(io, &s.listener, &s.accept_future);
-        if (s.tls_listener) |*l| stopListening(io, l, &s.tls_accept_future);
-        s.handler.draining.store(true, .release);
+        stopAccepting(io, &s.accept_future);
+        stopAccepting(io, &s.tls_accept_future);
+        if (successor == null) s.closeListeners(io);
+        s.gen.?.draining.store(true, .release);
         s.watchdog.draining.store(true, .release);
         s.stopping.store(true, .release);
 
         const deadline = watchdog.nowMs(io) + timeout_ms;
         var result: Drained = .clean;
         while (s.active.load(.acquire) != 0) {
+            if (toTakeOver(successor)) return .successor_died;
             if (abort()) {
                 result = .aborted;
                 break;
@@ -125,6 +155,7 @@ pub const Server = struct {
             }
             io.sleep(.fromMilliseconds(20), .awake) catch {};
         }
+        if (toTakeOver(successor)) return .successor_died;
         if (result != .clean) {
             // Wake what is blocked on a client; what waits on a parent
             // stays until its parent timeout.
@@ -140,23 +171,53 @@ pub const Server = struct {
         return result;
     }
 
+    /// Whether `successor` died, this burrow not told to stop.
+    pub fn toTakeOver(successor: ?*Successor) bool {
+        const x = successor orelse return false;
+        return x.died() and signals.stops() == 0;
+    }
+
+    /// After `drain` returned `successor_died`: accepts again, `gen` the
+    /// new connections' generation. Those open close after their request,
+    /// as they would have.
+    pub fn acceptAgain(s: *Server, io: Io, gen: *Generation) !void {
+        s.prior = s.gen;
+        s.gen = gen;
+        s.watchdog.draining.store(false, .release);
+        s.stopping.store(false, .release);
+        // Ended, if the drain was done.
+        if (s.wd_future == null) s.wd_future = try io.concurrent(watchdog.Watchdog.run, .{&s.watchdog});
+        try s.startAccepting(io);
+    }
+
+    /// Connections open from before `acceptAgain`.
+    pub fn priorConnections(s: *const Server) u32 {
+        return if (s.prior) |g| g.active.load(.acquire) else 0;
+    }
+
     /// Connections being served.
     pub fn activeConnections(s: *const Server) u32 {
         return s.active.load(.acquire);
     }
 
-    /// Ends `future`'s accept loop on `listener`, and closes this
-    /// process's descriptor of it. The accept is canceled, never woken by
+    /// Closes this process's descriptors of the listening sockets.
+    pub fn closeListeners(s: *Server, io: Io) void {
+        if (!s.listening) return;
+        s.listening = false;
+        s.listener.deinit(io);
+        if (s.tls_listener) |*l| l.deinit(io);
+    }
+
+    /// Ends `future`'s accept loop. The accept is canceled, never woken by
     /// shutting the socket down: that would stop the socket itself, which
     /// systemd (socket activation) or a successor may hold too, and they
     /// go on accepting on it. A connection the accept had taken as it was
     /// canceled is served (draining has not started yet).
-    fn stopListening(io: Io, listener: *net.Server, future: *?Io.Future(void)) void {
+    fn stopAccepting(io: Io, future: *?Io.Future(void)) void {
         if (future.*) |*f| {
             f.cancel(io);
             future.* = null;
         }
-        listener.deinit(io);
     }
 
     /// Accepts until the listener is shut down (or fails for good).
@@ -185,15 +246,18 @@ pub const Server = struct {
                 return;
             }
             _ = s.active.fetchAdd(1, .acq_rel);
+            const gen = s.gen.?;
+            _ = gen.active.fetchAdd(1, .acq_rel);
             // When no task can start, serve on this one: accepting waits
             // meanwhile.
-            if (s.conns.concurrent(io, serveCounted, .{ s, io, stream, secure })) continue else |_| {}
-            serveCounted(s, io, stream, secure);
+            if (s.conns.concurrent(io, serveCounted, .{ s, gen, io, stream, secure })) continue else |_| {}
+            serveCounted(s, gen, io, stream, secure);
         }
     }
 
-    fn serveCounted(s: *Server, io: Io, stream: net.Stream, secure: bool) void {
+    fn serveCounted(s: *Server, gen: *Generation, io: Io, stream: net.Stream, secure: bool) void {
         defer _ = s.active.fetchSub(1, .acq_rel);
+        defer _ = gen.active.fetchSub(1, .acq_rel);
         defer stream.close(io);
         // Responses are written as their bodies arrive: what is written
         // goes at once, not held for an ACK (Nagle's algorithm) that a
@@ -210,7 +274,7 @@ pub const Server = struct {
         defer s.watchdog.unregister(&deadline);
         // Served even if a shutdown started meanwhile: it was accepted, so
         // its first request is answered (with Connection: close).
-        serveConnection(s.handler, io, stream, secure, &deadline, if (header_ms == 0) null else accepted + header_ms);
+        serveConnection(s.handler, &gen.draining, io, stream, secure, &deadline, if (header_ms == 0) null else accepted + header_ms);
     }
 };
 
@@ -218,8 +282,9 @@ pub const Server = struct {
 /// client timeout passes, or a shutdown starts. `secure`: TLS, with the
 /// current certificates. `first_head_by` is when the first request's
 /// head must have arrived (awake clock, ms), if ever; `deadline` is armed
-/// `first` until then, and covers a TLS handshake too.
-pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, deadline: *Deadline, first_head_by: ?i64) void {
+/// `first` until then, and covers a TLS handshake too. `draining`: the
+/// connection closes after its current request.
+pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io: Io, stream: net.Stream, secure: bool, deadline: *Deadline, first_head_by: ?i64) void {
     const gpa = h.gpa;
     var t = h.timeouts();
     // For TLS: the ciphertext both ways, and the plaintext written.
@@ -286,6 +351,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
         .session_word = &session_word,
         .counted = &counted,
         .session_id = h.next_session_id.fetchAdd(1, .monotonic),
+        .draining = draining,
     };
 
     const http2 = if (secured) conn.protocol() == .h2 else plain: {
@@ -305,7 +371,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             break :max g.http2_max_concurrent_streams;
         };
         var c: h2.Conn = undefined;
-        c.init(gpa, io, in, out, &client, deadline, h.watchdog, .{ .context = h, .call = serveErased }, &h.draining, body_buffer, .{
+        c.init(gpa, io, in, out, &client, deadline, h.watchdog, .{ .context = h, .call = serveErased }, draining, body_buffer, .{
             .timeouts = t,
             .first_by = first_head_by,
             .max_concurrent_streams = max_streams,
@@ -326,7 +392,7 @@ pub fn serveConnection(h: *Handler, io: Io, stream: net.Stream, secure: bool, de
             _ = in.peek(1) catch return;
             if (first_head_by) |at| deadline.armAt(.header, at) else deadline.arm(.header, 0);
         } else {
-            if (h.isDraining()) return;
+            if (draining.load(.acquire)) return;
             t = h.timeouts();
             deadline.arm(.idle, t.idle_ms);
             _ = in.peek(1) catch return;

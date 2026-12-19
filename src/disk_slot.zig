@@ -41,6 +41,9 @@ pub const DiskSlot = struct {
     /// The end of its last whole record.
     end: u64 = 0,
     said_unwritten: bool = false,
+    /// While open: more keys than could be noted are missing from the set
+    /// (`note`).
+    missed_too_many: bool = false,
     /// A negative control: a torn record at the file's end stays, and what
     /// is written after it is never read.
     no_trim: bool = false,
@@ -73,6 +76,11 @@ pub const DiskSlot = struct {
     pub fn load(s: *DiskSlot, path: []const u8, set_id: [16]u8) void {
         s.path = path;
         s.set_id = set_id;
+        s.readAll();
+    }
+
+    fn readAll(s: *DiskSlot) void {
+        const path = s.path orelse return;
         s.read() catch |err| switch (err) {
             error.FileNotFound => {},
             else => std.debug.print("burrow: disk: reading '{s}', the keys changed while a tier opened: {s}\n", .{ path, @errorName(err) }),
@@ -201,20 +209,60 @@ pub const DiskSlot = struct {
         defer s.mutex.unlock(s.io);
         // Published meanwhile (under the mutex): use it.
         if (s.set.load(.acquire)) |d| return d;
-        if (s.state.load(.acquire) != .opening) return null;
+        s.noteLocked(key);
+        return null;
+    }
+
+    /// `key` changed, and the set may not have it: frozen for a successor
+    /// that did not confirm it, or no longer this slot's. Noted as while
+    /// opening, or, while the set is open still, for `reopen`.
+    pub fn note(s: *DiskSlot, key: []const u8) void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (s.state.load(.acquire) != .open) return s.noteLocked(key);
+        if (s.max_noted <= s.noted.count()) {
+            s.missed_too_many = true;
+        } else s.noteInMemory(key) catch {
+            s.missed_too_many = true;
+        };
+    }
+
+    /// The successor this burrow froze its set for died: the tier is
+    /// opening again, and what the successor noted while its own opened
+    /// (in the file), and `note` did since, is dropped as it does. Returns
+    /// the set it had, for the caller to stop once no request uses it.
+    pub fn reopen(s: *DiskSlot) ?*DiskSet {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        const set = s.set.load(.acquire) orelse return null;
+        var missed = s.noted;
+        s.noted = .empty;
+        s.state.store(.opening, .release);
+        s.readAll();
+        var it = missed.keyIterator();
+        while (it.next()) |k| {
+            s.noteLocked(k.*);
+            s.gpa.free(k.*);
+        }
+        missed.deinit(s.gpa);
+        if (s.missed_too_many and s.state.load(.acquire) == .opening) s.overflow();
+        s.missed_too_many = false;
+        s.set.store(null, .release);
+        return set;
+    }
+
+    fn noteLocked(s: *DiskSlot, key: []const u8) void {
+        if (s.state.load(.acquire) != .opening) return;
         if (s.max_noted <= s.noted.count()) {
             std.debug.print("burrow: disk: more than {d} keys changed while the tier opened: it is emptied as it opens\n", .{s.max_noted});
-            s.overflow();
-            return null;
+            return s.overflow();
         }
-        if (s.noted.contains(key)) return null;
+        if (s.noted.contains(key)) return;
         s.noteInMemory(key) catch {
             std.debug.print("burrow: disk: no memory to note a key changed while the tier opened: it is emptied as it opens\n", .{});
-            s.overflow();
-            return null;
+            return s.overflow();
         };
         s.append(.key, key);
-        return null;
     }
 
     fn overflow(s: *DiskSlot) void {
@@ -405,4 +453,41 @@ test "a noted keys' file that cannot be written fails nothing: the key is noted 
     s.load(".zig-cache/no such directory/noted", @splat(7));
     try testing.expect(s.getOrNote("a") == null);
     try testing.expect(s.said_unwritten and s.noted.contains("a"));
+}
+
+test "a tier handed over opens again, its successor dead: what either changed is noted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(&tmp);
+    defer testing.allocator.free(path);
+    // Never looked into: the slot only holds it.
+    var placeholder: DiskSet = undefined;
+    for ([_]usize{ 100, 1 }) |max| {
+        var s: DiskSlot = .init(testing.allocator, testing.io);
+        defer s.deinit();
+        s.max_noted = max;
+        s.load(path, @splat(7));
+        s.set.store(&placeholder, .release);
+        s.state.store(.open, .release);
+        // Changed here, unconfirmed; then by the successor, whose tier
+        // waits; then it dies.
+        s.note("a");
+        s.note("b");
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "noted", .{}));
+        if (max == 100) try noteAndDie(path, &.{ "c", "a" }, 100, false);
+        try testing.expect(s.reopen() == &placeholder);
+        try testing.expect(s.get() == null and s.opening());
+        s.note("d");
+        if (max == 1) {
+            // More than it can note: the tier is emptied.
+            try testing.expectEqual(DiskSlot.State.overflowed, s.state.load(.acquire));
+        } else for ([_][]const u8{ "a", "b", "c", "d" }) |k| try testing.expect(s.noted.contains(k));
+        // In the file too, for a crash before it is open.
+        var next: DiskSlot = .init(testing.allocator, testing.io);
+        defer next.deinit();
+        next.load(path, @splat(7));
+        try testing.expectEqual(if (max == 1) DiskSlot.State.overflowed else .opening, next.state.load(.acquire));
+        if (max == 100) try testing.expectEqual(4, next.noted.count());
+        try tmp.dir.deleteFile(testing.io, "noted");
+    }
 }

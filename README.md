@@ -422,7 +422,10 @@ kept in a file too (`.state`'s name and `.noted`, or the store file's
 without `.state`), so that a crash does not lose them. A store on a
 block device has no such file unless `.state` is set. If the new burrow cannot start (a config that no longer parses,
 a store of another set), it is stopped, the old one goes on, and the
-log says why. While a disk tier is still opening, or while the burrow
+log says why. If it dies while the old one still drains, the old one
+takes over again, with its own config, an empty memory cache and the
+stores; once the old one has ended, it is for a supervisor (systemd's
+`Restart=`) to start burrow again. While a disk tier is still opening, or while the burrow
 that handed over to this one still drains, `SIGUSR2` is refused (the
 log says so; send it again).
 

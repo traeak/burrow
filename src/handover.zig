@@ -25,10 +25,13 @@
 //! miss, or a response cut short, as within one burrow.
 //!
 //! A successor that ends, or does not say `serving` in time, is killed,
-//! and the old burrow goes on as before: it froze nothing yet.
+//! and the old burrow goes on as before: it froze nothing yet. One that
+//! dies later, while the old burrow drains (the channel ends, and it had
+//! not said `stopping`), is taken over from: the old burrow, whose
+//! listening sockets are still open, accepts again (`main`).
 //!
 //! The channel carries lines: `ready`, `go`, `serving`, `stores`,
-//! `drop\tCACHE\tKEY` and `ok`.
+//! `stopping`, `drop\tCACHE\tKEY` and `ok`.
 //! Neither a cache name nor a key holds a tab or a newline (a key is a
 //! method and a URL, which cannot).
 
@@ -96,7 +99,6 @@ pub const StoreFd = struct { fd: linux.fd_t, path: []const u8, table: ?linux.fd_
 /// The successor's side: the stores the burrow handing over passed.
 pub const PassedStores = struct {
     entries: []Entry,
-    slots: []WriteLimits,
     /// The burrow handing over froze them (said `stores`), or ended: they
     /// may be opened.
     frozen: Io.Event = .unset,
@@ -104,7 +106,7 @@ pub const PassedStores = struct {
     pub const Entry = struct {
         path: []const u8,
         fd: ?linux.fd_t,
-        slot: u32,
+        limit: *WriteLimits,
         table: ?linux.fd_t = null,
     };
 
@@ -130,9 +132,9 @@ pub const PassedStores = struct {
             const table: ?linux.fd_t = if (std.mem.eql(u8, table_text, "-")) null else std.fmt.parseInt(linux.fd_t, table_text, 10) catch return error.BadStores;
             _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
             if (table) |t| _ = linux.fcntl(t, linux.F.SETFD, linux.FD_CLOEXEC);
-            try entries.append(arena, .{ .path = try arena.dupe(u8, parts.rest()), .fd = fd, .slot = slot, .table = table });
+            try entries.append(arena, .{ .path = try arena.dupe(u8, parts.rest()), .fd = fd, .limit = &slots[slot], .table = table });
         }
-        return .{ .entries = entries.items, .slots = slots };
+        return .{ .entries = entries.items };
     }
 
     /// The store passed for `path`, taken (once): its file, the slot to
@@ -143,7 +145,7 @@ pub const PassedStores = struct {
             e.fd = null;
             const table = e.table;
             e.table = null;
-            return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .limit = &ps.slots[e.slot], .table = table };
+            return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .limit = e.limit, .table = table };
         };
         return null;
     }
@@ -194,8 +196,10 @@ pub const Successor = struct {
     /// Under `mutex`.
     ready: bool = false,
     serving: bool = false,
+    /// It was told to stop: its end is no death.
+    stopping: bool = false,
     ended: bool = false,
-    /// `finish` called: nothing more is written.
+    /// `finish` or `kill` called: nothing more is written.
     closed: bool = false,
     acks: u64 = 0,
     sent: u64 = 0,
@@ -311,7 +315,7 @@ pub const Successor = struct {
             const line = r.interface.takeDelimiter('\n') catch null orelse break;
             s.mutex.lockUncancelable(s.io);
             defer s.mutex.unlock(s.io);
-            if (std.mem.eql(u8, line, "ready")) s.ready = true else if (std.mem.eql(u8, line, "serving")) s.serving = true else if (std.mem.eql(u8, line, "ok")) s.acks += 1;
+            if (std.mem.eql(u8, line, "ready")) s.ready = true else if (std.mem.eql(u8, line, "serving")) s.serving = true else if (std.mem.eql(u8, line, "stopping")) s.stopping = true else if (std.mem.eql(u8, line, "ok")) s.acks += 1;
             s.cond.broadcast(s.io);
         }
         s.mutex.lockUncancelable(s.io);
@@ -364,8 +368,18 @@ pub const Successor = struct {
         return @field(s, @tagName(flag));
     }
 
+    /// Whether the successor ended without having been told to stop.
+    pub fn died(s: *Successor) bool {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        return s.ended and !s.stopping;
+    }
+
     /// Kills the successor (it failed) and waits for it.
     pub fn kill(s: *Successor) void {
+        s.mutex.lockUncancelable(s.io);
+        s.closed = true;
+        s.mutex.unlock(s.io);
         _ = linux.kill(s.pid, .KILL);
         var status: i32 = 0;
         _ = linux.waitpid(s.pid, &status, 0);
@@ -414,6 +428,8 @@ pub const Predecessor = struct {
     io: Io,
     file: Io.File,
     wmutex: Io.Mutex = .init,
+    /// The file is closed (under `wmutex`).
+    closed: bool = false,
     wbuf: [256]u8 = undefined,
     /// The old burrow said `go`, or ended.
     go: Io.Event = .unset,
@@ -436,6 +452,7 @@ pub const Predecessor = struct {
     fn say(p: *Predecessor, line: []const u8) void {
         p.wmutex.lockUncancelable(p.io);
         defer p.wmutex.unlock(p.io);
+        if (p.closed) return;
         var w = p.file.writerStreaming(p.io, &p.wbuf);
         w.interface.writeAll(line) catch return;
         w.interface.flush() catch return;
@@ -453,6 +470,12 @@ pub const Predecessor = struct {
     /// Tells the old burrow this one accepts: it stops accepting.
     pub fn sayServing(p: *Predecessor) void {
         p.say("serving\n");
+    }
+
+    /// Tells the old burrow this one was told to stop: should it still
+    /// drain, it does not take over.
+    pub fn sayStopping(p: *Predecessor) void {
+        p.say("stopping\n");
     }
 
     /// Applies the old burrow's invalidations (`drop(ctx, cache, key)`)
@@ -479,7 +502,10 @@ pub const Predecessor = struct {
         }
         p.go.set(p.io);
         if (p.stores) |ps| ps.frozen.set(p.io);
+        p.wmutex.lockUncancelable(p.io);
+        p.closed = true;
         p.file.close(p.io);
+        p.wmutex.unlock(p.io);
         p.ended.store(true, .release);
     }
 };

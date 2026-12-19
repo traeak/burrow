@@ -115,6 +115,16 @@ pub const MemCache = struct {
         c.freeEntry(e);
     }
 
+    /// Drops every object.
+    pub fn clear(c: *MemCache) void {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        for (c.map.values()) |e| c.freeEntry(e);
+        c.map.clearRetainingCapacity();
+        c.lru = .{};
+        c.bytes = 0;
+    }
+
     fn freeEntry(c: *MemCache, e: *Entry) void {
         e.obj.release();
         c.gpa.free(e.key);
@@ -233,4 +243,18 @@ test "a full cache's evictions do not slow its misses" {
     for (0..5) |_| later = @min(later, try Steps.run(&c, o, &key, &n, 1000));
     try std.testing.expectEqual(@as(usize, live), c.count());
     try std.testing.expect(later <= 4 * first);
+}
+
+test "clear drops every object, and the cache goes on" {
+    const testing = std.testing;
+    var c: MemCache = .init(testing.allocator, testing.io, 1 << 20);
+    defer c.deinit();
+    for (0..2) |_| {
+        const obj = try CacheObj.create(testing.allocator, .{ .body = "x", .req_fields = &.{}, .resp_fields = &.{}, .code = 200, .origin_code = 200, .proxy = "", .request_time = 1, .response_time = 1, .storable = true });
+        defer obj.release();
+        try c.add("a", obj);
+        try c.add("b", obj);
+        c.clear();
+        try testing.expect(c.get("a") == null and c.count() == 0 and c.size() == 0);
+    }
 }
