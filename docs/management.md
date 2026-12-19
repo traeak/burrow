@@ -145,7 +145,8 @@ finishes with the rules it started with, and gets its answer.
 ## Not managed here yet
 
 The rules files a rule runs (`rules_file`), the keys its URLs are signed
-with (`url_sig`), the issuers of its tokens (`cat`), plugin libraries,
+with (`url_sig`), the issuers of its tokens (`cat`), its revalidation
+rules (`revalidate`), plugin libraries,
 certificates and keys, and the access log's file are files of their own:
 change them on disk and `POST /reload`. A change to remap rules can list
 plugins (docs/plugins.md), but only files in burrow.zon's `plugin_dir`,

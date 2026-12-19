@@ -63,6 +63,9 @@ pub const Rule = struct {
     /// The issuers whose Common Access Tokens its requests must have
     /// (`cat.File`); null: they need none.
     cat: ?[]const u8 = null,
+    /// The rules that make its stored responses stale
+    /// (`revalidate.File`); null: none.
+    revalidate: ?[]const u8 = null,
     connection_close: bool = false,
     query_string: QueryString = .{},
     /// 0: the global limit.
@@ -320,6 +323,7 @@ const RuleFile = struct {
     certificate_key_file: []const u8 = "",
     url_sig: ?[]const u8 = null,
     cat: ?[]const u8 = null,
+    revalidate: ?[]const u8 = null,
     connection_close: bool = false,
     query_string: QueryString = .{},
     concurrent_rule_requests: u32 = 0,
@@ -450,6 +454,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .certificate_key_file = jr.certificate_key_file,
             .url_sig = nonEmpty(jr.url_sig),
             .cat = nonEmpty(jr.cat),
+            .revalidate = nonEmpty(jr.revalidate),
             .connection_close = jr.connection_close,
             .query_string = jr.query_string,
             .concurrent_rule_requests = jr.concurrent_rule_requests,
@@ -685,6 +690,7 @@ test "the example rules read the same in ZON and JSON" {
         \\            .certificate_key_file = "/etc/burrow/www.key",
         \\            .url_sig = "conf/www-keys.zon",
         \\            .cat = "conf/www-cat.zon",
+        \\            .revalidate = "conf/www-revalidate.zon",
         \\            .query_string = .{ .remap = true, .cache = true },
         \\            .rules_file = "conf/rules/www.zig",
         \\            .to = .{
@@ -737,6 +743,7 @@ test "the example rules read the same in ZON and JSON" {
         \\      "certificate_key_file": "/etc/burrow/www.key",
         \\      "url_sig": "conf/www-keys.zon",
         \\      "cat": "conf/www-cat.zon",
+        \\      "revalidate": "conf/www-revalidate.zon",
         \\      "query_string": { "remap": true, "cache": true },
         \\      "rules_file": "conf/rules/www.zig",
         \\      "to": [

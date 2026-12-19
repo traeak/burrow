@@ -285,6 +285,12 @@ whose claims (time, URL, method, network, country) allow the request. A
 token can be bound to its client's key (DPoP, RFC 9449). `burrow -sign-cat`
 makes tokens. See [docs/cat.md](docs/cat.md).
 
+`.revalidate = "conf/www-revalidate.zon"` in a remap rule has stored
+responses validated before their time, by regular expression. The rules go
+to the edge tier, which passes them up, signed, with its requests;
+`burrow -sign-revalidate` makes them. See
+[docs/revalidate.md](docs/revalidate.md).
+
 ## HTTP/2
 
 `.http2 = true` serves HTTP/2 (RFC 9113) to clients: over HTTPS to those
@@ -386,7 +392,7 @@ keeps running with what it had. Requests already in progress finish with
 the rules and settings they started with; new ones use the new ones.
 
 A reload takes up the remap rules (and the `stats` lists, and the
-rules files, `url_sig` and `cat` files they name), plus these
+rules files, `url_sig`, `cat` and `revalidate` files they name), plus these
 burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
@@ -1071,6 +1077,9 @@ requests are not counted.
   URL.
 - **`cat_replay`**: tokens good for one request
   ([docs/cat.md](docs/cat.md#tokens-good-for-one-request)).
+- **`revalidate`**: hits validated because of a revalidation rule (`forced`),
+  rules other tiers passed up (`learned`), and requests with one that was
+  not good (`refused`) ([docs/revalidate.md](docs/revalidate.md)).
 - **`caches`**: per memory cache (`name` is `""` for the default one,
   else the disk tier's name); `admission` is null without an
   admission table, `disk` without a disk tier: `hits` and `misses` are

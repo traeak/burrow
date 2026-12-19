@@ -19,6 +19,8 @@ const usage =
     \\       burrow -sign-dpop KEY_FILE -url URL [-method METHOD] [-token TOKEN]
     \\                          [-at TIME]
     \\       burrow -dpop-jkt KEY_FILE
+    \\       burrow -sign-revalidate KEY_FILE -alg es256|ps256 -regex REGEX
+    \\                          -for SECONDS | -expires TIME [-at TIME] [-json]
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
@@ -53,6 +55,12 @@ const usage =
     \\-sign-dpop prints a DPoP proof (RFC 9449) of one request, signed with
     \\a client's private key; -dpop-jkt prints that key's thumbprint, which
     \\`-sign-cat -jkt` binds a token to.
+    \\
+    \\-sign-revalidate prints a revalidation rule (docs/revalidate.md) signed
+    \\with the private key in KEY_FILE, for the file a rule's revalidate
+    \\names: stored responses whose URL REGEX matches (after remapping, or
+    \\the client's, as that file's url_type says), as old as TIME (now), are validated before they are served, until the rule
+    \\expires.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -136,6 +144,8 @@ pub fn main(init: std.process.Init) !void {
     if (1 < args.len and std.mem.eql(u8, args[1], "-sign-cat")) return burrow.cat.commands.signCat(arena, io, args[2..]);
     if (1 < args.len and std.mem.eql(u8, args[1], "-sign-dpop")) return burrow.cat.commands.signDpop(arena, io, args[2..]);
     if (1 < args.len and std.mem.eql(u8, args[1], "-dpop-jkt")) return burrow.cat.commands.dpopJkt(arena, io, args[2..]);
+
+    if (1 < args.len and std.mem.eql(u8, args[1], "-sign-revalidate")) return burrow.revalidate.commands.signRule(arena, io, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
     var i: usize = 1;
@@ -285,6 +295,7 @@ pub fn main(init: std.process.Init) !void {
     defer handler.live.release();
     defer handler.getter.deinit();
     defer handler.cat_used.deinit(gpa);
+    defer handler.revalidate_rules.deinit(gpa);
 
     burrow.signals.install();
     // Listening sockets passed in (systemd socket activation): used for

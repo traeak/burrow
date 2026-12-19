@@ -21,6 +21,7 @@ const rules_host = @import("rules_host.zig");
 const plugin = @import("plugin.zig");
 const url_sig = @import("plugins/url_sig/url_sig.zig");
 const cat = @import("plugins/cat/cat.zig");
+const revalidate = @import("plugins/revalidate/revalidate.zig");
 const access_log = @import("access_log.zig");
 
 pub const Live = struct {
@@ -40,6 +41,8 @@ pub const Live = struct {
     url_sigs: []?url_sig.UrlSig,
     /// The issuers whose tokens each rule's requests must have, likewise.
     cats: []?cat.Cat,
+    /// The rules that make each rule's stored responses stale, likewise.
+    revalidates: []?revalidate.Revalidate,
     /// The rules files each rule runs, in rule order.
     rule_sets: []rules_host.Set,
     /// Every rules file loaded, each once.
@@ -169,6 +172,17 @@ pub const Live = struct {
             };
         };
 
+        const revalidates = try arena.alloc(?revalidate.Revalidate, rules.rules.len);
+        @memset(revalidates, null);
+        errdefer freeRevalidates(revalidates);
+        for (rules.rules, revalidates) |r, *v| if (r.revalidate) |path| {
+            var reval_why: []const u8 = "";
+            v.* = revalidate.Revalidate.load(arena, io, path, &reval_why) catch |err| {
+                if (err == error.InvalidRules) diag.set("rule {s}: revalidate '{s}': {s}", .{ r.name, path, reval_why });
+                return err;
+            };
+        };
+
         var files: std.ArrayList(*rules_host.File) = .empty;
         errdefer for (files.items) |f| f.destroy(gpa);
         var plugins: Plugins = .{ .dir = sources.plugin_dir orelse cfg.plugin_dir };
@@ -201,6 +215,7 @@ pub const Live = struct {
             .parents = parents,
             .url_sigs = url_sigs,
             .cats = cats,
+            .revalidates = revalidates,
             .rule_sets = rule_sets,
             .rule_files = files.items,
             .plugins = plugins,
@@ -245,6 +260,7 @@ pub const Live = struct {
         l.plugins.unload(l.gpa);
         freeUrlSigs(l.url_sigs);
         freeCats(l.cats);
+        freeRevalidates(l.revalidates);
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
         l.gpa.destroy(l);
@@ -256,6 +272,10 @@ pub const Live = struct {
 
     fn freeCats(cats: []?cat.Cat) void {
         for (cats) |*c| if (c.*) |*x| x.deinit();
+    }
+
+    fn freeRevalidates(all: []const ?revalidate.Revalidate) void {
+        for (all) |*v| if (v.*) |*x| x.deinit();
     }
 
     /// What each rule runs: the top-level rules file and plugins, then

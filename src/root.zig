@@ -11,6 +11,7 @@ pub const remap = @import("remap.zig");
 pub const target = @import("target.zig");
 pub const url_sig = @import("plugins/url_sig/url_sig.zig");
 pub const cat = @import("plugins/cat/cat.zig");
+pub const revalidate = @import("plugins/revalidate/revalidate.zig");
 pub const cacheobj = @import("cacheobj.zig");
 pub const memcache = @import("memcache.zig");
 pub const thread = @import("thread.zig");

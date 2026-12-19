@@ -14,6 +14,7 @@ const remap = @import("remap.zig");
 const target_mod = @import("target.zig");
 const url_sig = @import("plugins/url_sig/url_sig.zig");
 const cat = @import("plugins/cat/cat.zig");
+const revalidate = @import("plugins/revalidate/revalidate.zig");
 const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
@@ -261,6 +262,9 @@ pub const Handler = struct {
     /// Tokens good for one request that had it. Not a config
     /// generation's: a reload forgets none.
     cat_used: cat.replay.Table = .{},
+    /// Revalidation rules other burrows passed up. A reload keeps them
+    /// too.
+    revalidate_rules: revalidate.Table = .{},
     /// Connections to the parents.
     pool: *parent.Pool,
     /// Bounds reads of parent bodies passed on as they arrive.
@@ -411,6 +415,7 @@ pub const Handler = struct {
         var fields: std.ArrayList(Field) = .empty;
         var host: []const u8 = "";
         var hosts: usize = 0;
+        var passed_rules: std.ArrayList([]const u8) = .empty;
         var it = ex.fields();
         while (it.next()) |f| {
             const copy: Field = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
@@ -424,8 +429,15 @@ pub const Handler = struct {
                 if (r.request_id.len == 0 and access_log.usableRequestId(copy.value)) r.request_id = copy.value;
                 continue;
             }
+            // Never passed on as it came: from a client, it would make
+            // the tiers above take its word (`Request.run`).
+            if (std.ascii.eqlIgnoreCase(f.name, revalidate.field)) {
+                try passed_rules.append(arena, copy.value);
+                continue;
+            }
             try fields.append(arena, copy);
         }
+        r.passed_rules = passed_rules.items;
         // One id for the request, given to its parents: the client's, or
         // a new one.
         if (r.request_id.len == 0) r.request_id = h.ids.take(try arena.create([access_log.Ids.len]u8));
@@ -574,6 +586,12 @@ const Request = struct {
     /// The whole URL asked for, as rules are matched (`target.Asked.url`).
     from_uri: []const u8 = "",
     fields: []const Field = &.{},
+    /// The revalidation rules it came with, as sent (they are not in
+    /// `fields`), and those of them that are good.
+    passed_rules: []const []const u8 = &.{},
+    carried: revalidate.Carried = &.{},
+    /// The revalidation rules that apply to it, once looked for (`due`).
+    due_rules: ??revalidate.Due = null,
     body: ?[]const u8 = null,
     /// Null when request directives are not honoured.
     req_cc: ?rfc.CacheControl = null,
@@ -711,6 +729,9 @@ const Request = struct {
         // Before the cache: a stored response is for signed URLs too.
         if (g.url_sigs[g.ruleIndex(rule)]) |*sig| if (!try r.signed(rule, sig, client_ip)) return;
         if (g.cats[g.ruleIndex(rule)]) |*c| if (!try r.admitted(rule, c, client_ip)) return;
+        if (r.passed_rules.len != 0) if (g.revalidates[g.ruleIndex(rule)]) |*v| {
+            r.carried = try v.take(r.arena, &h.revalidate_rules, h.gpa, h.io, r.passed_rules, r.now);
+        };
         r.mapped = .{ .suffix = r.from_uri[rule.from.len..] };
         var cache_key: ?[]const u8 = null;
         if (r.rule_set.has(.remap)) {
@@ -758,7 +779,15 @@ const Request = struct {
             // miss, as a small object's failed read is. Before a stale
             // one is validated too: a 304 would leave no body to send.
             if (obj.on_disk) |od| if (!try r.readFirst(obj, od)) break :mem;
-            const reuse = switch (rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic)) {
+            var fresh_enough = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
+            // Fresh by its own fields, but a rule says otherwise: validated
+            // now, not behind this response. If the parent cannot be
+            // reached it is served all the same, as it may be.
+            if ((fresh_enough == .can or fresh_enough == .stale_while_revalidate) and try r.outdated(obj)) {
+                fresh_enough = .must_revalidate_can_stale;
+                _ = h.revalidate_rules.forced.fetchAdd(1, .monotonic);
+            }
+            const reuse = switch (fresh_enough) {
                 // RFC 5861 §3: served stale, while a task of its own
                 // validates it; or, where that cannot be done, validated
                 // first, as any stale response.
@@ -829,6 +858,37 @@ const Request = struct {
         defer obj.release();
         if (r.fillFailure(obj)) |code| return r.sendError(code);
         try r.sendObj(obj, null);
+    }
+
+    /// Whether a revalidation rule is for this request, and as new as
+    /// `obj` or newer. An object is as old as the origin's last word on
+    /// it, through whatever caches that came (RFC 9111 §4.2.3): one a
+    /// parent without the rule answered with stays stale.
+    fn outdated(r: *Request, obj: *const CacheObj) !bool {
+        const v = if (r.g.revalidates[r.g.ruleIndex(r.rule.?)]) |*v| v else return false;
+        const vouched = r.now - rfc.currentAge(obj.stored(), r.now);
+        // Before any matching: nearly every hit ends here.
+        if (v.newest(&r.h.revalidate_rules, r.carried) < vouched) return false;
+        const d = try r.due() orelse return false;
+        return vouched <= d.time;
+    }
+
+    /// The revalidation rules for this request: for what it is stored as,
+    /// so one answer for a stored response whichever URL it is asked for
+    /// by, or (`url_type`) for the client's URL. Not before `cache_url` is
+    /// set.
+    fn due(r: *Request) !?revalidate.Due {
+        if (r.due_rules) |d| return d;
+        const rule = r.rule orelse return null;
+        const d = if (r.g.revalidates[r.g.ruleIndex(rule)]) |*v|
+            try v.due(r.arena, &r.h.revalidate_rules, r.h.gpa, r.h.io, switch (v.url_type) {
+                .remap => r.cache_url,
+                .pristine => r.from_uri,
+            }, r.carried, r.now)
+        else
+            null;
+        r.due_rules = d;
+        return d;
     }
 
     /// Whether the client asked for ranges of a GET (RFC 9110 §14.2).
@@ -969,6 +1029,8 @@ const Request = struct {
                 .logging = false,
                 .no_store = r.no_store,
                 .origin_timeouts = r.origin_timeouts,
+                // Looked for now: what it is made of is the request's.
+                .due_rules = if (try @constCast(r).due()) |d| .{ .time = d.time, .passed = try a.dupe(u8, d.passed) } else @as(?revalidate.Due, null),
             };
             // Held last: nothing above can fail after.
             _ = r.g.retain();
@@ -1696,6 +1758,11 @@ const Request = struct {
                 fields = http.set(r.arena, fields, v.name, v.value) catch return r.failedGot();
             };
         }
+        // With the rules for it: a parent's copy may be as old as ours, or
+        // older.
+        if (streamed) if (r.due() catch return r.failedGot()) |d| if (d.passed.len != 0) {
+            fields = http.set(r.arena, fields, revalidate.field, d.passed) catch return r.failedGot();
+        };
         // Hashed on the client's path and query, or on those a rules file
         // set, or on the key it set.
         const sel_target = r.changed_target orelse r.target;
@@ -2739,6 +2806,8 @@ const Stats = struct {
     waiting: u32,
     /// Common Access Tokens good for one request.
     cat_replay: cat.replay.Table.Stats,
+    /// Revalidation rules.
+    revalidate: revalidate.Table.Stats,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -2779,6 +2848,7 @@ const Stats = struct {
             .access_log = rep.access_log,
             .waiting = h.getter.waitingNow(),
             .cat_replay = h.cat_used.stats(h.io),
+            .revalidate = h.revalidate_rules.stats(h.io),
             .caches = caches,
         };
     }
