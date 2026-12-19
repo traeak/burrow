@@ -1,6 +1,7 @@
 //! burrow: an HTTP caching proxy (RFC 9111), ported from Go, with a disk
 //! tier of its own behind the memory cache.
 
+pub const as = @import("as.zig");
 pub const http = @import("http.zig");
 pub const rfc = @import("rfc.zig");
 pub const chash = @import("chash.zig");
