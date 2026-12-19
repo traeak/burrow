@@ -1065,7 +1065,8 @@ requests are not counted.
   together; a retry that then succeeds still counts its failure.
   `failed` is a connection lost after the request was sent, or any other
   failure.
-- **`parents`**: per rule and parent: attempts (retries included),
+- **`parents`**: per rule and parent (its `url`, and the `proxy` it is
+  asked through): attempts (retries included),
   responses with a 5xx status (not errors: the parent answered), and
   errors by kind.
 - **`counters`**: the counters rules files declare, by name

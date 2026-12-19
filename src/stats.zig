@@ -116,9 +116,8 @@ pub const Counters = struct {
     ranges: [3]Counter = @splat(.init(0)),
     /// The access log's socket sinks (`access_log.path` a socket).
     access_log: log_socket.Counters = .{},
-    /// Per parent, by rule (name and `from`) and URL, kept across config
-    /// reloads so
-    /// they count since start. Never freed before `deinit`: a parent
+    /// Per parent, by rule (name and `from`), URL and proxy, kept across
+    /// config reloads so they count since start. Never freed before `deinit`: a parent
     /// dropped by a reload costs its counters until exit.
     parent_map: std.StringHashMapUnmanaged(*Parent) = .empty,
     parent_arena: std.heap.ArenaAllocator,
@@ -134,7 +133,8 @@ pub const Counters = struct {
     }
 
     /// The counters for each rule's parents, in the rules' order, in
-    /// `arena`: the same ones as before for a rule name, `from` and URL.
+    /// `arena`: the same ones as before for a rule name, `from`, URL and
+    /// proxy (one URL through two proxies is two parents).
     pub fn parentsFor(c: *Counters, arena: std.mem.Allocator, io: Io, rules: []const remap.Rule) ![][]*Parent {
         c.mutex.lockUncancelable(io);
         defer c.mutex.unlock(io);
@@ -143,7 +143,7 @@ pub const Counters = struct {
         for (rules, out) |r, *ps| {
             ps.* = try arena.alloc(*Parent, r.to.len);
             for (r.to, ps.*) |to, *p| {
-                const key = try std.mem.concat(arena, u8, &.{ r.name, "\x00", r.from, "\x00", to.url });
+                const key = try std.mem.concat(arena, u8, &.{ r.name, "\x00", r.from, "\x00", to.url, "\x00", if (to.proxy) |x| x.name else "" });
                 const gop = try c.parent_map.getOrPut(a, key);
                 if (!gop.found_existing) {
                     gop.key_ptr.* = try a.dupe(u8, key);
@@ -194,6 +194,7 @@ pub const Counters = struct {
             try parents.append(arena, .{
                 .rule = r.name,
                 .url = to.url,
+                .proxy = if (to.proxy) |x| x.name else "",
                 .attempts = p.attempts.load(.monotonic),
                 .responses_5xx = p.responses_5xx.load(.monotonic),
                 .errors = errors,
@@ -257,6 +258,8 @@ pub const ErrorCounts = struct {
 pub const ParentReport = struct {
     rule: []const u8,
     url: []const u8,
+    /// `host:port` of its `proxy_url`; "" without one.
+    proxy: []const u8,
     attempts: u64,
     responses_5xx: u64,
     errors: ErrorCounts,
@@ -311,6 +314,27 @@ test "parent errors by kind" {
     // Every kind has a field in the report.
     inline for (@typeInfo(ParentError).@"enum".field_names) |name| try std.testing.expect(@hasField(ErrorCounts, name));
     inline for (@typeInfo(ResultCounts).@"struct".field_names) |name| try std.testing.expect(@hasField(Result, name));
+}
+
+test "one URL through two proxies is two parents" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var c: Counters = .init(std.testing.allocator, io);
+    defer c.deinit();
+    const Proxy = @import("parent.zig").Proxy;
+    const to: []const remap.To = &.{
+        .{ .url = "http://o", .proxy = try Proxy.parse(a.allocator(), "http://u:secret@m1:80"), .timeout_ms = 1, .retry_num = 0, .retry_codes = &.{} },
+        .{ .url = "http://o", .proxy = try Proxy.parse(a.allocator(), "http://m2:80"), .timeout_ms = 1, .retry_num = 0, .retry_codes = &.{} },
+    };
+    const rules: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to, .retry_codes = &.{} }};
+    const p = try c.parentsFor(a.allocator(), io, rules);
+    _ = p[0][0].errors[@backingInt(ParentError.timeout)].fetchAdd(1, .monotonic);
+    const rep = try c.report(a.allocator(), io, rules, p);
+    try std.testing.expectEqual(as.u64(1), rep.parent_errors.timeout);
+    try std.testing.expectEqual(as.u64(0), rep.parents[1].errors.timeout);
+    try std.testing.expectEqualStrings("m1:80", rep.parents[0].proxy);
+    try std.testing.expectEqualStrings("m2:80", rep.parents[1].proxy);
 }
 
 test "parent counters carry over a reload by rule name and URL" {
