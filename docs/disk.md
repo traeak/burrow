@@ -311,10 +311,20 @@ once. A hit read from the store whose body's record lies within
 queued to be written again: a new record, filed as a store of the key
 would be, while the entry it was read from serves until then. It costs a
 write per such hit, and is skipped when the queue is half full, so it
-never makes room by dropping new objects. Only lookups that miss memory
-read the store: an object kept hot in memory is never read from disk,
-and ages out of the store all the same (missing after a restart, until
-fetched again).
+never makes room by dropping new objects.
+
+An object hot enough to stay in memory is never read from the store, so
+hits in memory ask too (`DiskTier.renew`): one whose record is in the
+window is written again the same way. Such a hit costs two loads and a
+comparison, with no lock or hash: the object carries the position its
+record is due at (`CacheObj.in_store`). Rewrites from memory are at most
+half of what is written, so that a store small beside memory does not
+write its hot objects over and over with nothing new to store. Before
+this, 200 objects of 20 KB asked for all along while a 256 MB store was
+written 2.5 times over were all missing from it after a restart; now all
+200 are there, written three times each. An object that memory kept
+but the store never took (dropped for a full queue) is still not written
+later.
 
 ## How it is verified
 
@@ -629,7 +639,13 @@ refusals above are checked too.
      over the old entry, replay refuses it and the old fields come back);
      a drop at the same point stays dropped after a crash (control: no
      tombstone, the rewrite's record brings it back).
-   Still open: objects hot in memory are never rewritten (see Eviction).
+   Objects hot in memory, never read from the store, were left out at
+   first; `renew` has them written again too (see Eviction). Tests, in
+   `disk_tier.zig`: one served from memory is written again and outlasts
+   its record, freshened by a 304 or not (control: no hit asks, it is
+   gone), but not with nothing else written (control: not limited, it
+   is), nor once dropped; in `tools/check-disk.sh`, two outlast a restart,
+   one a variant (control: window 0, both gone).
 6. The checkpoint pause. A checkpoint held the lock lookups take for its
    whole copy of the index (a fresh allocation, then the index walked);
    it now walks the write order a chunk at a time and keeps aside what

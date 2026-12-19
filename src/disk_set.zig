@@ -507,6 +507,7 @@ pub const DiskSet = struct {
             const i = m.tier.?;
             s.* = null; // `start` owns it now, and closes it on failure.
             tiers[i] = DiskTier.start(gpa, io, st, opts) catch return error.OutOfMemory;
+            tiers[i].index = @intCast(i);
             tier_paths[i] = m.path;
             started += 1;
         };
@@ -630,6 +631,13 @@ pub const DiskSet = struct {
 
     pub fn find(set: *DiskSet, key: []const u8) error{OutOfMemory}!?Hit {
         return set.of(key).find(key);
+    }
+
+    /// `DiskTier.renew`, for `obj` served from memory: in the store it was
+    /// read from or written to, which is the key's.
+    pub fn renew(set: *DiskSet, key: []const u8, obj: *CacheObj) void {
+        const i = obj.in_store.store.load(.monotonic);
+        if (i < set.tiers.len) set.tiers[i].renew(key, obj);
     }
 
     pub fn promote(set: *DiskSet, key: []const u8, hit: Hit, mem: anytype) void {

@@ -233,7 +233,11 @@ pub const NamedCache = struct {
     /// kept in memory if admitted). With a reference the caller releases.
     fn lookupAt(c: *const NamedCache, key: []const u8, from_disk: *bool) !?*CacheObj {
         from_disk.* = false;
-        if (c.mem.get(key)) |obj| return obj;
+        if (c.mem.get(key)) |obj| {
+            // Its copy on disk may be about to be written over.
+            if (c.disk) |slot| if (slot.get()) |d| d.renew(key, obj);
+            return obj;
+        }
         const d = (c.disk orelse return null).get() orelse return null;
         const hit = try d.find(key) orelse return null;
         from_disk.* = true;

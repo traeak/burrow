@@ -79,6 +79,9 @@ pub const Options = struct {
     /// Hits whose body lies within this share of the log ahead of the
     /// writer (soon overwritten) are written again (0: never).
     rewrite_window_pct: u8 = 25,
+    /// A negative control: objects served from memory are written again
+    /// however little else is written.
+    unpaid_renewals: bool = false,
     /// A negative control: a hit that queues a rewrite is returned as
     /// read from the store (which `promote` then refuses).
     rewrite_hit_as_read: bool = false,
@@ -137,6 +140,8 @@ pub const Counters = struct {
     removed: std.atomic.Value(u64) = .init(0),
     /// Hits written again, being near the oldest end of the log.
     rewrites: std.atomic.Value(u64) = .init(0),
+    /// Of `rewrites`: objects served from memory.
+    memory_rewrites: std.atomic.Value(u64) = .init(0),
     /// Of `written`: updates (metadata only).
     updates: std.atomic.Value(u64) = .init(0),
     /// Updates written whole instead: the body they referred to was gone
@@ -156,6 +161,24 @@ pub const Counters = struct {
     /// `updates` too).
     fragmented_hits: std.atomic.Value(u64) = .init(0),
     fragmented_updates: std.atomic.Value(u64) = .init(0),
+};
+
+/// Where a store has an object held in memory (`CacheObj.in_store`): set
+/// when the object is read from the store, and by the writer once it is
+/// written there.
+pub const Stored = struct {
+    /// Once the store's write limit has passed this, its body's record is
+    /// soon overwritten. All a hit in memory looks at.
+    renew_at: std.atomic.Value(u64) = .init(never),
+    /// The store's place in its set (`DiskTier.index`): the key's hash,
+    /// which says it too, costs more than the rest of the test.
+    store: std.atomic.Value(u32) = .init(0),
+    /// The record's position and its body's, under the tier's mutex.
+    pos: u64 = 0,
+    body_pos: u64 = 0,
+
+    /// Not in a store as far as is known, or on its way there.
+    pub const never = std.math.maxInt(u64);
 };
 
 /// A hit on an object in fragments (docs/index-size.md, step 7C): not read
@@ -394,8 +417,14 @@ pub const DiskTier = struct {
     io: Io,
     store: Store,
     opts: Options,
+    /// Its place in its set (`DiskSet`).
+    index: u32 = 0,
 
     mutex: Io.Mutex = .init,
+    /// Bytes `renew` may still have written, and the write limit they were
+    /// last added up at (`earnLocked`).
+    renew_credit: u64 = 0,
+    renew_seen: u64 = 0,
     cond: Io.Condition = .init,
     queue: std.DoublyLinkedList = .{},
     /// Tombstones, written before anything in `queue`.
@@ -456,6 +485,7 @@ pub const DiskTier = struct {
         };
         errdefer gpa.destroy(t);
         t.* = .{ .gpa = gpa, .io = io, .opts = opts, .store = store };
+        t.renew_seen = t.store.pos_limit.load(.acquire);
         errdefer t.store.close();
         t.writer = try io.concurrent(writeLoop, .{t});
         errdefer {
@@ -764,18 +794,36 @@ pub const DiskTier = struct {
         // when its first fragment is written over (docs/index-size.md,
         // step 7C).
         if (t.opts.rewrite_window_pct == 0 or hit.obj.on_disk != null) return hit;
-        const window = t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
         const obj = hit.obj;
-        const bytes = obj.body.len + key.len;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
-        if (t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes / 2) return hit;
-        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.pos.pos, hit.from.pos.body_pos, window)) return hit;
-        const job = t.gpa.create(Job) catch return hit;
+        if (t.stopping.load(.acquire) or !t.rewriteFitsLocked(key, obj)) return hit;
+        if (t.pending.get(hash) != null or !t.store.nearEviction(key, hit.from.pos.pos, hit.from.pos.body_pos, t.rewriteWindow())) return hit;
+        const job = t.queueRewriteLocked(key, hash, obj) orelse return hit;
+        if (t.opts.rewrite_hit_as_read) return hit;
+        return .{ .obj = obj, .from = .{ .job = .{ .seq = job.seq, .job = job } } };
+    }
+
+    fn rewriteWindow(t: *const DiskTier) u64 {
+        return t.store.sb.logLen() / 100 * t.opts.rewrite_window_pct;
+    }
+
+    /// Whether the queue has room for a rewrite: half of it at most, so
+    /// that rewrites never keep new objects out.
+    fn rewriteFitsLocked(t: *const DiskTier, key: []const u8, obj: *const CacheObj) bool {
+        return t.queued_bytes + obj.body.len + key.len <= t.opts.queue_bytes / 2;
+    }
+
+    /// Queues `obj`, the key's object as the store has it, to be written
+    /// again; its entry stays until the new record is filed. Null: out of
+    /// memory.
+    fn queueRewriteLocked(t: *DiskTier, key: []const u8, hash: KeyHash, obj: *CacheObj) ?*Job {
+        const bytes = obj.body.len + key.len;
+        const job = t.gpa.create(Job) catch return null;
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
                 t.gpa.destroy(job);
-                return hit;
+                return null;
             },
             .hash = hash,
             .obj = obj.retain(),
@@ -786,15 +834,75 @@ pub const DiskTier = struct {
             obj.release();
             t.gpa.free(job.key);
             t.gpa.destroy(job);
-            return hit;
+            return null;
         };
         t.jobs_pending += 1;
         t.queue.append(&job.node);
         t.queued_bytes += bytes;
         _ = t.counters.rewrites.fetchAdd(1, .monotonic);
+        // Until it is written, and the writer says where.
+        obj.in_store.renew_at.store(Stored.never, .monotonic);
         t.cond.signal(t.io);
-        if (t.opts.rewrite_hit_as_read) return hit;
-        return .{ .obj = obj, .from = .{ .job = .{ .seq = job.seq, .job = job } } };
+        return job;
+    }
+
+    /// `obj` was served from memory under `key`: if its record is about to
+    /// be overwritten, it is written again, as a hit read from the store
+    /// would be (`rewriteIfOld`). Else an object hot enough to stay in
+    /// memory, so never read from the store, would be gone from it a lap
+    /// after it was written, and missing after a restart. Two loads unless
+    /// it is due.
+    pub fn renew(t: *DiskTier, key: []const u8, obj: *CacheObj) void {
+        if (t.store.pos_limit.load(.monotonic) <= obj.in_store.renew_at.load(.monotonic)) return;
+        t.renewDue(key, obj);
+    }
+
+    fn renewDue(t: *DiskTier, key: []const u8, obj: *CacheObj) void {
+        @branchHint(.cold);
+        if (t.stopping.load(.acquire)) return;
+        const hash = disk.store.keyHash(key);
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        const st = &obj.in_store;
+        const limit = t.store.pos_limit.load(.acquire);
+        // Another hit saw to it meanwhile.
+        if (limit <= st.renew_at.load(.monotonic)) return;
+        // A newer write of the key is queued or filed, or it was dropped, or
+        // its record is gone: this object is not (any longer) the store's.
+        if (t.pending.get(hash) != null or t.store.entryPos(key) != st.pos)
+            return st.renew_at.store(Stored.never, .monotonic);
+        t.earnLocked(limit);
+        // It advances the limit itself, by as much as it spends: twice its
+        // size, so that rewrites are never more than half of what is
+        // written, and with nothing else written stop.
+        const cost = 2 * std.mem.alignForward(u64, obj.body.len + key.len + 512, disk.format.block);
+        const paid = cost <= t.renew_credit or t.opts.unpaid_renewals;
+        if (paid and t.rewriteFitsLocked(key, obj) and t.store.nearEviction(key, st.pos, st.body_pos, t.rewriteWindow())) {
+            if (t.queueRewriteLocked(key, hash, obj) != null) {
+                t.renew_credit -|= cost;
+                _ = t.counters.memory_rewrites.fetchAdd(1, .monotonic);
+                return;
+            }
+        }
+        // Again a little later, not at every hit meanwhile.
+        st.renew_at.store(limit + t.store.sb.logLen() / 100, .monotonic);
+    }
+
+    /// Adds what was written since the last time to what `renew` may have
+    /// written: up to a rewrite window's worth.
+    fn earnLocked(t: *DiskTier, limit: u64) void {
+        t.renew_credit = @min(t.renew_credit + (limit -| t.renew_seen), t.rewriteWindow());
+        t.renew_seen = limit;
+    }
+
+    /// `obj` is in the store, in the record at `pos`, its body in the one
+    /// at `body_pos`. Under `mutex`, or with `obj` not yet shared.
+    fn noteStored(t: *const DiskTier, obj: *CacheObj, at: At) void {
+        obj.in_store.pos = at.pos;
+        obj.in_store.body_pos = at.body_pos;
+        obj.in_store.store.store(t.index, .monotonic);
+        const due = if (t.opts.rewrite_window_pct == 0) Stored.never else at.body_pos -| t.rewriteWindow();
+        obj.in_store.renew_at.store(due, .monotonic);
     }
 
     /// Keeps a hit in `mem` (`MemCache.add`), unless the key has changed
@@ -884,7 +992,9 @@ pub const DiskTier = struct {
             return t.readFailed();
         }
         _ = t.counters.hits.fetchAdd(1, .monotonic);
-        return .{ .obj = obj, .from = .{ .pos = .{ .pos = f.pos, .body_pos = f.body_pos } } };
+        const at: At = .{ .pos = f.pos, .body_pos = f.body_pos };
+        t.noteStored(obj, at);
+        return .{ .obj = obj, .from = .{ .pos = at } };
     }
 
     pub const Stats = struct {
@@ -922,6 +1032,7 @@ pub const DiskTier = struct {
         table_bytes: u64,
         table_refused: u64,
         rewrites: u64,
+        memory_rewrites: u64,
         updates: u64,
         updates_whole: u64,
         tombstones: u64,
@@ -968,6 +1079,7 @@ pub const DiskTier = struct {
             .table_bytes = mem.table_bytes,
             .table_refused = t.store.refused.load(.monotonic),
             .rewrites = c.rewrites.load(.monotonic),
+            .memory_rewrites = c.memory_rewrites.load(.monotonic),
             .updates = c.updates.load(.monotonic),
             .updates_whole = c.updates_whole.load(.monotonic),
             .tombstones = c.tombstones.load(.monotonic),
@@ -999,10 +1111,11 @@ pub const DiskTier = struct {
                 t.queued_bytes -= job.bytes;
                 break :blk job;
             };
-            if (!job.cancel.load(.acquire)) t.write(job);
+            const at = if (!job.cancel.load(.acquire)) t.write(job) else null;
             {
                 t.mutex.lockUncancelable(t.io);
                 defer t.mutex.unlock(t.io);
+                if (at) |a| t.noteStored(job.obj.?, a);
                 if (t.pending.get(job.hash) == job) _ = t.pending.swapRemove(job.hash);
                 if (job.kind == .tombstone) {
                     t.tombs_done = @max(t.tombs_done, job.ticket);
@@ -1035,17 +1148,22 @@ pub const DiskTier = struct {
         t.tombs_cond.broadcast(t.io);
     }
 
-    fn write(t: *DiskTier, job: *Job) void {
+    /// Where a whole object, or an update, was filed: null for anything
+    /// else, and for one that was not.
+    fn write(t: *DiskTier, job: *Job) ?At {
         if (job.kind == .tombstone) {
             _ = t.store.putTombstone(job.key) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
                 std.debug.print("burrow: disk: writing a tombstone for {s}: {s}\n", .{ job.key, @errorName(err) });
-                return;
+                return null;
             };
             _ = t.counters.tombstones.fetchAdd(1, .monotonic);
-            return;
+            return null;
         }
-        if (job.kind == .piece) return t.writePiece(job);
+        if (job.kind == .piece) {
+            t.writePiece(job);
+            return null;
+        }
         var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
         defer arena_state.deinit();
         const obj = job.obj.?;
@@ -1056,7 +1174,7 @@ pub const DiskTier = struct {
                 defer t.mutex.unlock(t.io);
                 s.endLocked();
             }
-            return;
+            return null;
         };
         const meta: disk.Meta = .{
             .code = obj.code,
@@ -1068,8 +1186,10 @@ pub const DiskTier = struct {
             .req_fields = req,
             .resp_fields = obj.resp_fields,
         };
-        if (job.kind == .manifest) return t.writeManifest(job.stream.?, meta);
-        if (job.kind == .remanifest) return t.writeRemanifest(job, meta);
+        if (job.kind == .manifest or job.kind == .remanifest) {
+            if (job.kind == .manifest) t.writeManifest(job.stream.?, meta) else t.writeRemanifest(job, meta);
+            return null;
+        }
         if (job.kind == .update) update: {
             // The body the update refers to must still be the key's, and
             // the object's (else written whole).
@@ -1078,21 +1198,22 @@ pub const DiskTier = struct {
             const filed = t.store.putUpdate(job.key, meta, ref, &job.cancel) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
                 std.debug.print("burrow: disk: updating {s}: {s}\n", .{ job.key, @errorName(err) });
-                return;
+                return null;
             };
-            if (filed != null) {
-                _ = t.counters.written.fetchAdd(1, .monotonic);
-                _ = t.counters.updates.fetchAdd(1, .monotonic);
-            }
-            return;
+            const pos = filed orelse return null;
+            _ = t.counters.written.fetchAdd(1, .monotonic);
+            _ = t.counters.updates.fetchAdd(1, .monotonic);
+            return .{ .pos = pos, .body_pos = ref.pos };
         }
         if (job.kind == .update) _ = t.counters.updates_whole.fetchAdd(1, .monotonic);
         const filed = t.store.putUnless(job.key, meta, obj.body, &job.cancel) catch |err| {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
             std.debug.print("burrow: disk: writing {s}: {s}\n", .{ job.key, @errorName(err) });
-            return;
+            return null;
         };
-        if (filed != null) _ = t.counters.written.fetchAdd(1, .monotonic);
+        const pos = filed orelse return null;
+        _ = t.counters.written.fetchAdd(1, .monotonic);
+        return .{ .pos = pos, .body_pos = pos };
     }
 
     /// A stream's piece, as a fragment; a stream cut short or canceled
@@ -2159,6 +2280,94 @@ test "a hit about to be overwritten is written again" {
         // Negative control: never rewritten, it was overwritten.
         try testing.expectEqual(control, got == null);
         if (got) |o| try testing.expectEqualStrings("hot object", o.body);
+    }
+}
+
+test "an object served from memory is written again before it is written over" {
+    const Case = enum { renewed, never_renewed, unpaid, dropped, freshened };
+    for (std.enums.values(Case)) |case| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const t = try tt.open(.{ .checkpoint_interval_s = 0 });
+        defer t.stop();
+        var a = try testObj("hot object", 200);
+        defer a.release();
+        t.keep("GET:http://hot", a);
+        try waitWritten(t, 1);
+        var n: u64 = 1;
+        const body_pos = t.store.entryPos("GET:http://hot").?;
+        if (case == .freshened) {
+            // Its body stays in the first record: that one's age counts,
+            // not the update's, which is newer.
+            const b = try testObj("hot object", 200);
+            t.freshen("GET:http://hot", b);
+            a.release();
+            a = b;
+            n += 1;
+            try waitWritten(t, n);
+            try testing.expectEqual(1, t.counters.updates.load(.monotonic));
+        }
+        const pos = t.store.entryPos("GET:http://hot").?;
+        // Not near yet: a hit does nothing.
+        t.renew("GET:http://hot", a);
+        try testing.expectEqual(0, t.counters.rewrites.load(.monotonic));
+        const window = t.rewriteWindow();
+        const filler: [32 * 1024]u8 = @splat('f');
+        const o = try testObj(&filler, 200);
+        defer o.release();
+        var i: usize = 0;
+        while (!t.store.nearEviction("GET:http://hot", pos, body_pos, window)) : (i += 1) {
+            if (1000 < i) return error.NeverNear;
+            var key_buf: [32]u8 = undefined;
+            t.keep(try std.fmt.bufPrint(&key_buf, "GET:http://fill/{d}", .{i}), o);
+            n += 1;
+            try waitWritten(t, n);
+        }
+        // The writer is past where a hit looks (its limit, not its head).
+        t.keep("GET:http://fill/last", o);
+        n += 1;
+        try waitWritten(t, n);
+        switch (case) {
+            .renewed, .freshened => {
+                t.renew("GET:http://hot", a);
+                // Queued once, however many hits.
+                t.renew("GET:http://hot", a);
+                try testing.expectEqual(1, t.counters.memory_rewrites.load(.monotonic));
+                n += 1;
+                try waitWritten(t, n);
+            },
+            // Negative control: no hit asks, and it is written over.
+            .never_renewed => {},
+            // With nothing written to pay for it, not now (but later).
+            .unpaid => {
+                t.renew_credit = 0;
+                t.renew_seen = t.store.pos_limit.load(.acquire);
+                t.renew("GET:http://hot", a);
+                try testing.expectEqual(0, t.counters.rewrites.load(.monotonic));
+                const later = a.in_store.renew_at.load(.monotonic);
+                try testing.expect(t.renew_seen < later and later < Stored.never);
+                // Control: not limited, it would be written.
+                t.opts.unpaid_renewals = true;
+                a.in_store.renew_at.store(0, .monotonic);
+                t.renew("GET:http://hot", a);
+                try testing.expectEqual(1, t.counters.rewrites.load(.monotonic));
+                continue;
+            },
+            // Dropped, but still being served from memory by a request
+            // that had it: it does not come back.
+            .dropped => {
+                t.awaitTombstone(t.drop("GET:http://hot"));
+                t.renew("GET:http://hot", a);
+                try testing.expectEqual(0, t.counters.rewrites.load(.monotonic));
+                try testing.expectEqual(null, try t.lookup("GET:http://hot"));
+                continue;
+            },
+        }
+        try fillPast(t, @max(pos, body_pos), n);
+        const got = try t.lookup("GET:http://hot");
+        defer if (got) |x| x.release();
+        try testing.expectEqual(case == .never_renewed, got == null);
+        if (got) |x| try testing.expectEqualStrings("hot object", x.body);
     }
 }
 

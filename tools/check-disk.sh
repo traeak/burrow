@@ -72,7 +72,7 @@ write_config() { # store [checkpoint interval] [disk name]
     .stats_path = "/_stats",
     .remap_rules_file = "$T/remap.zon",
     .http2 = true,
-    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field, .max_streamed_bytes = ${streamed:-0}, .verify_bodies = ${verify:-true} },
+    .disk = .{ .path = "$1", .checkpoint_interval_s = ${2:-1}$name_field, .max_streamed_bytes = ${streamed:-0}, .verify_bodies = ${verify:-true}, .rewrite_window_pct = ${rewrite:-25} },
 }
 ZON
 }
@@ -629,6 +629,40 @@ cmp -s "$T/got" "$T/want" || { echo "FAIL: /v/4 from disk differs from the origi
 stop
 streamed=0
 echo "ok: a streamed response with Vary is kept as a variant, served from disk after a restart"
+
+# Two objects asked for throughout, so always served from memory and never
+# read from disk, one of them a variant (Vary: found through its URL's
+# record, which must last too), while the store is written over more than
+# twice: still on disk after a restart. Control: rewriting off, both gone.
+hot_check() { # WANT (200 or 504), the rewrite window
+    rewrite=$2
+    "$burrow" -format-disk "$T/hot-$2" 32M -avg-object 16K > /dev/null
+    write_config "$T/hot-$2"
+    start
+    k=2000
+    while [ $k -lt 2600 ]; do
+        for p in o/$k o/1 w/1; do
+            echo "url = \"http://127.0.0.1:$bport/$p\""
+            echo "output = \"/dev/null\""
+        done
+        k=$((k + 1))
+    done > "$T/urls"
+    curl -sf -H 'Accept-Encoding: gzip' -K "$T/urls"
+    [ "$(stat hits)" -eq 0 ] || { echo "FAIL: a hot object was read from disk: not the case to check" >&2; exit 1; }
+    stop
+    start
+    for p in o/1 w/1; do
+        code=$(curl -s -o "$T/got" -w '%{http_code}' -H 'Accept-Encoding: gzip' -H 'Cache-Control: only-if-cached' "http://127.0.0.1:$bport/$p")
+        [ "$code" = "$1" ] || { echo "FAIL: hot /$p after a restart, rewrite window $2: $code, not $1" >&2; exit 1; }
+        [ "$1" = 504 ] || python3 "$here/disk-origin.py" body 1 | cmp -s - "$T/got" || { echo "FAIL: hot /$p differs from the origin's" >&2; exit 1; }
+    done
+    stop
+    rewrite=25
+}
+hot_check 200 25
+echo "ok: objects hot in memory, a variant too, outlast the store's laps on disk"
+hot_check 504 0
+echo "ok: control: with rewriting off, both are gone"
 
 # Negative control: on an empty store the origin is asked for every one.
 write_config "$T/empty"

@@ -133,7 +133,7 @@ file named by two tiers. See
 | `name` | The `cache_name` remap rules use for this tier: `""` puts it behind the default memory cache; another name gets a memory cache of its own (`file_mem_bytes`). Not given, it is the store's label (`-format-disk -cache`); given, burrow refuses to start on a store labelled otherwise. |
 | `queue_bytes` | Objects waiting to be written, for each store (default 64 MiB); past it, a new object is not written. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
-| `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again (default 25; 0: never). Only lookups that miss memory read the disk, so an object served from memory ages out of the store all the same. |
+| `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again, and so is an object served from memory (default 25; 0: never). Those from memory are at most half of what is written. |
 | `max_streamed_bytes` | The largest response written to disk as it arrives, in fragments (docs/index-size.md, step 7B): a storable 200 to a GET, of known length, too large for memory and shared through a window. 0 (the default): none. At most half the store. A hit on such an object is sent from the store a fragment at a time (step 7C), each checked before it is sent, and never kept in memory. |
 | `verify_bodies` | Check every body read from the store against its CRC before sending it (default true). Off, a disk hit costs less CPU (256 KiB disk hits went from about 35k to 43k requests/s), but a body damaged on disk, or overwritten by a write torn in a power cut, is served as it reads. Record headers, keys and metadata are checked either way. |
 
@@ -975,7 +975,7 @@ one:
                 "checkpoint_blocks": 0, "checkpoints_skipped": 0,
                 "checkpoints_written": 0, "checkpoint_last_us": 0,
                 "checkpoint_last_sync_us": 0, "checkpoint_longest_us": 0,
-                "removed": 0, "rewrites": 0, "updates": 0,
+                "removed": 0, "rewrites": 0, "memory_rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0, "streams": 0,
                 "streams_written": 0, "streams_abandoned": 0,
                 "streams_refused": 0, "fragmented_hits": 0,
@@ -1035,7 +1035,7 @@ requests are not counted.
   the last one took (`checkpoint_last_sync_us` of it in its two syncs,
   the first taking the records written since the one before with it)
   and `checkpoint_longest_us` the longest, `rewrites` hits written again before the writer reached
-  them, `updates` freshened objects written as new metadata over
+  them (`memory_rewrites` of them served from memory), `updates` freshened objects written as new metadata over
   the stored body (`updates_whole` written whole instead, their body
   gone), `tombstones` invalidations written to last through a crash,
   `streams` responses too large for memory begun as streams to disk

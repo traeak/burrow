@@ -9,7 +9,7 @@
                                     (1.5 MiB; a multiple of 2 KiB)
 
 /o/N is a deterministic body of a length that depends on N, cacheable for
-an hour. /s/N is fresh for two seconds, with an ETag: a request with it in
+an hour; /w/N is it with Vary: Accept-Encoding. /s/N is fresh for two seconds, with an ETag: a request with it in
 If-None-Match gets a 304 (logged as such). /l/N is a body of about 3 MiB,
 larger than burrow's memory takes, with a strong ETag (so shared through
 a window, and streamed to disk); /v/N is it with Vary: Accept-Encoding;
@@ -130,11 +130,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b)
             return
-        if not self.path.startswith("/o/"):
+        if self.path[:3] not in ("/o/", "/w/"):
             self.send_error(404)
             return
         b = body(int(self.path[3:]))
         self.send_response(200)
+        if self.path.startswith("/w/"):
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "max-age=3600")
