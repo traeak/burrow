@@ -258,6 +258,9 @@ pub const Handler = struct {
     live_mutex: Io.Mutex = .init,
     caches: []const NamedCache,
     getter: thread.Getter,
+    /// Tokens good for one request that had it. Not a config
+    /// generation's: a reload forgets none.
+    cat_used: cat.replay.Table = .{},
     /// Connections to the parents.
     pool: *parent.Pool,
     /// Bounds reads of parent bodies passed on as they arrive.
@@ -1921,7 +1924,7 @@ const Request = struct {
     /// goes on without its tokens. False: the client has its answer.
     fn admitted(r: *Request, rule: *const remap.Rule, c: *const cat.Cat, client_ip: remap.Ip) !bool {
         r.private = true;
-        const a = try c.admit(r.arena, &.{ .url = r.from_uri, .method = r.method, .fields = r.fields, .ip = client_ip, .now = r.now });
+        const a = try c.admit(r.arena, &.{ .url = r.from_uri, .method = r.method, .fields = r.fields, .ip = client_ip, .now = r.now, .used = .{ .table = &r.h.cat_used, .gpa = r.h.gpa, .io = r.h.io } });
         // Also one refused is logged without: it may be good elsewhere.
         const origin = r.from_uri.len - r.target.len;
         r.from_uri = a.url;
@@ -2734,6 +2737,8 @@ const Stats = struct {
     access_log: stats.LogCounts,
     /// Requests waiting, now, for another's fetch of the same URL.
     waiting: u32,
+    /// Common Access Tokens good for one request.
+    cat_replay: cat.replay.Table.Stats,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -2773,6 +2778,7 @@ const Stats = struct {
             .counters = rep.counters,
             .access_log = rep.access_log,
             .waiting = h.getter.waitingNow(),
+            .cat_replay = h.cat_used.stats(h.io),
             .caches = caches,
         };
     }

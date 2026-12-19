@@ -124,6 +124,12 @@ pub const Config = struct {
     /// of its tier; the default cache keeps `cache_size_bytes`.
     disks: []const Disk = &.{},
 
+    /// Common Access Tokens good for one request (`catreplay` 1) that are
+    /// remembered once used, until they expire. Full, the table forgets
+    /// those that expire soonest, which are then good once more. It takes
+    /// some 40 bytes for each, from the first such token on.
+    cat_replay_tokens: u32 = 1_000_000,
+
     /// Connections served at once; beyond that, accepting waits.
     max_connections: u32 = 1024,
 
@@ -388,15 +394,18 @@ test "a JSON config loads, with defaults, as ZON does" {
     var diag: Diagnostic = .{};
     const zon = try parse(Config, a.allocator(),
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
+        \\   .cat_replay_tokens = 500,
         \\   .remap_rules_file = "./remap.json",
         \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
     , &diag);
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
+        \\  "cat_replay_tokens": 500,
         \\  "remap_rules_file": "./remap.json",
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
     , &diag);
     try std.testing.expectEqualDeep(zon, json);
+    try std.testing.expectEqual(as.u32(500), json.cat_replay_tokens);
     try std.testing.expectEqual(as.u32(30000), json.parent_request_timeout_ms);
 }
 

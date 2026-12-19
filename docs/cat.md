@@ -1,4 +1,4 @@
-# Common Access Tokens (steps 1 to 3 built)
+# Common Access Tokens
 
 A Common Access Token (CAT, CTA-5007-B) says what its bearer may ask for:
 until when, which URLs, from which networks. An issuer signs it, and a
@@ -61,7 +61,8 @@ The access log's `refused` says why, with the claim:
 `cat_missing`, `cat_malformed`, `cat_unsupported`, `cat_key` (no such
 key), `cat_signature`, `cat_claim.exp` (the request is not what the claim
 allows), `cat_invalid_claim.catu` (the claim itself is wrong),
-`cat_path`, `cat_proof.time` ([below](#tokens-bound-to-a-key)). Of several tokens it is about the first. Tokens are never
+`cat_path`, `cat_proof.time` ([below](#tokens-bound-to-a-key)),
+`cat_replay` ([below](#tokens-good-for-one-request)). Of several tokens it is about the first. Tokens are never
 logged.
 
 `burrow -sign-cat` makes tokens:
@@ -87,6 +88,8 @@ burrow -sign-cat portal.key -alg es256 -kid 2026-12 \
 | `-jkt`, `-dpop-window` | `cnf`, `catdpop`: the key it is bound to, and how old a proof may be, in seconds. |
 | `-host`, `-path` | `catu`: the host, and what the path begins with. |
 | `-sub` | Who it is for. |
+| `-replay` | `catreplay`: 1 for a token good for one request. |
+| `-id` | `cti`, its id; with `-replay`, one is made up if this is left out. |
 
 The file is a rule's, so its keys are tied to what the rule serves, as
 §4.10.2 requires: a key for one customer opens nothing of another's.
@@ -118,11 +121,42 @@ log has it:
 | `bearer`, `unbound` | A bound token sent as `Bearer`, or one not bound sent as `DPoP`. |
 
 A proof can be sent again, for the same method, URL and token, until its
-window is over: burrow keeps no list of those used, which the document
+window is over: burrow keeps no list of proofs used, which the document
 leaves to it (§4.8.2.3), and gives out no nonces. `ath` is of the token as it
 was sent, with its padding if it has any. The URL is the one
 burrow was asked for. Behind a proxy that ends TLS, that is `http`, and
 proofs for `https` fail.
+
+### Tokens good for one request
+
+A token with `catreplay` 1 lets one request through (§4.6.6). The next
+with it is refused, for any URL, until the token expires:
+
+```sh
+burrow -sign-cat portal.key -alg es256 -kid 2026-12 -path /vod/1.ts -replay 1
+```
+
+- **It is used up** once nothing else is against it: not by a request its
+  other claims refuse, nor by one without the proof it is bound to. Of
+  several requests at once, one is let in. What becomes of that request
+  does not matter: after a 503, or a download cut short, the client needs
+  another token, as it does for each range it asks for.
+- **A token is known** by its issuer and its `cti`, so an issuer must give
+  each its own. One with no `cti` is known by all it says: two that say the
+  same are one.
+- **`catreplay` 0** may be used as often as it likes. 2 asks for a token
+  shared by several clients to be detected, in a way the document leaves
+  open: burrow does not, lets it through, and says so once on stderr. Any
+  other value makes the token invalid.
+- **What was used is remembered** by this burrow, in memory: through a
+  reload, but not a restart, and not by other burrows. Where clients reach
+  several, a token is good once at each. burrow.zon's `cat_replay_tokens`
+  (1000000; some 40 bytes each) is how many are remembered; beyond it those
+  that expire soonest are forgotten, and good once more. The stats
+  endpoint's `cat_replay` counts those kept (`used`), requests `refused`,
+  and tokens `forgotten` before they expired: if any are, raise it, or
+  make tokens that expire sooner. One with no `exp` is kept until it is
+  forgotten.
 
 ## What is decided
 
@@ -189,6 +223,6 @@ proofs for `https` fail.
    tokens already checked are not kept.
 5. **Optional claims**, if an issuer sends them: `catif` (where a refused
    client is sent), `catr` (renewal), the other geographic ones,
-   `catalpn`, `catreplay`.
+   `catalpn`. `catreplay` is built.
 
 With steps 1 to 3, burrow does all the document requires of a recipient.

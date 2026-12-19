@@ -13,6 +13,8 @@
 #  - Every response says `private`: a miss, a hit, a 304, ranges, a HEAD,
 #    a POST, a 403, over HTTP/2, and when a rules file takes Cache-Control
 #    away. Control: without `cat`.
+#  - A token good for one request: the second is refused, also when both
+#    come at once and after a reload. Controls: tokens that are not.
 #  - A reload takes up new keys, and keeps the old ones when the file is
 #    bad, without printing them.
 #
@@ -114,7 +116,7 @@ $(rule open "")
 } }
 ZON
 cat > "$T/burrow.zon" <<ZON
-.{ .port = $port, .https_port = 0, .http2 = true, .management_port = 0, .remap_rules_file = "$T/remap.zon", .access_log = .{ .path = "$T/access.log" } }
+.{ .port = $port, .https_port = 0, .http2 = true, .management_port = 0, .stats_path = "/_stats", .remap_rules_file = "$T/remap.zon", .access_log = .{ .path = "$T/access.log" } }
 ZON
 "$burrow" -cfg "$T/burrow.zon" > "$T/burrow.log" 2>&1 &
 bpid=$!
@@ -306,6 +308,48 @@ reload "reloaded"
 expect "the old key, replaced" "$(get "$u?CAT=$t")" 403
 cp "$T/ec2.key" "$T/ec.key"
 expect "the new one" "$(get "$u?CAT=$(sign)")" 200
+
+# --- good for one request ------------------------------------------------
+o=http://vod.test/once
+one=$(sign -replay 1)
+expect "good for one request, its first" "$(get "$o?CAT=$one")" 200
+expect "its second" "$(get "$o?CAT=$one")" 403
+expect "its reason" "$(refused)" cat_replay
+expect "in the field" "$(get -H "CTA-Common-Access-Token: $one" "$o")" 403
+expect "for another URL" "$(get "http://vod.test/other?CAT=$one")" 403
+expect "another such token" "$(get "$o?CAT=$(sign -replay 1)")" 200
+for n in 0 2; do
+    again=$(sign -replay $n)
+    expect "control: -replay $n, twice" "$(get "$o?CAT=$again") $(get "$o?CAT=$again")" "200 200"
+done
+expect "what is said of 2" "$(grep -c "tokens of portal have catreplay 2" "$T/burrow.log" || true)" 1
+far=$(sign -replay 1 -path /far/)
+expect "refused for its path" "$(get "$o?CAT=$far")" 403
+expect "its reason" "$(refused)" cat_claim.catu
+expect "is not used up" "$(get "http://vod.test/far/1?CAT=$far")" 200
+key=$(sign -replay 1 -jkt "$jkt")
+expect "bound, without its proof" "$(get "$o?CAT=$key")" 403
+expect "is not used up" "$(get -H "DPoP: $(prove -url "$o")" "$o?CAT=$key")" 200
+expect "and then is" "$(get -H "DPoP: $(prove -url "$o")" "$o?CAT=$key")" 403
+# At once, of one token: one is let in.
+at_once() { # TOKEN: how many of 20
+    waits=
+    for n in $(seq 20); do
+        curl -s -o /dev/null -w '%{http_code}\n' --connect-to "::127.0.0.1:$port" "$o?CAT=$1" > "$T/once.$n" &
+        waits="$waits $!"
+    done
+    wait $waits
+    cat "$T"/once.* | grep -c 200 || true
+}
+expect "20 at once" "$(at_once "$(sign -replay 1)")" 1
+expect "control: 20 at once, as often as it likes" "$(at_once "$(sign)")" 20
+reload "reloaded"
+expect "after a reload" "$(get "$o?CAT=$one")" 403
+expect "control: another, after it" "$(get "$o?CAT=$(sign -replay 1)")" 200
+expect "in the stats" "$(curl -s "http://127.0.0.1:$port/_stats" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["cat_replay"]
+print(s["used"], s["refused"], s["forgotten"])')" "6 24 0"
 
 [ "$problems" -eq 0 ] || { echo "FAIL: $problems problem(s)" >&2; cat "$T/burrow.log" >&2; exit 1; }
 echo "PASS"

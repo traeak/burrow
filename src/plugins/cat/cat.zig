@@ -14,11 +14,13 @@ pub const ere = @import("ere.zig");
 pub const claims = @import("claims.zig");
 pub const locate = @import("locate.zig");
 pub const dpop = @import("dpop.zig");
+pub const replay = @import("replay.zig");
 pub const commands = @import("sign.zig");
 
 test {
     _ = locate;
     _ = dpop;
+    _ = replay;
     _ = commands;
     _ = cbor;
     _ = cose;
@@ -82,14 +84,23 @@ pub const Reason = enum {
     cat_invalid_claim,
     /// It is bound to a key (§4.8.1), and has no good proof (`dpop.Why`).
     cat_proof,
+    /// It is good for one request (`catreplay`), and had it.
+    cat_replay,
     /// The path has dot segments: what a token is held against would not
     /// be what is asked for.
     cat_path,
 };
 
 pub const Result = union(enum) {
-    accept: claims.Outcome.Accepted,
+    accept: Accepted,
     deny: Denied,
+
+    pub const Accepted = struct {
+        sub: ?[]const u8,
+        cti: ?[]const u8,
+        /// It is good for one request, which this is if it is the first.
+        use: ?replay.Use,
+    };
 
     pub const Denied = struct {
         why: Reason,
@@ -152,6 +163,11 @@ pub const Request = struct {
     /// came.
     sent: ?[]const u8 = null,
     scheme: dpop.Scheme = .other,
+    /// For `admit`: those used, of the tokens good for one request. Null:
+    /// they are not told from others.
+    used: ?Used = null,
+
+    pub const Used = struct { table: *replay.Table, gpa: std.mem.Allocator, io: std.Io };
 };
 
 pub const Cat = struct {
@@ -240,7 +256,12 @@ pub const Cat = struct {
         var result = deny(.cat_missing);
         for (found.tokens, 0..) |token, i| {
             bare.scheme = token.scheme;
-            const one = try c.check(arena, token.text, &bare);
+            var one = try c.check(arena, token.text, &bare);
+            // Once nothing else is against it, its proof included, so that
+            // only a client it is good for uses it up.
+            if (one == .accept) if (one.accept.use) |use| if (r.used) |u| {
+                if (!try u.table.first(u.gpa, u.io, use, r.now)) one = deny(.cat_replay);
+            };
             if (i == 0 or one == .accept) result = one;
             if (one == .accept) break;
         }
@@ -298,7 +319,11 @@ pub const Cat = struct {
         })) {
             .accept => |a| accept: {
                 for (a.ignored) |claim| c.sayIgnored(key.iss, claim);
-                break :accept .{ .accept = a };
+                break :accept .{ .accept = .{
+                    .sub = a.sub,
+                    .cti = a.cti,
+                    .use = if (a.once) .{ .id = replay.id(key.iss, a.cti, m.payload), .expires = replay.expiry(a.exp) } else null,
+                } };
             },
             .unacceptable => |claim| .{ .deny = .{ .why = .cat_claim, .claim = claim } },
             .invalid => |claim| .{ .deny = .{ .why = .cat_invalid_claim, .claim = claim } },
@@ -313,6 +338,8 @@ pub const Cat = struct {
         for (said) |*slot| {
             const was = slot.cmpxchgStrong(0, claim, .monotonic, .monotonic) orelse {
                 var buf: [32]u8 = undefined;
+                // The one value of it burrow does nothing about.
+                if (claim == @backingInt(claims.Claim.catreplay)) return std.debug.print("burrow: cat: tokens of {s} have catreplay 2, for reuse to be detected, which burrow does not\n", .{iss});
                 const name = std.enums.tagName(claims.Claim, @fromBackingInt(claim)) orelse std.fmt.bufPrint(&buf, "no name known", .{}) catch "";
                 return std.debug.print("burrow: cat: tokens of {s} have claim {d} ({s}), which burrow does not support and ignores\n", .{ iss, claim, name });
             };
@@ -665,6 +692,53 @@ test "several tokens: one that is good is enough, and none is in the request aft
     try testing.expectEqualStrings("cat_claim.exp", try got.result.deny.text(a));
     try testing.expectEqualStrings("https://h.test/a", got.url);
     try testing.expectEqual(0, got.fields.len);
+}
+
+test "a token good for one request" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var why: []const u8 = "";
+    var c = try f.parse(.zon, ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }", &why);
+    defer c.deinit();
+    // {4: 9, 7: h'01', 308: N}, {4: 9, 308: 1}.
+    const any = try testToken(a, "\xa3\x04\x09\x07\x41\x01\x19\x01\x34\x00");
+    const once = try testToken(a, "\xa3\x04\x09\x07\x41\x01\x19\x01\x34\x01");
+    const other = try testToken(a, "\xa3\x04\x09\x07\x41\x02\x19\x01\x34\x01");
+    const nameless = try testToken(a, "\xa2\x04\x09\x19\x01\x34\x01");
+    var table: replay.Table = .{ .limit = 10 };
+    defer table.deinit(testing.allocator);
+    const Try = struct {
+        fn admit(cat: *const Cat, arena: std.mem.Allocator, t: ?*replay.Table, now: i64, query: []const u8) ![]const u8 {
+            const got = try cat.admit(arena, &.{
+                .url = try std.mem.concat(arena, u8, &.{ "https://h.test/a?", query }),
+                .method = "GET",
+                .fields = &.{},
+                .ip = try .parse("192.0.2.7"),
+                .now = now,
+                .used = if (t) |x| .{ .table = x, .gpa = testing.allocator, .io = testing.io } else null,
+            });
+            return if (got.result == .accept) "yes" else try got.result.deny.text(arena);
+        }
+    };
+    for ([_]struct { i64, []const []const u8, []const u8 }{
+        // 0: as often as it likes, also with the id of one that may not.
+        .{ 5, &.{ "CAT=", any }, "yes" },
+        .{ 5, &.{ "CAT=", any }, "yes" },
+        // Refused for something else, it is not used up.
+        .{ 9, &.{ "CAT=", once }, "cat_claim.exp" },
+        .{ 5, &.{ "CAT=", once }, "yes" },
+        .{ 5, &.{ "CAT=", once }, "cat_replay" },
+        // However it is written.
+        .{ 5, &.{ "CAT=", once, "=" }, "cat_replay" },
+        .{ 5, &.{ "CAT=", any }, "yes" },
+        // One used does not stand in the way of one that is not.
+        .{ 5, &.{ "CAT=", once, "&CAT=", other }, "yes" },
+        .{ 5, &.{ "CAT=", once, "&CAT=", other }, "cat_replay" },
+        .{ 5, &.{ "CAT=", nameless }, "yes" },
+        .{ 5, &.{ "CAT=", nameless }, "cat_replay" },
+    }) |x| try testing.expectEqualStrings(x[2], try Try.admit(&c, a, &table, x[0], try std.mem.concat(a, u8, x[1])));
+    for (0..2) |_| try testing.expectEqualStrings("yes", try Try.admit(&c, a, null, 5, try std.mem.concat(a, u8, &.{ "CAT=", once })));
 }
 
 test "a 401's challenge" {

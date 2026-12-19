@@ -20,6 +20,8 @@ pub fn signCat(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void
     var alg: ?cose.Algorithm = null;
     var kid: []const u8 = "";
     var b: Builder = .{ .arena = arena, .expires = now + 300 };
+    var has_id = false;
+    var replays = false;
     var i: usize = 1;
     while (i < args.len) : (i += 2) {
         const a = args[i];
@@ -60,6 +62,12 @@ pub fn signCat(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void
         } else if (std.mem.eql(u8, a, "-dpop-window")) {
             const seconds: Value = .{ .uint = std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}) };
             try b.add(.catdpop, .{ .map = try arena.dupe(Value.Pair, &.{.{ .key = .{ .uint = 0 }, .value = seconds }}) });
+        } else if (std.mem.eql(u8, a, "-id")) {
+            try b.add(.cti, .{ .bytes = v });
+            has_id = true;
+        } else if (std.mem.eql(u8, a, "-replay")) {
+            try b.add(.catreplay, .{ .uint = std.fmt.parseInt(u32, v, 10) catch fatal("bad -replay '{s}': 0, 1 or 2", .{v}) });
+            replays = true;
         } else if (std.mem.eql(u8, a, "-country")) {
             try b.countries.append(arena, .{ .text = v });
         } else fatal("unknown argument '{s}'; see burrow -h", .{a});
@@ -74,6 +82,12 @@ pub fn signCat(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void
         break :key cose.Key.fromPrivatePem(kind, pem, &why) catch fatal("'{s}': {s}", .{ args[0], why });
     };
     defer key.deinit();
+    // Two tokens that say the same are one without it.
+    if (replays and !has_id) {
+        const id = try arena.create([16]u8);
+        io.randomSecure(id) catch |err| fatal("no random bytes: {s}", .{@errorName(err)});
+        try b.add(.cti, .{ .bytes = id });
+    }
     const payload = try b.payload();
     if (try badClaim(arena, payload)) |c| fatal("burrow would not take the token: its {t} is not valid", .{c});
     cli.output(io, try std.mem.concat(arena, u8, &.{ try token(arena, key, kid, payload), "\n" }));

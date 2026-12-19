@@ -24,6 +24,7 @@ pub const Claim = enum(i64) {
     cnf = 8,
     catv = 310,
     catnip = 311,
+    catreplay = 308,
     catu = 312,
     catm = 313,
     cath = 315,
@@ -31,7 +32,6 @@ pub const Claim = enum(i64) {
     catdpop = 321,
     // Not supported: here for their names.
     geohash = 282,
-    catreplay = 308,
     catpor = 309,
     catalpn = 314,
     catgeocoord = 317,
@@ -89,7 +89,11 @@ pub const Outcome = union(enum) {
     pub const Accepted = struct {
         sub: ?[]const u8,
         cti: ?[]const u8,
-        /// Claims not supported, which were ignored.
+        /// `catreplay` 1: it is good for one request (replay.zig).
+        once: bool,
+        exp: ?f64,
+        /// Claims not supported, which were ignored. `catreplay` is one
+        /// where it asks for reuse to be detected (2).
         ignored: []const i64,
     };
 };
@@ -127,11 +131,15 @@ pub fn evaluate(arena: Allocator, payload: []const u8, r: *const Request) error{
         const window = if (settings) |s| s.get(0) else null;
         if (try dpop.check(arena, r, jkt, if (window) |w| w.uint else dpop.default_window)) |why| return .{ .unproven = why };
     } else if (r.scheme == .dpop) return .{ .unproven = .unbound };
-    return .{ .accept = .{
-        .sub = if (set.get(@backingInt(Claim.sub))) |v| v.text else null,
-        .cti = if (set.get(@backingInt(Claim.cti))) |v| v.bytes else null,
-        .ignored = ignored.items,
-    } };
+    return .{
+        .accept = .{
+            .sub = if (set.get(@backingInt(Claim.sub))) |v| v.text else null,
+            .cti = if (set.get(@backingInt(Claim.cti))) |v| v.bytes else null,
+            .once = if (set.get(@backingInt(Claim.catreplay))) |v| v.uint == 1 else false,
+            .exp = if (set.get(@backingInt(Claim.exp))) |v| date(v) catch unreachable else null, // `one` has looked
+            .ignored = ignored.items,
+        },
+    };
 }
 
 /// Returns if `v` is true of `r`; false for a claim not known. A tagged
@@ -176,7 +184,12 @@ fn one(arena: Allocator, claim: Claim, v: cbor.Value, r: *const Request, regexes
         .cnf => _ = try boundTo(v),
         .catdpop => try dpopSettings(v),
         .catgeoiso3166 => try country(v, r.place),
-        .geohash, .catreplay, .catpor, .catalpn, .catgeocoord, .catgeoalt, .cattpk, .catifdata, .catif, .catr, _ => return false,
+        // §4.6.6: what others ask for is not defined.
+        .catreplay => {
+            if (v != .uint or 2 < v.uint) return error.Invalid;
+            return v.uint != 2;
+        },
+        .geohash, .catpor, .catalpn, .catgeocoord, .catgeoalt, .cattpk, .catifdata, .catif, .catr, _ => return false,
     }
     return true;
 }
@@ -597,6 +610,8 @@ test "who, when and how: iss, aud, exp, nbf, iat, cti, catv, catm" {
     try c.expect(.invalid, .iat, .null);
     try c.expect(.yes, .cti, .{ .bytes = "id" });
     try c.expect(.invalid, .cti, str("id"));
+    for (0..3) |n| try c.expect(.yes, .catreplay, int(as.i64(n)));
+    for ([_]V{ int(3), int(-1), str("1"), .null }) |bad| try c.expect(.invalid, .catreplay, bad);
     try c.expect(.yes, .sub, str("someone"));
     try c.expect(.invalid, .sub, .{ .bytes = "someone" });
     try c.expect(.yes, .catv, int(1));
@@ -853,6 +868,13 @@ test "a set of claims: all must hold, others are ignored and named" {
     try testing.expectEqualStrings("u", got.accept.sub.?);
     try testing.expectEqualStrings("id", got.accept.cti.?);
     try testing.expectEqualSlices(i64, &.{ 282, -70000 }, got.accept.ignored);
+    try testing.expect(!got.accept.once);
+    for ([_]bool{ false, true, false }, 0..) |once, n| {
+        const one_use = try c.run(&.{ exp, pair(int(308), int(as.i64(n))) });
+        try testing.expectEqual(once, one_use.accept.once);
+        try testing.expectEqual(as.f64(c.now + 1), one_use.accept.exp.?);
+        try testing.expectEqualSlices(i64, if (n == 2) &.{308} else &.{}, one_use.accept.ignored);
+    }
     // None is required.
     try testing.expectEqual(null, (try c.run(&.{})).accept.sub);
     try testing.expectEqual(Claim.catv, (try c.run(&.{ exp, pair(int(310), int(2)) })).invalid);

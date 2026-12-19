@@ -42,6 +42,9 @@
     // .max_connections = 1024,
     // .start_threads = 64,
 
+    // Common Access Tokens good for one request, remembered once used.
+    // .cat_replay_tokens = 1000000,
+
     // burrow's own disk cache, written through from memory; make the store
     // with `burrow -format-disk /var/cache/burrow/store 100G`.
     // .disk = .{

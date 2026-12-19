@@ -276,6 +276,7 @@ pub fn main(init: std.process.Init) !void {
         .live = live,
         .caches = caches.items,
         .getter = .init(gpa, io),
+        .cat_used = .{ .limit = cfg.cat_replay_tokens },
         .pool = &pool,
         .counters = &counters,
         .ids = .init(io),
@@ -283,6 +284,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer handler.live.release();
     defer handler.getter.deinit();
+    defer handler.cat_used.deinit(gpa);
 
     burrow.signals.install();
     // Listening sockets passed in (systemd socket activation): used for
