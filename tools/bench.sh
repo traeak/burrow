@@ -5,7 +5,7 @@
 #   tools/bench.sh --ats /tmp/ats-release [--cores 4] [--only NAME,...]
 #                  [--work DIR] [--quick] [--rev REV | --burrow BIN]
 #                  [--proxies ats,burrow] [--rounds N] [--stores N]
-#                  [--client h1|h1s|h2s]
+#                  [--client h1|h1s|h2s] [--sizes FILE]
 #
 # --rev builds that commit of burrow (default HEAD); --burrow BIN uses a
 # binary already built instead (say, of uncommitted work: build it
@@ -20,6 +20,9 @@
 # proxies serve a self-signed certificate made for the run, and the
 # origin is still asked in the clear; a run whose client did not get the
 # protocol asked for fails.
+# --sizes FILE adds mix-mem and mix-disk: hits on objects of mixed sizes,
+# taken from FILE, bytes transferred, one transfer a line, as a log has
+# them. See "mix-mem" below.
 # --rounds N runs the whole sweep N times (default 1), the proxies in
 # turn first, and reports each figure's median: anything else on the
 # machine then shows in one round, not in every result.
@@ -40,7 +43,7 @@
 #
 # CPUs: the proxy gets N, the origin the next two, h2load the N after
 # those, taken a physical core at a time (hyperthread siblings together).
-# hit-1m's h2load gets up to 2N (what is left): with N, taking in 1 MiB
+# hit-1m's and mix-*'s h2load gets up to 2N (what is left): with N, taking in 1 MiB
 # responses held both proxies to the same ~24k req/s at half their CPU. burrow is built ReleaseFast into the work directory;
 # ATS must be a release build (an -O0 one makes the comparison
 # meaningless). Both get a disk cache: ATS a span file, burrow a store.
@@ -67,6 +70,7 @@ proxies="ats burrow"
 rounds=1
 stores=1
 client_mode=h1
+sizes=""
 while [ $# -gt 0 ]; do
   case $1 in
     --ats) ats=$2; shift 2 ;;
@@ -80,6 +84,7 @@ while [ $# -gt 0 ]; do
     --rounds) rounds=$2; shift 2 ;;
     --stores) stores=$2; shift 2 ;;
     --client) client_mode=$2; shift 2 ;;
+    --sizes) sizes=$2; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -100,6 +105,7 @@ if [[ " $proxies " == *" ats "* ]]; then
   [ -x "$ats/bin/traffic_server" ] || { echo "no $ats/bin/traffic_server" >&2; exit 2; }
   zig_dsl=$(find "$ats" -name zig_dsl.so -print -quit)
 fi
+[ -z "$sizes" ] || [ -r "$sizes" ] || { echo "cannot read $sizes" >&2; exit 2; }
 command -v h2load >/dev/null || { echo "h2load is needed (nghttp2)" >&2; exit 2; }
 ncpu=$(nproc)
 [ $((cores + 2 + cores)) -le "$ncpu" ] || { echo "--cores $cores needs $((cores * 2 + 2)) CPUs, have $ncpu" >&2; exit 2; }
@@ -360,6 +366,85 @@ scenarios=(
 if [ -n "$zig_dsl" ]; then
   scenarios+=("heavyz-1k 268435456 u-heavy 64 550000 1 n")
 fi
+# mix-mem, mix-disk (--sizes): 2000 objects, whose sizes are FILE's at
+# 2000 evenly spaced quantiles, so that asked for equally often they make
+# the transfers FILE has. How popular each object is, FILE does not say.
+# mix-mem's memory cache holds them all; mix-disk's 32 MiB few of them (and
+# no less, as burrow stores nothing larger than its memory cache).
+# Each connection is an h2load of its own that goes through the objects in
+# an order of its own: a single h2load has every connection start at the
+# top of one list, and they would ask for the same object together.
+mix_conns=32
+if [ -n "$sizes" ]; then
+  mkdir -p "$work/mix"
+  python3 -I - "$sizes" "$work" "$mix_conns" "$scheme://127.0.0.1:$front_port" <<'PY'
+import random, sys
+path, work, conns, base = sys.argv[1:]
+all_ = sorted(int(l) for l in open(path) if l.strip())
+n = 2000
+sizes = [all_[(2 * i + 1) * len(all_) // (2 * n)] for i in range(n)]
+if 1 << 30 < sum(sizes): sys.exit("the %d objects of %s take %d MiB: more than the 1 GiB that fits both caches" % (n, path, sum(sizes) >> 20))
+urls = ["%s/obj/%d/m%d" % (base, s, i) for i, s in enumerate(sizes)]
+def save(name, seed):
+    order = urls[:]
+    random.Random(seed).shuffle(order)
+    with open("%s/%s" % (work, name), "w") as f: f.write("\n".join(order) + "\n")
+save("u-mix", "warm")
+for c in range(int(conns)): save("mix/urls-%d" % c, c)
+PY
+  # 4 times through the objects for each connection.
+  scenarios+=(
+    "mix-mem 2147483648 u-mix $mix_conns $((mix_conns * 8000)) 1 w"
+    "mix-disk 33554432 u-mix $mix_conns $((mix_conns * 8000)) 1 w"
+  )
+fi
+# The load of a mix scenario, and what h2load would print of it as one.
+# The rate is over the time in which every connection was busy. Latencies
+# by size go to mix.tsv: those under 128 KiB, and the others.
+mix_load() { # CPUS N ROUND PROXY NAME
+  local i each=$(($2 / mix_conns)) loads=()
+  rm -f "$work"/mix/log-* "$work"/mix/out-*
+  for i in $(seq 0 $((mix_conns - 1))); do
+    taskset -c "$1" h2load "${proto[@]}" -c 1 -t 1 -n "$each" -i "$work/mix/urls-$i" --log-file "$work/mix/log-$i" > "$work/mix/out-$i" 2>&1 &
+    loads+=($!)
+  done
+  wait "${loads[@]}" || true
+  python3 -I - "$work" "$mix_conns" "$each" "${@:3}" <<'PY'
+import re, sys
+work, conns, each, rnd, proxy, name = sys.argv[1:]
+conns, each = int(conns), int(each)
+done, alpn = [], set()
+for c in range(conns):
+    sizes = [int(l.split("/")[-2]) for l in open("%s/mix/urls-%d" % (work, c))]
+    log = [l.split("\t") for l in open("%s/mix/log-%d" % (work, c))]
+    out = open("%s/mix/out-%d" % (work, c)).read()
+    alpn.update(re.findall(r"^Application protocol: .*$", out, re.M))
+    if len(log) != each or not re.search(r" %d succeeded, 0 failed, 0 errored" % each, out):
+        sys.exit("connection %d: %d of %d requests; %s" % (c, len(log), each, re.findall(r"^requests: .*$", out, re.M)))
+    # One request at a time: the log has them in the list's order.
+    for i, (start, status, took, *_) in enumerate(log):
+        if status != "200": sys.exit("connection %d: a %s" % (c, status))
+        done.append((c, int(start), int(start) + int(took), int(took), sizes[i % len(sizes)]))
+first, last = {}, {}
+for c, start, end, _, _ in done:
+    first[c] = min(first.get(c, start), start)
+    last[c] = max(last.get(c, end), end)
+a, b = max(first.values()), min(last.values())
+window = [d for d in done if a <= d[2] and d[2] <= b]
+secs = (b - a) / 1e6
+def at(v, p): return v[min(len(v) * p // 1000, len(v) - 1)]
+took = sorted(d[3] for d in done)
+for l in sorted(alpn): print(l)
+print("finished in %.2fs, %.2f req/s, %.2fMB/s" % (secs, len(window) / secs, sum(d[4] for d in window) / secs / (1 << 20)))
+print("requests: %d total, %d started, %d done, %d succeeded, 0 failed, 0 errored, 0 timeout" % ((len(done),) * 4))
+print("request     : %dus %dus %dus %dus %dus" % (took[0], took[-1], at(took, 500), at(took, 950), at(took, 990)))
+if rnd != "-":
+    with open(work + "/mix.tsv", "a") as f:
+        for kind, v in ("under-128k", [d for d in done if d[4] < 131072]), ("128k-up", [d for d in done if 131072 <= d[4]]):
+            v = sorted(d[3] for d in v)
+            if v: print(rnd, name, proxy, kind, len(v), at(v, 500), at(v, 990), at(v, 999), sep="\t", file=f)
+PY
+}
 # heavy-1k: hit-1k with rules, heavy.rw4u's 46 (tools/bench-rules), as
 # burrow rules and as ATS's header_rewrite, on a host of its own. The
 # request matches 8 equalities, 8 sets and one pattern, as zig_dsl's
@@ -379,6 +464,7 @@ ticks_per_s=$(getconf CLK_TCK)
 # Each round's rows; results.tsv is made from them once every round ran.
 raw=$work/rounds.tsv
 results=$work/results.tsv
+rm -f "$work/mix.tsv"
 printf 'round\tscenario\tproxy\treq/s\tMB/s\tp50-ms\tp99-ms\tmax-ms\tcpu-s/10k\trss-MB\torigin\tfailed\tother-cpu\n' > "$raw"
 
 run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
@@ -416,7 +502,11 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   taskset -c "$client_cpus" h2load "${proto[@]}" -c "$c" -t "$t" -n "$warm_n" "${hdrs[@]}" -i "$file" >/dev/null 2>&1 || true
   o0=$(origin_count)
   before=$(cpu_ticks)
-  out=$(taskset -c "$client_cpus" h2load "${proto[@]}" -c "$c" -t "$t" -n "$n" "${hdrs[@]}" -i "$file" 2>&1) || true
+  if [[ $name = mix-* ]]; then
+    out=$(mix_load "$client_cpus" "$n" "$round" "$proxy" "$name" 2>&1) || true
+  else
+    out=$(taskset -c "$client_cpus" h2load "${proto[@]}" -c "$c" -t "$t" -n "$n" "${hdrs[@]}" -i "$file" 2>&1) || true
+  fi
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   # A row is only what it says if the client got the protocol asked for.
   if [ -n "$alpn" ] && ! grep -q "^Application protocol: $alpn$" <<< "$out"; then
@@ -541,10 +631,24 @@ fi
 echo
 column -t -s $'\t' "$results"
 echo
+if [ -s "$work/mix.tsv" ]; then
+  python3 -I - "$work/mix.tsv" <<'PY' | column -t -s $'\t'
+import statistics, sys
+rows = {}
+for line in open(sys.argv[1]):
+    _, name, proxy, kind, *v = line.rstrip("\n").split("\t")
+    rows.setdefault((name, proxy, kind), []).append([int(x) for x in v])
+print("\t".join(["scenario", "proxy", "size", "requests", "p50-ms", "p99-ms", "p99.9-ms"]))
+for (name, proxy, kind), runs in sorted(rows.items()):
+    n, *t = (statistics.median(c) for c in zip(*runs))
+    print("\t".join([name, proxy, kind, "%d" % n] + ["%.2f" % (x / 1000) for x in t]))
+PY
+  echo
+fi
 echo "burrow $rev ($stores disk store(s)); ATS $ats_version; client $client_mode"
 echo "(p50, p99 and max are h2load's request times; cpu-s/10k is the proxy's"
 echo " user+system CPU per 10,000 requests; origin is requests that reached"
-echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m."
+echo " the origin while measuring. h2load had $cores CPUs, $wide_n for hit-1m and mix-*."
 [ "$rounds" = 1 ] || echo " Medians of $rounds rounds; each round's rows are in $raw."
 [ -z "$chart" ] || echo " Chart of CPU per request, burrow's against ATS's: $chart."
 echo " Work directory: $work)"
