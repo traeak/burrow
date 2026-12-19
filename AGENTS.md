@@ -22,6 +22,9 @@ alike.
 - `tools/check-*.sh`: end-to-end checks against a built burrow
   (`zig build` first). Run each with `BURROW_IO=uring` and with
   `BURROW_IO=threaded`: the two backends fail differently.
+  `tools/check-all.sh uring` (or `threaded`) runs them all; it also needs
+  `zig build plugins`. GitHub runs the unit tests and both backends on
+  every push (`.github/workflows/checks.yml`).
 - A check proves something only with its control: each section shows the
   check failing when the behaviour it tests is switched off.
 

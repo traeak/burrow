@@ -1,0 +1,69 @@
+# The checks AGENTS.md lists: the unit tests, and the end-to-end checks on
+# each I/O backend.
+name: checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a branch stops the older run; main's runs all finish.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  ZIG: zig-x86_64-linux-0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+
+jobs:
+  checks:
+    name: ${{ matrix.run }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      # The backends fail differently: see both.
+      fail-fast: false
+      matrix:
+        run: [unit, uring, threaded]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Zig's tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/zig-tarball
+          key: ${{ env.ZIG }}
+
+      - name: Install Zig
+        run: |
+          mkdir -p ~/zig-tarball
+          cd ~/zig-tarball
+          [ -f "$ZIG.tar.xz" ] || curl -fsS --retry 5 -o "$ZIG.tar.xz" "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  $ZIG.tar.xz" | sha256sum -c
+          tar -xJf "$ZIG.tar.xz" -C ~
+          echo "$HOME/$ZIG" >> "$GITHUB_PATH"
+
+      - name: Install libraries and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libpcre2-dev python3-hpack python3-hyperframe nghttp2-client nghttp2-server curl openssl iproute2 util-linux
+
+      - name: Unit tests
+        if: matrix.run == 'unit'
+        run: zig build test --summary all
+
+      - name: Build
+        if: matrix.run != 'unit'
+        run: zig build && zig build plugins
+
+      - name: End-to-end checks
+        if: matrix.run != 'unit'
+        env:
+          LOGS: ${{ runner.temp }}/logs
+        run: tools/check-all.sh ${{ matrix.run }}

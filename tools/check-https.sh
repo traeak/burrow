@@ -275,6 +275,19 @@ expect "with whole bodies" "$(cat "$tmp/k1" "$tmp/k2" "$tmp/k3" | wc -c | tr -d 
 # The end of a connection: close_notify (RFC 9112 §9.8).
 expect "a closed connection ends with close_notify" "$(probe close default.test /obj/100/c)" close_notify
 
+# SIGHUP, then waits for the log line the reload ends with (taken up or
+# refused), however long it takes.
+reloads() { grep -c -e 'burrow: reloaded:' -e 'reload failed' "$tmp/log" || true; }
+reload() {
+  n=$(reloads)
+  kill -HUP "$bpid"
+  for _ in $(seq 100); do
+    [ "$(reloads)" -le "$n" ] || return 0
+    sleep 0.1
+  done
+  problem "no answer to a SIGHUP in 10 s"
+}
+
 # kTLS: the kernel takes over encrypting, where it can.
 ktls_tx() { awk '$1 == "TlsTxSw" { print $2 }' /proc/net/tls_stat 2>/dev/null; }
 if [ -n "$(ktls_tx)" ]; then
@@ -283,14 +296,14 @@ if [ -n "$(ktls_tx)" ]; then
   after=$(ktls_tx)
   expect "kTLS takes a connection (TlsTxSw)" "$([ "$after" -gt "$before" ] && echo yes || echo "no: $before -> $after")" yes
   config false
-  kill -HUP "$bpid"; sleep 0.3
+  reload
   before=$(ktls_tx)
   want 70000
   get default.test /obj/70000/t > /dev/null
   expect "a body OpenSSL encrypts" "$(same)" same
   expect ".ktls = false leaves it to OpenSSL" "$(ktls_tx)" "$before"
   config true
-  kill -HUP "$bpid"; sleep 0.3
+  reload
 else
   echo "skipped: kTLS (no /proc/net/tls_stat: modprobe tls)"
 fi
@@ -299,11 +312,11 @@ fi
 # that doesn't match its key is refused, the running one kept.
 cp "$tmp/renewed.pem" "$tmp/default.pem"
 cp "$tmp/renewed.key" "$tmp/default.key"
-kill -HUP "$bpid"; sleep 0.3
+reload
 expect "a SIGHUP takes up a renewed certificate" "$(probe cert -)" default2.test
 cp "$tmp/media.key" "$tmp/default.key"
-kill -HUP "$bpid"; sleep 0.3
-contains "a key that doesn't match is refused" "$(tail -3 "$tmp/log")" "reload failed, keeping the running config"
+reload
+contains "a key that doesn't match is refused" "$(grep -e 'burrow: reloaded:' -e 'reload failed' "$tmp/log" | tail -1)" "reload failed, keeping the running config"
 expect "and the running certificate kept" "$(probe cert -)" default2.test
 cp "$tmp/renewed.key" "$tmp/default.key"
 
