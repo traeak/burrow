@@ -280,8 +280,9 @@ and `burrow -new-url-keys` makes the keys. See
 
 `.cat = "conf/vod-cat.zon"` in a remap rule lets a request through only
 with a Common Access Token (CTA-5007-B) signed by an issuer in that file,
-whose claims (time, URL, method, network, country) allow the request.
-`burrow -sign-cat` makes tokens. See [docs/cat.md](docs/cat.md).
+whose claims (time, URL, method, network, country) allow the request. A
+token can be bound to its client's key (DPoP, RFC 9449). `burrow -sign-cat`
+makes tokens. See [docs/cat.md](docs/cat.md).
 
 ## HTTP/2
 

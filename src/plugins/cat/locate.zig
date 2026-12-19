@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const http = @import("../../http.zig");
+const dpop = @import("dpop.zig");
 const Allocator = std.mem.Allocator;
 
 pub const standard_field = "CTA-Common-Access-Token";
@@ -15,7 +16,11 @@ pub const Where = struct {
     name: []const u8 = "CAT",
     /// The cookie; "": none is looked at.
     cookie: []const u8 = "",
+    /// Whether `Authorization: Bearer` and `DPoP` have them (§4.4.1).
+    authorization: bool = false,
 };
+
+pub const Token = struct { text: []const u8, scheme: dpop.Scheme = .other };
 
 /// §4.4: at least six are processed.
 const max_tokens = 8;
@@ -25,7 +30,7 @@ pub const max_len = 8192;
 pub const Found = struct {
     /// In the order they are processed. One that is not even the text of
     /// a token is here too.
-    tokens: []const []const u8,
+    tokens: []const Token,
     url: []const u8,
     fields: []const http.Field,
 };
@@ -33,7 +38,16 @@ pub const Found = struct {
 pub fn find(arena: Allocator, url: []const u8, fields: []const http.Field, where: Where) error{OutOfMemory}!Found {
     var tokens: Tokens = .{};
     const clean = try fromUrl(arena, url, where.name, &tokens);
-    const rest = if (where.cookie.len == 0) fields else try fromCookies(arena, fields, where.cookie, &tokens);
+    var rest = if (where.cookie.len == 0) fields else try fromCookies(arena, fields, where.cookie, &tokens);
+    if (where.authorization) rest = try fromAuthorization(arena, rest, &tokens);
+    // A proof is of this request to burrow, and no use to the parent; but
+    // beside a token that is left to the parent, it is the parent's.
+    if (http.has(rest, "DPoP")) {
+        var left = http.values(rest, "Authorization");
+        while (left.next()) |v| {
+            if (credentials(v)) |c| if (c.scheme == .dpop) break;
+        } else rest = try http.set(arena, rest, "DPoP", null);
+    }
     // The field alone is processed if it is there (§4.4). Those elsewhere
     // are cut all the same: they are no less a secret, to the log and to
     // the parent, and would each have a stored response of their own.
@@ -41,22 +55,26 @@ pub fn find(arena: Allocator, url: []const u8, fields: []const http.Field, where
     if (lines.next()) |line| {
         // An Item has one line (RFC 8941 §4.2).
         const token = if (lines.next() == null) item(line) else "";
-        return .{ .tokens = try arena.dupe([]const u8, &.{token}), .url = clean, .fields = try http.set(arena, rest, where.field, null) };
+        return .{ .tokens = try arena.dupe(Token, &.{.{ .text = token }}), .url = clean, .fields = try http.set(arena, rest, where.field, null) };
     }
-    return .{ .tokens = try arena.dupe([]const u8, tokens.all[0..tokens.count]), .url = clean, .fields = rest };
+    return .{ .tokens = try arena.dupe(Token, tokens.all[0..tokens.count]), .url = clean, .fields = rest };
 }
 
 const Tokens = struct {
-    all: [max_tokens][]const u8 = undefined,
+    all: [max_tokens]Token = undefined,
     count: usize = 0,
     len: usize = 0,
 
     /// More than there is room for are as if not there.
-    fn add(t: *Tokens, token: []const u8) void {
-        if (t.count == max_tokens or max_len < t.len + token.len) return;
-        t.all[t.count] = token;
+    fn add(t: *Tokens, text: []const u8) void {
+        t.addAs(text, .other);
+    }
+
+    fn addAs(t: *Tokens, text: []const u8, scheme: dpop.Scheme) void {
+        if (t.count == max_tokens or max_len < t.len + text.len) return;
+        t.all[t.count] = .{ .text = text, .scheme = scheme };
         t.count += 1;
-        t.len += token.len;
+        t.len += text.len;
     }
 };
 
@@ -99,9 +117,8 @@ fn fromUrl(arena: Allocator, url: []const u8, name: []const u8, tokens: *Tokens)
             const start = i + name.len + 1;
             var end = std.mem.indexOfAnyPos(u8, url, start, ":/?#[]@!$&'()*+,;=") orelse url.len;
             // Its padding, which a template expands percent-encoded.
-            const text = url[start..end];
             while (end < url.len and url[end] == '=') end += 1;
-            tokens.add(unpadded(text));
+            tokens.add(try padded(arena, url[start..end]));
             cut = true;
             // §4.6.10: up to a sub-delimiter, that goes and what is before
             // the name stays; up to anything else, the other way around.
@@ -122,9 +139,16 @@ fn fromUrl(arena: Allocator, url: []const u8, name: []const u8, tokens: *Tokens)
     return out.items;
 }
 
-fn unpadded(text: []const u8) []const u8 {
-    var out = text;
-    while (std.ascii.endsWithIgnoreCase(out, "%3d")) out = out[0 .. out.len - 3];
+/// `text` with its padding as the issuer wrote it: a proof's `ath` is of
+/// the token with it.
+fn padded(arena: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    var bare = text;
+    while (std.ascii.endsWithIgnoreCase(bare, "%3d")) bare = bare[0 .. bare.len - 3];
+    const n = (text.len - bare.len) / 3;
+    if (n == 0) return text;
+    const out = try arena.alloc(u8, bare.len + n);
+    @memcpy(out[0..bare.len], bare);
+    @memset(out[bare.len..], '=');
     return out;
 }
 
@@ -157,6 +181,37 @@ fn fromCookies(arena: Allocator, fields: []const http.Field, name: []const u8, t
     return out.items;
 }
 
+/// The credentials of an `Authorization` field, if their scheme is one
+/// that has a token (RFC 6750 §2.1, RFC 9449 §7.1).
+fn credentials(value: []const u8) ?Token {
+    const v = std.mem.trim(u8, value, " \t");
+    const end = std.mem.indexOfScalar(u8, v, ' ') orelse v.len;
+    const text = std.mem.trim(u8, v[end..], " ");
+    if (std.ascii.eqlIgnoreCase(v[0..end], "Bearer")) return .{ .text = text, .scheme = .bearer };
+    if (std.ascii.eqlIgnoreCase(v[0..end], "DPoP")) return .{ .text = text, .scheme = .dpop };
+    return null;
+}
+
+/// `fields` without those credentials. Others, as Basic, are for the
+/// parent.
+///
+/// RFC 9111 §3.5 keeps a shared cache from reusing a response to a request
+/// with `Authorization`, as it cannot say who else may have it. Here burrow
+/// can: the credentials are for it, it checks every request's, and the
+/// parent never saw any. One left in is under §3.5 as ever.
+fn fromAuthorization(arena: Allocator, fields: []const http.Field, tokens: *Tokens) error{OutOfMemory}![]const http.Field {
+    if (!http.has(fields, "Authorization")) return fields;
+    var out: std.ArrayList(http.Field) = try .initCapacity(arena, fields.len);
+    for (fields) |f| {
+        if (std.ascii.eqlIgnoreCase(f.name, "Authorization")) if (credentials(f.value)) |c| {
+            tokens.addAs(c.text, c.scheme);
+            continue;
+        };
+        out.appendAssumeCapacity(f);
+    }
+    return out.items;
+}
+
 const testing = std.testing;
 
 fn expect(where: Where, url: []const u8, fields: []const http.Field, want: []const []const u8, clean: []const u8, rest: []const http.Field) !void {
@@ -165,7 +220,7 @@ fn expect(where: Where, url: []const u8, fields: []const http.Field, want: []con
     const got = try find(arena.allocator(), url, fields, where);
     errdefer std.debug.print("{s}: {d} tokens, leaves {s}\n", .{ url, got.tokens.len, got.url });
     try testing.expectEqual(want.len, got.tokens.len);
-    for (want, got.tokens) |w, g| try testing.expectEqualStrings(w, g);
+    for (want, got.tokens) |w, g| try testing.expectEqualStrings(w, g.text);
     try testing.expectEqualStrings(clean, got.url);
     try testing.expectEqualDeep(rest, got.fields);
 }
@@ -177,11 +232,11 @@ test "tokens in a URL, and the URL without them" {
         .{ "http://h/a?b=1&CAT=x", &.{"x"}, "http://h/a?b=1" },
         .{ "http://h/a?b=1&CAT=x&c=2", &.{"x"}, "http://h/a?b=1&c=2" },
         .{ "http://h/a?CAT=x&", &.{"x"}, "http://h/a" },
-        .{ "http://h/a?CAT=x==&b=1", &.{"x"}, "http://h/a?b=1" },
-        .{ "http://h/a?CAT=x%3D%3d", &.{"x"}, "http://h/a" },
+        .{ "http://h/a?CAT=x==&b=1", &.{"x=="}, "http://h/a?b=1" },
+        .{ "http://h/a?CAT=x%3D%3d", &.{"x=="}, "http://h/a" },
         .{ "http://h/a;CAT=x/b.ts", &.{"x"}, "http://h/a/b.ts" },
         .{ "http://h/a;CAT=x;v=1/b.ts?c", &.{"x"}, "http://h/a;v=1/b.ts?c" },
-        .{ "http://h/a;v=1;CAT=x=/b.ts", &.{"x"}, "http://h/a;v=1/b.ts" },
+        .{ "http://h/a;v=1;CAT=x=/b.ts", &.{"x="}, "http://h/a;v=1/b.ts" },
         .{ "http://h/a;CAT=x", &.{"x"}, "http://h/a" },
         .{ "http://h?CAT=x", &.{"x"}, "http://h" },
         // Several, left to right.
@@ -237,4 +292,23 @@ test "cookies, where one is named" {
     try expect(.{}, "http://h/a", &.{jar}, &.{}, "http://h/a", &.{jar});
     try expect(.{ .cookie = "CAT" }, "http://h/a?CAT=z", &.{ jar, alone }, &.{ "z", "x", "y" }, "http://h/a", &.{.{ .name = "Cookie", .value = "a=1; b=2" }});
     try expect(.{ .cookie = "c" }, "http://h/a", &.{jar}, &.{}, "http://h/a", &.{jar});
+}
+
+test "Authorization, where it is for burrow, and the proof" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const bearer: http.Field = .{ .name = "authorization", .value = "bearer x" };
+    const bound: http.Field = .{ .name = "Authorization", .value = "DPoP  y" };
+    const basic: http.Field = .{ .name = "Authorization", .value = "Basic dTpw" };
+    const proof: http.Field = .{ .name = "DPoP", .value = "a.b.c" };
+    const url = "http://h/a";
+    // Not for burrow: passed on, and a proof with the token it is for.
+    try expect(.{}, url, &.{ bearer, basic }, &.{}, url, &.{ bearer, basic });
+    try expect(.{}, url, &.{ bound, proof }, &.{}, url, &.{ bound, proof });
+    try expect(.{}, url, &.{ bearer, proof }, &.{}, url, &.{bearer});
+    const on: Where = .{ .authorization = true };
+    try expect(on, "http://h/a?CAT=z", &.{ bound, basic, proof, bearer }, &.{ "z", "y", "x" }, url, &.{basic});
+    try expect(on, url, &.{ .{ .name = standard_field, .value = "w" }, bearer }, &.{"w"}, url, &.{});
+    const got = try find(arena.allocator(), "http://h/a?CAT=z", &.{ bound, bearer }, on);
+    for ([_]dpop.Scheme{ .other, .dpop, .bearer }, got.tokens) |want, t| try testing.expectEqual(want, t.scheme);
 }

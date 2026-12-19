@@ -5,6 +5,7 @@
 const std = @import("std");
 const as = @import("as");
 const cbor = @import("cbor.zig");
+const dpop = @import("dpop.zig");
 const ere = @import("ere.zig");
 const http = @import("../../http.zig");
 const remap = @import("../../remap.zig");
@@ -66,6 +67,12 @@ pub const Request = struct {
     issuer: []const u8,
     /// Who burrow is, for `aud`.
     audience: []const []const u8 = &.{},
+    /// The URL with its tokens, where that is another: a proof may be of
+    /// either.
+    sent: ?*const Uri = null,
+    /// The token as it came, and how.
+    token: []const u8 = "",
+    scheme: dpop.Scheme = .other,
 };
 
 pub const Outcome = union(enum) {
@@ -74,6 +81,8 @@ pub const Outcome = union(enum) {
     unacceptable: Claim,
     /// The claim is not as the document has it.
     invalid: Claim,
+    /// It must come with a DPoP proof, and does not.
+    unproven: dpop.Why,
     /// Not a claim set at all.
     not_claims,
 
@@ -111,6 +120,13 @@ pub fn evaluate(arena: Allocator, payload: []const u8, r: *const Request) error{
         };
         if (!known) try ignored.append(arena, label);
     };
+    // §4.8.1. Last: it costs a signature.
+    if (set.get(@backingInt(Claim.cnf))) |v| {
+        const jkt = boundTo(v) catch unreachable; // `one` has looked
+        const settings = set.get(@backingInt(Claim.catdpop));
+        const window = if (settings) |s| s.get(0) else null;
+        if (try dpop.check(arena, r, jkt, if (window) |w| w.uint else dpop.default_window)) |why| return .{ .unproven = why };
+    } else if (r.scheme == .dpop) return .{ .unproven = .unbound };
     return .{ .accept = .{
         .sub = if (set.get(@backingInt(Claim.sub))) |v| v.text else null,
         .cti = if (set.get(@backingInt(Claim.cti))) |v| v.bytes else null,
@@ -156,9 +172,8 @@ fn one(arena: Allocator, claim: Claim, v: cbor.Value, r: *const Request, regexes
             return error.Unacceptable;
         },
         .cath => try headers(arena, v, r.fields, regexes),
-        // Bound to a key its bearer must prove to have (§4.8.1): until
-        // burrow can ask for that proof, no one has given it.
-        .cnf => return if (v == .map) error.Unacceptable else error.Invalid,
+        // `evaluate` asks for the proof.
+        .cnf => _ = try boundTo(v),
         .catdpop => try dpopSettings(v),
         .catgeoiso3166 => try country(v, r.place),
         .geohash, .catreplay, .catpor, .catalpn, .catgeocoord, .catgeoalt, .cattpk, .catifdata, .catif, .catr, _ => return false,
@@ -369,7 +384,17 @@ fn matchRegex(arena: Allocator, v: cbor.Value, text: []const u8, regexes: *usize
     return true;
 }
 
-/// `catdpop` (§4.8.2): only its own form, as no proof is asked for yet.
+/// The thumbprint of the key a token is bound to (§4.8.1). Other ways to
+/// name one are ignored beside it (RFC 8747 §3.1), and refused alone:
+/// burrow could not say who has the key.
+fn boundTo(v: cbor.Value) error{ Invalid, Unacceptable }!*const [32]u8 {
+    if (v != .map) return error.Invalid;
+    const jkt = v.get(323) orelse return error.Unacceptable;
+    if (jkt != .bytes or jkt.bytes.len != 32) return error.Invalid;
+    return jkt.bytes[0..32];
+}
+
+/// `catdpop` (§4.8.2): only its form. The window is for `evaluate`.
 fn dpopSettings(v: cbor.Value) Verdict!void {
     if (v != .map) return error.Invalid;
     for (v.map) |p| switch (p.key.int() orelse return error.Invalid) {
@@ -505,6 +530,7 @@ const Case = struct {
     asn: ?u64 = null,
     place: ?Place = null,
     now: i64 = 1_700_000_000,
+    scheme: dpop.Scheme = .other,
 
     fn run(c: *Case, pairs: []const V.Pair) !Outcome {
         const a = c.arena.allocator();
@@ -520,6 +546,8 @@ const Case = struct {
             .now = c.now,
             .issuer = "https://portal.example.com",
             .audience = &.{ "cdn.example.com", "burrow" },
+            .token = "token",
+            .scheme = c.scheme,
         });
     }
 
@@ -531,6 +559,7 @@ const Case = struct {
             .accept => .yes,
             .unacceptable => |l| if (l == claim) .no else return error.OtherClaim,
             .invalid => |l| if (l == claim) .invalid else return error.OtherClaim,
+            .unproven => return error.Unproven,
             .not_claims => return error.NotClaims,
         };
         if (is != want) {
@@ -576,11 +605,42 @@ test "who, when and how: iss, aud, exp, nbf, iat, cti, catv, catm" {
     try c.expect(.no, .catm, .{ .array = &.{str("get")} });
     try c.expect(.invalid, .catm, .{ .array = &.{} });
     try c.expect(.invalid, .catm, str("GET"));
-    // Bound to a key: refused until a proof can be asked for.
-    try c.expect(.no, .cnf, .{ .map = &.{pair(int(323), .{ .bytes = &@as([32]u8, @splat('k')) })} });
+    try c.expect(.no, .cnf, .{ .map = &.{pair(int(3), .{ .bytes = "id" })} });
+    try c.expect(.invalid, .cnf, .{ .map = &.{pair(int(323), .{ .bytes = "short" })} });
+    try c.expect(.invalid, .cnf, .{ .map = &.{pair(int(323), str("0123456789abcdef0123456789abcdef"))} });
+    try c.expect(.invalid, .cnf, str("key"));
     try c.expect(.yes, .catdpop, .{ .map = &.{ pair(int(0), int(60)), pair(int(1), int(7)), pair(int(9), str("?")) } });
     try c.expect(.no, .catdpop, .{ .map = &.{pair(int(-1), .{ .array = &.{int(9)} })} });
     try c.expect(.invalid, .catdpop, .{ .map = &.{pair(int(-1), .{ .array = &.{int(0)} })} });
+}
+
+test "bound to a key: cnf, and the window of catdpop" {
+    const cose = @import("cose.zig");
+    var c: Case = .{};
+    defer c.arena.deinit();
+    const a = c.arena.allocator();
+    var why: []const u8 = "";
+    const key: cose.Key = try .fromPrivatePem(.es256, cose.testdata.es256_private, &why);
+    defer key.deinit();
+    const jkt = (try dpop.Public.of(a, key)).thumbprint();
+    const cnf = pair(int(8), .{ .map = &.{ pair(int(3), .{ .bytes = "id" }), pair(int(323), .{ .bytes = &jkt }) } });
+    const other = pair(int(8), .{ .map = &.{pair(int(323), .{ .bytes = &@as([32]u8, @splat('k')) })} });
+    try testing.expectEqual(dpop.Why.missing, (try c.run(&.{cnf})).unproven);
+    const proof = try dpop.prove(a, key, .{ .jti = "1", .htm = "GET", .htu = "https://cdn.example.com/vod/a/index.m3u8", .iat = c.now - 50, .token = "token" });
+    c.fields = &.{.{ .name = "DPoP", .value = proof }};
+    try testing.expect(try c.run(&.{cnf}) == .accept);
+    try testing.expectEqual(dpop.Why.key, (try c.run(&.{other})).unproven);
+    for ([_]struct { i64, bool }{ .{ 49, false }, .{ 50, true }, .{ 3600, true } }) |x| {
+        const got = try c.run(&.{ cnf, pair(int(321), .{ .map = &.{pair(int(0), int(x[0]))} }) });
+        if (x[1]) try testing.expect(got == .accept) else try testing.expectEqual(dpop.Why.time, got.unproven);
+    }
+    // By its scheme, a token is bound or is not.
+    c.scheme = .dpop;
+    try testing.expect(try c.run(&.{cnf}) == .accept);
+    try testing.expectEqual(dpop.Why.unbound, (try c.run(&.{})).unproven);
+    c.scheme = .bearer;
+    try testing.expectEqual(dpop.Why.bearer, (try c.run(&.{cnf})).unproven);
+    try testing.expect(try c.run(&.{}) == .accept);
 }
 
 test "networks: catnip" {

@@ -13,10 +13,12 @@ pub const cose = @import("cose.zig");
 pub const ere = @import("ere.zig");
 pub const claims = @import("claims.zig");
 pub const locate = @import("locate.zig");
+pub const dpop = @import("dpop.zig");
 pub const commands = @import("sign.zig");
 
 test {
     _ = locate;
+    _ = dpop;
     _ = commands;
     _ = cbor;
     _ = cose;
@@ -40,6 +42,9 @@ pub const File = struct {
     name: []const u8 = "CAT",
     /// The cookie they come in; "": none is looked at.
     cookie: []const u8 = "",
+    /// Whether `Authorization: Bearer` and `Authorization: DPoP` have
+    /// tokens. If not, they are passed to the parent like any field.
+    authorization: bool = false,
 
     pub const Issuer = struct {
         /// What its tokens have as `iss`, if they have one.
@@ -75,6 +80,8 @@ pub const Reason = enum {
     /// A claim is not true of the request, or is not well formed.
     cat_claim,
     cat_invalid_claim,
+    /// It is bound to a key (§4.8.1), and has no good proof (`dpop.Why`).
+    cat_proof,
     /// The path has dot segments: what a token is held against would not
     /// be what is asked for.
     cat_path,
@@ -87,9 +94,11 @@ pub const Result = union(enum) {
     pub const Denied = struct {
         why: Reason,
         claim: ?claims.Claim = null,
+        proof: ?dpop.Why = null,
 
-        /// For the log: `cat_claim.exp`.
+        /// For the log: `cat_claim.exp`, `cat_proof.time`.
         pub fn text(d: Denied, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+            if (d.proof) |p| return std.fmt.allocPrint(arena, "{t}.{t}", .{ d.why, p });
             const claim = d.claim orelse return @tagName(d.why);
             return std.fmt.allocPrint(arena, "{t}.{s}", .{ d.why, try claimName(arena, claim) });
         }
@@ -105,7 +114,32 @@ pub const Admission = struct {
     result: Result,
     url: []const u8,
     fields: []const http.Field,
+    /// For a 401: what `WWW-Authenticate` says. Null: a 403, as no token a
+    /// client could send that way would do.
+    challenge: ?[]const u8 = null,
 };
+
+/// RFC 9449 §7.1 and §7.2: both schemes, and what was wrong with the one
+/// used; with neither if no token came.
+fn challenge(arena: std.mem.Allocator, d: Result.Denied, scheme: dpop.Scheme) error{OutOfMemory}!?[]const u8 {
+    if (d.why == .cat_path) return null;
+    const invalid = " error=\"invalid_token\"";
+    var bearer: []const u8 = "";
+    var bound: []const u8 = "";
+    if (d.why != .cat_missing) {
+        if (scheme != .dpop) bearer = invalid;
+        if (scheme != .bearer) bound = invalid ++ ",";
+        if (d.proof) |p| switch (p) {
+            // The token, not the proof.
+            .bearer, .unbound, .key => {},
+            else => {
+                bearer = "";
+                bound = " error=\"invalid_dpop_proof\",";
+            },
+        };
+    }
+    return try std.fmt.allocPrint(arena, "Bearer{s}, DPoP{s} algs=\"{s}\"", .{ bearer, bound, dpop.algorithms });
+}
 
 pub const Request = struct {
     /// As the client asked; for `check`, the tokens cut out of it.
@@ -114,6 +148,10 @@ pub const Request = struct {
     fields: []const http.Field,
     ip: remap.Ip,
     now: i64,
+    /// For `check`: the URL with its tokens, and how the one it is given
+    /// came.
+    sent: ?[]const u8 = null,
+    scheme: dpop.Scheme = .other,
 };
 
 pub const Cat = struct {
@@ -175,7 +213,7 @@ pub const Cat = struct {
             .keys = keys.items,
             .asn_db = asn_db,
             .geo_db = try openDb(arena, "geo_db", f.geo_db, why),
-            .where = .{ .field = f.field, .name = f.name, .cookie = f.cookie },
+            .where = .{ .field = f.field, .name = f.name, .cookie = f.cookie, .authorization = f.authorization },
             .said = said,
         };
     }
@@ -198,13 +236,23 @@ pub const Cat = struct {
         const found = try locate.find(arena, r.url, r.fields, c.where);
         var bare = r.*;
         bare.url = found.url;
+        if (found.url.ptr != r.url.ptr) bare.sent = r.url;
         var result = deny(.cat_missing);
         for (found.tokens, 0..) |token, i| {
-            const one = try c.check(arena, token, &bare);
+            bare.scheme = token.scheme;
+            const one = try c.check(arena, token.text, &bare);
             if (i == 0 or one == .accept) result = one;
             if (one == .accept) break;
         }
-        return .{ .result = result, .url = found.url, .fields = found.fields };
+        return .{
+            .result = result,
+            .url = found.url,
+            .fields = found.fields,
+            .challenge = switch (result) {
+                .accept => null,
+                .deny => |d| if (!c.where.authorization) null else try challenge(arena, d, if (found.tokens.len == 0) .other else found.tokens[0].scheme),
+            },
+        };
     }
 
     /// Whether `token`, in base64url, lets `r` through.
@@ -230,6 +278,10 @@ pub const Cat = struct {
             error.OutOfMemory => error.OutOfMemory,
         };
         if (uri.had_dots) return deny(.cat_path);
+        const sent: ?claims.Uri = if (r.sent) |s| claims.Uri.parse(arena, s) catch |err| switch (err) {
+            error.BadUrl => null,
+            error.OutOfMemory => return error.OutOfMemory,
+        } else null;
         return switch (try claims.evaluate(arena, m.payload, &.{
             .uri = uri,
             .method = r.method,
@@ -240,6 +292,9 @@ pub const Cat = struct {
             .now = r.now,
             .issuer = key.iss,
             .audience = c.audience,
+            .sent = if (sent) |*s| s else null,
+            .token = token,
+            .scheme = r.scheme,
         })) {
             .accept => |a| accept: {
                 for (a.ignored) |claim| c.sayIgnored(key.iss, claim);
@@ -247,6 +302,7 @@ pub const Cat = struct {
             },
             .unacceptable => |claim| .{ .deny = .{ .why = .cat_claim, .claim = claim } },
             .invalid => |claim| .{ .deny = .{ .why = .cat_invalid_claim, .claim = claim } },
+            .unproven => |p| .{ .deny = .{ .why = .cat_proof, .proof = p } },
             .not_claims => deny(.cat_malformed),
         };
     }
@@ -554,13 +610,13 @@ test "where tokens come from, and the databases, in ZON and in JSON" {
     const db = try t.build(a, &.{.{ .addr = t.addr("192.0.2.0"), .prefix = 120, .entry = 0 }}, data.items, 24, 4);
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "any.mmdb", .data = db });
     for ([_]struct { config.Format, []const u8 }{
-        .{ .zon, ".{ .field = \"X-T\", .name = \"tok\", .cookie = \"c\", .asn_db = \"@any.mmdb\", .geo_db = \"@any.mmdb\", .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }" },
-        .{ .json, "{ \"field\": \"X-T\", \"name\": \"tok\", \"cookie\": \"c\", \"asn_db\": \"@any.mmdb\", \"geo_db\": \"@any.mmdb\", \"issuers\": [{ \"iss\": \"i\", \"keys\": [{ \"alg\": \"hs256\", \"secret_file\": \"@secret\" }] }] }" },
+        .{ .zon, ".{ .field = \"X-T\", .name = \"tok\", .cookie = \"c\", .authorization = true, .asn_db = \"@any.mmdb\", .geo_db = \"@any.mmdb\", .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }" },
+        .{ .json, "{ \"field\": \"X-T\", \"name\": \"tok\", \"cookie\": \"c\", \"authorization\": true, \"asn_db\": \"@any.mmdb\", \"geo_db\": \"@any.mmdb\", \"issuers\": [{ \"iss\": \"i\", \"keys\": [{ \"alg\": \"hs256\", \"secret_file\": \"@secret\" }] }] }" },
     }) |x| {
         var why: []const u8 = "";
         var c = try f.parse(x[0], x[1], &why);
         defer c.deinit();
-        try testing.expectEqualDeep(locate.Where{ .field = "X-T", .name = "tok", .cookie = "c" }, c.where);
+        try testing.expectEqualDeep(locate.Where{ .field = "X-T", .name = "tok", .cookie = "c", .authorization = true }, c.where);
         try testing.expect(c.asn_db != null and c.geo_db != null);
     }
 }
@@ -609,6 +665,47 @@ test "several tokens: one that is good is enough, and none is in the request aft
     try testing.expectEqualStrings("cat_claim.exp", try got.result.deny.text(a));
     try testing.expectEqualStrings("https://h.test/a", got.url);
     try testing.expectEqual(0, got.fields.len);
+}
+
+test "a 401's challenge" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var why: []const u8 = "";
+    const issuers = ".issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }";
+    var on = try f.parse(.zon, ".{ .authorization = true, " ++ issuers, &why);
+    defer on.deinit();
+    var off = try f.parse(.zon, ".{ " ++ issuers, &why);
+    defer off.deinit();
+    const algs = " algs=\"ES256 PS256\"";
+    const expired = try testToken(a, "\xa1\x04\x01"); // exp: 1
+    const bound = try testToken(a, "\xa1\x08\xa1\x19\x01\x43\x58\x20" ++ "0123456789abcdef0123456789abcdef");
+    const free = try testToken(a, "\xa0");
+    for ([_]struct { []const u8, []const u8, []const u8, ?[]const u8 }{
+        .{ "", "", "cat_missing", "Bearer, DPoP" ++ algs },
+        .{ "Bearer ", expired, "cat_claim.exp", "Bearer error=\"invalid_token\", DPoP" ++ algs },
+        .{ "DPoP ", expired, "cat_claim.exp", "Bearer, DPoP error=\"invalid_token\"," ++ algs },
+        .{ "DPoP ", bound, "cat_proof.missing", "Bearer, DPoP error=\"invalid_dpop_proof\"," ++ algs },
+        .{ "DPoP ", free, "cat_proof.unbound", "Bearer, DPoP error=\"invalid_token\"," ++ algs },
+        .{ "Bearer ", bound, "cat_proof.bearer", "Bearer error=\"invalid_token\", DPoP" ++ algs },
+        .{ "Bearer ", free, "", null },
+    }) |x| {
+        const line = try std.mem.concat(a, u8, &.{ x[0], x[1] });
+        const r: Request = .{ .url = "https://h.test/a", .method = "GET", .fields = if (line.len == 0) &.{} else &.{.{ .name = "Authorization", .value = line }}, .ip = try .parse("192.0.2.7"), .now = 5 };
+        const got = try on.admit(a, &r);
+        if (x[3]) |want| {
+            try testing.expectEqualStrings(x[2], try got.result.deny.text(a));
+            try testing.expectEqualStrings(want, got.challenge.?);
+        } else try testing.expect(got.result == .accept and got.challenge == null);
+        // Where the field is not for burrow, there is no token in it.
+        const passed = try off.admit(a, &r);
+        try testing.expectEqualStrings("cat_missing", try passed.result.deny.text(a));
+        try testing.expectEqual(null, passed.challenge);
+        try testing.expectEqual(r.fields.len, passed.fields.len);
+    }
+    // A path no token is good for.
+    const dots: Request = .{ .url = "https://h.test/a/../b", .method = "GET", .fields = &.{.{ .name = "Authorization", .value = try std.mem.concat(a, u8, &.{ "Bearer ", free }) }}, .ip = try .parse("192.0.2.7"), .now = 5 };
+    try testing.expectEqual(null, (try on.admit(a, &dots)).challenge);
 }
 
 test markPrivate {

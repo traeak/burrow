@@ -1,4 +1,5 @@
-//! `burrow -sign-cat`: makes a Common Access Token (docs/cat.md).
+//! `burrow -sign-cat`: makes a Common Access Token; `-sign-dpop` and
+//! `-dpop-jkt`: a client's side of one bound to its key (docs/cat.md).
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,6 +10,7 @@ const cat = @import("cat.zig");
 const cbor = cat.cbor;
 const cose = cat.cose;
 const claims = cat.claims;
+const dpop = cat.dpop;
 const fatal = cli.fatal;
 const Value = cbor.Value;
 
@@ -49,6 +51,15 @@ pub fn signCat(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void
             try b.networks.append(arena, try network(arena, v) orelse fatal("bad network '{s}': an address, / and its bits: at most 24 for IPv4 and 56 for IPv6", .{v}));
         } else if (std.mem.eql(u8, a, "-asn")) {
             try b.networks.append(arena, .{ .uint = std.fmt.parseInt(u32, v, 10) catch fatal("bad AS number '{s}'", .{v}) });
+        } else if (std.mem.eql(u8, a, "-jkt")) {
+            const jkt = try arena.create([32]u8);
+            const d = std.base64.url_safe_no_pad.Decoder;
+            if ((d.calcSizeForSlice(v) catch 0) != 32) fatal("bad thumbprint '{s}': 32 bytes in base64url", .{v});
+            d.decode(jkt, v) catch fatal("bad thumbprint '{s}': 32 bytes in base64url", .{v});
+            try b.add(.cnf, .{ .map = try arena.dupe(Value.Pair, &.{.{ .key = .{ .uint = 323 }, .value = .{ .bytes = jkt } }}) });
+        } else if (std.mem.eql(u8, a, "-dpop-window")) {
+            const seconds: Value = .{ .uint = std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}) };
+            try b.add(.catdpop, .{ .map = try arena.dupe(Value.Pair, &.{.{ .key = .{ .uint = 0 }, .value = seconds }}) });
         } else if (std.mem.eql(u8, a, "-country")) {
             try b.countries.append(arena, .{ .text = v });
         } else fatal("unknown argument '{s}'; see burrow -h", .{a});
@@ -66,6 +77,59 @@ pub fn signCat(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void
     const payload = try b.payload();
     if (try badClaim(arena, payload)) |c| fatal("burrow would not take the token: its {t} is not valid", .{c});
     cli.output(io, try std.mem.concat(arena, u8, &.{ try token(arena, key, kid, payload), "\n" }));
+}
+
+/// `burrow -dpop-jkt`: the thumbprint of a client's key, for `-jkt`.
+pub fn dpopJkt(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    if (args.len != 1) fatal("-dpop-jkt needs a key file; see burrow -h", .{});
+    const key = clientKey(arena, io, args[0]);
+    defer key.deinit();
+    const public = dpop.Public.of(arena, key) catch |err| fatal("'{s}': {s}", .{ args[0], @errorName(err) });
+    var text: [43]u8 = undefined;
+    cli.output(io, try std.mem.concat(arena, u8, &.{ std.base64.url_safe_no_pad.Encoder.encode(&text, &public.thumbprint()), "\n" }));
+}
+
+/// `burrow -sign-dpop`: a proof for one request, on stdout.
+pub fn signDpop(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    if (args.len == 0) fatal("-sign-dpop needs a key file; see burrow -h", .{});
+    var id: [12]u8 = undefined;
+    io.randomSecure(&id) catch |err| fatal("no random bytes: {s}", .{@errorName(err)});
+    var id_text: [16]u8 = undefined;
+    var c: dpop.Claims = .{
+        .jti = std.base64.url_safe_no_pad.Encoder.encode(&id_text, &id),
+        .htm = "GET",
+        .htu = "",
+        .iat = Io.Clock.real.now(io).toSeconds(),
+    };
+    var i: usize = 1;
+    while (i < args.len) : (i += 2) {
+        const a = args[i];
+        if (i + 1 == args.len) fatal("unknown argument '{s}', or it needs a value; see burrow -h", .{a});
+        const v = args[i + 1];
+        if (std.mem.eql(u8, a, "-url")) {
+            c.htu = v[0 .. std.mem.indexOfAny(u8, v, "?#") orelse v.len];
+        } else if (std.mem.eql(u8, a, "-method")) {
+            c.htm = v;
+        } else if (std.mem.eql(u8, a, "-token")) {
+            c.token = v;
+        } else if (std.mem.eql(u8, a, "-at")) {
+            c.iat = std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v});
+        } else fatal("unknown argument '{s}'; see burrow -h", .{a});
+    }
+    if (c.htu.len == 0) fatal("-sign-dpop needs a -url; see burrow -h", .{});
+    const key = clientKey(arena, io, args[0]);
+    defer key.deinit();
+    const proof = dpop.prove(arena, key, c) catch |err| fatal("'{s}': {s}", .{ args[0], @errorName(err) });
+    cli.output(io, try std.mem.concat(arena, u8, &.{ proof, "\n" }));
+}
+
+/// The private key in PEM at `path`, of either kind.
+fn clientKey(arena: std.mem.Allocator, io: Io, path: []const u8) cose.Key {
+    const pem = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| fatal("'{s}': {s}", .{ path, @errorName(err) });
+    var why: []const u8 = "";
+    return cose.Key.fromPrivatePem(.es256, pem, &why) catch
+        cose.Key.fromPrivatePem(.ps256, pem, &why) catch
+        fatal("'{s}': not a private key in PEM, on P-256 or RSA of 2048 to 8192 bits", .{path});
 }
 
 /// The text of a token of `payload`.

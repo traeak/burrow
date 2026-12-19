@@ -14,12 +14,18 @@ const EVP_PKEY_CTX = opaque {};
 const EVP_MD_CTX = opaque {};
 const EVP_MD = opaque {};
 const BIO = opaque {};
+const BIGNUM = opaque {};
 extern fn BIO_new_mem_buf(buf: [*]const u8, len: c_int) ?*BIO;
 extern fn BIO_free(bio: *BIO) c_int;
 extern fn PEM_read_bio_PUBKEY(bio: *BIO, x: ?*?*EVP_PKEY, cb: ?*const anyopaque, u: ?*anyopaque) ?*EVP_PKEY;
 extern fn PEM_read_bio_PrivateKey(bio: *BIO, x: ?*?*EVP_PKEY, cb: ?*const anyopaque, u: ?*anyopaque) ?*EVP_PKEY;
 extern fn EVP_DigestSignInit(ctx: *EVP_MD_CTX, pctx: ?*?*EVP_PKEY_CTX, md: *const EVP_MD, e: ?*anyopaque, key: *EVP_PKEY) c_int;
 extern fn EVP_DigestSign(ctx: *EVP_MD_CTX, sig: ?[*]u8, sig_len: *usize, data: [*]const u8, len: usize) c_int;
+extern fn d2i_PUBKEY(a: ?*?*EVP_PKEY, in: *[*]const u8, len: c_long) ?*EVP_PKEY;
+extern fn EVP_PKEY_get_bn_param(key: *const EVP_PKEY, name: [*:0]const u8, bn: *?*BIGNUM) c_int;
+extern fn BN_num_bits(bn: *const BIGNUM) c_int;
+extern fn BN_bn2binpad(bn: *const BIGNUM, to: [*]u8, len: c_int) c_int;
+extern fn BN_free(bn: *BIGNUM) void;
 extern fn EVP_PKEY_free(key: *EVP_PKEY) void;
 extern fn EVP_PKEY_is_a(key: *const EVP_PKEY, name: [*:0]const u8) c_int;
 extern fn EVP_PKEY_get_bits(key: *const EVP_PKEY) c_int;
@@ -75,7 +81,19 @@ pub const Key = union(Algorithm) {
         defer ERR_clear_error();
         const bio = BIO_new_mem_buf(pem.ptr, std.math.cast(c_int, pem.len) orelse return error.InvalidKey) orelse return error.InvalidKey;
         defer _ = BIO_free(bio);
-        const key = reader(bio, null, null, null) orelse return error.InvalidKey;
+        return checked(alg, reader(bio, null, null, null) orelse return error.InvalidKey, why);
+    }
+
+    /// A public key in DER.
+    pub fn fromDer(alg: Algorithm, der: []const u8) error{InvalidKey}!Key {
+        defer ERR_clear_error();
+        var at = der.ptr;
+        var why: []const u8 = "";
+        return checked(alg, d2i_PUBKEY(null, &at, as.i64(der.len)) orelse return error.InvalidKey, &why);
+    }
+
+    /// `key`, if it is one for `alg`; else it is freed.
+    fn checked(alg: Algorithm, key: *EVP_PKEY, why: *[]const u8) error{InvalidKey}!Key {
         errdefer EVP_PKEY_free(key);
         switch (alg) {
             .es256 => {
@@ -101,6 +119,57 @@ pub const Key = union(Algorithm) {
                 return error.InvalidKey;
             },
         }
+    }
+
+    /// Whether `sig` is its signature of `text`: for ES256, r and s, 32
+    /// bytes each (RFC 9053 §2.1, RFC 7518 §3.4).
+    pub fn verify(k: Key, sig: []const u8, text: []const u8) bool {
+        switch (k) {
+            .hs256 => |secret| {
+                const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+                if (sig.len != Hmac.mac_length) return false;
+                var want: [Hmac.mac_length]u8 = undefined;
+                Hmac.create(&want, text, secret);
+                return std.crypto.timing_safe.eql([Hmac.mac_length]u8, sig[0..Hmac.mac_length].*, want);
+            },
+            .es256 => |pkey| {
+                // OpenSSL takes them as DER.
+                if (sig.len != 64) return false;
+                var buf: [72]u8 = undefined;
+                return publicVerify(pkey, derSignature(&buf, sig[0..64]), text, false);
+            },
+            .ps256 => |pkey| return publicVerify(pkey, sig, text, true),
+        }
+    }
+
+    /// What `verify` takes; `k` is a private key, or a secret.
+    pub fn sign(k: Key, arena: Allocator, text: []const u8) error{ OutOfMemory, SigningFailed }![]const u8 {
+        switch (k) {
+            .hs256 => |secret| {
+                const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+                const out = try arena.create([Hmac.mac_length]u8);
+                Hmac.create(out, text, secret);
+                return out;
+            },
+            .es256 => |pkey| return rawSignature(arena, try privateSign(arena, pkey, text, false)),
+            .ps256 => |pkey| return privateSign(arena, pkey, text, true),
+        }
+    }
+
+    /// One of the numbers a public key is made of, by OpenSSL's name for
+    /// it, in `least` bytes or as many as it takes.
+    pub fn number(k: Key, arena: Allocator, name: [*:0]const u8, least: usize) error{ OutOfMemory, InvalidKey }![]const u8 {
+        defer ERR_clear_error();
+        const pkey = switch (k) {
+            .es256, .ps256 => |p| p,
+            .hs256 => return error.InvalidKey,
+        };
+        var bn: ?*BIGNUM = null;
+        if (EVP_PKEY_get_bn_param(pkey, name, &bn) != 1) return error.InvalidKey;
+        defer BN_free(bn.?);
+        const out = try arena.alloc(u8, @max(least, as.usize(@divFloor(BN_num_bits(bn.?) + 7, 8))));
+        if (BN_bn2binpad(bn.?, out.ptr, as.c_int(out.len)) < 0) return error.InvalidKey;
+        return out;
     }
 
     pub fn deinit(k: Key) void {
@@ -133,24 +202,7 @@ pub const Message = struct {
     pub fn verify(m: *const Message, arena: Allocator, key: Key) error{OutOfMemory}!bool {
         if (m.alg) |alg| if (alg != std.meta.activeTag(key).number()) return false;
         if (m.kind) |kind| if ((kind == .mac0) != (key == .hs256)) return false;
-        const text = try signedText(arena, key, m.protected, m.payload);
-        switch (key) {
-            .hs256 => |secret| {
-                const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-                if (m.signature.len != Hmac.mac_length) return false;
-                var want: [Hmac.mac_length]u8 = undefined;
-                Hmac.create(&want, text, secret);
-                return std.crypto.timing_safe.eql([Hmac.mac_length]u8, m.signature[0..Hmac.mac_length].*, want);
-            },
-            .es256 => |pkey| {
-                // RFC 9053 §2.1: r and s, 32 bytes each; OpenSSL takes
-                // them as DER.
-                if (m.signature.len != 64) return false;
-                var buf: [72]u8 = undefined;
-                return publicVerify(pkey, derSignature(&buf, m.signature[0..64]), text, false);
-            },
-            .ps256 => |pkey| return publicVerify(pkey, m.signature, text, true),
-        }
+        return key.verify(m.signature, try signedText(arena, key, m.protected, m.payload));
     }
 };
 
@@ -174,16 +226,7 @@ pub fn sign(arena: Allocator, key: Key, kid: []const u8, payload: []const u8) er
     var protected: std.ArrayList(u8) = .empty;
     try cbor.encode(arena, &protected, .{ .map = if (kid.len == 0) &.{alg} else &.{ alg, id } });
     const text = try signedText(arena, key, protected.items, payload);
-    const signature = switch (key) {
-        .hs256 => |secret| mac: {
-            const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-            const out = try arena.create([Hmac.mac_length]u8);
-            Hmac.create(out, text, secret);
-            break :mac out;
-        },
-        .es256 => |pkey| try rawSignature(arena, try privateSign(arena, pkey, text, false)),
-        .ps256 => |pkey| try privateSign(arena, pkey, text, true),
-    };
+    const signature = try key.sign(arena, text);
     var out: std.ArrayList(u8) = .empty;
     try cbor.encode(arena, &out, .{ .tag = .{ .number = if (key == .hs256) 17 else 18, .value = &.{ .array = &.{
         .{ .bytes = protected.items },

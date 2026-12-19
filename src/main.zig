@@ -16,6 +16,9 @@ const usage =
     \\       burrow -sign-cat KEY_FILE -alg es256|ps256|hs256 [-kid ID] [-iss ISS]
     \\                          [-for SECONDS | -expires TIME] [-host HOST]
     \\                          [-path PREFIX] [more: docs/cat.md]
+    \\       burrow -sign-dpop KEY_FILE -url URL [-method METHOD] [-token TOKEN]
+    \\                          [-at TIME]
+    \\       burrow -dpop-jkt KEY_FILE
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
@@ -46,6 +49,10 @@ const usage =
     \\-sign-cat prints a Common Access Token (docs/cat.md) signed with the
     \\private key in KEY_FILE (in PEM; for hs256, the secret in base64), good
     \\for SECONDS (300) or until TIME, and only for what the options say.
+    \\
+    \\-sign-dpop prints a DPoP proof (RFC 9449) of one request, signed with
+    \\a client's private key; -dpop-jkt prints that key's thumbprint, which
+    \\`-sign-cat -jkt` binds a token to.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -127,6 +134,8 @@ pub fn main(init: std.process.Init) !void {
     if (1 < args.len and std.mem.eql(u8, args[1], "-sign-url")) return burrow.url_sig.commands.signUrls(arena, io, args[2..]);
     if (1 < args.len and std.mem.eql(u8, args[1], "-new-url-keys")) return burrow.url_sig.commands.newUrlKeys(arena, io);
     if (1 < args.len and std.mem.eql(u8, args[1], "-sign-cat")) return burrow.cat.commands.signCat(arena, io, args[2..]);
+    if (1 < args.len and std.mem.eql(u8, args[1], "-sign-dpop")) return burrow.cat.commands.signDpop(arena, io, args[2..]);
+    if (1 < args.len and std.mem.eql(u8, args[1], "-dpop-jkt")) return burrow.cat.commands.dpopJkt(arena, io, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
     var i: usize = 1;

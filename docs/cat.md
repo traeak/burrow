@@ -1,4 +1,4 @@
-# Common Access Tokens (steps 1 and 2 built)
+# Common Access Tokens (steps 1 to 3 built)
 
 A Common Access Token (CAT, CTA-5007-B) says what its bearer may ask for:
 until when, which URLs, from which networks. An issuer signs it, and a
@@ -29,6 +29,7 @@ A rule's `cat` names a file, ZON or JSON, as `url_sig` does:
     .asn_db = "GeoLite2-ASN.mmdb", // for tokens that name AS numbers
     .geo_db = "GeoLite2-City.mmdb", // and for those that name countries
     .cookie = "CAT", // also in this cookie; left out, in none
+    .authorization = true, // also in Authorization: Bearer and DPoP
     // .field = "CTA-Common-Access-Token", .name = "CAT" are the defaults
 }
 ```
@@ -44,17 +45,23 @@ the cache is looked at. Tokens are taken from:
   looked at (§4.4).
 - the path and the query: `/a;CAT=TOKEN/b.ts`, `/a/b.ts?CAT=TOKEN`.
 - the cookie the file names.
+- `Authorization: Bearer TOKEN` and `Authorization: DPoP TOKEN`, if the
+  file says `.authorization = true`. If not, the field is passed to the
+  parent like any other, and `Basic` always is. Responses to requests with
+  a token there are stored and shared like the rest: burrow checks every
+  request, so RFC 9111 §3.5's reason not to does not apply.
 
 Of several, one good token is enough; 8 are processed, of 8192 bytes
-together. Without a good one the answer is 403. §4.4 allows 401, but a
-401 must say how to authenticate (RFC 9110 §15.5.2), and no scheme burrow
-knows yet would do; with step 3 `Bearer` and `DPoP` will.
+together. Without a good one the answer is 403; or, with
+`.authorization`, 401 and a `WWW-Authenticate` that says what was wrong
+(RFC 9449 §7.1): a 401 must name a way to authenticate (RFC 9110
+§15.5.2).
 
 The access log's `refused` says why, with the claim:
 `cat_missing`, `cat_malformed`, `cat_unsupported`, `cat_key` (no such
 key), `cat_signature`, `cat_claim.exp` (the request is not what the claim
 allows), `cat_invalid_claim.catu` (the claim itself is wrong),
-`cat_path`. Of several tokens it is about the first. Tokens are never
+`cat_path`, `cat_proof.time` ([below](#tokens-bound-to-a-key)). Of several tokens it is about the first. Tokens are never
 logged.
 
 `burrow -sign-cat` makes tokens:
@@ -77,11 +84,45 @@ burrow -sign-cat portal.key -alg es256 -kid 2026-12 \
 | `-method` | `catm`. |
 | `-net`, `-asn` | `catnip`: `192.0.2.0/24`, or an AS number. |
 | `-country` | `catgeoiso3166`: `US`, or a region, `US-CO`. |
+| `-jkt`, `-dpop-window` | `cnf`, `catdpop`: the key it is bound to, and how old a proof may be, in seconds. |
 | `-host`, `-path` | `catu`: the host, and what the path begins with. |
 | `-sub` | Who it is for. |
 
 The file is a rule's, so its keys are tied to what the rule serves, as
 §4.10.2 requires: a key for one customer opens nothing of another's.
+
+### Tokens bound to a key
+
+A token with `cnf` is good only with a DPoP proof (RFC 9449): a `DPoP`
+field, signed for this one request with the key the token names. A token
+that leaks is then no use to who finds it. A player sends both:
+
+```sh
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out client.key
+token=$(burrow -sign-cat portal.key -alg es256 -kid 2026-12 -jkt "$(burrow -dpop-jkt client.key)")
+url=https://www.example.com/vod/1.ts
+curl -H "Authorization: DPoP $token" \
+    -H "DPoP: $(burrow -sign-dpop client.key -url "$url" -token "$token")" "$url"
+```
+
+`-sign-dpop` also takes `-method` and `-at TIME`. What is refused, as the
+log has it:
+
+| `cat_proof.` | |
+|---|---|
+| `missing`, `several`, `malformed` | Not one proof, well formed (§4.3). |
+| `unsupported` | Not signed with ES256 or PS256. |
+| `key`, `signature` | Not by the key the token is bound to. |
+| `method`, `url`, `token` | Of another request. `token`: `ath`, which a token in `Authorization: DPoP` must have, and any other may. |
+| `time` | Older than the token's `catdpop` window, or than 60 seconds if it has none; or over 30 seconds ahead of burrow's clock. |
+| `bearer`, `unbound` | A bound token sent as `Bearer`, or one not bound sent as `DPoP`. |
+
+A proof can be sent again, for the same method, URL and token, until its
+window is over: burrow keeps no list of those used, which the document
+leaves to it (§4.8.2.3), and gives out no nonces. `ath` is of the token as it
+was sent, with its padding if it has any. The URL is the one
+burrow was asked for. Behind a proxy that ends TLS, that is `http`, and
+proofs for `https` fail.
 
 ## What is decided
 
@@ -132,8 +173,7 @@ The file is a rule's, so its keys are tied to what the rule serves, as
 1. **The token itself** (built: src/plugins/cat/), without HTTP: a CBOR reader, COSE
    signatures, the key file, and the claims `iss`, `aud`, `exp`, `nbf`, `cti`, `catv`,
    `catnip`, `catu`, `catm`, `cath`, `sub`, `iat`. Unit tests, against
-   RFC 8392's examples and tokens signed by other software. A token with
-   `cnf` is refused until step 3.
+   RFC 8392's examples and tokens signed by other software.
 2. **On requests** (built; checked by tools/check-cat.sh): `.cat` in a rule; tokens in the
    `CTA-Common-Access-Token` field, in the query and in the path
    (`CAT=`), cookies if configured; the access log; `private`;
@@ -141,7 +181,7 @@ The file is a rule's, so its keys are tied to what the rule serves, as
    `catgeoiso3166` (countries): optional, but ignored it would open
    everywhere what an issuer meant for one country, and burrow reads the
    database already.
-3. **DPoP** (`cnf`, `catdpop`; RFC 9449): a token bound to a key its client
+3. **DPoP** (built) (`cnf`, `catdpop`; RFC 9449): a token bound to a key its client
    must prove it has. Required by the document. `Authorization` too.
 4. **Cost**: measure a hit with a token beside one without. A signature
    check is tens of microseconds, many times a memory hit. If it shows,

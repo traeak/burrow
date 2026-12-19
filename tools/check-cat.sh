@@ -6,6 +6,10 @@
 #    without `cat`.
 #  - Tokens in the field, the query, the path and a cookie share one stored
 #    response, and the parent sees none of them. Control: without `cat`.
+#  - A token bound to a key: only with that key's proof of this request.
+#    Controls: a token that is not bound; a proof that is left out.
+#  - `Authorization`, where the file says it is for burrow, and 401s with
+#    a challenge. Control: a file that does not, where the parent gets it.
 #  - Every response says `private`: a miss, a hit, a 304, ranges, a HEAD,
 #    a POST, a 403, over HTTP/2, and when a rules file takes Cache-Control
 #    away. Control: without `cat`.
@@ -44,8 +48,9 @@ class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def answer(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        log.write("%s %s token=%s cookie=%s\n" % (self.command, self.path,
-            self.headers.get("CTA-Common-Access-Token"), self.headers.get("Cookie")))
+        log.write("%s %s token=%s cookie=%s auth=%s proof=%s\n" % (self.command, self.path,
+            *(str(self.headers.get(f)).replace(" ", "_") for f in
+              ("CTA-Common-Access-Token", "Cookie", "Authorization", "DPoP"))))
         self.send_response(200)
         self.send_header("Cache-Control", "max-age=600")
         self.send_header("ETag", '"1"')
@@ -86,7 +91,7 @@ cat > "$T/cat.zon" <<ZON
 ZON
 cat > "$T/cat.json" <<JSON
 { "issuers": [{ "iss": "portal", "keys": [{ "kid": "r", "alg": "ps256", "public_key_file": "$T/rsa.pub" }] }],
-  "name": "tok", "field": "X-Tok" }
+  "name": "tok", "field": "X-Tok", "authorization": true }
 JSON
 cat > "$T/rules.zig" <<'ZIG'
 const burrow = @import("burrow");
@@ -143,6 +148,7 @@ refused() { # the reason in the log line of the last `get`
 # --- let in, or not ------------------------------------------------------
 u=http://vod.test/a/b.ts
 t=$(sign -host vod.test -path /a/)
+t2=$(sign)
 expect "no token" "$(get "$u")" 403
 expect "its reason" "$(refused)" cat_missing
 expect "a 403 says" "$(cc)" "private"
@@ -157,12 +163,12 @@ expect "by a shared secret" "$(get "$u?CAT=$("$burrow" -sign-cat "$T/secret" -al
 expect "a bad one and a good one" "$(get "$u?CAT=x&CAT=$t")" 200
 expect "in the field, and another in the query" "$(get -H "CTA-Common-Access-Token: $t" "$u?CAT=$(sign)")" 200
 expect "fetches for them all" "$(fetches /vod/)" 1
-expect "what the parent was sent" "$(grep /vod/ "$T/origin.log")" "GET /vod/a/b.ts token=None cookie=None"
+expect "what the parent was sent" "$(grep /vod/ "$T/origin.log")" "GET /vod/a/b.ts token=None cookie=None auth=None proof=None"
 for where in "CTA-Common-Access-Token: $t" "Cookie: x=1; cat=$t"; do
     n=$(fetches /vod/a/new)
     expect "a miss with it in ${where%%:*}" "$(get -H "$where" "http://vod.test/a/new$n")" 200
 done
-expect "what the parent was sent for those" "$(grep -o '/vod/a/new.*' "$T/origin.log" | tr '\n' ' ')" "/vod/a/new0 token=None cookie=None /vod/a/new1 token=None cookie=x=1 "
+expect "what the parent was sent for those" "$(grep -o '/vod/a/new.*' "$T/origin.log" | tr '\n' ' ')" "/vod/a/new0 token=None cookie=None auth=None proof=None /vod/a/new1 token=None cookie=x=1 auth=None proof=None "
 expect "no token, with the response stored" "$(get "$u")" 403
 expect "a bad one in the field, a good one in the query" "$(get -H "CTA-Common-Access-Token: x" "$u?CAT=$t")" 403
 expect "expired" "$(get "$u?CAT=$(sign -expires 1000)")" 403
@@ -216,15 +222,67 @@ expect "control: without cat" "$(get "http://openruled.test/") $(cc)" "200 "
 r=$("$burrow" -sign-cat "$T/rsa.key" -alg ps256 -kid r -iss portal)
 expect "JSON: another name" "$(get "http://json.test/a?tok=$r&x=1")" 200
 expect "JSON: another field" "$(get -H "X-Tok: $r" "http://json.test/a?x=1")" 200
-expect "JSON: what the parent was sent" "$(grep -o '/json/.*' "$T/origin.log")" "/json/a?x=1 token=None cookie=None"
+expect "JSON: what the parent was sent" "$(grep -o '/json/a.*' "$T/origin.log")" "/json/a?x=1 token=None cookie=None auth=None proof=None"
+
+# --- bound to a key ------------------------------------------------------
+openssl genpkey -quiet -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$T/client.key"
+jkt=$("$burrow" -dpop-jkt "$T/client.key")
+bound=$(sign -jkt "$jkt")
+prove() { "$burrow" -sign-dpop "$T/client.key" "$@"; }
+d=http://vod.test/d/1
+expect "bound, with a proof" "$(get -H "DPoP: $(prove -url "$d")" "$d?CAT=$bound")" 200
+expect "bound, without" "$(get "$d?CAT=$bound")" 403
+expect "its reason" "$(refused)" cat_proof.missing
+expect "control: not bound, without" "$(get "$d?CAT=$t2")" 200
+expect "a proof by another key" "$(get -H "DPoP: $("$burrow" -sign-dpop "$T/rsa.key" -url "$d")" "$d?CAT=$bound")" 403
+expect "its reason" "$(refused)" cat_proof.key
+p=$(prove -url "$d")
+changed=$(echo "$p" | sed -e 's/\.A\([^.]*\)$/.#\1/' -e 's/\.[^.#]\([^.]*\)$/.A\1/' -e 's/\.#/.B/')
+expect "control: a proof" "$(get -H "DPoP: $p" "$d?CAT=$bound")" 200
+expect "its signature changed" "$(get -H "DPoP: $changed" "$d?CAT=$bound")" 403
+expect "its reason" "$(refused)" cat_proof.signature
+expect "a proof for another URL" "$(get -H "DPoP: $(prove -url "$d")" "${d}0?CAT=$bound")" 403
+expect "its reason" "$(refused)" cat_proof.url
+expect "for another method" "$(get -H "DPoP: $(prove -url "$d" -method POST)" "$d?CAT=$bound")" 403
+expect "its reason" "$(refused)" cat_proof.method
+expect "a proof two minutes old" "$(get -H "DPoP: $(prove -url "$d" -at $(($(date +%s) - 120)))" "$d?CAT=$bound")" 403
+expect "its reason" "$(refused)" cat_proof.time
+expect "where the token allows it" "$(get -H "DPoP: $(prove -url "$d" -at $(($(date +%s) - 120)))" "$d?CAT=$(sign -jkt "$jkt" -dpop-window 300)")" 200
+expect "with the token in the path" "$(get -H "DPoP: $(prove -url "http://vod.test/d;CAT=$bound/1")" "http://vod.test/d;CAT=$bound/1")" 200
+expect "over HTTP/2" "$(get --http2-prior-knowledge -H "DPoP: $(prove -url "$d")" "$d?CAT=$bound")" 200
+expect "what the parent was sent" "$(grep -o '/vod/d/.*' "$T/origin.log")" "/vod/d/1 token=None cookie=None auth=None proof=None"
+
+# --- Authorization -------------------------------------------------------
+www() { tr -d '\r' < "$T/head" | sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: //p'; } # of the last `get`
+algs='algs="ES256 PS256"'
+j=http://json.test/auth
+rb=$("$burrow" -sign-cat "$T/rsa.key" -alg ps256 -kid r -iss portal -jkt "$jkt")
+expect "Bearer" "$(get -H "Authorization: Bearer $r" "$j")" 200
+expect "DPoP" "$(get -H "Authorization: DPoP $rb" -H "DPoP: $(prove -url "$j" -token "$rb")" "$j")" 200
+expect "what the parent was sent" "$(grep -o '/json/auth.*' "$T/origin.log")" "/json/auth token=None cookie=None auth=None proof=None"
+expect "no token" "$(get "$j") $(www)" "401 Bearer, DPoP $algs"
+expect "a 401 says" "$(cc)" "private"
+expect "no token, only Basic" "$(get -H "Authorization: Basic dTpw" "$j") $(www)" "401 Bearer, DPoP $algs"
+expect "a bad one" "$(get -H "Authorization: Bearer x" "$j") $(www)" "401 Bearer error=\"invalid_token\", DPoP $algs"
+expect "DPoP, a proof not of the token" "$(get -H "Authorization: DPoP $rb" -H "DPoP: $(prove -url "$j")" "$j") $(www)" "401 Bearer, DPoP error=\"invalid_dpop_proof\", $algs"
+expect "its reason" "$(refused)" cat_proof.token
+expect "bound, sent as Bearer" "$(get -H "Authorization: Bearer $rb" -H "DPoP: $(prove -url "$j" -token "$rb")" "$j")" 401
+expect "its reason" "$(refused)" cat_proof.bearer
+expect "not bound, sent as DPoP" "$(get -H "Authorization: DPoP $r" -H "DPoP: $(prove -url "$j" -token "$r")" "$j")" 401
+expect "its reason" "$(refused)" cat_proof.unbound
+expect "Basic beside a token" "$(get -H "Authorization: Basic dTpw" "$j/basic?tok=$r")" 200
+expect "is the parent's" "$(grep -o '/json/auth/basic.*' "$T/origin.log")" "/json/auth/basic token=None cookie=None auth=Basic_dTpw proof=None"
+expect "control: where it is not for burrow" "$(get -H "Authorization: Bearer $t" "$u") $(www)" "403 "
+get -H "Authorization: Bearer opaque" "http://vod.test/d/2?CAT=$t2" > /dev/null
+expect "control: what the parent was sent" "$(grep -o '/vod/d/2.*' "$T/origin.log")" "/vod/d/2 token=None cookie=None auth=Bearer_opaque proof=None"
 
 # Tokens are still good once logged, so none is: let in or not.
 get "http://vod.test/b?CAT=$t" > /dev/null
-expect "tokens logged" "$(grep -v ' rule=open ' "$T/access.log" | grep -c "$t\|$r" || true)" 0
+expect "tokens logged" "$(grep -v ' rule=open ' "$T/access.log" | grep -c "$t\|$r\|$bound\|$rb" || true)" 0
 expect "control: without cat" "$([ "$(grep ' rule=open ' "$T/access.log" | grep -c "$t" || true)" -lt 1 ] && echo none || echo some)" some
 
 # Logged as any query is, so after the count above.
-expect "JSON: CAT is nothing there" "$(get "http://json.test/a?CAT=$r")" 403
+expect "JSON: CAT is nothing there" "$(get "http://json.test/a?CAT=$r")" 401
 
 # --- reload --------------------------------------------------------------
 reload() { # waits for TEXT in the log, after what it has

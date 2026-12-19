@@ -1921,9 +1921,14 @@ const Request = struct {
             // Cut from the path, it must leave a URL of the same rule.
             .accept => if (r.g.rules.find(a.url) == rule) return true else @tagName(cat.Reason.cat_path),
         };
-        // Not the 401 §4.4 would allow: that must have a challenge (RFC
-        // 9110 §15.5.2), and no scheme burrow takes yet could answer it.
-        try r.sendError(403);
+        // §4.4 allows a 401, which must have a challenge (RFC 9110
+        // §15.5.2): there is one where `Authorization` is for burrow.
+        if (a.challenge) |c401| {
+            try r.sendOwn(401, &.{
+                .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                .{ .name = "WWW-Authenticate", .value = c401 },
+            }, "Unauthorized");
+        } else try r.sendError(403);
         return false;
     }
 
