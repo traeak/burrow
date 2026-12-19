@@ -12,7 +12,8 @@ const Field = http.Field;
 const rfc = @import("rfc.zig");
 const remap = @import("remap.zig");
 const target_mod = @import("target.zig");
-const url_sig = @import("url_sig.zig");
+const url_sig = @import("plugins/url_sig/url_sig.zig");
+const cat = @import("plugins/cat/cat.zig");
 const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
@@ -595,8 +596,10 @@ const Request = struct {
     log_parent_us: ?u64 = null,
     log_attempts: u32 = 0,
     log_range: ?stats.RangeResult = null,
-    /// Why its URL's signature was refused.
-    log_refused: ?url_sig.Reason = null,
+    /// Why its URL's signature, or its token, was refused.
+    log_refused: ?[]const u8 = null,
+    /// Its rule takes tokens: every response says `private`.
+    private: bool = false,
     keep_alive: bool,
     responded: bool = false,
     /// Set by a rules file's `setDebug`: the access log line goes to
@@ -661,7 +664,7 @@ const Request = struct {
             .status = if (r.responded) r.status_sent else 0,
             .result = @tagName(r.result),
             .rule = if (r.rule) |rule| rule.name else null,
-            .refused = if (r.log_refused) |why| @tagName(why) else null,
+            .refused = r.log_refused,
             .parent = r.log_parent,
             .parent_status = r.log_parent_status,
             .attempts = r.log_attempts,
@@ -704,6 +707,7 @@ const Request = struct {
         r.rule_set = g.rule_sets[g.ruleIndex(rule)];
         // Before the cache: a stored response is for signed URLs too.
         if (g.url_sigs[g.ruleIndex(rule)]) |*sig| if (!try r.signed(rule, sig, client_ip)) return;
+        if (g.cats[g.ruleIndex(rule)]) |*c| if (!try r.admitted(rule, c, client_ip)) return;
         r.mapped = .{ .suffix = r.from_uri[rule.from.len..] };
         var cache_key: ?[]const u8 = null;
         if (r.rule_set.has(.remap)) {
@@ -1619,7 +1623,7 @@ const Request = struct {
         r.status_sent = head.status;
         const st = head.status;
         if (st == 304 or st == 204 or (st >= 100 and st < 200)) {
-            try r.ex.respondNoBody(st, head.reason, head.headers, r.keepAlive());
+            try r.ex.respondNoBody(st, head.reason, try r.outgoing(head.headers), r.keepAlive());
             return null;
         }
         if (got.stream == null) {
@@ -1628,7 +1632,7 @@ const Request = struct {
                 return null;
             }
             // Read whole already (a bodiless or failed answer).
-            var bw = try r.ex.respondStreaming(st, head.reason, head.headers, got.body.len, r.keepAlive());
+            var bw = try r.ex.respondStreaming(st, head.reason, try r.outgoing(head.headers), got.body.len, r.keepAlive());
             try r.writeContent(&bw, .{ .memory = got.body }, .{ .start = 0, .end = got.body.len });
             r.armWrite();
             try bw.end();
@@ -1637,7 +1641,7 @@ const Request = struct {
         // Without a length, an HTTP/1.0 client knows the end by the close
         // (it has no chunked coding).
         if (length == null and r.ex.endsByClose()) r.keep_alive = false;
-        return try r.ex.respondStreaming(st, head.reason, head.headers, length, r.keepAlive());
+        return try r.ex.respondStreaming(st, head.reason, try r.outgoing(head.headers), length, r.keepAlive());
     }
 
     /// How `fetchFromParents` sends the request.
@@ -1887,7 +1891,7 @@ const Request = struct {
             },
             .deny => |why| why,
         };
-        r.log_refused = why;
+        r.log_refused = @tagName(why);
         if (sig.file.error_url.len == 0) {
             // RFC 9110 §15.5.4.
             try r.sendError(403);
@@ -1900,6 +1904,33 @@ const Request = struct {
             .{ .name = "Cache-Control", .value = "no-store" },
         }, "");
         return false;
+    }
+
+    /// Whether a token lets the request through (docs/cat.md): then it
+    /// goes on without its tokens. False: the client has its answer.
+    fn admitted(r: *Request, rule: *const remap.Rule, c: *const cat.Cat, client_ip: remap.Ip) !bool {
+        r.private = true;
+        const a = try c.admit(r.arena, &.{ .url = r.from_uri, .method = r.method, .fields = r.fields, .ip = client_ip, .now = r.now });
+        // Also one refused is logged without: it may be good elsewhere.
+        const origin = r.from_uri.len - r.target.len;
+        r.from_uri = a.url;
+        r.target = if (origin < a.url.len) a.url[origin..] else "/";
+        r.fields = a.fields;
+        r.log_refused = switch (a.result) {
+            .deny => |d| try d.text(r.arena),
+            // Cut from the path, it must leave a URL of the same rule.
+            .accept => if (r.g.rules.find(a.url) == rule) return true else @tagName(cat.Reason.cat_path),
+        };
+        // Not the 401 §4.4 would allow: that must have a challenge (RFC
+        // 9110 §15.5.2), and no scheme burrow takes yet could answer it.
+        try r.sendError(403);
+        return false;
+    }
+
+    /// The fields that go out: what a token let through is `private`,
+    /// whatever made the response and whatever rules did to it.
+    fn outgoing(r: *Request, headers: []const std.http.Header) ![]const std.http.Header {
+        return if (r.private) cat.markPrivate(r.arena, headers) else headers;
     }
 
     /// The engine's view of this request, with the client request, which
@@ -2185,7 +2216,7 @@ const Request = struct {
     fn respondWhole(r: *Request, head: Head, body: []const u8) !void {
         r.responded = true;
         r.status_sent = head.status;
-        try r.ex.respond(head.status, head.reason, head.headers, body, r.keepAlive());
+        try r.ex.respond(head.status, head.reason, try r.outgoing(head.headers), body, r.keepAlive());
     }
 
     // Responding.
@@ -2246,7 +2277,7 @@ const Request = struct {
         }
         r.responded = true;
         r.status_sent = 304;
-        try r.ex.respondNoBody(304, head.reason, head.headers, r.keepAlive());
+        try r.ex.respondNoBody(304, head.reason, try r.outgoing(head.headers), r.keepAlive());
         return true;
     }
 
@@ -2289,7 +2320,7 @@ const Request = struct {
             if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
             r.responded = true;
             r.status_sent = s.code;
-            return r.ex.respondNoBody(s.code, head.reason, head.headers, r.keepAlive());
+            return r.ex.respondNoBody(s.code, head.reason, try r.outgoing(head.headers), r.keepAlive());
         }
         const size = content.size();
         const plan = try rfc.rangePlan(r.arena, r.method, r.fields, s, size);
@@ -2303,7 +2334,7 @@ const Request = struct {
                 if (head.body) |b| return r.respondWhole(head, b);
                 r.responded = true;
                 r.status_sent = head.status;
-                var bw = try r.ex.respondStreaming(head.status, head.reason, head.headers, size, r.keepAlive());
+                var bw = try r.ex.respondStreaming(head.status, head.reason, try r.outgoing(head.headers), size, r.keepAlive());
                 try r.writeContent(&bw, content, .{ .start = 0, .end = size });
                 r.armWrite();
                 try bw.end();
@@ -2330,7 +2361,7 @@ const Request = struct {
                     r.noteRange(.single);
                     r.responded = true;
                     r.status_sent = 206;
-                    var bw = try r.ex.respondStreaming(206, head.reason, head.headers, ranges[0].len(), r.keepAlive());
+                    var bw = try r.ex.respondStreaming(206, head.reason, try r.outgoing(head.headers), ranges[0].len(), r.keepAlive());
                     try r.writeContent(&bw, content, ranges[0]);
                     r.armWrite();
                     return bw.end();
@@ -2366,7 +2397,7 @@ const Request = struct {
                 var out: std.ArrayList(std.http.Header) = .empty;
                 for (head.headers) |hd| if (!std.ascii.eqlIgnoreCase(hd.name, "Content-Type")) try out.append(r.arena, hd);
                 try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
-                var bw = try r.ex.respondStreaming(206, head.reason, out.items, total, r.keepAlive());
+                var bw = try r.ex.respondStreaming(206, head.reason, try r.outgoing(out.items), total, r.keepAlive());
                 for (ranges, part_heads) |range, ph| {
                     r.armWrite();
                     try bw.writer().writeAll(ph);

@@ -3,11 +3,11 @@
 //! is not trusted to be sensible (§4.10): what matching costs is limited.
 
 const std = @import("std");
-const as = @import("../as.zig");
+const as = @import("../../as.zig");
 const cbor = @import("cbor.zig");
 const ere = @import("ere.zig");
-const http = @import("../http.zig");
-const remap = @import("../remap.zig");
+const http = @import("../../http.zig");
+const remap = @import("../../remap.zig");
 const regex = @import("rules").regex;
 const Allocator = std.mem.Allocator;
 
@@ -26,9 +26,29 @@ pub const Claim = enum(i64) {
     catu = 312,
     catm = 313,
     cath = 315,
+    catgeoiso3166 = 316,
     catdpop = 321,
+    // Not supported: here for their names.
+    geohash = 282,
+    catreplay = 308,
+    catpor = 309,
+    catalpn = 314,
+    catgeocoord = 317,
+    catgeoalt = 318,
+    cattpk = 319,
+    catifdata = 320,
+    catif = 322,
+    catr = 323,
     /// Any other: ignored (§4.3.1.5).
     _,
+};
+
+/// Where an address is: ISO 3166-1's code of the country, and ISO
+/// 3166-2's of what it is in there, without the country's, the largest
+/// first.
+pub const Place = struct {
+    country: []const u8,
+    regions: [2]?[]const u8 = @splat(null),
 };
 
 pub const Request = struct {
@@ -38,6 +58,8 @@ pub const Request = struct {
     ip: remap.Ip,
     /// The AS its address is in, if that is known.
     asn: ?u64 = null,
+    /// Where it is, if that is known.
+    place: ?Place = null,
     /// Seconds since 1970.
     now: i64,
     /// Whose key signed the token.
@@ -138,7 +160,8 @@ fn one(arena: Allocator, claim: Claim, v: cbor.Value, r: *const Request, regexes
         // burrow can ask for that proof, no one has given it.
         .cnf => return if (v == .map) error.Unacceptable else error.Invalid,
         .catdpop => try dpopSettings(v),
-        _ => return false,
+        .catgeoiso3166 => try country(v, r.place),
+        .geohash, .catreplay, .catpor, .catalpn, .catgeocoord, .catgeoalt, .cattpk, .catifdata, .catif, .catr, _ => return false,
     }
     return true;
 }
@@ -151,6 +174,52 @@ fn date(v: cbor.Value) error{Invalid}!f64 {
         .float => |f| f,
         else => error.Invalid,
     };
+}
+
+/// `catgeoiso3166` (§4.6.14). A client burrow cannot place is in none
+/// of those listed.
+fn country(v: cbor.Value, place: ?Place) Verdict!void {
+    if (v != .array or v.array.len == 0) return error.Invalid;
+    var found = false;
+    for (v.array) |c| {
+        if (c != .text) return error.Invalid;
+        const code = c.text;
+        if (code.len < 2 or !isCountry(code[0..2])) return error.Invalid;
+        const region = if (code.len == 2) null else region: {
+            // ISO 3166-2: one to three letters or digits.
+            if (code[2] != '-' or code.len < 4 or 6 < code.len) return error.Invalid;
+            for (code[3..]) |x| if (!std.ascii.isUpper(x) and !std.ascii.isDigit(x)) return error.Invalid;
+            break :region code[3..];
+        };
+        const at = place orelse continue;
+        if (!std.mem.eql(u8, at.country, code[0..2])) continue;
+        if (region) |want| {
+            for (at.regions) |have| if (have) |h| if (std.mem.eql(u8, h, want)) {
+                found = true;
+            };
+        } else found = true;
+    }
+    if (!found) return error.Unacceptable;
+}
+
+/// ISO 3166-1's, and XK, which is how MaxMind has Kosovo.
+const countries =
+    "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ " ++
+    "BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR " ++
+    "CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR " ++
+    "GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU " ++
+    "ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ " ++
+    "LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ " ++
+    "MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF " ++
+    "PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI " ++
+    "SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR " ++
+    "TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW " ++
+    "XK ";
+
+fn isCountry(code: *const [2]u8) bool {
+    var i: usize = 0;
+    while (i < countries.len) : (i += 3) if (std.mem.eql(u8, countries[i..][0..2], code)) return true;
+    return false;
 }
 
 /// `catnip` (§4.6.9).
@@ -434,6 +503,7 @@ const Case = struct {
     fields: []const http.Field = &.{},
     ip: []const u8 = "192.0.2.7",
     asn: ?u64 = null,
+    place: ?Place = null,
     now: i64 = 1_700_000_000,
 
     fn run(c: *Case, pairs: []const V.Pair) !Outcome {
@@ -446,6 +516,7 @@ const Case = struct {
             .fields = c.fields,
             .ip = try .parse(c.ip),
             .asn = c.asn,
+            .place = c.place,
             .now = c.now,
             .issuer = "https://portal.example.com",
             .audience = &.{ "cdn.example.com", "burrow" },
@@ -556,6 +627,30 @@ test "networks: catnip" {
     }) |bad| try c.expect(.invalid, .catnip, .{ .array = &.{ net6, bad } });
     try c.expect(.invalid, .catnip, .{ .array = &.{} });
     try c.expect(.invalid, .catnip, net6);
+}
+
+test "countries and regions: catgeoiso3166" {
+    var c: Case = .{};
+    defer c.arena.deinit();
+    const us: V = .{ .array = &.{ str("CA"), str("US") } };
+    const colorado: V = .{ .array = &.{ str("CA-BC"), str("US-CO") } };
+    // Not known where: in neither.
+    try c.expect(.no, .catgeoiso3166, us);
+    c.place = .{ .country = "US", .regions = .{ "CO", null } };
+    try c.expect(.yes, .catgeoiso3166, us);
+    try c.expect(.yes, .catgeoiso3166, colorado);
+    c.place = .{ .country = "US" };
+    try c.expect(.yes, .catgeoiso3166, us);
+    try c.expect(.no, .catgeoiso3166, colorado);
+    c.place = .{ .country = "GB", .regions = .{ "ENG", "WBK" } };
+    try c.expect(.no, .catgeoiso3166, us);
+    try c.expect(.yes, .catgeoiso3166, .{ .array = &.{str("GB-WBK")} });
+    // The region of another country.
+    try c.expect(.no, .catgeoiso3166, .{ .array = &.{str("US-ENG")} });
+    for ([_]V{ str("XX"), str("gb"), str("GB-"), str("GBENG"), str("GB-eng"), str("GB-ENGL"), str("G"), str(""), int(44) }) |bad|
+        try c.expect(.invalid, .catgeoiso3166, .{ .array = &.{ str("GB"), bad } });
+    try c.expect(.invalid, .catgeoiso3166, .{ .array = &.{} });
+    try c.expect(.invalid, .catgeoiso3166, str("GB"));
 }
 
 test "URLs: catu" {

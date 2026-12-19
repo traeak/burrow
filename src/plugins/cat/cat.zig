@@ -3,16 +3,21 @@
 //! token lets a request through.
 
 const std = @import("std");
-const config = @import("config.zig");
-const http = @import("http.zig");
-const remap = @import("remap.zig");
-const mmdb = @import("mmdb.zig");
-pub const cbor = @import("cat/cbor.zig");
-pub const cose = @import("cat/cose.zig");
-pub const ere = @import("cat/ere.zig");
-pub const claims = @import("cat/claims.zig");
+const config = @import("../../config.zig");
+const http = @import("../../http.zig");
+const remap = @import("../../remap.zig");
+const mmdb = @import("../../mmdb.zig");
+const rfc = @import("../../rfc.zig");
+pub const cbor = @import("cbor.zig");
+pub const cose = @import("cose.zig");
+pub const ere = @import("ere.zig");
+pub const claims = @import("claims.zig");
+pub const locate = @import("locate.zig");
+pub const commands = @import("sign.zig");
 
 test {
+    _ = locate;
+    _ = commands;
     _ = cbor;
     _ = cose;
     _ = ere;
@@ -26,6 +31,15 @@ pub const File = struct {
     audience: []const []const u8 = &.{},
     /// A MaxMind ASN database, for tokens that name AS numbers.
     asn_db: []const u8 = "",
+    /// A MaxMind City or Country database, for tokens that name countries;
+    /// regions take a City one.
+    geo_db: []const u8 = "",
+    /// The request field tokens come in.
+    field: []const u8 = locate.standard_field,
+    /// The parameter they come in, in the query or the path.
+    name: []const u8 = "CAT",
+    /// The cookie they come in; "": none is looked at.
+    cookie: []const u8 = "",
 
     pub const Issuer = struct {
         /// What its tokens have as `iss`, if they have one.
@@ -45,12 +59,13 @@ pub const File = struct {
 };
 
 /// A token longer than this is refused; one of 4096 must not be (§4.3.1.1).
-pub const max_token_len = 8192;
+pub const max_token_len = locate.max_len;
 /// Keys of one file: a token with no key id is tried with each.
 const max_keys = 32;
 
 /// Why a token does not let a request through; its name is logged.
 pub const Reason = enum {
+    cat_missing,
     /// Not a token, or not one burrow takes.
     cat_malformed,
     cat_unsupported,
@@ -69,11 +84,31 @@ pub const Result = union(enum) {
     accept: claims.Outcome.Accepted,
     deny: Denied,
 
-    pub const Denied = struct { why: Reason, claim: ?claims.Claim = null };
+    pub const Denied = struct {
+        why: Reason,
+        claim: ?claims.Claim = null,
+
+        /// For the log: `cat_claim.exp`.
+        pub fn text(d: Denied, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+            const claim = d.claim orelse return @tagName(d.why);
+            return std.fmt.allocPrint(arena, "{t}.{s}", .{ d.why, try claimName(arena, claim) });
+        }
+    };
+};
+
+fn claimName(arena: std.mem.Allocator, claim: claims.Claim) error{OutOfMemory}![]const u8 {
+    return std.enums.tagName(claims.Claim, claim) orelse std.fmt.allocPrint(arena, "{d}", .{@backingInt(claim)});
+}
+
+/// Whether a request is let through, and the request without its tokens.
+pub const Admission = struct {
+    result: Result,
+    url: []const u8,
+    fields: []const http.Field,
 };
 
 pub const Request = struct {
-    /// As the client asked, the token cut out of it.
+    /// As the client asked; for `check`, the tokens cut out of it.
     url: []const u8,
     method: []const u8,
     fields: []const http.Field,
@@ -85,6 +120,10 @@ pub const Cat = struct {
     audience: []const []const u8,
     keys: []const Key,
     asn_db: ?mmdb.Db = null,
+    geo_db: ?mmdb.Db = null,
+    where: locate.Where = .{},
+    /// Claims ignored and said so in the log, each once; 0: room for one.
+    said: ?*[16]std.atomic.Value(i64) = null,
 
     pub const Key = struct { iss: []const u8, kid: []const u8, key: cose.Key };
 
@@ -122,14 +161,50 @@ pub const Cat = struct {
             }
         }
         if (keys.items.len == 0) return fail(arena, why, "no issuers", .{});
-        const db: ?mmdb.Db = if (f.asn_db.len == 0) null else mmdb.Db.open(try arena.dupeSentinel(u8, f.asn_db, 0)) catch |err|
-            return fail(arena, why, "asn_db '{s}': {s}", .{ f.asn_db, @errorName(err) });
-        return .{ .audience = f.audience, .keys = keys.items, .asn_db = db };
+        for ([_][2][]const u8{ .{ "field", f.field }, .{ "name", f.name }, .{ "cookie", f.cookie } }) |n| {
+            for (n[1]) |x| if (!std.ascii.isAlphanumeric(x) and std.mem.indexOfScalar(u8, "-._~", x) == null)
+                return fail(arena, why, "{s} may have letters, digits, -, ., _ and ~", .{n[0]});
+            if (n[1].len == 0 and n[0].ptr != "cookie".ptr) return fail(arena, why, "{s} is empty", .{n[0]});
+        }
+        const said = try arena.create([16]std.atomic.Value(i64));
+        @memset(said, .init(0));
+        var asn_db = try openDb(arena, "asn_db", f.asn_db, why);
+        errdefer if (asn_db) |*db| db.close();
+        return .{
+            .audience = f.audience,
+            .keys = keys.items,
+            .asn_db = asn_db,
+            .geo_db = try openDb(arena, "geo_db", f.geo_db, why),
+            .where = .{ .field = f.field, .name = f.name, .cookie = f.cookie },
+            .said = said,
+        };
+    }
+
+    fn openDb(arena: std.mem.Allocator, key: []const u8, path: []const u8, why: *[]const u8) LoadError!?mmdb.Db {
+        if (path.len == 0) return null;
+        return mmdb.Db.open(try arena.dupeSentinel(u8, path, 0)) catch |err|
+            fail(arena, why, "{s} '{s}': {s}", .{ key, path, @errorName(err) });
     }
 
     pub fn deinit(c: *Cat) void {
         for (c.keys) |k| k.key.deinit();
         if (c.asn_db) |*db| db.close();
+        if (c.geo_db) |*db| db.close();
+    }
+
+    /// Whether one of the tokens `r` has lets it through (§4.4); if none
+    /// does, why the first did not.
+    pub fn admit(c: *const Cat, arena: std.mem.Allocator, r: *const Request) error{OutOfMemory}!Admission {
+        const found = try locate.find(arena, r.url, r.fields, c.where);
+        var bare = r.*;
+        bare.url = found.url;
+        var result = deny(.cat_missing);
+        for (found.tokens, 0..) |token, i| {
+            const one = try c.check(arena, token, &bare);
+            if (i == 0 or one == .accept) result = one;
+            if (one == .accept) break;
+        }
+        return .{ .result = result, .url = found.url, .fields = found.fields };
     }
 
     /// Whether `token`, in base64url, lets `r` through.
@@ -161,14 +236,40 @@ pub const Cat = struct {
             .fields = r.fields,
             .ip = r.ip,
             .asn = c.asn(r.ip),
+            .place = c.place(r.ip),
             .now = r.now,
             .issuer = key.iss,
             .audience = c.audience,
         })) {
-            .accept => |a| .{ .accept = a },
+            .accept => |a| accept: {
+                for (a.ignored) |claim| c.sayIgnored(key.iss, claim);
+                break :accept .{ .accept = a };
+            },
             .unacceptable => |claim| .{ .deny = .{ .why = .cat_claim, .claim = claim } },
             .invalid => |claim| .{ .deny = .{ .why = .cat_invalid_claim, .claim = claim } },
             .not_claims => deny(.cat_malformed),
+        };
+    }
+
+    /// An issuer should know that a claim of its tokens does nothing here.
+    fn sayIgnored(c: *const Cat, iss: []const u8, claim: i64) void {
+        const said = c.said orelse return;
+        for (said) |*slot| {
+            const was = slot.cmpxchgStrong(0, claim, .monotonic, .monotonic) orelse {
+                var buf: [32]u8 = undefined;
+                const name = std.enums.tagName(claims.Claim, @fromBackingInt(claim)) orelse std.fmt.bufPrint(&buf, "no name known", .{}) catch "";
+                return std.debug.print("burrow: cat: tokens of {s} have claim {d} ({s}), which burrow does not support and ignores\n", .{ iss, claim, name });
+            };
+            if (was == claim) return;
+        }
+    }
+
+    fn place(c: *const Cat, ip: remap.Ip) ?claims.Place {
+        const db = &(c.geo_db orelse return null);
+        const at = db.lookup(ip.bytes) orelse return null;
+        return .{
+            .country = db.text(at, &.{ "country", "iso_code" }) orelse db.text(at, &.{"country_code"}) orelse return null,
+            .regions = .{ db.text(at, &.{ "subdivisions", "0", "iso_code" }), db.text(at, &.{ "subdivisions", "1", "iso_code" }) },
         };
     }
 
@@ -194,15 +295,47 @@ fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8, why: *[]const u8
     };
 }
 
+/// The secret in the file at `path`, in base64.
+pub fn readSecret(arena: std.mem.Allocator, io: std.Io, path: []const u8, why: *[]const u8) Cat.LoadError![]const u8 {
+    const text = std.mem.trim(u8, try read(arena, io, path, why), " \t\r\n");
+    const secret = try decode(arena, text) orelse return fail(arena, why, "'{s}' is not base64", .{path});
+    // RFC 2104 §3: shorter than the hash "would decrease the security
+    // strength".
+    if (secret.len < 32) return fail(arena, why, "'{s}': a secret of at least 32 bytes", .{path});
+    return secret;
+}
+
+/// `headers`, with Cache-Control saying `private` (§4.3.1.5.1): a response
+/// let out by a token is not for a shared cache further on to give to
+/// those without one. CDN-Cache-Control too, if there is one, since to a
+/// CDN it goes before Cache-Control (RFC 9213 §2.2).
+pub fn markPrivate(arena: std.mem.Allocator, headers: []const std.http.Header) error{OutOfMemory}![]const std.http.Header {
+    var out: std.ArrayList(std.http.Header) = try .initCapacity(arena, headers.len + 1);
+    out.appendSliceAssumeCapacity(headers);
+    for ([_][]const u8{ "Cache-Control", "CDN-Cache-Control" }, 0..) |name, i| {
+        var first: ?*std.http.Header = null;
+        var is = false;
+        for (out.items) |*h| if (std.ascii.eqlIgnoreCase(h.name, name)) {
+            if (first == null) first = h;
+            const cc = try rfc.parseCacheControl(arena, &.{.{ .name = "Cache-Control", .value = h.value }});
+            // `private="field"` is of that field alone (RFC 9111 §5.2.2.7).
+            for (cc.entries) |e| if (std.ascii.eqlIgnoreCase(e.name, "private") and e.value == null) {
+                is = true;
+            };
+        };
+        if (is) continue;
+        if (first) |h| {
+            const had = std.mem.trim(u8, h.value, " ,");
+            h.value = if (had.len == 0) "private" else try std.mem.concat(arena, u8, &.{ had, ", private" });
+        } else if (i == 0) out.appendAssumeCapacity(.{ .name = name, .value = "private" });
+    }
+    return out.items;
+}
+
 fn loadKey(arena: std.mem.Allocator, io: std.Io, k: File.KeyFile, why: *[]const u8) Cat.LoadError!cose.Key {
     if (k.alg == .hs256) {
         if (k.secret_file.len == 0 or k.public_key_file.len != 0) return fail(arena, why, "hs256 takes a secret_file", .{});
-        const text = std.mem.trim(u8, try read(arena, io, k.secret_file, why), " \t\r\n");
-        const secret = try decode(arena, text) orelse return fail(arena, why, "'{s}' is not base64", .{k.secret_file});
-        // RFC 2104 §3: shorter than the hash "would decrease the security
-        // strength".
-        if (secret.len < 32) return fail(arena, why, "'{s}': a secret of at least 32 bytes", .{k.secret_file});
-        return .{ .hs256 = secret };
+        return .{ .hs256 = try readSecret(arena, io, k.secret_file, why) };
     }
     if (k.public_key_file.len == 0 or k.secret_file.len != 0) return fail(arena, why, "{t} takes a public_key_file", .{k.alg});
     var key_why: []const u8 = "";
@@ -377,6 +510,125 @@ test "an AS number, from the database the file names" {
     try testing.expectEqual(claims.Claim.catnip, (try without.check(a, token, &here)).deny.claim.?);
 }
 
+test "a country, from the database the file names" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const t = mmdb.testing;
+    // {"country": {"iso_code": "US"}, "subdivisions": [{"iso_code": "CO"}]}
+    var data: std.ArrayList(u8) = .empty;
+    try t.control(&data, a, 7, 2);
+    try t.string(&data, a, "country");
+    try t.control(&data, a, 7, 1);
+    try t.string(&data, a, "iso_code");
+    try t.string(&data, a, "US");
+    try t.string(&data, a, "subdivisions");
+    try t.control(&data, a, 11, 1);
+    try t.control(&data, a, 7, 1);
+    try t.string(&data, a, "iso_code");
+    try t.string(&data, a, "CO");
+    const db = try t.build(a, &.{.{ .addr = t.addr("192.0.2.0"), .prefix = 120, .entry = 0 }}, data.items, 24, 4);
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "geo.mmdb", .data = db });
+    var why: []const u8 = "";
+    var c = try f.parse(.zon, ".{ .geo_db = \"@geo.mmdb\", .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }", &why);
+    defer c.deinit();
+    const here: Request = .{ .url = "https://h.test/", .method = "GET", .fields = &.{}, .ip = try .parse("192.0.2.7"), .now = 0 };
+    var elsewhere = here;
+    elsewhere.ip = try .parse("198.51.100.1");
+    for ([_]struct { []const u8, bool }{ .{ "US", true }, .{ "US-CO", true }, .{ "US-CA", false }, .{ "DE", false } }) |x| {
+        var payload: std.ArrayList(u8) = .empty;
+        try cbor.encode(a, &payload, .{ .map = &.{.{ .key = .{ .uint = 316 }, .value = .{ .array = &.{.{ .text = x[0] }} } }} });
+        const token = try testToken(a, payload.items);
+        try testing.expectEqual(x[1], try c.check(a, token, &here) == .accept);
+        try testing.expect(try c.check(a, token, &elsewhere) == .deny);
+    }
+}
+
+test "where tokens come from, and the databases, in ZON and in JSON" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const t = mmdb.testing;
+    var data: std.ArrayList(u8) = .empty;
+    try t.control(&data, a, 7, 0);
+    const db = try t.build(a, &.{.{ .addr = t.addr("192.0.2.0"), .prefix = 120, .entry = 0 }}, data.items, 24, 4);
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "any.mmdb", .data = db });
+    for ([_]struct { config.Format, []const u8 }{
+        .{ .zon, ".{ .field = \"X-T\", .name = \"tok\", .cookie = \"c\", .asn_db = \"@any.mmdb\", .geo_db = \"@any.mmdb\", .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }" },
+        .{ .json, "{ \"field\": \"X-T\", \"name\": \"tok\", \"cookie\": \"c\", \"asn_db\": \"@any.mmdb\", \"geo_db\": \"@any.mmdb\", \"issuers\": [{ \"iss\": \"i\", \"keys\": [{ \"alg\": \"hs256\", \"secret_file\": \"@secret\" }] }] }" },
+    }) |x| {
+        var why: []const u8 = "";
+        var c = try f.parse(x[0], x[1], &why);
+        defer c.deinit();
+        try testing.expectEqualDeep(locate.Where{ .field = "X-T", .name = "tok", .cookie = "c" }, c.where);
+        try testing.expect(c.asn_db != null and c.geo_db != null);
+    }
+}
+
+test "several tokens: one that is good is enough, and none is in the request after" {
+    var f: Files = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var why: []const u8 = "";
+    var c = try f.parse(.zon, ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@secret\" }} }} }", &why);
+    defer c.deinit();
+    const good = try testToken(a, "\xa0");
+    const expired = try testToken(a, "\xa1\x04\x01"); // exp: 1
+    const unknown = try testToken(a, "\xa1\x19\x01\x1a\x61x"); // geohash
+    // Labels with no name, at the ends of what one can be.
+    const private_use = try testToken(a, "\xa1\x3a\x00\x01\x00\x00\x01"); // -65537
+    const largest = try testToken(a, "\xa1\x1b\x7f\xff\xff\xff\xff\xff\xff\xff\x01");
+    const least = try testToken(a, "\xa1\x3b\x7f\xff\xff\xff\xff\xff\xff\xff\x01");
+    const base: Request = .{ .url = "", .method = "GET", .fields = &.{}, .ip = try .parse("192.0.2.7"), .now = 5 };
+    const cases = [_]struct { []const []const u8, ?[]const u8 }{
+        .{ &.{}, "cat_missing" },
+        .{ &.{good}, null },
+        .{ &.{ "x", expired, good }, null },
+        .{ &.{unknown}, null },
+        .{ &.{private_use}, null },
+        .{ &.{largest}, null },
+        .{ &.{least}, null },
+        .{ &.{ expired, "x" }, "cat_claim.exp" },
+        .{ &.{ "x", expired }, "cat_malformed" },
+    };
+    for (cases) |x| {
+        var r = base;
+        var url: std.ArrayList(u8) = .empty;
+        try url.appendSlice(a, "https://h.test/a?b=1");
+        for (x[0]) |token| try url.print(a, "&CAT={s}", .{token});
+        r.url = url.items;
+        const got = try c.admit(a, &r);
+        try testing.expectEqualStrings("https://h.test/a?b=1", got.url);
+        if (x[1]) |want| try testing.expectEqualStrings(want, try got.result.deny.text(a)) else try testing.expect(got.result == .accept);
+    }
+    // In the field: what the URL has is not looked at.
+    var r = base;
+    r.url = try std.fmt.allocPrint(a, "https://h.test/a?CAT={s}", .{good});
+    r.fields = &.{.{ .name = "CTA-Common-Access-Token", .value = expired }};
+    const got = try c.admit(a, &r);
+    try testing.expectEqualStrings("cat_claim.exp", try got.result.deny.text(a));
+    try testing.expectEqualStrings("https://h.test/a", got.url);
+    try testing.expectEqual(0, got.fields.len);
+}
+
+test markPrivate {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const H = std.http.Header;
+    const cases = [_][2][]const H{
+        .{ &.{}, &.{.{ .name = "Cache-Control", .value = "private" }} },
+        .{ &.{.{ .name = "cache-control", .value = "max-age=60" }}, &.{.{ .name = "cache-control", .value = "max-age=60, private" }} },
+        .{ &.{.{ .name = "Cache-Control", .value = "Private, max-age=60" }}, &.{.{ .name = "Cache-Control", .value = "Private, max-age=60" }} },
+        .{ &.{.{ .name = "Cache-Control", .value = "" }}, &.{.{ .name = "Cache-Control", .value = "private" }} },
+        // Of one field alone, and the word in another's argument.
+        .{ &.{.{ .name = "Cache-Control", .value = "private=\"x, private\"" }}, &.{.{ .name = "Cache-Control", .value = "private=\"x, private\", private" }} },
+        .{ &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Cache-Control", .value = "private" } }, &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Cache-Control", .value = "private" } } },
+        .{ &.{.{ .name = "CDN-Cache-Control", .value = "max-age=9" }}, &.{ .{ .name = "CDN-Cache-Control", .value = "max-age=9, private" }, .{ .name = "Cache-Control", .value = "private" } } },
+    };
+    for (cases) |c| try testing.expectEqualDeep(c[1], try markPrivate(a, c[0]));
+}
+
 test "the cat file, ZON or JSON, and what is wrong with one" {
     var f: Files = try .init();
     defer f.deinit();
@@ -421,6 +673,9 @@ test "the cat file, ZON or JSON, and what is wrong with one" {
         .{ ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .hs256, .secret_file = \"@other\" }} }} }", "base64" },
         .{ ".{ .issuers = .{.{ .iss = \"i\", .keys = .{ .{ .kid = \"a\", .alg = .es256, .public_key_file = \"@ec.pem\" }, .{ .kid = \"a\", .alg = .ps256, .public_key_file = \"@rsa.pem\" } } }} }", "two keys" },
         .{ ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .es256, .public_key_file = \"@ec.pem\" }} }}, .asn_db = \"@none\" }", "asn_db" },
+        .{ ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .es256, .public_key_file = \"@ec.pem\" }} }}, .geo_db = \"@none\" }", "geo_db" },
+        .{ ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .es256, .public_key_file = \"@ec.pem\" }} }}, .name = \"\" }", "name is empty" },
+        .{ ".{ .issuers = .{.{ .iss = \"i\", .keys = .{.{ .alg = .es256, .public_key_file = \"@ec.pem\" }} }}, .cookie = \"a=b\" }", "cookie may" },
         .{ ".{ .issuer = 1 }", "issuer" },
     }) |x| {
         why = "";

@@ -270,9 +270,17 @@ fn skip(s: []const u8, off: usize, depth: u8) ?usize {
     }
 }
 
-/// Where the value for `key` in the map at `off` starts.
+/// Where the value for `key` in the map at `off` starts; in an array,
+/// `key` is the index, in decimal.
 fn find(s: []const u8, off: usize, key: []const u8) ?usize {
     const map = resolve(s, off) orelse return null;
+    if (map.kind == @backingInt(Kind.array)) {
+        const index = std.fmt.parseInt(u32, key, 10) catch return null;
+        if (map.size <= index) return null;
+        var at = map.body;
+        for (0..index) |_| at = skip(s, at, 0) orelse return null;
+        return at;
+    }
     if (map.kind != @backingInt(Kind.map)) return null;
     var p = map.body;
     for (0..map.size) |_| {
@@ -543,6 +551,28 @@ test "lookups follow the tree for every record size, and IPv4 in both trees" {
             }
         }
     }
+}
+
+test "a path goes through arrays by index" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = testing;
+    // {"subdivisions": [{"iso_code": "ENG"}, {"iso_code": "WBK"}]}
+    var d: std.ArrayList(u8) = .empty;
+    try T.control(&d, a, 7, 1);
+    try T.string(&d, a, "subdivisions");
+    try T.control(&d, a, 11, 2);
+    for ([_][]const u8{ "ENG", "WBK" }) |code| {
+        try T.control(&d, a, 7, 1);
+        try T.string(&d, a, "iso_code");
+        try T.string(&d, a, code);
+    }
+    const db = try Db.init(try T.build(a, &.{.{ .addr = T.addr("192.0.2.0"), .prefix = 120, .entry = 0 }}, d.items, 24, 4));
+    const e = db.lookup(T.addr("192.0.2.1")).?;
+    try t.expectEqualStrings("ENG", db.text(e, &.{ "subdivisions", "0", "iso_code" }).?);
+    try t.expectEqualStrings("WBK", db.text(e, &.{ "subdivisions", "1", "iso_code" }).?);
+    for ([_][]const u8{ "2", "-1", "x", "" }) |i| try t.expectEqual(null, db.text(e, &.{ "subdivisions", i, "iso_code" }));
 }
 
 test "fields are read by kind: text, numbers, and nothing for the wrong kind" {

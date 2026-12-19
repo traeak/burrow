@@ -18,7 +18,8 @@ const stats = @import("stats.zig");
 const tls = @import("tls.zig");
 const rules_host = @import("rules_host.zig");
 const plugin = @import("plugin.zig");
-const url_sig = @import("url_sig.zig");
+const url_sig = @import("plugins/url_sig/url_sig.zig");
+const cat = @import("plugins/cat/cat.zig");
 const access_log = @import("access_log.zig");
 
 pub const Live = struct {
@@ -36,6 +37,8 @@ pub const Live = struct {
     /// The keys each rule's URLs are signed with, in rule order; null for
     /// a rule without.
     url_sigs: []?url_sig.UrlSig,
+    /// The issuers whose tokens each rule's requests must have, likewise.
+    cats: []?cat.Cat,
     /// The rules files each rule runs, in rule order.
     rule_sets: []rules_host.Set,
     /// Every rules file loaded, each once.
@@ -154,6 +157,16 @@ pub const Live = struct {
                 return err;
             };
         };
+        const cats = try arena.alloc(?cat.Cat, rules.rules.len);
+        @memset(cats, null);
+        errdefer freeCats(cats);
+        for (rules.rules, cats) |r, *c| if (r.cat) |path| {
+            var cat_why: []const u8 = "";
+            c.* = cat.Cat.load(arena, io, path, &cat_why) catch |err| {
+                if (err == error.InvalidRules) diag.set("rule {s}: cat '{s}': {s}", .{ r.name, path, cat_why });
+                return err;
+            };
+        };
 
         var files: std.ArrayList(*rules_host.File) = .empty;
         errdefer for (files.items) |f| f.destroy(gpa);
@@ -186,6 +199,7 @@ pub const Live = struct {
             .throttlers = throttlers,
             .parents = parents,
             .url_sigs = url_sigs,
+            .cats = cats,
             .rule_sets = rule_sets,
             .rule_files = files.items,
             .plugins = plugins,
@@ -229,6 +243,7 @@ pub const Live = struct {
         for (l.rule_files) |f| f.destroy(l.gpa);
         l.plugins.unload(l.gpa);
         freeUrlSigs(l.url_sigs);
+        freeCats(l.cats);
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
         l.gpa.destroy(l);
@@ -236,6 +251,10 @@ pub const Live = struct {
 
     fn freeUrlSigs(sigs: []const ?url_sig.UrlSig) void {
         for (sigs) |*s| if (s.*) |*u| u.deinit();
+    }
+
+    fn freeCats(cats: []?cat.Cat) void {
+        for (cats) |*c| if (c.*) |*x| x.deinit();
     }
 
     /// What each rule runs: the top-level rules file and plugins, then

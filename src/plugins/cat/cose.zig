@@ -4,7 +4,7 @@
 //! message that names another is refused.
 
 const std = @import("std");
-const as = @import("../as.zig");
+const as = @import("../../as.zig");
 const cbor = @import("cbor.zig");
 const Allocator = std.mem.Allocator;
 
@@ -17,6 +17,9 @@ const BIO = opaque {};
 extern fn BIO_new_mem_buf(buf: [*]const u8, len: c_int) ?*BIO;
 extern fn BIO_free(bio: *BIO) c_int;
 extern fn PEM_read_bio_PUBKEY(bio: *BIO, x: ?*?*EVP_PKEY, cb: ?*const anyopaque, u: ?*anyopaque) ?*EVP_PKEY;
+extern fn PEM_read_bio_PrivateKey(bio: *BIO, x: ?*?*EVP_PKEY, cb: ?*const anyopaque, u: ?*anyopaque) ?*EVP_PKEY;
+extern fn EVP_DigestSignInit(ctx: *EVP_MD_CTX, pctx: ?*?*EVP_PKEY_CTX, md: *const EVP_MD, e: ?*anyopaque, key: *EVP_PKEY) c_int;
+extern fn EVP_DigestSign(ctx: *EVP_MD_CTX, sig: ?[*]u8, sig_len: *usize, data: [*]const u8, len: usize) c_int;
 extern fn EVP_PKEY_free(key: *EVP_PKEY) void;
 extern fn EVP_PKEY_is_a(key: *const EVP_PKEY, name: [*:0]const u8) c_int;
 extern fn EVP_PKEY_get_bits(key: *const EVP_PKEY) c_int;
@@ -58,11 +61,21 @@ pub const Key = union(Algorithm) {
 
     /// A public key in PEM. `why`: what is wrong with it.
     pub fn fromPem(alg: Algorithm, pem: []const u8, why: *[]const u8) error{InvalidKey}!Key {
-        defer ERR_clear_error();
         why.* = "not a public key in PEM";
+        return read(alg, pem, why, PEM_read_bio_PUBKEY);
+    }
+
+    /// A private key in PEM, to `sign` with.
+    pub fn fromPrivatePem(alg: Algorithm, pem: []const u8, why: *[]const u8) error{InvalidKey}!Key {
+        why.* = "not a private key in PEM";
+        return read(alg, pem, why, PEM_read_bio_PrivateKey);
+    }
+
+    fn read(alg: Algorithm, pem: []const u8, why: *[]const u8, comptime reader: anytype) error{InvalidKey}!Key {
+        defer ERR_clear_error();
         const bio = BIO_new_mem_buf(pem.ptr, std.math.cast(c_int, pem.len) orelse return error.InvalidKey) orelse return error.InvalidKey;
         defer _ = BIO_free(bio);
-        const key = PEM_read_bio_PUBKEY(bio, null, null, null) orelse return error.InvalidKey;
+        const key = reader(bio, null, null, null) orelse return error.InvalidKey;
         errdefer EVP_PKEY_free(key);
         switch (alg) {
             .es256 => {
@@ -120,20 +133,13 @@ pub const Message = struct {
     pub fn verify(m: *const Message, arena: Allocator, key: Key) error{OutOfMemory}!bool {
         if (m.alg) |alg| if (alg != std.meta.activeTag(key).number()) return false;
         if (m.kind) |kind| if ((kind == .mac0) != (key == .hs256)) return false;
-        // RFC 9052 §4.4, §6.3.
-        var text: std.ArrayList(u8) = .empty;
-        try cbor.encode(arena, &text, .{ .array = &.{
-            .{ .text = if (key == .hs256) "MAC0" else "Signature1" },
-            .{ .bytes = m.protected },
-            .{ .bytes = "" },
-            .{ .bytes = m.payload },
-        } });
+        const text = try signedText(arena, key, m.protected, m.payload);
         switch (key) {
             .hs256 => |secret| {
                 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
                 if (m.signature.len != Hmac.mac_length) return false;
                 var want: [Hmac.mac_length]u8 = undefined;
-                Hmac.create(&want, text.items, secret);
+                Hmac.create(&want, text, secret);
                 return std.crypto.timing_safe.eql([Hmac.mac_length]u8, m.signature[0..Hmac.mac_length].*, want);
             },
             .es256 => |pkey| {
@@ -141,12 +147,84 @@ pub const Message = struct {
                 // them as DER.
                 if (m.signature.len != 64) return false;
                 var buf: [72]u8 = undefined;
-                return publicVerify(pkey, derSignature(&buf, m.signature[0..64]), text.items, false);
+                return publicVerify(pkey, derSignature(&buf, m.signature[0..64]), text, false);
             },
-            .ps256 => |pkey| return publicVerify(pkey, m.signature, text.items, true),
+            .ps256 => |pkey| return publicVerify(pkey, m.signature, text, true),
         }
     }
 };
+
+/// RFC 9052 §4.4, §6.3: what a signature or a MAC is of.
+fn signedText(arena: Allocator, key: Key, protected: []const u8, payload: []const u8) error{OutOfMemory}![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try cbor.encode(arena, &text, .{ .array = &.{
+        .{ .text = if (key == .hs256) "MAC0" else "Signature1" },
+        .{ .bytes = protected },
+        .{ .bytes = "" },
+        .{ .bytes = payload },
+    } });
+    return text.items;
+}
+
+/// `payload` signed with `key`, as a message `parse` takes: its algorithm
+/// and, unless it is "", `kid` in the protected header.
+pub fn sign(arena: Allocator, key: Key, kid: []const u8, payload: []const u8) error{ OutOfMemory, SigningFailed }![]const u8 {
+    const alg: cbor.Value.Pair = .{ .key = .{ .uint = 1 }, .value = .ofInt(std.meta.activeTag(key).number()) };
+    const id: cbor.Value.Pair = .{ .key = .{ .uint = 4 }, .value = .{ .bytes = kid } };
+    var protected: std.ArrayList(u8) = .empty;
+    try cbor.encode(arena, &protected, .{ .map = if (kid.len == 0) &.{alg} else &.{ alg, id } });
+    const text = try signedText(arena, key, protected.items, payload);
+    const signature = switch (key) {
+        .hs256 => |secret| mac: {
+            const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+            const out = try arena.create([Hmac.mac_length]u8);
+            Hmac.create(out, text, secret);
+            break :mac out;
+        },
+        .es256 => |pkey| try rawSignature(arena, try privateSign(arena, pkey, text, false)),
+        .ps256 => |pkey| try privateSign(arena, pkey, text, true),
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try cbor.encode(arena, &out, .{ .tag = .{ .number = if (key == .hs256) 17 else 18, .value = &.{ .array = &.{
+        .{ .bytes = protected.items },
+        .{ .map = &.{} },
+        .{ .bytes = payload },
+        .{ .bytes = signature },
+    } } } });
+    return out.items;
+}
+
+fn privateSign(arena: Allocator, key: *EVP_PKEY, text: []const u8, pss: bool) error{ OutOfMemory, SigningFailed }![]const u8 {
+    defer ERR_clear_error();
+    const ctx = EVP_MD_CTX_new() orelse return error.OutOfMemory;
+    defer EVP_MD_CTX_free(ctx);
+    var pctx: ?*EVP_PKEY_CTX = null;
+    if (EVP_DigestSignInit(ctx, &pctx, EVP_sha256(), null, key) != 1) return error.SigningFailed;
+    if (pss) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx.?, RSA_PKCS1_PSS_PADDING) != 1) return error.SigningFailed;
+        if (EVP_PKEY_CTX_set_rsa_mgf1_md(pctx.?, EVP_sha256()) != 1) return error.SigningFailed;
+        if (EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx.?, 32) != 1) return error.SigningFailed;
+    }
+    const out = try arena.alloc(u8, 1024);
+    var len: usize = out.len;
+    if (EVP_DigestSign(ctx, out.ptr, &len, text.ptr, text.len) != 1) return error.SigningFailed;
+    return out[0..len];
+}
+
+/// r and s, 32 bytes each, of a signature in DER.
+fn rawSignature(arena: Allocator, der: []const u8) error{ OutOfMemory, SigningFailed }![]const u8 {
+    const out = try arena.alloc(u8, 64);
+    @memset(out, 0);
+    var at: usize = 2;
+    for ([_][]u8{ out[0..32], out[32..] }) |half| {
+        if (der.len < at + 2 or der[at] != 0x02 or der.len < at + 2 + der[at + 1]) return error.SigningFailed;
+        const digits = std.mem.trimStart(u8, der[at + 2 ..][0..der[at + 1]], "\x00");
+        if (half.len < digits.len) return error.SigningFailed;
+        @memcpy(half[half.len - digits.len ..], digits);
+        at += 2 + @as(usize, der[at + 1]);
+    }
+    return out;
+}
 
 fn publicVerify(key: *EVP_PKEY, sig: []const u8, text: []const u8, pss: bool) bool {
     // What OpenSSL leaves on this thread's error queue, a TLS connection

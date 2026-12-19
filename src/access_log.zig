@@ -199,7 +199,8 @@ pub const Entry = struct {
     status: u16,
     result: []const u8,
     rule: ?[]const u8 = null,
-    /// Why its URL's signature was refused (`url_sig.Reason`).
+    /// Why its URL's signature (`url_sig.Reason`), or its token
+    /// (`cat.Reason`), was refused.
     refused: ?[]const u8 = null,
     /// The last parent asked, if any.
     parent: ?[]const u8 = null,
@@ -301,8 +302,8 @@ fn writeTimestamp(w: *Io.Writer, ms: i64) Io.Writer.Error!void {
     const md = yd.calculateMonthDay();
     const ds = es.getDaySeconds();
     try w.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        yd.year,                md.month.numeric(),       @as(u32, md.day_index) + 1,
-        ds.getHoursIntoDay(),   ds.getMinutesIntoHour(),  ds.getSecondsIntoMinute(),
+        yd.year,                                md.month.numeric(),      @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(),                   ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
         @as(u64, @intCast(@max(ms, 0))) % 1000,
     });
 }
