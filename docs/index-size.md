@@ -725,6 +725,17 @@ of checkpoint areas did not fit beside what the host had running. The
 host was not idle (load 1 to 4; 16K's warm loads ranged from 3.6 to
 5.9 s).
 
+Measured again, with 128K (2026-12-18; burrow a142739, the same host,
+tool and store size, load 2.5 to 3.7; medians of three runs). An open
+after a clean stop no longer ends with a checkpoint, hence the shorter
+cold starts:
+
+| `-avg-object` | table | checkpoint | load, warm | load, cold | cold start |
+|---|---|---|---|---|---|
+| 256K | 0.89 GB | 0.79 s | 0.28 s | 0.32 s | 0.33 s |
+| 128K | 1.8 GB | 1.5 s | 0.57 s | 0.66 s | 0.67 s |
+| 64K | 3.6 GB | 3.1 s | 1.15 s | 1.35 s | 1.36 s |
+
 - **Full tables load slower, checkpoint the same.** A 128 GB store at
   16K, 6 million objects in it (72% of its entries): load 65 ms
   against 49 ms empty, checkpoint unchanged. The loads above are low
@@ -734,9 +745,19 @@ host was not idle (load 1 to 4; 16K's warm loads ranged from 3.6 to
   much log is free. 400,000 objects of 4 KiB (8 KiB of log each: a
   record is whole 4 KiB blocks) into 4 GB stores: formatted for 4K, all
   kept (80% of the store); for 64K, 82,000 (16%); for 256K, 20,000
-  (4%). The sizes are assumed: production's are still to be measured.
+  (4%). Checked with mixed sizes too (4 GiB stores, each written 2.2
+  times over, every key or a sample asked for with `only-if-cached`): the
+  share of a store that can be served is 1.25 × the objects' mean size
+  on disk / `-avg-object`, up to 98-99%. Where that comes to about 1, it is
+  4 to 8 points less, buckets filling unevenly. So the mean size on disk
+  should be well over `-avg-object` / 1.25. It is the mean of the objects
+  stored, not of the responses sent, which counts popular ones often.
+- **`objects` in `/_stats` does not say how full a store is.** It counts
+  the table's slots in use, those of records already written over among
+  them until the sweep clears them, within a lap of the log: it can
+  come to more objects than the log has room for.
 - **On the target hardware** (12 drives of 14 TB, 512 GB to 1 TB of
-  RAM): the tables take 39 GB at 64K, 156 GB at 16K, about 625 GB at
+  RAM): the tables take 20 GB at 128K, 39 GB at 64K, 156 GB at 16K, about 625 GB at
   4K. And a checkpoint writes the whole table every
   `checkpoint_interval_s` (60 s), changed or not: 4.7 TB a day a drive
   at 64K (0.33 of a 14 TB drive's writes a day), 18.7 TB at 16K (more

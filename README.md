@@ -1044,7 +1044,10 @@ requests are not counted.
   another of the key under way, `fragmented_hits` hits on such objects
   (in `hits` too), `fragmented_updates` their manifests written again
   with a 304's fields (in `updates` too), and
-  `recovery` what opening the store found. With several stores,
+  `recovery` what opening the store found. `objects` counts the index's
+  entries, those already written over among them until they are cleared
+  (within one pass over the store), so it can be more than the store
+  holds. With several stores,
   `disk` adds them up (`checkpoint_longest_hold_us` the longest of
   them, `recovery` the first store's), and `disk_stores` has each
   store's own, with its path and store id. `admitted` and `refused` count the new responses that
