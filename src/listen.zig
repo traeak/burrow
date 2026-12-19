@@ -8,6 +8,7 @@
 //! port another process listens on is `error.AddressInUse`.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const net = Io.net;
 const c = std.c;
@@ -179,7 +180,7 @@ test "a second listener on the port is refused" {
     // Port 0 picked one: find it.
     var sa: c.sockaddr.in = undefined;
     var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(first.socket.handle, @ptrCast(&sa), &len));
+    try std.testing.expectEqual(as.c_int(0), c.getsockname(first.socket.handle, @ptrCast(&sa), &len));
     const port = std.mem.bigToNative(u16, sa.port);
     try std.testing.expectError(error.AddressInUse, exclusive(.{ .ip4 = .loopback(port) }, 16));
     try std.testing.expectError(error.AddressInUse, exclusive(.{ .ip6 = .unspecified(port) }, 16));

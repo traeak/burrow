@@ -40,6 +40,7 @@
 //! once it fires. Waits are cancelable.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const frame = @import("frame.zig");
 const hpack = @import("hpack.zig");
@@ -206,7 +207,7 @@ pub const Conn = struct {
             .options = options,
             .payload = payload,
             .decoder = try .init(gpa, 4096),
-            .field_block = .{ .max_bytes = 2 * @as(usize, options.max_header_list_size), .max_frames = 128 },
+            .field_block = .{ .max_bytes = 2 * as.usize(options.max_header_list_size), .max_frames = 128 },
             .scratch = .init(gpa),
         };
     }
@@ -504,7 +505,7 @@ pub const Conn = struct {
         c.encoder.setPeerLimit(c.peer.header_table_size);
         // §6.9.2: a new initial window changes every stream's by the
         // difference.
-        const delta = @as(i64, c.peer.initial_window_size) - old;
+        const delta = as.i64(c.peer.initial_window_size) - old;
         var over = false;
         var it = c.streams.valueIterator();
         while (it.next()) |st| {
@@ -1145,7 +1146,7 @@ pub const Stream = struct {
                     if (s.failed()) |err| return err;
                     const room = @min(c.send_window, s.send_window, c.peer.max_frame_size);
                     if (room > 0) {
-                        n = @min(@as(usize, @intCast(room)), rest.len);
+                        n = @min(as.usize(room), rest.len);
                         c.send_window -= @intCast(n);
                         s.send_window -= @intCast(n);
                         break;
@@ -1814,7 +1815,7 @@ fn rawServe(listener: *Io.net.Server, scenario: Scenario) anyerror!void {
             var chunk: [16 * 1024]u8 = undefined;
             while (sent < total) {
                 if (window > 0) {
-                    const n = @min(@as(usize, @intCast(window)), total - sent, chunk.len);
+                    const n = @min(as.usize(window), total - sent, chunk.len);
                     for (chunk[0..n], sent..) |*b, i| b.* = bodyByte(i);
                     try r.data(id, chunk[0..n], sent + n == total);
                     sent += n;

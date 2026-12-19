@@ -19,6 +19,7 @@
 //! offers no ALPN at all gets HTTP/1.1.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 
 // The few OpenSSL calls burrow makes, declared by hand: several are
@@ -732,7 +733,7 @@ pub const Conn = struct {
     /// What `in` holds, at most `len` bytes of it.
     fn bioTake(c: *Conn, buf: [*]u8, len: c_int) c_int {
         const avail = c.in.buffered();
-        const k = @min(avail.len, @as(usize, @intCast(len)));
+        const k = @min(avail.len, as.usize(len));
         @memcpy(buf[0..k], avail[0..k]);
         c.in.toss(k);
         return @intCast(k);
@@ -862,7 +863,7 @@ test "certificates load; a key that does not match is refused" {
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
     const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, .{}, &diag);
-    try std.testing.expectEqual(@as(usize, 1), c.named.len);
+    try std.testing.expectEqual(as.usize(1), c.named.len);
     c.deinit();
     try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, .{}, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "key values mismatch") != null);
@@ -952,14 +953,14 @@ fn testCarries(ktls: bool) !void {
     _ = try client.reader.streamRemaining(&got.writer);
     try std.testing.expect(client.eof()); // close_notify came
     try std.testing.expectStringStartsWith(got.written(), "you said hello\n");
-    try std.testing.expectEqual(@as(usize, "you said hello\n".len + 10_000 + test_body.len), got.written().len);
+    try std.testing.expectEqual(as.usize("you said hello\n".len + 10_000 + test_body.len), got.written().len);
     try std.testing.expectEqualSlices(u8, &test_body, got.written()[got.written().len - test_body.len ..]);
     try server.await(io);
     // With the kernel's TLS module loaded, it took the sending over.
     const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
     try std.testing.expectEqual(ktls and have_module, ktls_used);
     // The connection's BIO went with it.
-    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
 }
 
 fn testSharedRead(c: *Conn) ![]const u8 {
@@ -1058,7 +1059,7 @@ fn testShared(ktls: bool) !void {
     try server.await(io);
     const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
     try std.testing.expectEqual(ktls and have_module, ktls_used);
-    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
 }
 
 fn testHandshakeOnly(io: Io, listener: *Io.net.Server, certs: *const Certs) !void {
@@ -1117,7 +1118,7 @@ test "the certificate for the name asked for, else the default" {
     try std.testing.expect(try testServedFor(certs, "localhost"));
     // Another name gets the default, which does not name it.
     try std.testing.expect(!try testServedFor(certs, "other.test"));
-    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
 }
 
 test "ALPN: the first protocol of ours the client offers" {
@@ -1171,7 +1172,7 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     try c.initClient(&client, name, &.{}, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
     // OpenSSL's one inverted return: 0 is success.
-    if (offer) |o| try std.testing.expectEqual(@as(c_int, 0), SSL_set_alpn_protos(c.ssl, o.ptr, @intCast(o.len)));
+    if (offer) |o| try std.testing.expectEqual(as.c_int(0), SSL_set_alpn_protos(c.ssl, o.ptr, @intCast(o.len)));
     var why: []const u8 = "";
     const connected = if (c.connect(&why)) true else |_| false;
     var told: ?[]const u8 = null;
@@ -1240,5 +1241,5 @@ test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {
         try std.testing.expectEqual(case[3], r.protocol);
         try std.testing.expectEqualStrings(case[3].id(), told.?);
     }
-    try std.testing.expectEqual(@as(usize, 0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
 }

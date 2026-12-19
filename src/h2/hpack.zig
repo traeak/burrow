@@ -19,6 +19,7 @@
 //! case (RFC 9113 §8.2.1).
 
 const std = @import("std");
+const as = @import("as");
 const Field = @import("../http.zig").Field;
 const tables = @import("hpack_tables.zig");
 
@@ -46,7 +47,7 @@ const max_int: u64 = 1 << 32;
 /// byte's other bits are the caller's).
 fn readInt(in: []const u8, pos: *usize, n: u4) Error!u64 {
     if (pos.* >= in.len) return error.CompressionError;
-    const mask: u8 = @intCast((@as(u16, 1) << n) - 1);
+    const mask: u8 = @intCast((as.u16(1) << n) - 1);
     var v: u64 = in[pos.*] & mask;
     pos.* += 1;
     if (v < mask) return v;
@@ -55,7 +56,7 @@ fn readInt(in: []const u8, pos: *usize, n: u4) Error!u64 {
         if (pos.* >= in.len) return error.CompressionError;
         const b = in[pos.*];
         pos.* += 1;
-        v += @as(u64, b & 0x7f) << shift;
+        v += as.u64(b & 0x7f) << shift;
         if (v > max_int) return error.CompressionError;
         if (b & 0x80 == 0) return v;
         shift += 7;
@@ -67,11 +68,11 @@ fn readInt(in: []const u8, pos: *usize, n: u4) Error!u64 {
 /// Writes `v` with an `n`-bit prefix, `flags` in the prefix byte's other
 /// bits.
 fn writeInt(out: *std.ArrayList(u8), gpa: std.mem.Allocator, flags: u8, n: u4, v: u64) Error!void {
-    const mask: u8 = @intCast((@as(u16, 1) << n) - 1);
-    if (v < mask) return out.append(gpa, flags | @as(u8, @intCast(v)));
+    const mask: u8 = @intCast((as.u16(1) << n) - 1);
+    if (v < mask) return out.append(gpa, flags | as.u8(v));
     try out.append(gpa, flags | mask);
     var rest = v - mask;
-    while (rest >= 128) : (rest >>= 7) try out.append(gpa, @as(u8, @intCast(rest & 0x7f)) | 0x80);
+    while (rest >= 128) : (rest >>= 7) try out.append(gpa, as.u8(rest & 0x7f) | 0x80);
     try out.append(gpa, @intCast(rest));
 }
 
@@ -242,7 +243,7 @@ fn huffmanDecodeBits(in: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Alloc
     // §5.2: padding is at most 7 bits, and the most significant bits of
     // EOS (all ones).
     if (len > 7) return error.CompressionError;
-    if (code != (@as(u32, 1) << len) - 1) return error.CompressionError;
+    if (code != (as.u32(1) << len) - 1) return error.CompressionError;
 }
 
 /// The length of `s` Huffman-coded, in bytes.
@@ -267,7 +268,7 @@ fn huffmanEncode(s: []const u8, out: *std.ArrayList(u8), gpa: std.mem.Allocator)
     if (bits > 0) {
         // Padded with the most significant bits of EOS: ones.
         const pad: u6 = 8 - bits;
-        try out.append(gpa, @truncate((acc << pad) | ((@as(u64, 1) << pad) - 1)));
+        try out.append(gpa, @truncate((acc << pad) | ((as.u64(1) << pad) - 1)));
     }
 }
 
@@ -1026,7 +1027,7 @@ test "the encoder's table moves with the peer's: eviction, a new value of a name
             const v = &values[i];
             // Few distinct values, so most repeat; some long.
             const len = if (rand.uintLessThan(u8, 10) == 0) 200 + rand.uintLessThan(usize, 100) else 1 + rand.uintLessThan(usize, 12);
-            @memset(v[0..len], 'a' + @as(u8, @intCast(rand.uintLessThan(u8, 4))));
+            @memset(v[0..len], 'a' + as.u8(rand.uintLessThan(u8, 4)));
             f.* = .{ .name = names[rand.uintLessThan(usize, names.len)], .value = v[0..len] };
         }
         out.clearRetainingCapacity();

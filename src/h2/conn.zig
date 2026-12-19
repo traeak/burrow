@@ -30,6 +30,7 @@
 //! (body, write), which ends only its stream.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const frame = @import("frame.zig");
 const hpack = @import("hpack.zig");
@@ -172,7 +173,7 @@ pub const Conn = struct {
             .options = options,
             .payload = payload,
             .decoder = try .init(gpa, 4096),
-            .field_block = .{ .max_bytes = 2 * @as(usize, options.max_header_list_size), .max_frames = 128 },
+            .field_block = .{ .max_bytes = 2 * as.usize(options.max_header_list_size), .max_frames = 128 },
             .scratch = .init(gpa),
             .rest = .{ .phase = .header, .at = options.first_by },
         };
@@ -334,7 +335,7 @@ pub const Conn = struct {
         c.encoder.setPeerLimit(c.peer.header_table_size);
         // §6.9.2: a new initial window changes every stream's by the
         // difference.
-        const delta = @as(i64, c.peer.initial_window_size) - old;
+        const delta = as.i64(c.peer.initial_window_size) - old;
         var over = false;
         var it = c.streams.valueIterator();
         while (it.next()) |st| {
@@ -1069,7 +1070,7 @@ pub const Stream = struct {
                         @min(c.peer.max_frame_size, (1 << 14) - frame.header_len);
                     const room = @min(c.send_window, s.send_window, max_frame);
                     if (room > 0) {
-                        n = @min(@as(usize, @intCast(room)), rest.len);
+                        n = @min(as.usize(room), rest.len);
                         c.send_window -= @intCast(n);
                         s.send_window -= @intCast(n);
                         break;

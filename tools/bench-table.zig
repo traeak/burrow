@@ -2,8 +2,9 @@
 //! memory it lies in: a memfd, as burrow maps it, or anonymous memory, in
 //! 4 KiB pages or 2 MiB ones (docs/index-size.md, "The table in a memfd").
 //!
-//! zig build-exe -O ReleaseFast -fllvm -lc --dep table \
-//!     -Mroot=tools/bench-table.zig -Mtable=src/disk/table.zig
+//! zig build-exe -O ReleaseFast -fllvm -lc --dep as --dep table \
+//!     -Mroot=tools/bench-table.zig --dep as -Mtable=src/disk/table.zig \
+//!     -Mas=src/as.zig
 //! ./bench-table MEMORY GB [CPU]
 //!
 //! MEMORY is memfd (`Table.initBuckets`: huge pages only as
@@ -15,6 +16,7 @@
 //! them shows it there.
 
 const std = @import("std");
+const as = @import("as");
 const linux = std.os.linux;
 const table = @import("table");
 const Table = table.Table;
@@ -27,7 +29,7 @@ const fillers = 16;
 fn now() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return as.u64(ts.sec) * std.time.ns_per_s + as.u64(ts.nsec);
 }
 
 /// The time stamp counter, after everything before it and before
@@ -40,7 +42,7 @@ inline fn tsc() u64 {
           [hi] "={edx}" (hi),
         :
         : .{ .memory = true });
-    return @as(u64, hi) << 32 | lo;
+    return as.u64(hi) << 32 | lo;
 }
 
 fn mix(x: u64) u64 {
@@ -103,13 +105,13 @@ const Bench = struct {
         const took = now() - start;
         std.mem.doNotOptimizeAway(s);
         found.* = hits;
-        return @as(f64, @floatFromInt(took)) / @as(f64, @floatFromInt(ops));
+        return as.f64(took) / as.f64(ops);
     }
 };
 
 fn pin(cpu: usize) void {
     var set: linux.cpu_set_t = @splat(0);
-    set[cpu / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
+    set[cpu / @bitSizeOf(usize)] |= as.usize(1) << @intCast(cpu % @bitSizeOf(usize));
     linux.sched_setaffinity(0, &set) catch @panic("sched_setaffinity");
 }
 
@@ -187,7 +189,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const gb = try std.fmt.parseFloat(f64, args.next() orelse return error.Usage);
     const cpu = try std.fmt.parseInt(usize, args.next() orelse "8", 10);
 
-    const buckets = @as(u64, @intFromFloat(gb * 1e9 / 256)) / 16 * 16;
+    const buckets = as.u64(gb * 1e9 / 256) / 16 * 16;
     const n = buckets * table.slots_per_bucket * table.load_num / table.load_den;
     const lap = n * block;
 
@@ -255,13 +257,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         c.* = tsc() - at;
         s +%= 1;
     }
-    const per_ns = @as(f64, @floatFromInt(tsc() - c0)) / @as(f64, @floatFromInt(now() - t0));
+    const per_ns = as.f64(tsc() - c0) / as.f64(now() - t0);
     std.mem.sort(u64, &cold, {}, std.sort.asc(u64));
     std.mem.sort(u64, &floor, {}, std.sort.asc(u64));
     const base = floor[samples / 2];
     const ns = struct {
         fn of(ticks: u64, less: u64, per: f64) f64 {
-            return @as(f64, @floatFromInt(ticks -| less)) / per;
+            return as.f64(ticks -| less) / per;
         }
     }.of;
 
@@ -276,7 +278,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     std.debug.print("{{\"memory\":\"{s}\",\"gb\":{d},\"entries\":{d},\"align\":{d},\"collapse\":\"{t}\",\"huge_mib\":{d},\"table_mib\":{d},\"fill_ms\":{d},\"collapse_ms\":{d},\"loop\":{d:.1},\"hit\":{d:.1},\"miss\":{d:.1},\"put\":{d:.1},\"hit8\":{d:.1},\"cold50\":{d:.0},\"cold90\":{d:.0},\"cold99\":{d:.0},\"found\":{d:.4},\"false\":{d}}}\n", .{
         memory, gb,  n,    addr % huge, collapse, huge_mib,                            len >> 20,                                fill_ms,                                    collapse_ms,
-        none,   hit, miss, put,         eight,    ns(cold[samples / 2], base, per_ns), ns(cold[samples * 9 / 10], base, per_ns), ns(cold[samples * 99 / 100], base, per_ns), @as(f64, @floatFromInt(found)) / ops,
+        none,   hit, miss, put,         eight,    ns(cold[samples / 2], base, per_ns), ns(cold[samples * 9 / 10], base, per_ns), ns(cold[samples * 99 / 100], base, per_ns), as.f64(found) / ops,
         missed,
     });
 }

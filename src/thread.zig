@@ -1,6 +1,7 @@
 //! Request coalescing and per-rule throttling (Go grove `thread`).
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const CacheObj = @import("cacheobj.zig").CacheObj;
 
@@ -204,7 +205,7 @@ test "a lone getter fetches" {
     };
     var ctx: Ctx = .{};
     try std.testing.expect(g.get("k", &ctx, Ctx.fetch, Ctx.canUse) == null);
-    try std.testing.expectEqual(@as(u32, 1), ctx.calls);
+    try std.testing.expectEqual(as.u32(1), ctx.calls);
 }
 
 test "an author that lets its flight go early frees its waiters" {
@@ -267,7 +268,7 @@ test "an author that lets its flight go early frees its waiters" {
     try std.testing.expect(b.fetched.isSet());
     a.proceed.set(io);
     fa.await(io);
-    try std.testing.expectEqual(@as(usize, 0), g.flights.count());
+    try std.testing.expectEqual(as.usize(0), g.flights.count());
 }
 
 fn testObj() !*CacheObj {
@@ -314,11 +315,11 @@ test "a published flight gives its object to waiters and newcomers until ended" 
     const got_b = g.get("k", &b, Ctx.other, Ctx.canUse).?;
     got_b.release();
     try std.testing.expectEqual(got_a, got_b);
-    try std.testing.expectEqual(@as(u32, 0), b.calls);
+    try std.testing.expectEqual(as.u32(0), b.calls);
     a.hold.?.end();
     // Ended: a newcomer fetches.
     var c: Ctx = .{};
     try std.testing.expect(g.get("k", &c, Ctx.other, Ctx.canUse) == null);
-    try std.testing.expectEqual(@as(u32, 1), c.calls);
-    try std.testing.expectEqual(@as(usize, 0), g.flights.count());
+    try std.testing.expectEqual(as.u32(1), c.calls);
+    try std.testing.expectEqual(as.usize(0), g.flights.count());
 }

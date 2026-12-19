@@ -16,6 +16,7 @@
 //! store, so never comes back.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const disk = @import("disk/disk.zig");
 const Store = disk.Store;
@@ -554,7 +555,7 @@ pub const DiskSet = struct {
         /// u uniform in (0, 1) from (k, seed).
         fn score(n: Node, k: u64) f64 {
             const h = std.hash.Wyhash.hash(n.seed, std.mem.asBytes(&k));
-            const u = (@as(f64, @floatFromInt(h >> 11)) + 0.5) * 0x1p-53;
+            const u = (as.f64(h >> 11) + 0.5) * 0x1p-53;
             return n.weight / -@log(u);
         }
     };
@@ -1419,6 +1420,6 @@ test "a tier opening in the background that noted too much is emptied before its
             const got = try bodyOf(set, k, &out);
             if (control) try testing.expect(got != null) else try testing.expectEqual(null, got);
         }
-        if (!control) try testing.expectEqual(@as(u64, 0), set.stats().objects);
+        if (!control) try testing.expectEqual(as.u64(0), set.stats().objects);
     }
 }

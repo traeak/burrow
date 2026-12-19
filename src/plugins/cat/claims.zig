@@ -3,7 +3,7 @@
 //! is not trusted to be sensible (§4.10): what matching costs is limited.
 
 const std = @import("std");
-const as = @import("../../as.zig");
+const as = @import("as");
 const cbor = @import("cbor.zig");
 const ere = @import("ere.zig");
 const http = @import("../../http.zig");
@@ -266,7 +266,7 @@ fn masked(bytes: [16]u8, bits: u8) [16]u8 {
     var out = bytes;
     for (&out, 0..) |*b, i| {
         const start = i * 8;
-        if (bits <= start) b.* = 0 else if (bits < start + 8) b.* &= ~(@as(u8, 0xff) >> @intCast(bits - start));
+        if (bits <= start) b.* = 0 else if (bits < start + 8) b.* &= ~(as.u8(0xff) >> @intCast(bits - start));
     }
     return out;
 }

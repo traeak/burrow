@@ -28,7 +28,7 @@
 //! the URL signed is the client's unless `url_type` says otherwise.
 
 const std = @import("std");
-const as = @import("../../as.zig");
+const as = @import("as");
 const config = @import("../../config.zig");
 const remap = @import("../../remap.zig");
 const target = @import("../../target.zig");

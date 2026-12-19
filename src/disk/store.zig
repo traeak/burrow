@@ -8,6 +8,7 @@
 //! (an atomic) after every read.
 
 const std = @import("std");
+const as = @import("as");
 const builtin = @import("builtin");
 const Io = std.Io;
 const format = @import("format.zig");
@@ -1489,7 +1490,7 @@ pub const Store = struct {
     fn partsFor(s: *const Store, n: usize) usize {
         if (s.threads <= 1) return 1;
         const len = if (s.hooks.open_part_len == 0) 4096 else s.hooks.open_part_len;
-        return @max(1, @min(n / len, @as(usize, s.threads) * 4));
+        return @max(1, @min(n / len, as.usize(s.threads) * 4));
     }
 
     /// Part `k` of `parts` of `n` items: [from, to).
@@ -3996,7 +3997,7 @@ test "a checkpoint with only the write limit moved is written: the limit lasts" 
         t.store.limit(t.store.head, t.store.head + 3 * block);
         const raised = t.store.pos_limit.load(.acquire);
         try t.store.checkpoint();
-        try testing.expectEqual(@as(u64, @intFromBool(control)), t.store.ckpt_skipped.load(.monotonic));
+        try testing.expectEqual(as.u64(@intFromBool(control)), t.store.ckpt_skipped.load(.monotonic));
         t.store.close();
         t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
         try testing.expectEqual(!control, t.store.pos_limit.load(.acquire) == raised);
@@ -4477,7 +4478,7 @@ test "a store on a block device (BURROW_TEST_DEVICE, emptied; skipped without it
     defer s.close();
     for ([_][]const u8{ "GET http://dev", "GET http://dev/after" }) |key| {
         const got = (try s.get(arena_state.allocator(), key)) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(@as(u64, body.len), got.body_len);
+        try testing.expectEqual(as.u64(body.len), got.body_len);
     }
 }
 

@@ -8,6 +8,7 @@
 //! old copy is unloaded when the old generation's last request ends.
 
 const std = @import("std");
+const as = @import("as");
 const sdk = @import("burrow_plugin");
 const engine = @import("rules");
 const rules_host = @import("rules_host.zig");
@@ -260,7 +261,7 @@ pub const Instance = struct {
     }
 
     pub fn has(inst: *const Instance, hook: plan.Hook) bool {
-        return inst.hooks & (@as(u32, 1) << @intCast(@backingInt(hook))) != 0;
+        return inst.hooks & (as.u32(1) << @intCast(@backingInt(hook))) != 0;
     }
 
     /// Runs the plugin's `transform` on `body`; false if it failed.

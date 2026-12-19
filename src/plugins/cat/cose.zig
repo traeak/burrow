@@ -4,7 +4,7 @@
 //! message that names another is refused.
 
 const std = @import("std");
-const as = @import("../../as.zig");
+const as = @import("as");
 const cbor = @import("cbor.zig");
 const Allocator = std.mem.Allocator;
 
@@ -221,7 +221,7 @@ fn rawSignature(arena: Allocator, der: []const u8) error{ OutOfMemory, SigningFa
         const digits = std.mem.trimStart(u8, der[at + 2 ..][0..der[at + 1]], "\x00");
         if (half.len < digits.len) return error.SigningFailed;
         @memcpy(half[half.len - digits.len ..], digits);
-        at += 2 + @as(usize, der[at + 1]);
+        at += 2 + as.usize(der[at + 1]);
     }
     return out;
 }

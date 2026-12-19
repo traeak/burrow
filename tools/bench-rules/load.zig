@@ -9,6 +9,7 @@
 //! Writes its rules files under `bench-load.tmp` in the working directory.
 
 const std = @import("std");
+const as = @import("as");
 const burrow = @import("burrow");
 const rules_host = burrow.rules_host;
 const Live = burrow.live.Live;
@@ -66,7 +67,7 @@ fn flatRules(a: std.mem.Allocator, n: usize) ![]const u8 {
 fn now() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return as.u64(ts.sec) * std.time.ns_per_s + as.u64(ts.nsec);
 }
 
 const Case = struct {
@@ -92,7 +93,7 @@ fn timeFile(gpa: std.mem.Allocator, io: std.Io, case: Case, runs: usize) !f64 {
         best = @min(best, now() - start);
         f.destroy(gpa);
     }
-    return @as(f64, @floatFromInt(best)) / std.time.ns_per_us;
+    return as.f64(best) / std.time.ns_per_us;
 }
 
 /// remap.zon for `rule_count` rules: none naming a rules file when
@@ -131,7 +132,7 @@ fn timeLive(gpa: std.mem.Allocator, io: std.Io, remap_zon: []const u8, runs: usi
         best = @min(best, now() - start);
         l.release();
     }
-    return @as(f64, @floatFromInt(best)) / std.time.ns_per_ms;
+    return as.f64(best) / std.time.ns_per_ms;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -154,7 +155,7 @@ pub fn main(init: std.process.Init) !void {
 
     for (cases) |case| {
         const us = try timeFile(gpa, io, case, 200);
-        std.debug.print("file {s:<8} {d:>6} bytes  best of 200  {d:>8.1} us  {d:.2} us/rule\n", .{ case.name, case.source.len, us, us / @as(f64, @floatFromInt(case.rule_count)) });
+        std.debug.print("file {s:<8} {d:>6} bytes  best of 200  {d:>8.1} us  {d:.2} us/rule\n", .{ case.name, case.source.len, us, us / as.f64(case.rule_count) });
     }
 
     const cwd = std.Io.Dir.cwd();

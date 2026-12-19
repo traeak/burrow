@@ -8,8 +8,8 @@ alike.
 - **Comparisons use `<` and `<=` only**, never `>` or `>=`: swap the
   operands (`max < n`, not `n > max`). In shell, `-lt` and `-le`, not
   `-gt` and `-ge`. This holds for Zig, Python and shell alike.
-- **Number casts go through `src/as.zig`**: `as.f32(offset)`, not
-  `@as(f32, @floatFromInt(offset))`. `@bitCast`, `@truncate` and types it
+- **Number casts go through `src/as.zig`** (`const as = @import("as");`):
+  `as.f32(offset)`, not `@as(f32, @floatFromInt(offset))`. `@bitCast`, `@truncate` and types it
   has no function for stay as they are.
 - **Configuration files are ZON or JSON, interchangeably.** Both formats
   fill the same structs, and the file's extension picks the parser

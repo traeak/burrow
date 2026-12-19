@@ -7,6 +7,7 @@
 //! of them ends.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const config = @import("config.zig");
 const remap = @import("remap.zig");
@@ -480,7 +481,7 @@ test "restart-only changes are named; reloadable ones are not" {
         }
     };
     restartOnlyChanges(&old, &new, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
-    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+    try std.testing.expectEqual(as.usize(2), names.items.len);
     try std.testing.expectEqualStrings("port", names.items[0]);
     try std.testing.expectEqualStrings("disk", names.items[1]);
     // A change to the list of disk stores alone, or to the state file.
@@ -496,12 +497,12 @@ test "restart-only changes are named; reloadable ones are not" {
         const set2 = try config.parse(config.Config, a.allocator(), text, &d);
         names.clearRetainingCapacity();
         restartOnlyChanges(&set1, &set2, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
-        try std.testing.expectEqual(@as(usize, 1), names.items.len);
+        try std.testing.expectEqual(as.usize(1), names.items.len);
         try std.testing.expectEqualStrings("disk", names.items[0]);
     }
     names.clearRetainingCapacity();
     restartOnlyChanges(&set1, &set1, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
-    try std.testing.expectEqual(@as(usize, 0), names.items.len);
+    try std.testing.expectEqual(as.usize(0), names.items.len);
     // Several disk tiers: one tier's store changed, or its name.
     const tiers1 = try config.parse(config.Config, a.allocator(),
         \\.{ .disks = .{ .{ .path = "/dev/nvme0n1" }, .{ .name = "live", .path = "/dev/ram0" } } }
@@ -515,7 +516,7 @@ test "restart-only changes are named; reloadable ones are not" {
         const tiers2 = try config.parse(config.Config, a.allocator(), text, &d);
         names.clearRetainingCapacity();
         restartOnlyChanges(&tiers1, &tiers2, Ctx{ .list = &names, .gpa = a.allocator() }, Ctx.add);
-        try std.testing.expectEqual(@as(usize, 1), names.items.len);
+        try std.testing.expectEqual(as.usize(1), names.items.len);
         try std.testing.expectEqualStrings("disks", names.items[0]);
     }
     // Every reloadable key is a config key.

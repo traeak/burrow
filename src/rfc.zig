@@ -7,6 +7,7 @@
 //! resolution.
 
 const std = @import("std");
+const as = @import("as");
 const http = @import("http.zig");
 const Field = http.Field;
 
@@ -513,7 +514,7 @@ pub fn freshnessLifetime(s: Stored, h: Heuristic) i64 {
     if (!heuristicallyCacheable(s.code) and !s.cc.has("public")) return 0;
     const lm = http.getDate(s.fields, "Last-Modified") orelse return h.no_last_modified;
     const since: f64 = @floatFromInt(@max(0, s.date() - lm));
-    return @min(h.max, @as(i64, @intFromFloat(since * h.lm_factor)));
+    return @min(h.max, as.i64(since * h.lm_factor));
 }
 
 /// §4.2.3: corrected_initial_age + resident_time.
@@ -1070,7 +1071,7 @@ test "RFC 9213: CDN-Cache-Control, a Dictionary, in place of Cache-Control and E
     const h: Heuristic = .{};
     const nostore_cc = [_]Field{ .{ .name = "Cache-Control", .value = "no-store" }, .{ .name = "CDN-Cache-Control", .value = "max-age=10000" } };
     try testing.expect(canStore("GET", &.{}, null, 200, &nostore_cc, try responseCacheControl(ar, &nostore_cc)));
-    try testing.expectEqual(@as(i64, 10000), freshnessLifetime(try storedAt(ar, &nostore_cc), h));
+    try testing.expectEqual(as.i64(10000), freshnessLifetime(try storedAt(ar, &nostore_cc), h));
     const private = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "private" }, .{ .name = "Cache-Control", .value = "max-age=10000" }, .{ .name = "Expires", .value = try date(ar, t0 + 10000) } };
     try testing.expect(!canStore("GET", &.{}, null, 200, &private, try responseCacheControl(ar, &private)));
     const cdn_nostore = [_]Field{ .{ .name = "Cache-Control", .value = "max-age=10000" }, .{ .name = "CDN-Cache-Control", .value = "no-store" } };
@@ -1078,19 +1079,19 @@ test "RFC 9213: CDN-Cache-Control, a Dictionary, in place of Cache-Control and E
     // A short CDN max-age wins over a long Cache-Control one; a future
     // Expires does not extend max-age=0; nor does a past one shorten it.
     const short = [_]Field{ .{ .name = "Cache-Control", .value = "max-age=3600" }, .{ .name = "CDN-Cache-Control", .value = "max-age=1" } };
-    try testing.expectEqual(@as(i64, 1), freshnessLifetime(try storedAt(ar, &short), h));
+    try testing.expectEqual(as.i64(1), freshnessLifetime(try storedAt(ar, &short), h));
     const zero = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "max-age=0" }, .{ .name = "Expires", .value = try date(ar, t0 + 10000) } };
-    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &zero), h));
+    try testing.expectEqual(as.i64(0), freshnessLifetime(try storedAt(ar, &zero), h));
     const past = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "max-age=3600" }, .{ .name = "Expires", .value = try date(ar, t0 - 10000) } };
-    try testing.expectEqual(@as(i64, 3600), freshnessLifetime(try storedAt(ar, &past), h));
+    try testing.expectEqual(as.i64(3600), freshnessLifetime(try storedAt(ar, &past), h));
     // Without max-age either, Expires still does not count: no explicit
     // freshness, nor a reason to store a status that needs one.
     const exp = [_]Field{ .{ .name = "CDN-Cache-Control", .value = "must-revalidate" }, .{ .name = "Expires", .value = try date(ar, t0 + 100) } };
-    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &exp), h));
+    try testing.expectEqual(as.i64(0), freshnessLifetime(try storedAt(ar, &exp), h));
     const plain_exp = exp[1..];
     try testing.expect(!canStore("GET", &.{}, null, 302, &exp, try responseCacheControl(ar, &exp)));
     try testing.expect(canStore("GET", &.{}, null, 302, plain_exp, try parseCacheControl(ar, plain_exp)));
-    try testing.expectEqual(@as(i64, 100), freshnessLifetime(try storedAt(ar, plain_exp), h));
+    try testing.expectEqual(as.i64(100), freshnessLifetime(try storedAt(ar, plain_exp), h));
     // no-cache: stored, but revalidated each time.
     const nc = [_]Field{ .{ .name = "Date", .value = try date(ar, t0) }, .{ .name = "CDN-Cache-Control", .value = "no-cache" }, .{ .name = "Cache-Control", .value = "max-age=10000" } };
     try testing.expect(reuse(null, try storedAt(ar, &nc), t0 + 1, .{}) != .can);
@@ -1175,38 +1176,38 @@ test "§4.2.1, §4.2.2: freshness lifetime" {
     const ar = a.allocator();
     const h: Heuristic = .{};
     const d = try date(ar, t0);
-    try testing.expectEqual(@as(i64, 7), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Cache-Control", .value = "max-age=9, s-maxage=7" }}), h));
+    try testing.expectEqual(as.i64(7), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Cache-Control", .value = "max-age=9, s-maxage=7" }}), h));
     // max-age overrides Expires (§5.3).
-    try testing.expectEqual(@as(i64, 9), freshnessLifetime(try storedAt(ar, &.{
+    try testing.expectEqual(as.i64(9), freshnessLifetime(try storedAt(ar, &.{
         .{ .name = "Cache-Control", .value = "max-age=9" },
         .{ .name = "Expires", .value = try date(ar, t0 + 100) },
     }), h));
-    try testing.expectEqual(@as(i64, 100), freshnessLifetime(try storedAt(ar, &.{
+    try testing.expectEqual(as.i64(100), freshnessLifetime(try storedAt(ar, &.{
         .{ .name = "Date", .value = d },
         .{ .name = "Expires", .value = try date(ar, t0 + 100) },
     }), h));
     // Expires without Date: against the time received.
-    try testing.expectEqual(@as(i64, 50), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Expires", .value = try date(ar, t0 + 50) }}), h));
+    try testing.expectEqual(as.i64(50), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Expires", .value = try date(ar, t0 + 50) }}), h));
     // Invalid Expires, and invalid max-age: already stale.
-    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Expires", .value = "0" }}), h));
-    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &.{
+    try testing.expectEqual(as.i64(0), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Expires", .value = "0" }}), h));
+    try testing.expectEqual(as.i64(0), freshnessLifetime(try storedAt(ar, &.{
         .{ .name = "Cache-Control", .value = "max-age=\"x\"" },
         .{ .name = "Expires", .value = try date(ar, t0 + 50) },
     }), h));
     // Heuristic: 10% of the time since Last-Modified, at most a day.
-    try testing.expectEqual(@as(i64, 1000), freshnessLifetime(try storedAt(ar, &.{
+    try testing.expectEqual(as.i64(1000), freshnessLifetime(try storedAt(ar, &.{
         .{ .name = "Date", .value = d },
         .{ .name = "Last-Modified", .value = try date(ar, t0 - 10_000) },
     }), h));
-    try testing.expectEqual(@as(i64, day), freshnessLifetime(try storedAt(ar, &.{
+    try testing.expectEqual(as.i64(day), freshnessLifetime(try storedAt(ar, &.{
         .{ .name = "Date", .value = d },
         .{ .name = "Last-Modified", .value = try date(ar, t0 - 365 * day) },
     }), h));
-    try testing.expectEqual(@as(i64, 0), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Date", .value = d }}), h));
+    try testing.expectEqual(as.i64(0), freshnessLifetime(try storedAt(ar, &.{.{ .name = "Date", .value = d }}), h));
     // Not for a status that is not heuristically cacheable.
     var s = try storedAt(ar, &.{ .{ .name = "Date", .value = d }, .{ .name = "Last-Modified", .value = try date(ar, t0 - 10_000) } });
     s.code = 302;
-    try testing.expectEqual(@as(i64, 0), freshnessLifetime(s, h));
+    try testing.expectEqual(as.i64(0), freshnessLifetime(s, h));
 }
 
 test "§4.2.3: age" {
@@ -1216,15 +1217,15 @@ test "§4.2.3: age" {
     // Age counts, plus the response delay.
     var s = try storedAt(ar, &.{ .{ .name = "Date", .value = try date(ar, t0) }, .{ .name = "Age", .value = "30" } });
     s.request_time = t0 - 2;
-    try testing.expectEqual(@as(i64, 32 + 10), currentAge(s, t0 + 10));
+    try testing.expectEqual(as.i64(32 + 10), currentAge(s, t0 + 10));
     // The apparent age, when larger.
     s = try storedAt(ar, &.{ .{ .name = "Date", .value = try date(ar, t0 - 100) }, .{ .name = "Age", .value = "5" } });
-    try testing.expectEqual(@as(i64, 100), currentAge(s, t0));
+    try testing.expectEqual(as.i64(100), currentAge(s, t0));
     // §5.1: the first member of a list; an invalid value is ignored.
     s = try storedAt(ar, &.{.{ .name = "Age", .value = "7, 9" }});
-    try testing.expectEqual(@as(i64, 7), currentAge(s, t0));
+    try testing.expectEqual(as.i64(7), currentAge(s, t0));
     s = try storedAt(ar, &.{.{ .name = "Age", .value = "-3" }});
-    try testing.expectEqual(@as(i64, 0), currentAge(s, t0));
+    try testing.expectEqual(as.i64(0), currentAge(s, t0));
 }
 
 test "§4, §4.2.4, §5.2: reuse" {
@@ -1426,7 +1427,7 @@ test "RFC 9110 §14.1, §14.2: range parsing and resolution" {
     try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 900, .end = 1000 }}), (try R.plan(ar, s, "GET", "bytes=900-5000")).partial);
     try testing.expectEqualDeep(@as([]const ByteRange, &.{.{ .start = 0, .end = 1000 }}), (try R.plan(ar, s, "GET", "bytes=-5000")).partial);
     // The unit is case-insensitive; whitespace and empty elements are allowed.
-    try testing.expectEqual(@as(usize, 2), (try R.plan(ar, s, "GET", "Bytes=0-0, ,  500-500")).partial.len);
+    try testing.expectEqual(as.usize(2), (try R.plan(ar, s, "GET", "Bytes=0-0, ,  500-500")).partial.len);
     // §14.2: only GET; invalid specifiers and other units are ignored.
     try testing.expect(try R.plan(ar, s, "HEAD", "bytes=0-1") == .full);
     try testing.expect(try R.plan(ar, s, "GET", "bytes=5-1") == .full);
@@ -1437,7 +1438,7 @@ test "RFC 9110 §14.1, §14.2: range parsing and resolution" {
     // suffix; unsatisfiable ones among others drop out.
     try testing.expect(try R.plan(ar, s, "GET", "bytes=1000-") == .unsatisfiable);
     try testing.expect(try R.plan(ar, s, "GET", "bytes=-0") == .unsatisfiable);
-    try testing.expectEqual(@as(usize, 1), (try R.plan(ar, s, "GET", "bytes=2000-3000, 0-9")).partial.len);
+    try testing.expectEqual(as.usize(1), (try R.plan(ar, s, "GET", "bytes=2000-3000, 0-9")).partial.len);
     // A position too large for u64 is past the end.
     try testing.expect(try R.plan(ar, s, "GET", "bytes=99999999999999999999999-") == .unsatisfiable);
     // Only a 200 has ranges taken of it; empty content is sent whole.

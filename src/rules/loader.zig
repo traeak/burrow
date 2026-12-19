@@ -30,6 +30,7 @@
 //! at a depth limit of its own.
 
 const std = @import("std");
+const as = @import("as");
 const plan = @import("plan.zig");
 const regex = @import("regex.zig");
 const overridable = @import("overridable.zig");
@@ -310,7 +311,7 @@ fn burrowReadRefusal(p: plan.Plan, op: Op) ?[]const u8 {
         else => {},
     }
     const value = plan.opValue(op) orelse return null;
-    const end = @as(usize, value.start) + value.len;
+    const end = as.usize(value.start) + value.len;
     if (p.parts.len < end) return null;
     for (p.parts[value.start..end]) |part| {
         const why = switch (part) {
@@ -3084,7 +3085,7 @@ const Lowerer = struct {
         if (groups < g) {
             return self.failNode(arg, "the pattern has {d} capture group(s), so group takes 0 to {d}", .{ groups, groups });
         }
-        self.scopes[slot].used |= @as(u16, 1) << @intCast(g);
+        self.scopes[slot].used |= as.u16(1) << @intCast(g);
         return .{ .capture = .{ .slot = @intCast(slot), .group = g } };
     }
 };
@@ -3123,7 +3124,7 @@ fn parseCidr(text: []const u8) ?plan.Cidr {
     // Every bit past the prefix is zero.
     var bit: usize = range.prefix;
     while (bit < max) : (bit += 1) {
-        if (range.bytes[bit / 8] & (@as(u8, 0x80) >> @intCast(bit % 8)) != 0) {
+        if (range.bytes[bit / 8] & (as.u8(0x80) >> @intCast(bit % 8)) != 0) {
             return null;
         }
     }

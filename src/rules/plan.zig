@@ -23,6 +23,7 @@
 //! owned by the plan, resolved once at load.
 
 const std = @import("std");
+const as = @import("as");
 const overridable = @import("overridable.zig");
 const regex = @import("regex.zig");
 pub const cookie = @import("cookie.zig");
@@ -118,7 +119,7 @@ pub const Cidr = struct {
         if (rest == 0) {
             return true;
         }
-        const mask = @as(u8, 0xff) << @intCast(8 - @as(u4, rest));
+        const mask = as.u8(0xff) << @intCast(8 - @as(u4, rest));
         return (self.bytes[full] & mask) == (addr[full] & mask);
     }
 };
@@ -467,7 +468,7 @@ pub fn utcFromEpoch(epoch_seconds: i64) Utc {
     const month = if (mp < 10) mp + 3 else mp - 9;
     const year = yoe + era * 400 + @intFromBool(month <= 2);
     const leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
-    const before_march: u64 = 31 + 28 + @as(u64, @intFromBool(leap));
+    const before_march: u64 = 31 + 28 + as.u64(@intFromBool(leap));
     // doy counts from March 1.
     const year_day = if (306 <= doy) doy - 306 + 1 else doy + before_march + 1;
     var utc: Utc = .{ .fields = undefined, .epoch = secs };
@@ -736,7 +737,7 @@ pub const SessionField = packed struct(u8) {
 
     /// The field's bits in the word.
     pub fn mask(f: SessionField) u64 {
-        return @as(u64, f.max()) << f.shift();
+        return as.u64(f.max()) << f.shift();
     }
 
     /// The field's value in word.
@@ -1264,7 +1265,7 @@ fn opReadKeys(gpa: std.mem.Allocator, plan: Plan, op: Op, names: anytype, out: *
         n = 1;
     }
     if (opValue(op)) |v| {
-        const end = @min(@as(usize, v.start) + v.len, plan.parts.len);
+        const end = @min(as.usize(v.start) + v.len, plan.parts.len);
         for (plan.parts[@min(v.start, end)..end]) |part| {
             if (n == reads.len) {
                 break;
@@ -1297,7 +1298,7 @@ fn opReadKeys(gpa: std.mem.Allocator, plan: Plan, op: Op, names: anytype, out: *
 const url_read_key: u32 = 1 << 31;
 
 fn headerReadKey(target: Target, name: u16) u32 {
-    return @as(u32, @backingInt(target)) << 16 | name;
+    return as.u32(@backingInt(target)) << 16 | name;
 }
 
 pub const ValidationError = error{
@@ -1747,7 +1748,7 @@ fn validateOp(plan: Plan, op: Op, index: usize) ValidationError!void {
                         }
                         const cap = plan.captures[c.capture];
                         // A negated match has no groups to keep.
-                        const all_groups = (@as(u16, 2) << @intCast(plan.regexes[c.match.value].groups)) - 1;
+                        const all_groups = (as.u16(2) << @intCast(plan.regexes[c.match.value].groups)) - 1;
                         if (c.negate or max_capture_slots <= cap.slot or cap.groups & ~all_groups != 0) {
                             return error.InvalidCapture;
                         }
@@ -2247,7 +2248,7 @@ fn validateWrite(plan: Plan, target: Target, name: StrId, value: Value) Validati
     if (max_value_parts < value.len) {
         return error.TooManyParts;
     }
-    const end = @as(usize, value.start) + value.len;
+    const end = as.usize(value.start) + value.len;
     if (plan.parts.len < end) {
         return error.PartsOutOfRange;
     }
@@ -2366,7 +2367,7 @@ fn valueParts(plan: Plan, value: Value) ValidationError![]const Part {
     if (max_value_parts < value.len) {
         return error.TooManyParts;
     }
-    const end = @as(usize, value.start) + value.len;
+    const end = as.usize(value.start) + value.len;
     if (plan.parts.len < end) {
         return error.PartsOutOfRange;
     }
@@ -3118,7 +3119,7 @@ test "session fields use header_rewrite's layout, and validate checks fields and
         try testing.expectEqual(c.max, c.field.max());
         try testing.expectEqual(c.mask, c.field.mask());
         try testing.expectEqual(c.max, c.field.get(c.mask));
-        try testing.expectEqual(@as(u16, 0), c.field.get(~c.mask));
+        try testing.expectEqual(as.u16(0), c.field.get(~c.mask));
     }
     const bad_fields = [_]SessionField{ .{ .kind = .int8, .index = 4 }, .{ .kind = .int16, .index = 1 }, .{ .kind = @fromBackingInt(@intCast(3)) }, .{ .kind = .flag, ._ = 1 } };
     for (bad_fields) |f| {
@@ -3209,19 +3210,19 @@ test "utcFromEpoch agrees with std.time.epoch and clamps a clock out of range" {
         const md = yd.calculateMonthDay();
         const ds = es.getDaySeconds();
         try testing.expectEqual(yd.year, utc.get(.year));
-        try testing.expectEqual(@as(u16, md.month.numeric()), utc.get(.month));
-        try testing.expectEqual(@as(u16, md.day_index) + 1, utc.get(.day));
-        try testing.expectEqual(@as(u16, yd.day) + 1, utc.get(.year_day));
-        try testing.expectEqual(@as(u16, ds.getHoursIntoDay()), utc.get(.hour));
-        try testing.expectEqual(@as(u16, ds.getMinutesIntoHour()), utc.get(.minute));
+        try testing.expectEqual(as.u16(md.month.numeric()), utc.get(.month));
+        try testing.expectEqual(as.u16(md.day_index) + 1, utc.get(.day));
+        try testing.expectEqual(as.u16(yd.day) + 1, utc.get(.year_day));
+        try testing.expectEqual(as.u16(ds.getHoursIntoDay()), utc.get(.hour));
+        try testing.expectEqual(as.u16(ds.getMinutesIntoHour()), utc.get(.minute));
     }
     // 2026-12-05 was a Saturday; 2000-02-29 a Tuesday.
-    try testing.expectEqual(@as(u16, 6), utcFromEpoch(1796428800).get(.weekday));
-    try testing.expectEqual(@as(u16, 2), utcFromEpoch(951782400).get(.weekday));
-    try testing.expectEqual(@as(u16, 4), utcFromEpoch(0).get(.weekday));
+    try testing.expectEqual(as.u16(6), utcFromEpoch(1796428800).get(.weekday));
+    try testing.expectEqual(as.u16(2), utcFromEpoch(951782400).get(.weekday));
+    try testing.expectEqual(as.u16(4), utcFromEpoch(0).get(.weekday));
     try testing.expectEqual(utcFromEpoch(0), utcFromEpoch(-86400));
     try testing.expectEqual(utcFromEpoch(max_epoch_seconds), utcFromEpoch(std.math.maxInt(i64)));
-    try testing.expectEqual(@as(u16, max_year), utcFromEpoch(max_epoch_seconds).get(.year));
+    try testing.expectEqual(as.u16(max_year), utcFromEpoch(max_epoch_seconds).get(.year));
 }
 
 test "time tests hold a range within the field's values, on any hook" {

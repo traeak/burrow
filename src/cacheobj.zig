@@ -6,6 +6,7 @@
 //! that is still being sent.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const http = @import("http.zig");
 const rfc = @import("rfc.zig");
@@ -520,7 +521,7 @@ test "a filling body: readers see bytes in order, and a failure wakes them" {
     try std.testing.expect(!obj.complete());
     @memcpy((try f.reserve())[0..3], "abc");
     f.add(3);
-    try std.testing.expectEqual(@as(usize, 3), try f.wait(0));
+    try std.testing.expectEqual(as.usize(3), try f.wait(0));
     try std.testing.expectEqual(CacheObj.Fill.State.filling, f.started());
     const Reader = struct {
         fn run(fl: *CacheObj.Fill) error{FillFailed}!usize {
@@ -530,7 +531,7 @@ test "a filling body: readers see bytes in order, and a failure wakes them" {
     var later = try io.concurrent(Reader.run, .{f});
     @memcpy((try f.reserve())[0..3], "def");
     f.add(3);
-    try std.testing.expectEqual(@as(usize, 6), try later.await(io));
+    try std.testing.expectEqual(as.usize(6), try later.await(io));
     f.end(true, 0);
     try std.testing.expect(obj.complete());
     try std.testing.expectEqualStrings("abcdef", obj.body);
@@ -541,7 +542,7 @@ test "a filling body: readers see bytes in order, and a failure wakes them" {
     o2.fill.?.end(false, 504);
     try std.testing.expectError(error.FillFailed, waiting.await(io));
     try std.testing.expectEqual(CacheObj.Fill.State.failed, o2.fill.?.started());
-    try std.testing.expectEqual(@as(u16, 504), o2.fill.?.fail_code);
+    try std.testing.expectEqual(as.u16(504), o2.fill.?.fail_code);
 }
 
 test "a windowed body: paced by the leading reader, wrapping, and left behind" {
@@ -553,27 +554,27 @@ test "a windowed body: paced by the leading reader, wrapping, and left behind" {
     f.ahead = 4;
     try std.testing.expect(f.windowed());
     try std.testing.expect(!obj.complete());
-    try std.testing.expectEqual(@as(usize, 0), obj.body.len);
+    try std.testing.expectEqual(as.usize(0), obj.body.len);
     var out: [16]u8 = undefined;
     var a: CacheObj.Fill.Reader = .{};
     try std.testing.expect(f.attach(&a, 0));
     // `ahead` of the leading reader, no further.
-    try std.testing.expectEqual(@as(usize, 4), try Filler.step(f));
+    try std.testing.expectEqual(as.usize(4), try Filler.step(f));
     try std.testing.expectEqual(@as(?usize, 3), try f.copy(&a, out[0..3], false));
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2 }, out[0..3]);
-    try std.testing.expectEqual(@as(usize, 3), try Filler.step(f));
+    try std.testing.expectEqual(as.usize(3), try Filler.step(f));
     try std.testing.expectEqual(@as(?usize, 4), try f.copy(&a, &out, false));
     try std.testing.expectEqualSlices(u8, &.{ 3, 4, 5, 6 }, out[0..4]);
     // To the ring's end, then around it: the first bytes go.
-    try std.testing.expectEqual(@as(usize, 1), try Filler.step(f));
-    try std.testing.expectEqual(@as(usize, 0), f.low);
+    try std.testing.expectEqual(as.usize(1), try Filler.step(f));
+    try std.testing.expectEqual(as.usize(0), f.low);
     try std.testing.expect(f.joinable());
-    try std.testing.expectEqual(@as(usize, 3), try Filler.step(f));
-    try std.testing.expectEqual(@as(usize, 3), f.low);
+    try std.testing.expectEqual(as.usize(3), try Filler.step(f));
+    try std.testing.expectEqual(as.usize(3), f.low);
     try std.testing.expect(!f.joinable());
     // A copy stops at the ring's end.
     try std.testing.expectEqual(@as(?usize, 1), try f.copy(&a, &out, false));
-    try std.testing.expectEqual(@as(u8, 7), out[0]);
+    try std.testing.expectEqual(as.u8(7), out[0]);
     try std.testing.expectEqual(@as(?usize, 3), try f.copy(&a, &out, false));
     try std.testing.expectEqualSlices(u8, &.{ 8, 9, 10 }, out[0..3]);
     try std.testing.expectEqual(@as(?usize, null), try f.copy(&a, &out, false));
@@ -584,24 +585,24 @@ test "a windowed body: paced by the leading reader, wrapping, and left behind" {
     try std.testing.expect(f.attach(&b, 5));
     // The slowest keeps what it has to read: at first entirely, then
     // for `grace_ms`, and then it is left behind.
-    try std.testing.expectEqual(@as(usize, 2), try Filler.step(f)); // 11, 12: up to 5 + 8
+    try std.testing.expectEqual(as.usize(2), try Filler.step(f)); // 11, 12: up to 5 + 8
     const t0 = Io.Clock.awake.now(io).toMilliseconds();
-    try std.testing.expectEqual(@as(usize, 2), try Filler.step(f)); // 13, 14: after the grace
+    try std.testing.expectEqual(as.usize(2), try Filler.step(f)); // 13, 14: after the grace
     try std.testing.expect(Io.Clock.awake.now(io).toMilliseconds() - t0 >= CacheObj.Fill.grace_ms - 5);
     try std.testing.expectError(error.Behind, f.copy(&b, &out, false));
     try std.testing.expectEqual(@as(?usize, 4), try f.copy(&a, &out, false));
     try std.testing.expectEqualSlices(u8, &.{ 11, 12, 13, 14 }, out[0..4]);
     // One left behind is not waited for again, attached or not.
     const t1 = Io.Clock.awake.now(io).toMilliseconds();
-    try std.testing.expectEqual(@as(usize, 1), try Filler.step(f)); // 15, to the ring's end
-    try std.testing.expectEqual(@as(usize, 3), try Filler.step(f)); // 16..18 (lead 15 + 4)
+    try std.testing.expectEqual(as.usize(1), try Filler.step(f)); // 15, to the ring's end
+    try std.testing.expectEqual(as.usize(3), try Filler.step(f)); // 16..18 (lead 15 + 4)
     try std.testing.expect(Io.Clock.awake.now(io).toMilliseconds() - t1 < CacheObj.Fill.grace_ms / 2);
     f.detach(&b);
     // A filler waiting on the reader goes on once it reads.
     var later = try io.concurrent(Filler.step, .{f});
     try std.testing.expectEqual(@as(?usize, 1), try f.copy(&a, &out, true));
-    try std.testing.expectEqual(@as(u8, 15), out[0]);
-    try std.testing.expectEqual(@as(usize, 1), try later.await(io)); // 19, the last
+    try std.testing.expectEqual(as.u8(15), out[0]);
+    try std.testing.expectEqual(as.usize(1), try later.await(io)); // 19, the last
     try std.testing.expectEqual(@as(?usize, 4), try f.copy(&a, &out, true));
     try std.testing.expectEqualSlices(u8, &.{ 16, 17, 18, 19 }, out[0..4]);
     f.end(true, 0);
@@ -612,8 +613,8 @@ test "a windowed body: paced by the leading reader, wrapping, and left behind" {
     const o3 = try CacheObj.createFilling(gpa, io, .{ .body = "", .req_fields = &.{}, .resp_fields = &.{}, .code = 200, .origin_code = 200, .request_time = 0, .response_time = 0 }, 6, 8);
     defer o3.release();
     try std.testing.expect(o3.windowed());
-    try std.testing.expectEqual(@as(usize, 6), o3.fill.?.buf.len);
-    try std.testing.expectEqual(@as(usize, 0), o3.body.len);
+    try std.testing.expectEqual(as.usize(6), o3.fill.?.buf.len);
+    try std.testing.expectEqual(as.usize(0), o3.body.len);
     try std.testing.expect(!o3.complete());
 
     // The last reader leaving, once newcomers cannot join, stops it.
@@ -688,7 +689,7 @@ test "a windowed body keeps its first byte for the readers pinned" {
         _ = try Filler.step(f);
         _ = try f.copy(&a, &out, false);
     }
-    try std.testing.expectEqual(@as(usize, 0), f.low);
+    try std.testing.expectEqual(as.usize(0), f.low);
     var later = try io.concurrent(Filler.step, .{f});
     // The second attaches at the start, and reads; the filler goes on.
     try std.testing.expect(f.attach(&b, 0));

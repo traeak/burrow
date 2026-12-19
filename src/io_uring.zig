@@ -51,6 +51,7 @@ const splat_buffer_size = Io.Threaded.splat_buffer_size;
 const statFromLinux = Io.Threaded.statFromLinux;
 const statxKind = Io.Threaded.statxKind;
 const std = @import("std");
+const as = @import("as");
 const timestampFromPosix = Io.Threaded.timestampFromPosix;
 const unexpectedErrno = std.posix.unexpectedErrno;
 const winsize = std.posix.winsize;
@@ -953,7 +954,7 @@ pub fn init(ev: *Evented, backing_allocator: Allocator, options: InitOptions) !v
         .inbox = null,
         .free_queue = null,
         .io_uring = try .init(
-            @as(u16, 1) << ev.log2_ring_entries,
+            as.u16(1) << ev.log2_ring_entries,
             linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER,
         ),
         .steal_free_search_index = 1,
@@ -1045,7 +1046,7 @@ fn spawnThread(ev: *Evented) SpawnResult {
             linux.IORING_SETUP_R_DISABLED |
             linux.IORING_SETUP_COOP_TASKRUN |
             linux.IORING_SETUP_SINGLE_ISSUER,
-        .wq_fd = @as(u32, @intCast(ev.threads.allocated[0].io_uring.fd)),
+        .wq_fd = as.u32(ev.threads.allocated[0].io_uring.fd),
     });
     new_thread.* = .{
         .required_align = {},
@@ -1055,7 +1056,7 @@ fn spawnThread(ev: *Evented) SpawnResult {
         .ready_queue = null,
         .inbox = null,
         .free_queue = null,
-        .io_uring = IoUring.init_params(@as(u16, 1) << ev.log2_ring_entries, &params) catch |err| {
+        .io_uring = IoUring.init_params(as.u16(1) << ev.log2_ring_entries, &params) catch |err| {
             @atomicStore(u32, &ev.threads.reserved, new_thread_index, .release);
             // no more access to `thread` after giving up reservation
             log.warn("unable to create worker thread due to io_uring init failure: {s}", .{
@@ -1195,7 +1196,7 @@ fn idle(ev: *Evented, thread: *Thread) void {
                 },
                 _ => if (@as(?*Fiber, ready_fiber: switch (@as(u2, @truncate(cqe.user_data))) {
                     0b00 => {
-                        const ready_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                        const ready_fiber: *Fiber = @ptrFromInt(cqe.user_data & ~as.usize(0b11));
                         ready_fiber.resultPointer(Completion).* = .{
                             .result = cqe.res,
                             .flags = cqe.flags,
@@ -1209,7 +1210,7 @@ fn idle(ev: *Evented, thread: *Thread) void {
                             .ioprio = 0,
                             .fd = 0,
                             .off = 0,
-                            .addr = cqe.user_data & ~@as(usize, 0b11),
+                            .addr = cqe.user_data & ~as.usize(0b11),
                             .len = 0,
                             .rw_flags = 0,
                             .user_data = @backingInt(Completion.Userdata.wakeup),
@@ -1223,7 +1224,7 @@ fn idle(ev: *Evented, thread: *Thread) void {
                     },
                     0b10 => {
                         const batch_userdata: *Io.Operation.Storage.Pending.Userdata =
-                            @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                            @ptrFromInt(cqe.user_data & ~as.usize(0b11));
                         const batch: *Io.Batch = @ptrFromInt(batch_userdata[0]);
                         var next: usize = 0b00;
                         batch_userdata[0..3].* = .{ next, @as(u32, @bitCast(cqe.res)), cqe.flags };
@@ -1247,11 +1248,11 @@ fn idle(ev: *Evented, thread: *Thread) void {
                     0b11 => switch (Completion.errno(.{ .result = cqe.res, .flags = cqe.flags })) {
                         .SUCCESS => unreachable, // no event count specified
                         .TIME => {
-                            const context: *usize = @ptrFromInt(cqe.user_data & ~@as(usize, 0b11));
+                            const context: *usize = @ptrFromInt(cqe.user_data & ~as.usize(0b11));
                             const fiber = @atomicRmw(usize, context, .Add, 0b01, .acquire);
                             break :ready_fiber switch (@as(u2, @truncate(fiber))) {
                                 else => unreachable, // timeout completed multiple times
-                                0b00 => @ptrFromInt(fiber & ~@as(usize, 0b11)),
+                                0b00 => @ptrFromInt(fiber & ~as.usize(0b11)),
                                 0b10 => null,
                             };
                         },
@@ -2393,7 +2394,7 @@ fn deviceIoControl(
         switch (linux.errno(rc)) {
             .SUCCESS => return @bitCast(@as(u32, @truncate(rc))),
             .INTR => {},
-            else => |err| return -@as(i32, @backingInt(err)),
+            else => |err| return -as.i32(@backingInt(err)),
         }
     }
 }
@@ -2652,10 +2653,10 @@ fn batchDrainReady(batch: *Io.Batch) Io.Timeout.Error!void {
             },
         }) {
             const operation_userdata: *Io.Operation.Storage.Pending.Userdata =
-                @ptrFromInt(next & ~@as(usize, 0b11));
+                @ptrFromInt(next & ~as.usize(0b11));
             next = operation_userdata[0];
             const completion: Completion = .{
-                .result = @bitCast(@as(u32, @intCast(operation_userdata[1]))),
+                .result = @bitCast(as.u32(operation_userdata[1])),
                 .flags = @intCast(operation_userdata[2]),
             };
             const pending: *Io.Operation.Storage.Pending =
@@ -4569,7 +4570,7 @@ fn spawn(ev: *Evented, options: process.SpawnOptions) process.SpawnError!Spawned
     const prog_pipe: [2]fd_t = if (options.progress_node.index != .none) pipe: {
         // We use CLOEXEC for the same reason as in `pipe_flags`.
         const pipe = try pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        _ = linux.fcntl(pipe[0], linux.F.SETPIPE_SZ, @as(u32, std.Progress.max_packet_len * 2));
+        _ = linux.fcntl(pipe[0], linux.F.SETPIPE_SZ, as.u32(std.Progress.max_packet_len * 2));
         break :pipe pipe;
     } else .{ -1, -1 };
     errdefer ev.destroyPipe(prog_pipe);
@@ -5733,7 +5734,7 @@ const Lookup = struct {
         while (true) {
             l.rc = std.c.getaddrinfo(name, &l.port, &l.hints, &l.res);
             if (l.rc == .SYSTEM) {
-                l.errno = std.posix.errno(@as(c_int, -1));
+                l.errno = std.posix.errno(as.c_int(-1));
                 if (l.errno == .INTR) continue;
             }
             break;
@@ -6247,7 +6248,7 @@ fn linkat(
     flags: u32,
 ) File.HardLinkError!void {
     // allowed flags: https://man7.org/linux/man-pages/man2/linkat.2.html
-    assert(flags & ~(@as(u32, linux.AT.SYMLINK_FOLLOW | linux.AT.EMPTY_PATH)) == 0);
+    assert(flags & ~(as.u32(linux.AT.SYMLINK_FOLLOW | linux.AT.EMPTY_PATH)) == 0);
     while (true) {
         const thread = try cancel_region.awaitIoUring();
         thread.enqueue().* = .{
@@ -6827,7 +6828,7 @@ test {
 
 fn testSum(bytes: []const u8) u64 {
     var sum: u64 = 0;
-    for (bytes, 0..) |b, i| sum +%= @as(u64, b) *% (i + 1);
+    for (bytes, 0..) |b, i| sum +%= as.u64(b) *% (i + 1);
     return sum;
 }
 
@@ -6839,7 +6840,7 @@ fn testReadAll(stream: net.Stream, t_io: Io) !struct { len: usize, sum: u64 } {
     var chunk: [3000]u8 = undefined;
     while (true) {
         const n = try r.interface.readSliceShort(&chunk);
-        for (chunk[0..n], len..) |b, i| sum +%= @as(u64, b) *% (i + 1);
+        for (chunk[0..n], len..) |b, i| sum +%= as.u64(b) *% (i + 1);
         len += n;
         if (n < chunk.len) return .{ .len = len, .sum = sum };
     }
@@ -6883,15 +6884,15 @@ test "io_uring TCP: connect, accept, a write larger than the socket buffer, shut
     const got = try reading.await(t_io);
     try std.testing.expectEqual(5 + big.len + 1000, got.len);
     var sum = testSum("head:");
-    for (big, 5..) |b, i| sum +%= @as(u64, b) *% (i + 1);
-    for (0..1000) |i| sum +%= @as(u64, 'z') *% (5 + big.len + i + 1);
+    for (big, 5..) |b, i| sum +%= as.u64(b) *% (i + 1);
+    for (0..1000) |i| sum +%= as.u64('z') *% (5 + big.len + i + 1);
     try std.testing.expectEqual(sum, got.sum);
 
     // A pending read ends when its socket is shut down (burrow's deadlines).
     var waiting = try t_io.concurrent(testReadAll, .{ accepted, t_io });
     try t_io.sleep(.fromMilliseconds(50), .awake);
     try accepted.shutdown(t_io, .both);
-    try std.testing.expectEqual(@as(usize, 0), (try waiting.await(t_io)).len);
+    try std.testing.expectEqual(as.usize(0), (try waiting.await(t_io)).len);
 
     // An accept with nobody connecting is canceled.
     var accepting = try t_io.concurrent(testAccept, .{ &server, t_io });
@@ -6961,13 +6962,13 @@ test "io_uring: fibers go to the threads in turn when asked, and stay there" {
 
     // Not asked: on this thread, the only one.
     var local = try t_io.concurrent(testSleepOn, .{&ev});
-    try std.testing.expectEqual(@as(usize, 0), local.await(t_io));
-    try std.testing.expectEqual(@as(u32, 1), ev.threads.active);
+    try std.testing.expectEqual(as.usize(0), local.await(t_io));
+    try std.testing.expectEqual(as.u32(1), ev.threads.active);
 
     placeChildrenInTurn();
     var futures: [8]Io.Future([4]usize) = undefined;
     for (&futures) |*f| f.* = try t_io.concurrent(testPlaced, .{&ev});
-    try std.testing.expectEqual(@as(u32, 4), ev.threads.active);
+    try std.testing.expectEqual(as.u32(4), ev.threads.active);
     for (&futures, 0..) |*f, i| {
         const on = f.await(t_io);
         try std.testing.expectEqual([4]usize{ i % 4, i % 4, i % 4, i % 4 }, on);
@@ -7067,7 +7068,7 @@ test "io_uring: waiters with a timeout on an event, on several threads, woken by
         for (0..6) |_| try g.concurrent(t_io, EventProbe.waiter, .{&p});
         try g.concurrent(t_io, EventProbe.setter, .{&p});
         try g.await(t_io);
-        try std.testing.expectEqual(@as(u32, 6), p.woke.load(.monotonic));
-        try std.testing.expectEqual(@as(u32, 0), p.late.load(.monotonic));
+        try std.testing.expectEqual(as.u32(6), p.woke.load(.monotonic));
+        try std.testing.expectEqual(as.u32(0), p.late.load(.monotonic));
     }
 }

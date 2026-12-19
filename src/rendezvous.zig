@@ -12,6 +12,7 @@
 //! and Schomaker, "Weighted distributed hash tables", 2005).
 
 const std = @import("std");
+const as = @import("as");
 
 pub const Rendezvous = struct {
     /// Each parent's seed: its name's Wyhash.
@@ -33,7 +34,7 @@ pub const Rendezvous = struct {
         if (!(0 < w)) return 0;
         const h = std.hash.Wyhash.hash(r.seeds[i], key);
         // The top 53 bits, as a double strictly between 0 and 1.
-        const u = (@as(f64, @floatFromInt(h >> 11)) + 0.5) / 9007199254740992.0;
+        const u = (as.f64(h >> 11) + 0.5) / 9007199254740992.0;
         return w / -@log(u);
     }
 
@@ -131,7 +132,7 @@ test "ranks are every parent once, then again from the first" {
             seen[p] = true;
         }
         // The weight 0 parent only once every other was tried.
-        try testing.expectEqual(@as(usize, 2), r.pick(k, 3));
+        try testing.expectEqual(as.usize(2), r.pick(k, 3));
         try testing.expectEqual(r.pick(k, 0), r.pick(k, 4));
         try testing.expectEqual(r.pick(k, 1), r.pick(k, 5));
     }
@@ -142,7 +143,7 @@ test "fixed choices: a change of the hash or its use fails here, not in every ed
     // build: these are the picks of the first one.
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
-    try testing.expectEqual(@as(u64, 0xa82241b31545c818), std.hash.Wyhash.hash(0, "http://10.0.0.1:8080"));
+    try testing.expectEqual(as.u64(0xa82241b31545c818), std.hash.Wyhash.hash(0, "http://10.0.0.1:8080"));
     const r = try Rendezvous.init(a.allocator(), &.{ "http://10.0.0.1:8080", "http://10.0.0.2:8080", "http://10.0.0.3:8080", "http://10.0.0.4:8080" }, &.{ 1, 1, 2, 0.5 });
     const cases = [_]struct { []const u8, [4]usize }{
         .{ "/a", .{ 2, 1, 0, 3 } },
@@ -159,5 +160,5 @@ test "one parent: always it" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const r = try Rendezvous.init(a.allocator(), &.{"http://p1"}, &.{1});
-    for (0..3) |rank| try testing.expectEqual(@as(usize, 0), r.pick("/a", rank));
+    for (0..3) |rank| try testing.expectEqual(as.usize(0), r.pick("/a", rank));
 }

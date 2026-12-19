@@ -4,7 +4,7 @@
 //! can be is limited.
 
 const std = @import("std");
-const as = @import("../../as.zig");
+const as = @import("as");
 const Allocator = std.mem.Allocator;
 
 pub const Value = union(enum) {

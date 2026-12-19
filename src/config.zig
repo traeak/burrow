@@ -6,6 +6,7 @@
 //! an error with its line and column.
 
 const std = @import("std");
+const as = @import("as");
 const access_log = @import("access_log.zig");
 
 const gib = 1024 * 1024 * 1024;
@@ -331,14 +332,14 @@ test "a ZON config loads, with defaults" {
         \\}
     , &diag);
     try std.testing.expect(!cfg.request_cache_control);
-    try std.testing.expectEqual(@as(u16, 8080), cfg.port);
-    try std.testing.expectEqual(@as(u64, 50000), cfg.cache_size_bytes);
-    try std.testing.expectEqual(@as(u32, 30000), cfg.parent_request_timeout_ms);
+    try std.testing.expectEqual(as.u16(8080), cfg.port);
+    try std.testing.expectEqual(as.u64(50000), cfg.cache_size_bytes);
+    try std.testing.expectEqual(as.u32(30000), cfg.parent_request_timeout_ms);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     // No name: the store's label gives it.
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
-    try std.testing.expectEqual(@as(u64, 1048576), cfg.disk.?.queue_bytes);
-    try std.testing.expectEqual(@as(u32, 60), cfg.disk.?.checkpoint_interval_s);
+    try std.testing.expectEqual(as.u64(1048576), cfg.disk.?.queue_bytes);
+    try std.testing.expectEqual(as.u32(60), cfg.disk.?.checkpoint_interval_s);
 }
 
 test "several disk tiers: .disks, or .disk as one; not both" {
@@ -352,10 +353,10 @@ test "several disk tiers: .disks, or .disk as one; not both" {
         \\} }
     , &diag);
     const tiers = try diskTiers(&zon);
-    try std.testing.expectEqual(@as(usize, 2), tiers.len);
+    try std.testing.expectEqual(as.usize(2), tiers.len);
     try std.testing.expectEqualStrings("/dev/nvme1n1", tiers[0].paths[1]);
     try std.testing.expectEqualStrings("live", tiers[1].name.?);
-    try std.testing.expectEqual(@as(u64, 1048576), tiers[1].queue_bytes);
+    try std.testing.expectEqual(as.u64(1048576), tiers[1].queue_bytes);
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "disks": [ { "paths": ["/dev/nvme0n1", "/dev/nvme1n1"], "state": "/var/lib/burrow/nvme.state" },
         \\             { "name": "live", "path": "/dev/ram0", "queue_bytes": 1048576 } ] }
@@ -364,7 +365,7 @@ test "several disk tiers: .disks, or .disk as one; not both" {
     const one = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" } }", &diag);
     try std.testing.expectEqualStrings("/x", (try diskTiers(&one))[0].path);
     const none = try parse(Config, a.allocator(), ".{}", &diag);
-    try std.testing.expectEqual(@as(usize, 0), (try diskTiers(&none)).len);
+    try std.testing.expectEqual(as.usize(0), (try diskTiers(&none)).len);
     const both = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" }, .disks = .{ .{ .path = \"/y\" } } }", &diag);
     try std.testing.expectError(error.BothDiskAndDisks, diskTiers(&both));
 }
@@ -374,11 +375,11 @@ test "a disk tier's max_streamed_bytes, in ZON and in JSON; off unless given" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     const zon = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\", .max_streamed_bytes = 4294967296 } }", &diag);
-    try std.testing.expectEqual(@as(u64, 4 << 30), zon.disk.?.max_streamed_bytes);
+    try std.testing.expectEqual(as.u64(4 << 30), zon.disk.?.max_streamed_bytes);
     const json = try parseAs(Config, .json, a.allocator(), "{ \"disks\": [ { \"path\": \"/x\", \"max_streamed_bytes\": 4294967296 } ] }", &diag);
-    try std.testing.expectEqual(@as(u64, 4 << 30), (try diskTiers(&json))[0].max_streamed_bytes);
+    try std.testing.expectEqual(as.u64(4 << 30), (try diskTiers(&json))[0].max_streamed_bytes);
     const none = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" } }", &diag);
-    try std.testing.expectEqual(@as(u64, 0), none.disk.?.max_streamed_bytes);
+    try std.testing.expectEqual(as.u64(0), none.disk.?.max_streamed_bytes);
 }
 
 test "a JSON config loads, with defaults, as ZON does" {
@@ -396,7 +397,7 @@ test "a JSON config loads, with defaults, as ZON does" {
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
     , &diag);
     try std.testing.expectEqualDeep(zon, json);
-    try std.testing.expectEqual(@as(u32, 30000), json.parent_request_timeout_ms);
+    try std.testing.expectEqual(as.u32(30000), json.parent_request_timeout_ms);
 }
 
 test "a JSON error says where, and names the key" {
@@ -404,7 +405,7 @@ test "a JSON error says where, and names the key" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{\n  \"port\": \"x\"\n}", &diag));
-    try std.testing.expectEqual(@as(u32, 2), diag.line);
+    try std.testing.expectEqual(as.u32(2), diag.line);
     try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{ \"prot\": 80 }", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "prot") != null);
     try std.testing.expectError(error.InvalidConfig, parseAs(Config, .json, a.allocator(), "{ \"port\": 80, \"port\": 81 }", &diag));
@@ -423,8 +424,8 @@ test "a ZON error says where" {
     defer a.deinit();
     var diag: Diagnostic = .{};
     try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), ".{\n    .port = \"x\",\n}", &diag));
-    try std.testing.expectEqual(@as(u32, 2), diag.line);
-    try std.testing.expectEqual(@as(u32, 13), diag.column);
+    try std.testing.expectEqual(as.u32(2), diag.line);
+    try std.testing.expectEqual(as.u32(13), diag.column);
     try std.testing.expectError(error.InvalidConfig, parse(Config, a.allocator(), ".{ .prot = 80 }", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "prot") != null);
 }

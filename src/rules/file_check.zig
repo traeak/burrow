@@ -21,6 +21,7 @@
 //! call access() on every request; in between it gives the last answer.
 
 const std = @import("std");
+const as = @import("as");
 
 /// How long an answer stands before the next look at the disk, in seconds.
 pub const interval_s: i64 = 1;
@@ -86,23 +87,23 @@ test "a check looks at the disk when made, then once each interval" {
     FakeDisk.readable = true;
     FakeDisk.looks = 0;
     var check: FileCheck = .init("/healthy", 100, FakeDisk.probe);
-    try testing.expectEqual(@as(usize, 1), FakeDisk.looks);
+    try testing.expectEqual(as.usize(1), FakeDisk.looks);
 
     // The file goes away, but the last answer stands until it is due.
     FakeDisk.readable = false;
     try testing.expect(check.isReadable(100));
     try testing.expect(check.isReadable(100));
-    try testing.expectEqual(@as(usize, 1), FakeDisk.looks);
+    try testing.expectEqual(as.usize(1), FakeDisk.looks);
 
     // Due a second later: one look, whose answer then stands.
     try testing.expect(!check.isReadable(100 + interval_s));
     try testing.expect(!check.isReadable(100 + interval_s));
-    try testing.expectEqual(@as(usize, 2), FakeDisk.looks);
+    try testing.expectEqual(as.usize(2), FakeDisk.looks);
 
     // After a quiet spell, the first test looks again.
     FakeDisk.readable = true;
     try testing.expect(check.isReadable(500));
-    try testing.expectEqual(@as(usize, 3), FakeDisk.looks);
+    try testing.expectEqual(as.usize(3), FakeDisk.looks);
 }
 
 test "canRead: a directory this process can read, and a missing file" {

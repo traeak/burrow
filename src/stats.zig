@@ -3,6 +3,7 @@
 //! start; rates come from two readings and `uptime_s`.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const remap = @import("remap.zig");
 const log_socket = @import("access_log_socket.zig");
@@ -207,7 +208,7 @@ pub const Counters = struct {
                 .multipart = c.ranges[@backingInt(RangeResult.multipart)].load(.monotonic),
                 .not_satisfiable = c.ranges[@backingInt(RangeResult.not_satisfiable)].load(.monotonic),
             },
-            .hit_ratio = if (lookups == 0) null else @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(lookups)),
+            .hit_ratio = if (lookups == 0) null else as.f64(hits) / as.f64(lookups),
             .access_log = .{
                 .sent = c.access_log.sent.load(.monotonic),
                 .dropped = c.access_log.dropped.load(.monotonic),
@@ -297,10 +298,10 @@ test "counts and the hit ratio" {
     c.request(.error_response, 502);
     c.request(.stats, 200); // not counted
     const rep = try c.report(a.allocator(), io, rules, &.{});
-    try std.testing.expectEqual(@as(u64, 1), rep.requests.mem_hit);
-    try std.testing.expectEqual(@as(u64, 1), rep.requests.disk_hit);
-    try std.testing.expectEqual(@as(u64, 6), rep.status.@"2xx");
-    try std.testing.expectEqual(@as(u64, 1), rep.status.@"5xx");
+    try std.testing.expectEqual(as.u64(1), rep.requests.mem_hit);
+    try std.testing.expectEqual(as.u64(1), rep.requests.disk_hit);
+    try std.testing.expectEqual(as.u64(6), rep.status.@"2xx");
+    try std.testing.expectEqual(as.u64(1), rep.status.@"5xx");
     try std.testing.expectEqual(@as(?f64, 0.6), rep.hit_ratio);
 }
 
@@ -326,9 +327,9 @@ test "parent counters carry over a reload by rule name and URL" {
     _ = p_old[0][1].attempts.fetchAdd(3, .monotonic);
     const p_new = try c.parentsFor(a.allocator(), io, new);
     try std.testing.expectEqual(p_old[0][1], p_new[0][0]);
-    try std.testing.expectEqual(@as(u64, 3), p_new[0][0].attempts.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 0), p_new[0][1].attempts.load(.monotonic));
+    try std.testing.expectEqual(as.u64(3), p_new[0][0].attempts.load(.monotonic));
+    try std.testing.expectEqual(as.u64(0), p_new[0][1].attempts.load(.monotonic));
     const rep = try c.report(a.allocator(), io, new, p_new);
     try std.testing.expectEqualStrings("http://b", rep.parents[0].url);
-    try std.testing.expectEqual(@as(u64, 3), rep.parents[0].attempts);
+    try std.testing.expectEqual(as.u64(3), rep.parents[0].attempts);
 }

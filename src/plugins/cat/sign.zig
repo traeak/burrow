@@ -4,7 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const cli = @import("../../cli.zig");
 const remap = @import("../../remap.zig");
-const as = @import("../../as.zig");
+const as = @import("as");
 const cat = @import("cat.zig");
 const cbor = cat.cbor;
 const cose = cat.cose;
@@ -124,7 +124,7 @@ fn network(arena: std.mem.Allocator, text: []const u8) !?Value {
     var bytes = try arena.dupe(u8, all);
     for (bytes, 0..) |*x, i| {
         const start = i * 8;
-        if (bits <= start) x.* = 0 else if (bits < start + 8) x.* &= ~(@as(u8, 0xff) >> @intCast(bits - start));
+        if (bits <= start) x.* = 0 else if (bits < start + 8) x.* &= ~(as.u8(0xff) >> @intCast(bits - start));
     }
     while (bytes.len != 0 and bytes[bytes.len - 1] == 0) bytes.len -= 1;
     const parts = try arena.dupe(Value, &.{ .{ .uint = bits }, .{ .bytes = bytes } });
