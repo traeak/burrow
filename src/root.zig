@@ -10,6 +10,7 @@ pub const config = @import("config.zig");
 pub const remap = @import("remap.zig");
 pub const target = @import("target.zig");
 pub const url_sig = @import("url_sig.zig");
+pub const cat = @import("cat.zig");
 pub const cacheobj = @import("cacheobj.zig");
 pub const memcache = @import("memcache.zig");
 pub const thread = @import("thread.zig");
