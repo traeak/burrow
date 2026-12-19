@@ -13,6 +13,7 @@
     // .round_robin: each request the next parent.
     .parent_selection = .consistent_hash,
     .range_miss = .full, // or .forward: pass a Range miss straight to the parent
+    // .share_errors = true, // an error answers every request waiting for it, stored or not
 
     // burrow rules every rule runs first (docs/rules.md).
     .rules_file = "conf/rules/edge.zig",

@@ -14,6 +14,8 @@ pub const Getter = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     flights: std.StringHashMapUnmanaged(*Flight) = .empty,
+    /// Requests waiting for another's fetch.
+    waiting: u32 = 0,
 
     const Flight = struct {
         key: []u8,
@@ -92,6 +94,12 @@ pub const Getter = struct {
         g.flights.deinit(g.gpa);
     }
 
+    pub fn waitingNow(g: *Getter) u32 {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        return g.waiting;
+    }
+
     /// Returns an object with a reference for the caller (or null if the
     /// fetch failed). `fetch` returns a new reference or null; `canUse`
     /// says whether another requester's object will do.
@@ -107,7 +115,9 @@ pub const Getter = struct {
         if (g.flights.get(key)) |f| {
             // A waiter.
             f.holders += 1;
+            g.waiting += 1;
             while (!f.done) g.cond.waitUncancelable(g.io, &g.mutex);
+            g.waiting -= 1;
             const shared = if (f.result) |r| r.retain() else null;
             f.holders -= 1;
             if (f.holders == 0) g.destroy(f);
@@ -257,11 +267,13 @@ test "an author that lets its flight go early frees its waiters" {
         if (joined) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
+    try std.testing.expectEqual(as.u32(1), g.waitingNow());
     a.go.set(io);
     try a.released.wait(io);
     // The waiter, let go with no result, fetches for itself.
     fw.await(io);
     try std.testing.expect(w.fetched.isSet());
+    try std.testing.expectEqual(as.u32(0), g.waitingNow());
     // The flight is gone: a newcomer fetches for itself, at once.
     var b: Ctx = .{ .g = &g, .author = false };
     _ = g.get("k", &b, Ctx.fetch, Ctx.canUse);

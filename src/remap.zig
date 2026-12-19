@@ -89,6 +89,10 @@ pub const Rule = struct {
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
     range_miss: RangeMiss = .full,
+    /// An error that may not be stored still answers every request already
+    /// waiting for it, instead of each asking the parent
+    /// (`rfc.mayShareError`).
+    share_errors: bool = false,
     /// The rule's own rules file (burrow rules), run after the top-level
     /// one; null for none.
     rules_file: ?[]const u8 = null,
@@ -331,6 +335,7 @@ const RuleFile = struct {
     retry_codes: ?[]const u16 = null,
     cache_name: ?[]const u8 = null,
     range_miss: ?RangeMiss = null,
+    share_errors: ?bool = null,
     rules_file: ?[]const u8 = null,
     plugins: []const PluginRef = &.{},
 };
@@ -356,6 +361,7 @@ pub const RulesFile = struct {
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
     range_miss: ?RangeMiss = null,
+    share_errors: ?bool = null,
     rules_file: ?[]const u8 = null,
     plugins: []const PluginRef = &.{},
     stats: StatsFile = .{},
@@ -460,6 +466,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .retry_codes = retry_codes orelse tos[0].retry_codes,
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
+            .share_errors = jr.share_errors orelse j.share_errors orelse false,
             .rules_file = nonEmpty(jr.rules_file),
             .plugins = jr.plugins,
         };
@@ -667,6 +674,7 @@ test "the example rules read the same in ZON and JSON" {
         \\    .header_timeout_ms = 2000,
         \\    .parent_selection = .consistent_hash,
         \\    .range_miss = .full,
+        \\    .share_errors = false,
         \\    .rules_file = "conf/rules/edge.zig",
         \\    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
         \\    .rules = .{
@@ -690,6 +698,7 @@ test "the example rules read the same in ZON and JSON" {
         \\            .dscp = 34,
         \\            .mark = 0x1f00,
         \\            .range_miss = .forward,
+        \\            .share_errors = true,
         \\            .concurrent_rule_requests = 500,
         \\            .to = .{
         \\                .{ .url = "http://10.0.1.5" },
@@ -717,6 +726,7 @@ test "the example rules read the same in ZON and JSON" {
         \\  "header_timeout_ms": 2000,
         \\  "parent_selection": "consistent_hash",
         \\  "range_miss": "full",
+        \\  "share_errors": false,
         \\  "rules_file": "conf/rules/edge.zig",
         \\  "stats": { "allow": ["127.0.0.1/32", "10.0.0.0/8"] },
         \\  "rules": [
@@ -740,6 +750,7 @@ test "the example rules read the same in ZON and JSON" {
         \\      "dscp": 34,
         \\      "mark": 7936,
         \\      "range_miss": "forward",
+        \\      "share_errors": true,
         \\      "concurrent_rule_requests": 500,
         \\      "to": [
         \\        { "url": "http://10.0.1.5" },
@@ -761,6 +772,7 @@ test "the example rules read the same in ZON and JSON" {
     , &diag);
     try testing.expectEqualDeep(zon, json);
     try testing.expectEqual(as.u32(0x1f00), zon.rules[1].mark);
+    try testing.expectEqual(@as(?bool, true), json.rules[1].share_errors);
 }
 
 test "a misspelt key or value in JSON says where" {
@@ -1029,6 +1041,26 @@ test "header_timeout_ms: the most specific level wins" {
     try std.testing.expectEqual(@as(?u32, 100), rules.rules[1].to[0].header_timeout_ms);
     // 0 turns the limit off for a rule, whatever the global one.
     try std.testing.expectEqual(@as(?u32, 0), rules.rules[2].to[0].header_timeout_ms);
+}
+
+test "share_errors: the rule's, else the top level's, else off" {
+    inline for (.{ .{ "", false }, .{ ".share_errors = true,", true } }) |top| {
+        var a: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer a.deinit();
+        var diag: Diagnostic = .{};
+        var rs = try parse(testing.allocator, a.allocator(), ".{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, " ++ top[0] ++
+            \\    .rules = .{
+            \\        .{ .from = "http://a", .to = .{.{ .url = "http://p" }} },
+            \\        .{ .from = "http://b", .share_errors = false, .to = .{.{ .url = "http://p" }} },
+            \\        .{ .from = "http://c", .share_errors = true, .to = .{.{ .url = "http://p" }} },
+            \\    },
+            \\}
+        , &diag);
+        defer rs.deinit(testing.allocator);
+        try testing.expectEqual(top[1], rs.rules[0].share_errors);
+        try testing.expect(!rs.rules[1].share_errors);
+        try testing.expect(rs.rules[2].share_errors);
+    }
 }
 
 test "range_miss: the rule's, else the top level's, else full" {

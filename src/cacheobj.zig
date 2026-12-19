@@ -43,6 +43,9 @@ pub const CacheObj = struct {
     /// Whether the response may be stored (RFC 9111 §3), so shared with
     /// other requests: concurrent ones collapsed onto its fetch included.
     storable: bool,
+    /// An error that may not be stored, but answers the requests already
+    /// waiting for its fetch (`rfc.mayShareError`).
+    shared_error: bool,
     /// Bytes counted against the cache: the body and the response fields.
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
@@ -366,6 +369,7 @@ pub const CacheObj = struct {
         request_time: i64,
         response_time: i64,
         storable: bool = false,
+        shared_error: bool = false,
         /// Copied with its fragments' list.
         on_disk: ?*const OnDisk = null,
     };
@@ -392,6 +396,7 @@ pub const CacheObj = struct {
             .request_time = in.request_time,
             .response_time = in.response_time,
             .storable = in.storable,
+            .shared_error = in.shared_error,
             .size = in.body.len + fieldBytes(resp),
             .on_disk = if (in.on_disk) |od| try od.dupe(a) else null,
         };

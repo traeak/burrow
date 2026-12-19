@@ -1058,11 +1058,14 @@ const Request = struct {
         }
 
         /// Whether a request collapsed onto another's fetch may use its
-        /// result (RFC 9111 §4): only a storable response, or a failure to
-        /// reach the parent, and only for the same Vary field values; one
-        /// still arriving only while it can all be read (`Fill.joinable`).
+        /// result (RFC 9111 §4): only a storable response, a failure to
+        /// reach the parent, or an error the rule shares (not with a
+        /// request of one client's own), and only for the same Vary field
+        /// values; one still arriving only while it can all be read
+        /// (`Fill.joinable`).
         fn canUse(f: *Fetch, obj: *CacheObj) bool {
-            if (!obj.storable and !noParent(obj.origin_code)) return false;
+            const shared_error = obj.shared_error and !http.has(f.r.fields, "Authorization");
+            if (!obj.storable and !noParent(obj.origin_code) and !shared_error) return false;
             if (obj.fill) |fl| if (!fl.joinable()) return false;
             return rfc.varyMatches(f.r.fields, obj.req_fields, obj.resp_fields);
         }
@@ -1147,9 +1150,9 @@ const Request = struct {
         errdefer got.finish(io);
         const fields = try storedFields(r.arena, got.fields);
         const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.responseCacheControl(r.arena, fields));
-        // Collapsed requests can use only what may be stored, or a
-        // parent's failure (`Fetch.canUse`).
-        if (!storable and !noParent(got.status)) if (lease) |l| l.release();
+        // Collapsed requests can use only what may be stored, a parent's
+        // failure, or an error the rule shares (`Fetch.canUse`).
+        if (!storable and !noParent(got.status) and !try r.sharesError(got.status, fields)) if (lease) |l| l.release();
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.max_bytes);
         if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
         if (body.content_length) |n| if (n > cap) {
@@ -1193,6 +1196,13 @@ const Request = struct {
         got.body = part.data;
         got.finish(io);
         return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
+    }
+
+    /// Whether the requests waiting for this one's fetch get its error,
+    /// though it may not be stored (the rule's `share_errors`).
+    fn sharesError(r: *Request, code: u16, fields: []const Field) !bool {
+        const rule = r.rule orelse return false;
+        return rule.share_errors and rfc.mayShareError(r.fields, code, fields, try rfc.responseCacheControl(r.arena, fields));
     }
 
     /// Bodies up to this size are read whole before anything is sent.
@@ -1810,6 +1820,7 @@ const Request = struct {
             .request_time = got.req_time,
             .response_time = got.resp_time,
             .storable = storable,
+            .shared_error = !storable and !got.failed and !got.generated and try r.sharesError(got.status, fields),
         });
         errdefer obj.release();
         if (storable and !(revalidating and got.status >= 500)) {
@@ -2721,6 +2732,8 @@ const Stats = struct {
     counters: []const stats.NamedCount,
     /// An access log sent to a socket.
     access_log: stats.LogCounts,
+    /// Requests waiting, now, for another's fetch of the same URL.
+    waiting: u32,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -2759,6 +2772,7 @@ const Stats = struct {
             .parents = rep.parents,
             .counters = rep.counters,
             .access_log = rep.access_log,
+            .waiting = h.getter.waitingNow(),
             .caches = caches,
         };
     }

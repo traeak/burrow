@@ -447,6 +447,16 @@ pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, c
         resp_cc.has("s-maxage") or heuristicallyCacheable(code);
 }
 
+/// Whether an error response that may not be stored may still answer the
+/// requests already waiting for it, where a rule asks for that
+/// (`share_errors`). §4 lets collapsed requests use only a response that
+/// is stored or storable, so this departs from it; never for a response
+/// meant for one client: `private`, to a request with Authorization, or
+/// setting a cookie.
+pub fn mayShareError(req: []const Field, code: u16, resp: []const Field, resp_cc: CacheControl) bool {
+    return 400 <= code and !resp_cc.has("private") and !http.has(req, "Authorization") and !http.has(resp, "Set-Cookie");
+}
+
 /// Response fields never stored (§3.1): those specific to the proxy used.
 pub fn storedField(name: []const u8) bool {
     for ([_][]const u8{ "Proxy-Authenticate", "Proxy-Authentication-Info", "Proxy-Authorization" }) |n| {
@@ -1551,4 +1561,24 @@ test "RFC 9110 §14.4: Content-Range" {
     defer a.deinit();
     try testing.expectEqualStrings("bytes 0-499/1234", try contentRange(a.allocator(), .{ .start = 0, .end = 500 }, 1234));
     try testing.expectEqualStrings("bytes */1234", try contentRange(a.allocator(), null, 1234));
+}
+
+test "an error that may not be stored is shared only if it is not one client's" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const none: []const Field = &.{};
+    const no_store: []const Field = &.{.{ .name = "Cache-Control", .value = "no-store" }};
+    const private: []const Field = &.{.{ .name = "Cache-Control", .value = "private" }};
+    const cookie: []const Field = &.{.{ .name = "Set-Cookie", .value = "id=1" }};
+    const auth: []const Field = &.{.{ .name = "Authorization", .value = "Bearer x" }};
+    const cc = try responseCacheControl(ar, no_store);
+    try testing.expect(mayShareError(none, 404, no_store, cc));
+    try testing.expect(mayShareError(none, 400, no_store, cc));
+    try testing.expect(mayShareError(none, 503, none, try responseCacheControl(ar, none)));
+    try testing.expect(!mayShareError(none, 399, no_store, cc));
+    try testing.expect(!mayShareError(none, 200, no_store, cc));
+    try testing.expect(!mayShareError(none, 404, private, try responseCacheControl(ar, private)));
+    try testing.expect(!mayShareError(none, 404, cookie, try responseCacheControl(ar, cookie)));
+    try testing.expect(!mayShareError(auth, 404, no_store, cc));
 }

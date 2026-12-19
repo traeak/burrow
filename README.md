@@ -39,6 +39,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
+tools/check-hold.sh                # a parent that holds its answer back, through two tiers
 tools/check-targets.sh             # request targets and Host: no client picks the parent
 tools/check-rules-keys.sh          # rules' cache keys without some parameters, and parent keys
 tools/check-management.sh          # the management port, end to end
@@ -668,6 +669,7 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 - **Collapsed requests (§4):** concurrent misses for a URL make one parent
   request, but its response is shared only if it may be stored (so a
   `private` or authenticated response is never handed to another client).
+  A rule can share errors too: [Held requests](#held-requests).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
   straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
   answer removes the URL, every variant of it, from memory and the disk
@@ -794,6 +796,32 @@ A response read whole that is cut short is a 502, or a 504 if it took
 longer than `timeout_ms`; a client sent nothing yet of a body sent as it
 arrives gets the same if the parent stops sending for `timeout_ms`. Without a Content-Length, an
 HTTP/1.0 client gets the body delimited by the connection's close.
+
+### Held requests
+
+A parent may accept a request and hold its answer back: a live video
+segment asked for before it exists, say. Every request for the URL
+waits on one parent request, at each tier, and all are answered when it
+is. The stats endpoint's `waiting` says how many wait. For such a rule:
+
+- **`timeout_ms`** longer than the longest hold, and longer at each
+  tier towards the clients, so that the tier nearest the parent gives up
+  first. `header_timeout_ms` must not cut it short. When time runs out,
+  every request waiting gets the one 504.
+- **`retry_num = 0`**, or a hold that runs out is asked for again.
+- **A Content-Length** on the answer, for a body over 256 KiB to be sent
+  on as it arrives; a chunked one is read whole first.
+- **`share_errors = true`** (remap.zon, the top level or a rule; default
+  false), at every tier. An error (400 and up) that may not be stored, as
+  a `no-store` 404 or a 503, otherwise sends every request that waited
+  on to the parent, all at once. With it they all get that error. It is
+  not stored: the next request asks the parent again.
+
+RFC 9111 §4 lets waiting requests share only a response that may be
+stored, so `share_errors` departs from it: set it only where an error
+does not depend on who asks (by Cookie, say). An error marked
+`private`, setting a cookie, or with an `Authorization` in either
+request is never shared, nor is one whose `Vary` fields differ.
 
 ### Memory admission
 
@@ -980,6 +1008,7 @@ one:
   ],
   "counters": [ { "name": "rules.denied", "value": 3 } ],
   "access_log": { "sent": 0, "dropped": 0, "connects": 0 },
+  "waiting": 0,
   "caches": [
     { "name": "", "bytes": 148, "objects": 1,
       "admission": { "slots": 1024, "used": 2, "threshold": 2,
@@ -1006,7 +1035,7 @@ one:
 }
 ```
 
-Everything counts since start; for rates, read twice and divide the
+Everything but `waiting` counts since start; for rates, read twice and divide the
 differences by the difference in `uptime_s`. The stats endpoint's own
 requests are not counted.
 
@@ -1037,6 +1066,8 @@ requests are not counted.
 - **`access_log`**: for an access log sent to a socket, lines sent and
   dropped, and connections made (more than one: it reconnected); all 0
   for a file.
+- **`waiting`**: requests waiting, now, for another's fetch of the same
+  URL.
 - **`caches`**: per memory cache (`name` is `""` for the default one,
   else the disk tier's name); `admission` is null without an
   admission table, `disk` without a disk tier: `hits` and `misses` are
