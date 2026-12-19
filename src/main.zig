@@ -10,6 +10,9 @@ const usage =
     \\usage: burrow -cfg FILE
     \\       burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
+    \\       burrow -sign-url KEY_FILE [-key N] [-for SECONDS | -expires TIME]
+    \\                          [-client IP] [-parts BITS] [-md5] [-in-path] URL...
+    \\       burrow -new-url-keys
     \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
@@ -28,6 +31,14 @@ const usage =
     \\puts it behind unless the config's .disk.name says otherwise (then it
     \\refuses to start). -set joins a set of stores (32 hex digits, as a
     \\format of the set printed); without it the store starts a new set.
+    \\
+    \\-sign-url prints each URL signed with a key of KEY_FILE, the file a
+    \\rule's url_sig names (docs/url-sig.md): with key N (0), good for
+    \\SECONDS (300) or until TIME (seconds since 1970), for any client or
+    \\the one at IP. BITS (1) are which parts are signed, a 0 or 1 for the
+    \\host and each path segment, the last standing for the rest. -in-path
+    \\puts the signature in the path, for players that drop the query.
+    \\-new-url-keys prints such a file, with 16 new keys.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -108,6 +119,9 @@ pub fn main(init: std.process.Init) !void {
     const self_path = burrow.handover.selfPath(io, arena, args[0], init.environ_map) catch "";
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "-format-disk")) return formatDisk(io, args[2..]);
+
+    if (1 < args.len and std.mem.eql(u8, args[1], "-sign-url")) return signUrls(arena, io, args[2..]);
+    if (1 < args.len and std.mem.eql(u8, args[1], "-new-url-keys")) return newUrlKeys(arena, io);
 
     var cfg_path: ?[]const u8 = null;
     var i: usize = 1;
@@ -839,6 +853,65 @@ fn formatDisk(io: Io, args: []const []const u8) !void {
         else => fatal("formatting '{s}': {s}", .{ p, @errorName(err) }),
     };
     std.debug.print("burrow: formatted '{s}': {d} bytes, up to {d} objects, cache '{s}', set {x}\n", .{ p, sb.size, sb.max_entries, sb.label(), &sb.set_id });
+}
+
+/// `burrow -sign-url`: the URLs signed, a line each, on stdout.
+fn signUrls(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    if (args.len == 0) fatal("-sign-url needs a key file\n\n{s}", .{usage});
+    var why: []const u8 = "";
+    const sig = burrow.url_sig.UrlSig.load(arena, io, args[0], &why) catch |err| switch (err) {
+        error.InvalidRules => fatal("url_sig '{s}': {s}", .{ args[0], why }),
+        error.OutOfMemory => return err,
+    };
+    defer sig.deinit();
+    const now = Io.Clock.real.now(io).toSeconds();
+    var o: burrow.url_sig.SignOptions = .{ .key = 0, .expires = now + 300 };
+    var urls: std.ArrayList([]const u8) = .empty;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-md5")) {
+            o.algorithm = .md5;
+        } else if (std.mem.eql(u8, a, "-in-path")) {
+            o.in_path = true;
+        } else if (a.len != 0 and a[0] == '-') {
+            i += 1;
+            if (i == args.len) fatal("unknown argument '{s}', or it needs a value\n\n{s}", .{ a, usage });
+            const v = args[i];
+            if (std.mem.eql(u8, a, "-key")) {
+                o.key = std.fmt.parseInt(u8, v, 10) catch fatal("bad key number '{s}'", .{v});
+            } else if (std.mem.eql(u8, a, "-for")) {
+                o.expires = now + (std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}));
+            } else if (std.mem.eql(u8, a, "-expires")) {
+                o.expires = std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v});
+            } else if (std.mem.eql(u8, a, "-client")) {
+                o.client = v;
+            } else if (std.mem.eql(u8, a, "-parts")) {
+                o.parts = v;
+            } else fatal("unknown argument '{s}'\n\n{s}", .{ a, usage });
+        } else try urls.append(arena, a);
+    }
+    if (urls.items.len == 0) fatal("-sign-url needs a URL\n\n{s}", .{usage});
+    var out: std.ArrayList(u8) = .empty;
+    for (urls.items) |u| {
+        const signed = try burrow.url_sig.sign(&sig, arena, u, o, &why) orelse fatal("'{s}': {s}", .{ u, why });
+        try out.print(arena, "{s}\n", .{signed});
+    }
+    Io.File.stdout().writeStreamingAll(io, out.items) catch |err| fatal("stdout: {s}", .{@errorName(err)});
+}
+
+/// `burrow -new-url-keys`: a `url_sig` file of random keys, on stdout.
+fn newUrlKeys(arena: std.mem.Allocator, io: Io) !void {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, ".{\n    .keys = .{\n");
+    for (0..16) |_| {
+        var key: [24]u8 = undefined;
+        io.randomSecure(&key) catch |err| fatal("no random bytes: {s}", .{@errorName(err)});
+        var text: [32]u8 = undefined;
+        try out.print(arena, "        \"{s}\",\n", .{std.base64.url_safe_no_pad.Encoder.encode(&text, &key)});
+    }
+    try out.appendSlice(arena, "    },\n}\n");
+    Io.File.stdout().writeStreamingAll(io, out.items) catch |err| fatal("stdout: {s}", .{@errorName(err)});
 }
 
 /// A byte count, with an optional K, M, G or T suffix (powers of 1024).

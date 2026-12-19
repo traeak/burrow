@@ -12,6 +12,7 @@ const Field = http.Field;
 const rfc = @import("rfc.zig");
 const remap = @import("remap.zig");
 const target_mod = @import("target.zig");
+const url_sig = @import("url_sig.zig");
 const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
@@ -594,6 +595,8 @@ const Request = struct {
     log_parent_us: ?u64 = null,
     log_attempts: u32 = 0,
     log_range: ?stats.RangeResult = null,
+    /// Why its URL's signature was refused.
+    log_refused: ?url_sig.Reason = null,
     keep_alive: bool,
     responded: bool = false,
     /// Set by a rules file's `setDebug`: the access log line goes to
@@ -658,6 +661,7 @@ const Request = struct {
             .status = if (r.responded) r.status_sent else 0,
             .result = @tagName(r.result),
             .rule = if (r.rule) |rule| rule.name else null,
+            .refused = if (r.log_refused) |why| @tagName(why) else null,
             .parent = r.log_parent,
             .parent_status = r.log_parent_status,
             .attempts = r.log_attempts,
@@ -698,6 +702,8 @@ const Request = struct {
         r.client_ip = client_ip;
         if (rule.connection_close) r.keep_alive = false;
         r.rule_set = g.rule_sets[g.ruleIndex(rule)];
+        // Before the cache: a stored response is for signed URLs too.
+        if (g.url_sigs[g.ruleIndex(rule)]) |*sig| if (!try r.signed(rule, sig, client_ip)) return;
         r.mapped = .{ .suffix = r.from_uri[rule.from.len..] };
         var cache_key: ?[]const u8 = null;
         if (r.rule_set.has(.remap)) {
@@ -1864,6 +1870,38 @@ const Request = struct {
         return std.mem.concat(r.arena, u8, &.{ m, ":", r.cache_url });
     }
 
+    /// Whether the request's URL has a signature `sig` takes: then it goes
+    /// on without it, so that all who were given one share a stored
+    /// response, and neither rules, the parent nor the log see it. False:
+    /// the client has its answer.
+    fn signed(r: *Request, rule: *const remap.Rule, sig: *const url_sig.UrlSig, client_ip: remap.Ip) !bool {
+        const mapped = try remap.join(r.arena, rule.to[0].url, r.from_uri[rule.from.len..]);
+        const why: url_sig.Reason = switch (try sig.check(r.arena, r.from_uri, mapped, client_ip, r.now)) {
+            .pass => |clean| pass: {
+                // Cut from the path, it must leave a URL of the same rule.
+                if (r.g.rules.find(clean) != rule) break :pass .url_sig_path;
+                const origin = r.from_uri.len - r.target.len;
+                r.from_uri = clean;
+                r.target = clean[origin..];
+                return true;
+            },
+            .deny => |why| why,
+        };
+        r.log_refused = why;
+        if (sig.file.error_url.len == 0) {
+            // RFC 9110 §15.5.4.
+            try r.sendError(403);
+            return false;
+        }
+        // §15.4.3; as for any redirect of burrow's own, not to be stored:
+        // the same URL may be good for the next client.
+        try r.sendOwn(302, &.{
+            .{ .name = "Location", .value = sig.file.error_url },
+            .{ .name = "Cache-Control", .value = "no-store" },
+        }, "");
+        return false;
+    }
+
     /// The engine's view of this request, with the client request, which
     /// every hook can read.
     fn rulesHost(r: *Request) !rules_host.Host {
@@ -2615,11 +2653,16 @@ const Request = struct {
 
     fn sendError(r: *Request, code: u16) !void {
         const st: std.http.Status = @fromBackingInt(@intCast(code));
+        return r.sendOwn(code, &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }}, st.phrase() orelse "");
+    }
+
+    /// A response burrow makes, in place of one asked for.
+    fn sendOwn(r: *Request, code: u16, headers: []const std.http.Header, body: []const u8) !void {
         r.result = .error_response;
         var head: Head = .{
             .status = code,
-            .headers = try r.arena.dupe(std.http.Header, &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }}),
-            .body = st.phrase() orelse "",
+            .headers = try r.arena.dupe(std.http.Header, headers),
+            .body = body,
         };
         if (!try r.sendResponseHook(&head, true)) {
             r.rules_failed = true;

@@ -147,7 +147,7 @@ fn warnOnce(e: linux.E) void {
 }
 
 /// The keys every line can have, in order.
-const fixed_keys = [_][]const u8{ "ts", "id", "client", "effective", "tls", "method", "host", "path", "query", "status", "result", "rule", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "ms", "error" };
+const fixed_keys = [_][]const u8{ "ts", "id", "client", "effective", "tls", "method", "host", "path", "query", "status", "result", "rule", "refused", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "ms", "error" };
 
 /// `User-Agent` -> `user_agent`. A key that would repeat a fixed one is
 /// refused, so a line never has a key twice.
@@ -199,6 +199,8 @@ pub const Entry = struct {
     status: u16,
     result: []const u8,
     rule: ?[]const u8 = null,
+    /// Why its URL's signature was refused (`url_sig.Reason`).
+    refused: ?[]const u8 = null,
     /// The last parent asked, if any.
     parent: ?[]const u8 = null,
     parent_status: ?u16 = null,
@@ -240,6 +242,7 @@ pub fn format(w: *Io.Writer, sink: *const Sink, e: Entry) Io.Writer.Error!void {
     if (e.status != 0) try w.print(" status={d}", .{e.status});
     try pair(w, "result", e.result);
     if (e.rule) |r| try pair(w, "rule", r);
+    if (e.refused) |r| try pair(w, "refused", r);
     if (e.parent) |p| try pair(w, "parent", p);
     if (e.parent_status) |s| try w.print(" parent_status={d}", .{s});
     if (e.attempts != 0) try w.print(" attempts={d}", .{e.attempts});

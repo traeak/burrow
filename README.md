@@ -268,6 +268,14 @@ that does not load, or a key that does not match, keeps the running
 config. Connections keep the certificate they started with. Turning
 HTTPS on or off, or changing `https_port`, takes a restart.
 
+## Signed URLs
+
+`.url_sig = "conf/vod-keys.zon"` in a remap rule refuses URLs not signed
+with a key in that file, or whose time is past. The signatures are those
+of Apache Traffic Server's `url_sig` plugin; `burrow -sign-url` makes them
+and `burrow -new-url-keys` makes the keys. See
+[docs/url-sig.md](docs/url-sig.md).
+
 ## HTTP/2
 
 `.http2 = true` serves HTTP/2 (RFC 9113) to clients: over HTTPS to those
@@ -369,7 +377,7 @@ keeps running with what it had. Requests already in progress finish with
 the rules and settings they started with; new ones use the new ones.
 
 A reload takes up the remap rules (and the `stats` lists, and the
-rules files they name), plus these
+rules files and `url_sig` files they name), plus these
 burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
@@ -858,6 +866,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 | `status` | The status sent; left out if no response was. |
 | `result` | How it was answered, as in the [stats](#stats) `requests`: `mem_hit`, `miss`, `disk_revalidated`, `answered` (by a rules file), `error_response`, ... |
 | `rule` | The remap rule; left out when none matched. |
+| `refused` | Why the URL's [signature](docs/url-sig.md#what-burrow-does-with-it) was refused; left out when it was not. |
 | `parent`, `parent_status`, `attempts`, `parent_ms` | The last parent asked, its status (left out if it didn't answer), the attempts made (retries included, and revalidations or catch-up requests), and the milliseconds from asking it to its response head (or its whole response, for a body read whole). Left out when no parent was asked, as for a hit or a request that shared another's fetch. |
 | `bytes` | Everything written to the client for the request, the head included (before TLS). |
 | `range` | `single`, `multipart` or `not_satisfiable`, for a Range request answered with ranges. |
