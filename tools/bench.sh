@@ -420,7 +420,8 @@ for c in range(conns):
     out = open("%s/mix/out-%d" % (work, c)).read()
     alpn.update(re.findall(r"^Application protocol: .*$", out, re.M))
     if len(log) != each or not re.search(r" %d succeeded, 0 failed, 0 errored" % each, out):
-        sys.exit("connection %d: %d of %d requests; %s" % (c, len(log), each, re.findall(r"^requests: .*$", out, re.M)))
+        ok = re.search(r" (\d+) succeeded", out)
+        sys.exit("connection %d ended after %s of %d requests" % (c, ok[1] if ok else "none", each))
     # One request at a time: the log has them in the list's order.
     for i, (start, status, took, *_) in enumerate(log):
         if status != "200": sys.exit("connection %d: a %s" % (c, status))
@@ -509,7 +510,8 @@ run_one() { # ROUND PROXY NAME URLS C N WARM CLIENT
   fi
   printf '%s\n' "$out" > "$work/h2load-$proxy-$name.txt"
   # A row is only what it says if the client got the protocol asked for.
-  if [ -n "$alpn" ] && ! grep -q "^Application protocol: $alpn$" <<< "$out"; then
+  # A mix-* run that a connection failed says which, and not the protocol.
+  if [ -n "$alpn" ] && [[ $out != "connection "* ]] && ! grep -q "^Application protocol: $alpn$" <<< "$out"; then
     out="h2load did not get $alpn: $(grep -m1 'Application protocol' <<< "$out" || echo 'no TLS')"
   fi
   after=$(cpu_ticks)
