@@ -170,7 +170,7 @@ pub const NamedCache = struct {
                 // written again, with the new fields (docs/index-size.md,
                 // step 7C).
                 d.freshen(key, obj);
-            } else if (!obj.storable or !obj.complete() or c.mem.max_bytes < obj.size or obj.on_disk != null) {
+            } else if (!obj.storable or !obj.complete() or !c.mem.fits(obj.size) or obj.on_disk != null) {
                 // Not written: what the disk has for the key is out of date.
                 tombstone = d.drop(key);
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
@@ -1218,7 +1218,7 @@ const Request = struct {
         // Collapsed requests can use only what may be stored, a parent's
         // failure, or an error the rule shares (`Fetch.canUse`).
         if (!storable and !noParent(got.status) and !try r.sharesError(got.status, fields)) if (lease) |l| l.release();
-        const cap: u64 = @min(r.g.max_object_bytes, cache.mem.max_bytes);
+        const cap: u64 = @min(r.g.max_object_bytes, cache.mem.maxObject());
         if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
         if (body.content_length) |n| if (n > cap) {
             // Too large to keep, but shared with requests collapsed onto
@@ -2815,6 +2815,9 @@ const Stats = struct {
         name: []const u8,
         bytes: u64,
         objects: u64,
+        /// Small objects' part of it (`ram_small_object_bytes`), of
+        /// `bytes` and `objects`; null when the cache is not split.
+        small: ?MemCache.PartStats,
         /// Null when the cache has no admission table.
         admission: ?udi.Table.Stats,
         /// Null when the cache has no disk tier. With several stores,
@@ -2831,6 +2834,7 @@ const Stats = struct {
             .name = c.name,
             .bytes = c.mem.size(),
             .objects = c.mem.count(),
+            .small = c.mem.smallStats(),
             .admission = if (c.admission) |t| t.stats() else null,
             .disk = if (c.disk) |slot| if (slot.get()) |d| d.stats() else null else null,
             .disk_stores = if (c.disk) |slot| if (slot.get()) |d| try d.storeStats(arena) else &.{} else &.{},

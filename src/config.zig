@@ -38,6 +38,13 @@ pub const Config = struct {
     ram_admission_threshold: u32 = 2,
     /// Seconds a key may go unseen before its count is forgotten (0: never).
     ram_admission_window_s: u32 = 3600,
+    /// Objects smaller than this have a part of each memory cache to
+    /// themselves (`ram_small_share_pct`), with a least-recently-used list
+    /// of their own: large objects never push them out, nor they large
+    /// ones. 0: one list for all.
+    ram_small_object_bytes: u64 = 0,
+    /// The small objects' part of each memory cache, in percent (1 to 99).
+    ram_small_share_pct: u8 = 20,
     /// The path of the stats endpoint (JSON), on any host; "" for none.
     /// Who may read it: remap.zon's `stats` allow and deny.
     stats_path: []const u8 = "",
@@ -343,6 +350,8 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(as.u64(50000), cfg.cache_size_bytes);
     try std.testing.expectEqual(as.u32(30000), cfg.parent_request_timeout_ms);
     try std.testing.expect(!cfg.ktls);
+    try std.testing.expectEqual(as.u64(0), cfg.ram_small_object_bytes);
+    try std.testing.expectEqual(as.u8(20), cfg.ram_small_share_pct);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     // No name: the store's label gives it.
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
@@ -397,18 +406,22 @@ test "a JSON config loads, with defaults, as ZON does" {
     const zon = try parse(Config, a.allocator(),
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
         \\   .cat_replay_tokens = 500, .ktls = true,
+        \\   .ram_small_object_bytes = 98304, .ram_small_share_pct = 25,
         \\   .remap_rules_file = "./remap.json",
         \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
     , &diag);
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
         \\  "cat_replay_tokens": 500, "ktls": true,
+        \\  "ram_small_object_bytes": 98304, "ram_small_share_pct": 25,
         \\  "remap_rules_file": "./remap.json",
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
     , &diag);
     try std.testing.expectEqualDeep(zon, json);
     try std.testing.expectEqual(as.u32(500), json.cat_replay_tokens);
     try std.testing.expect(json.ktls);
+    try std.testing.expectEqual(as.u64(98304), json.ram_small_object_bytes);
+    try std.testing.expectEqual(as.u8(25), json.ram_small_share_pct);
     try std.testing.expectEqual(as.u32(30000), json.parent_request_timeout_ms);
 }
 

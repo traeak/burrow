@@ -1,5 +1,7 @@
 //! A thread-safe memory cache with a soft byte limit, evicting the least
-//! recently used object (Go grove `memcache` + `lru`).
+//! recently used object (Go grove `memcache` + `lru`). Split by size
+//! (`initSplit`), small objects have a part of the memory and a list of
+//! their own, so that large ones never push them out, nor they large ones.
 //!
 //! Go grove evicts in a background goroutine, so the cache can run over
 //! its limit for a while; this evicts inline in `add`, under the lock.
@@ -13,6 +15,9 @@ pub const MemCache = struct {
     gpa: std.mem.Allocator,
     io: Io,
     max_bytes: u64,
+    /// Objects smaller than this are kept in `parts[0]`, the others in
+    /// `parts[1]`; 0: all in `parts[1]`.
+    small_below: u64 = 0,
     mutex: Io.Mutex = .init,
     /// An array hash map, not `std.StringHashMapUnmanaged`: that one
     /// leaves a tombstone where a key is removed and only a rehash
@@ -21,19 +26,82 @@ pub const MemCache = struct {
     /// the whole table, under the lock. This one moves entries back on a
     /// remove and leaves none.
     map: std.StringArrayHashMapUnmanaged(*Entry) = .empty,
-    /// Most recently used first.
-    lru: std.DoublyLinkedList = .{},
-    bytes: u64 = 0,
+    /// Small objects, when split, and the others: each evicts its own.
+    parts: [2]Part = .{ .{}, .{} },
+
+    const Part = struct {
+        /// Most recently used first.
+        lru: std.DoublyLinkedList = .{},
+        bytes: u64 = 0,
+        objects: u64 = 0,
+        max_bytes: u64 = 0,
+    };
+
+    /// What a part holds, and may.
+    pub const PartStats = struct { bytes: u64, objects: u64, max_bytes: u64 };
 
     const Entry = struct {
         node: std.DoublyLinkedList.Node = .{},
         /// Owned by the entry.
         key: []u8,
         obj: *CacheObj,
+        part: u1 = 1,
     };
 
     pub fn init(gpa: std.mem.Allocator, io: Io, max_bytes: u64) MemCache {
-        return .{ .gpa = gpa, .io = io, .max_bytes = max_bytes };
+        var c: MemCache = .{ .gpa = gpa, .io = io, .max_bytes = max_bytes };
+        c.parts[1].max_bytes = max_bytes;
+        return c;
+    }
+
+    /// As `init`, objects under `small_below` bytes having `small_pct`
+    /// percent of the memory to themselves (0 < small_pct < 100); with
+    /// `small_below` 0, one part for all.
+    pub fn initSplit(gpa: std.mem.Allocator, io: Io, max_bytes: u64, small_below: u64, small_pct: u8) MemCache {
+        var c: MemCache = .init(gpa, io, max_bytes);
+        if (small_below == 0) return c;
+        c.small_below = small_below;
+        c.parts[0].max_bytes = smallPart(max_bytes, small_pct);
+        c.parts[1].max_bytes = max_bytes - c.parts[0].max_bytes;
+        return c;
+    }
+
+    /// The bytes `small_pct` percent of `max_bytes` gives the small
+    /// objects. Under `small_below`, some small objects would fit nowhere:
+    /// a split burrow refuses (main.zig).
+    pub fn smallPart(max_bytes: u64, small_pct: u8) u64 {
+        return max_bytes / 100 * small_pct + max_bytes % 100 * small_pct / 100;
+    }
+
+    fn partOf(c: *const MemCache, len: u64) u1 {
+        return if (len < c.small_below) 0 else 1;
+    }
+
+    /// Whether an object of `len` bytes would be kept: its part holds it.
+    pub fn fits(c: *const MemCache, len: u64) bool {
+        return len <= c.parts[c.partOf(len)].max_bytes;
+    }
+
+    /// The largest object a part holds: every smaller one fits too, if the
+    /// small part holds the largest small object (`smallPart`).
+    pub fn maxObject(c: *const MemCache) u64 {
+        if (c.small_below == 0) return c.parts[1].max_bytes;
+        return @max(c.parts[1].max_bytes, @min(c.small_below - 1, c.parts[0].max_bytes));
+    }
+
+    fn link(c: *MemCache, e: *Entry, part: u1) void {
+        e.part = part;
+        const p = &c.parts[part];
+        p.lru.prepend(&e.node);
+        p.bytes += e.obj.size;
+        p.objects += 1;
+    }
+
+    fn unlink(c: *MemCache, e: *Entry) void {
+        const p = &c.parts[e.part];
+        p.lru.remove(&e.node);
+        p.bytes -= e.obj.size;
+        p.objects -= 1;
     }
 
     pub fn deinit(c: *MemCache) void {
@@ -47,8 +115,9 @@ pub const MemCache = struct {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         const e = c.map.get(key) orelse return null;
-        c.lru.remove(&e.node);
-        c.lru.prepend(&e.node);
+        const lru = &c.parts[e.part].lru;
+        lru.remove(&e.node);
+        lru.prepend(&e.node);
         _ = e.obj.hit_count.fetchAdd(1, .monotonic);
         return e.obj.retain();
     }
@@ -66,25 +135,25 @@ pub const MemCache = struct {
     pub fn add(c: *MemCache, key: []const u8, obj: *CacheObj) !void {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        // One larger than the whole cache would only push everything else
+        // One larger than its part would only push everything else there
         // out, then itself; and any earlier object for the key is now out
         // of date.
-        if (obj.size > c.max_bytes) {
+        const part = c.partOf(obj.size);
+        if (!c.fits(obj.size)) {
             if (c.map.fetchSwapRemove(key)) |kv| {
-                c.lru.remove(&kv.value.node);
-                c.bytes -= kv.value.obj.size;
+                c.unlink(kv.value);
                 c.freeEntry(kv.value);
             }
             return;
         }
         const gop = try c.map.getOrPut(c.gpa, key);
         if (gop.found_existing) {
+            // Into the part of its new size.
             const e = gop.value_ptr.*;
-            c.bytes -= e.obj.size;
+            c.unlink(e);
             e.obj.release();
             e.obj = obj.retain();
-            c.lru.remove(&e.node);
-            c.lru.prepend(&e.node);
+            c.link(e, part);
         } else {
             errdefer _ = c.map.swapRemove(key);
             const e = try c.gpa.create(Entry);
@@ -92,15 +161,14 @@ pub const MemCache = struct {
             e.* = .{ .key = try c.gpa.dupe(u8, key), .obj = obj.retain() };
             gop.key_ptr.* = e.key;
             gop.value_ptr.* = e;
-            c.lru.prepend(&e.node);
+            c.link(e, part);
         }
-        c.bytes += obj.size;
-        while (c.bytes > c.max_bytes) {
-            const last = c.lru.last orelse break;
+        const p = &c.parts[part];
+        while (p.max_bytes < p.bytes) {
+            const last = p.lru.last orelse break;
             const e: *Entry = @fieldParentPtr("node", last);
-            c.lru.remove(last);
+            c.unlink(e);
             _ = c.map.swapRemove(e.key);
-            c.bytes -= e.obj.size;
             c.freeEntry(e);
         }
     }
@@ -110,10 +178,8 @@ pub const MemCache = struct {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         const kv = c.map.fetchSwapRemove(key) orelse return;
-        const e = kv.value;
-        c.lru.remove(&e.node);
-        c.bytes -= e.obj.size;
-        c.freeEntry(e);
+        c.unlink(kv.value);
+        c.freeEntry(kv.value);
     }
 
     /// Drops every object.
@@ -122,8 +188,11 @@ pub const MemCache = struct {
         defer c.mutex.unlock(c.io);
         for (c.map.values()) |e| c.freeEntry(e);
         c.map.clearRetainingCapacity();
-        c.lru = .{};
-        c.bytes = 0;
+        for (&c.parts) |*p| {
+            p.lru = .{};
+            p.bytes = 0;
+            p.objects = 0;
+        }
     }
 
     fn freeEntry(c: *MemCache, e: *Entry) void {
@@ -135,7 +204,16 @@ pub const MemCache = struct {
     pub fn size(c: *MemCache) u64 {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        return c.bytes;
+        return c.parts[0].bytes + c.parts[1].bytes;
+    }
+
+    /// The small objects' part; null when the cache is not split.
+    pub fn smallStats(c: *MemCache) ?PartStats {
+        if (c.small_below == 0) return null;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const p = c.parts[0];
+        return .{ .bytes = p.bytes, .objects = p.objects, .max_bytes = p.max_bytes };
     }
 
     pub fn count(c: *MemCache) usize {
@@ -174,6 +252,130 @@ test "least recently used goes first" {
     const a = c.peek("a").?;
     a.release();
     try std.testing.expectEqual(as.u64(20), c.size());
+}
+
+/// Adds `n` objects of `len` bytes, keyed PREFIX0, PREFIX1 and so on.
+fn testAdd(c: *MemCache, prefix: []const u8, n: usize, len: usize) !void {
+    for (0..n) |i| {
+        var buf: [32]u8 = undefined;
+        const o = try testObj(len);
+        defer o.release();
+        try c.add(try std.fmt.bufPrint(&buf, "{s}{d}", .{ prefix, i }), o);
+    }
+}
+
+fn testHeld(c: *MemCache, prefix: []const u8, n: usize) usize {
+    var held: usize = 0;
+    for (0..n) |i| {
+        var buf: [32]u8 = undefined;
+        if (c.peek(std.fmt.bufPrint(&buf, "{s}{d}", .{ prefix, i }) catch unreachable)) |o| {
+            o.release();
+            held += 1;
+        }
+    }
+    return held;
+}
+
+test "split by size, small objects keep their part however many large ones come" {
+    const small_len = 1000;
+    const large_len = 20_000;
+    for ([_]bool{ true, false }) |split| {
+        // Control: in one list, the large ones push the small ones out.
+        var c: MemCache = if (split) .initSplit(std.testing.allocator, std.testing.io, 200_000, 10_000, 20) else .init(std.testing.allocator, std.testing.io, 200_000);
+        defer c.deinit();
+        try testAdd(&c, "s", 30, small_len);
+        try testAdd(&c, "l", 50, large_len);
+        const small = testHeld(&c, "s", 30);
+        const large = testHeld(&c, "l", 50);
+        if (split) {
+            try std.testing.expectEqual(30, small);
+            // 160 kB for the large ones.
+            const one = try testObj(large_len);
+            defer one.release();
+            try std.testing.expectEqual(160_000 / one.size, large);
+            const s = c.smallStats().?;
+            try std.testing.expectEqual(40_000, s.max_bytes);
+            try std.testing.expectEqual(30, s.objects);
+            try std.testing.expect(s.bytes <= s.max_bytes);
+            try std.testing.expectEqual(30 + large, c.count());
+        } else {
+            try std.testing.expectEqual(0, small);
+            try std.testing.expect(c.smallStats() == null);
+        }
+        try std.testing.expect(c.size() <= 200_000);
+        // Small ones push out small ones only.
+        try testAdd(&c, "t", 60, small_len);
+        if (split) {
+            try std.testing.expectEqual(large, testHeld(&c, "l", 50));
+            const s = c.smallStats().?;
+            try std.testing.expect(s.bytes <= s.max_bytes);
+        }
+    }
+}
+
+test "split by size, an object kept again at another size moves to its part" {
+    var c: MemCache = .initSplit(std.testing.allocator, std.testing.io, 100_000, 10_000, 20);
+    defer c.deinit();
+    try testAdd(&c, "x", 1, 1000);
+    try std.testing.expectEqual(1, c.smallStats().?.objects);
+    try testAdd(&c, "x", 1, 30_000);
+    try std.testing.expectEqual(0, c.smallStats().?.objects);
+    try std.testing.expectEqual(0, c.smallStats().?.bytes);
+    try std.testing.expectEqual(1, c.count());
+    // The large part's evictions now take it, not the small part's.
+    try testAdd(&c, "s", 25, 1000);
+    try std.testing.expectEqual(1, testHeld(&c, "x", 1));
+    try testAdd(&c, "l", 3, 30_000);
+    try std.testing.expectEqual(0, testHeld(&c, "x", 1));
+    c.remove("s3");
+    try std.testing.expectEqual(c.count(), c.smallStats().?.objects + 2);
+    c.clear();
+    try std.testing.expectEqual(0, c.size());
+    try std.testing.expectEqual(0, c.smallStats().?.objects);
+}
+
+test "split by size, every object up to maxObject fits, where the small part holds the small ones" {
+    const cases = [_]struct { u64, u64, u8 }{
+        .{ 1_000_000, 65_536, 20 }, .{ 1_000_000, 65_536, 99 }, .{ 1_000_000, 199_999, 20 },
+        .{ 100_000, 10_000, 10 },   .{ 100_000, 99_000, 99 },   .{ 100_000, 1_000, 1 },
+    };
+    for (cases) |k| {
+        const max, const below, const pct = k;
+        try std.testing.expect(below <= MemCache.smallPart(max, pct));
+        var c: MemCache = .initSplit(std.testing.allocator, std.testing.io, max, below, pct);
+        defer c.deinit();
+        var len: u64 = 1;
+        while (len <= c.maxObject()) : (len += 97) try std.testing.expect(c.fits(len));
+        try std.testing.expect(c.fits(c.maxObject()));
+        try std.testing.expect(!c.fits(c.maxObject() + 1));
+    }
+    // A small part under the threshold leaves sizes that fit nowhere,
+    // though under maxObject: what burrow refuses at start.
+    try std.testing.expect(MemCache.smallPart(4 << 20, 20) < 1 << 20);
+    var band: MemCache = .initSplit(std.testing.allocator, std.testing.io, 4 << 20, 1 << 20, 20);
+    defer band.deinit();
+    try std.testing.expect(!band.fits((1 << 20) - 1));
+    try std.testing.expect((1 << 20) - 1 <= band.maxObject());
+}
+
+test "split by size, an object larger than its part is not kept, nor the key's older one" {
+    var c: MemCache = .initSplit(std.testing.allocator, std.testing.io, 100_000, 50_000, 60);
+    defer c.deinit();
+    // The large part has 40 kB: 45 kB fits only the small part, 50 kB none.
+    try std.testing.expect(c.fits(45_000));
+    try std.testing.expect(!c.fits(50_000));
+    try std.testing.expect(c.fits(40_000));
+    try std.testing.expectEqual(49_999, c.maxObject());
+    try testAdd(&c, "x", 1, 30_000);
+    try testAdd(&c, "x", 1, 45_000);
+    try std.testing.expectEqual(1, testHeld(&c, "x", 1));
+    try testAdd(&c, "x", 1, 60_000);
+    try std.testing.expectEqual(0, testHeld(&c, "x", 1));
+    try std.testing.expectEqual(0, c.size());
+    var one: MemCache = .init(std.testing.allocator, std.testing.io, 100_000);
+    defer one.deinit();
+    try std.testing.expectEqual(100_000, one.maxObject());
+    try std.testing.expect(one.fits(100_000) and !one.fits(100_001));
 }
 
 test "an object outlives its eviction while held" {

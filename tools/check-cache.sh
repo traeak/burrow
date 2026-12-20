@@ -10,6 +10,10 @@
 #    of the fields Vary names is kept at once, in memory and on disk; an
 #    unsafe request's invalidation (§4.4) drops all of them, and so does a
 #    response varying on other fields.
+#  - a memory cache split by size (ram_small_object_bytes): small objects
+#    keep their part while large ones pass through; in one list
+#    (control) they are pushed out. A share out of range is refused, and
+#    so is a small part too small for the largest small object.
 #
 # usage: tools/check-cache.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -44,7 +48,8 @@ cd "$tmp"
 # GET /swr/NAME: a new body each fetch ("NAME:N", N counting NAME's
 # fetches), after `delay` seconds. GET /vary/NAME: at once,
 # "NAME:VALUE:N", with `Vary: FIELD`, FIELD the request's X-By or else
-# Foo, and VALUE the request's FIELD. POST /vary/NAME: a 200, not stored. GET /count/NAME:
+# Foo, and VALUE the request's FIELD. POST /vary/NAME: a 200, not stored.
+# GET /size/NAME/BYTES: BYTES bytes, kept for an hour. GET /count/NAME:
 # how many fetches of NAME there were.
 cat > origin.py <<'PY'
 import http.server, sys, threading, time, urllib.parse
@@ -65,6 +70,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out([("Cache-Control", "no-store")], str(n).encode())
         with lock:
             n = counts[p[1]] = counts.get(p[1], 0) + 1
+        if p[0] == "size":
+            return self.out([("Cache-Control", "max-age=3600")], b"x" * int(p[2]))
         if p[0] == "vary":
             by = self.headers.get("X-By", "Foo")
             v = self.headers.get(by, "-")
@@ -106,6 +113,7 @@ cat > remap.zon <<ZON
     },
 }
 ZON
+mem= # more of burrow.zon's keys
 config() { # [DISK-STORE]: burrow.zon, with that disk tier
   disk=
   if [ $# -ge 1 ]; then disk=".disk = .{ .path = \"$1\", .checkpoint_interval_s = 1 },"; fi
@@ -116,6 +124,7 @@ config() { # [DISK-STORE]: burrow.zon, with that disk tier
     .management_port = 0,
     .remap_rules_file = "remap.zon",
     $disk
+    $mem
 }
 ZON
 }
@@ -211,6 +220,41 @@ expect "vary: which are kept again" "$(foo va 1)$(foo va 2)" "va:1:4va:2:5"
 expect "vary: a response varying on another field" "$(foo va 3 Bar)" "va:-:6"
 expect "vary: replaces the variants on Foo" "$(foo va 1)$(foo va 2)" "va:-:6va:-:6"
 expect "vary: six fetches" "$(count va)" 6
+
+# --- A memory cache split by size ---
+
+# A cache of 1 MB, a fifth of it for objects under 64 KiB: ten small ones
+# (10 kB), twenty large ones (100 kB) after them, and the small ones again.
+# Not in a subshell: it starts burrow.
+split_round() { # NAME BURROW-ZON-KEYS: sets refetched, how many small ones were fetched again
+  stop
+  mem=$2
+  config
+  start
+  for i in $(seq 10); do get c.test /size/$1s$i/10000 > /dev/null; done
+  for i in $(seq 20); do get c.test /size/$1l$i/100000 > /dev/null; done
+  for i in $(seq 10); do get c.test /size/$1s$i/10000 > /dev/null; done
+  refetched=0
+  for i in $(seq 10); do refetched=$((refetched + $(count $1s$i) - 1)); done
+}
+split_round ms '.cache_size_bytes = 1000000, .ram_small_object_bytes = 65536,'
+expect "memory split: the small objects stay while large ones pass" "$refetched" 0
+split_round mc '.cache_size_bytes = 1000000,'
+expect "memory split, control: in one list they are pushed out" "$refetched" 10
+stop
+mem='.ram_small_object_bytes = 65536, .ram_small_share_pct = 0,'
+config
+status=0
+timeout 5 "$burrow" -cfg burrow.zon > refused.log 2>&1 || status=$?
+expect "memory split: a share of 0 is refused" "$status $(grep -c 'ram_small_share_pct is 0' refused.log)" "1 1"
+mem='.cache_size_bytes = 100000, .ram_small_object_bytes = 65536,'
+config
+status=0
+timeout 5 "$burrow" -cfg burrow.zon > refused.log 2>&1 || status=$?
+expect "memory split: a small part under the threshold is refused" "$status $(grep -c 'part of cache_size_bytes (20000 bytes' refused.log)" "1 1"
+mem=
+config
+start
 
 stop
 "$burrow" -format-disk "$tmp/store" 64M -avg-object 16K > /dev/null 2>&1

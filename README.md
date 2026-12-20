@@ -865,6 +865,33 @@ lookup index, in each memory cache.
 | `ram_admission_threshold` | 2 | Misses before a key's response is kept. |
 | `ram_admission_window_s` | 3600 | Seconds unseen before a key's count is forgotten (0: never). |
 
+### Memory split by size
+
+With `ram_small_object_bytes` set, each memory cache keeps objects
+smaller than that in a part of its own, `ram_small_share_pct` of its
+memory (default 20), with a least-recently-used list of its own; larger
+objects have the rest. A large object then never pushes out small ones,
+nor they large ones. Where most requests are for small objects but most
+bytes for large ones, one list lets a single large object push out
+dozens of small ones: the split keeps more requests in memory, at the
+cost of fewer large objects there. An object's size here is what it is
+counted as: its body and response fields. It is kept in the part of its
+size, moving if it is kept again at another, and only if that part holds
+it (`max_object_bytes` applies too). The stats report the small part's
+bytes, objects and limit (`small`, null when not split). Both keys take a
+restart. burrow refuses to start on a share outside 1 to 99, or on a
+small part (of `cache_size_bytes`, or of `file_mem_bytes` for a named
+cache) smaller than `ram_small_object_bytes`: objects of some sizes
+would then fit in neither part.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `ram_small_object_bytes` | 0 (off: one list) | Objects smaller than this have their own part of each memory cache. |
+| `ram_small_share_pct` | 20 | That part's share of each memory cache, in percent. |
+
+`tools/cache-sim.zig` simulates the split against one list, under
+assumed popularity, for sizes taken from a log.
+
 With glibc, burrow fixes malloc's mmap threshold at 32 MiB and its trim
 threshold at 64 MiB, so a cached object comes from the heap and the
 space it frees is kept for the next, rather than mapped, faulted in and
@@ -1089,7 +1116,9 @@ requests are not counted.
   rules other tiers passed up (`learned`), and requests with one that was
   not good (`refused`) ([docs/revalidate.md](docs/revalidate.md)).
 - **`caches`**: per memory cache (`name` is `""` for the default one,
-  else the disk tier's name); `admission` is null without an
+  else the disk tier's name); `small` is the small objects' part of
+  its `bytes` and `objects`, with its limit (`max_bytes`), null when it
+  is not split by size; `admission` is null without an
   admission table, `disk` without a disk tier: `hits` and `misses` are
   lookups that reached the store (`queued_hits` were answered from the
   queue), `read_failures` records that failed a check or were

@@ -15,6 +15,8 @@
     // .ram_admission_slots = 0, // memory admission table size (0: admit everything)
     // .ram_admission_threshold = 2, // misses before a response is kept in memory
     // .ram_admission_window_s = 3600, // seconds before an unseen key's count is forgotten
+    // .ram_small_object_bytes = 0, // smaller objects get a part of memory of their own (0: one list)
+    // .ram_small_share_pct = 20, // that part's share of each memory cache
     // .stats_path = "/_stats", // JSON stats; who may read it: remap.zon .stats
     // .max_object_bytes = 33554432, // larger responses are streamed, not stored
     // .share_window_bytes = 4194304, // held for requests sharing a larger one

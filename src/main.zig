@@ -175,7 +175,7 @@ pub fn main(init: std.process.Init) !void {
     // takes a restart.
     var caches: std.ArrayList(burrow.handler.NamedCache) = .empty;
     const default_mem = try arena.create(burrow.memcache.MemCache);
-    default_mem.* = .init(gpa, io, cfg.cache_size_bytes);
+    default_mem.* = memCache(gpa, io, &cfg, cfg.cache_size_bytes, "cache_size_bytes");
     defer default_mem.deinit();
     try caches.append(arena, .{ .name = "", .mem = default_mem });
 
@@ -227,7 +227,7 @@ pub fn main(init: std.process.Init) !void {
             }
         } else {
             const m = try arena.create(burrow.memcache.MemCache);
-            m.* = .init(gpa, io, cfg.file_mem_bytes);
+            m.* = memCache(gpa, io, &cfg, cfg.file_mem_bytes, "file_mem_bytes");
             try disk_mems.append(arena, m);
             try caches.append(arena, .{ .name = name, .mem = m, .disk = slot });
         }
@@ -570,6 +570,22 @@ pub fn main(init: std.process.Init) !void {
 
 /// "disk" for a config's one disk tier, "disks[I]" for one of several:
 /// how messages name it.
+/// A memory cache of `max_bytes` (the config key `what`), split by size
+/// as the config asks (`ram_small_object_bytes`); refused if the split
+/// leaves objects of some sizes no part to fit in.
+fn memCache(gpa: std.mem.Allocator, io: Io, cfg: *const burrow.config.Config, max_bytes: u64, what: []const u8) burrow.memcache.MemCache {
+    const below = cfg.ram_small_object_bytes;
+    const pct = cfg.ram_small_share_pct;
+    if (below != 0) {
+        if (pct < 1 or 99 < pct)
+            fatal("config: ram_small_share_pct is {d}; give 1 to 99 (or ram_small_object_bytes = 0 for one list)", .{pct});
+        const part = burrow.memcache.MemCache.smallPart(max_bytes, pct);
+        if (part < below)
+            fatal("config: ram_small_object_bytes is {d}, more than the small objects' part of {s} ({d} bytes at {d}%): objects of some sizes would fit in neither part", .{ below, what, part, pct });
+    }
+    return .initSplit(gpa, io, max_bytes, below, pct);
+}
+
 fn diskWhere(arena: std.mem.Allocator, n: usize, i: usize) ![]const u8 {
     return if (n == 1) "disk" else std.fmt.allocPrint(arena, "disks[{d}]", .{i});
 }
