@@ -118,6 +118,9 @@ const Thread = struct {
     free_queue: ?*Fiber,
     io_uring: IoUring,
     steal_free_search_index: u32,
+    /// burrow: what `netWrite` sent without the ring since this thread last
+    /// switched fibers (`direct_send_max`).
+    direct_sent: usize = 0,
     name_arena: if (tracy.enable) std.heap.ArenaAllocator.State else struct {},
     csprng: Csprng,
 
@@ -207,6 +210,9 @@ const Fiber = struct {
     /// burrow: whether this fiber's children go to the threads in turn
     /// (`placeChildrenInTurn`), or stay on the thread that started them.
     place_children: bool,
+    /// burrow: whether this fiber's sends try the socket before the ring
+    /// (`sendDirect`).
+    send_direct: bool = false,
     name: if (tracy.enable) [*:0]const u8 else void,
 
     var next_name: u64 = 0;
@@ -519,6 +525,11 @@ const CancelRegion = struct {
             return error.Canceled;
         }
         cancel_region.status = status;
+    }
+    /// burrow: whether the next wait would end in `error.Canceled`.
+    fn canceled(cancel_region: *const CancelRegion) bool {
+        return cancel_region.status.requested and
+            @atomicLoad(Fiber.CancelStatus, &cancel_region.fiber.cancel_status, .monotonic).requested;
     }
     fn awaitIoUring(cancel_region: *CancelRegion) Io.Cancelable!*Thread {
         const thread: *Thread = .current();
@@ -1009,6 +1020,7 @@ fn findReadyFiber(ev: *Evented, thread: *Thread) ?*Fiber {
 
 fn yield(ev: *Evented, maybe_ready_fiber: ?*Fiber, pending_task: SwitchMessage.PendingTask) void {
     const thread: *Thread = .current();
+    thread.direct_sent = 0;
     const ready_context = if (maybe_ready_fiber orelse ev.findReadyFiber(thread)) |ready_fiber|
         &ready_fiber.context
     else
@@ -1293,6 +1305,17 @@ fn idle(ev: *Evented, thread: *Thread) void {
 pub fn placeChildrenInTurn() void {
     const thread = Thread.self orelse return;
     thread.currentFiber().place_children = true;
+}
+
+/// burrow: whether the calling fiber's next sends are made at once, without
+/// the ring, if the socket has room. A send through the ring parks the
+/// fiber, and the fibers that run meanwhile push what it sends next out of
+/// the CPU's cache: for a response sent in pieces that the CPU still has
+/// work on (TLS records), that costs more than the ring saves. Nothing on
+/// another Io (no burrow io_uring thread calling).
+pub fn sendDirect(on: bool) void {
+    const thread = Thread.self orelse return;
+    thread.currentFiber().send_direct = on;
 }
 
 /// burrow: the calling thread's index among the io_uring threads (0 is
@@ -5535,6 +5558,12 @@ fn netRead(
     }
 }
 
+/// How much the fibers of a thread may send one after the other without the
+/// ring (`sendDirect`) before the next send lets the thread's others run: a
+/// client that reads as fast as it is sent to would hold the thread for the
+/// whole of a response otherwise.
+const direct_send_max = 1024 * 1024;
+
 fn netWrite(
     ev: *Evented,
     cancel_region: *CancelRegion,
@@ -5583,30 +5612,43 @@ fn netWrite(
         .controllen = @intCast(control.len),
         .flags = 0,
     };
+    var direct = cancel_region.fiber.send_direct and !cancel_region.canceled() and Thread.current().direct_sent < direct_send_max;
     while (true) {
-        const thread = try cancel_region.awaitIoUring();
-        thread.enqueue().* = .{
-            .opcode = .SENDMSG,
-            .flags = 0,
-            .ioprio = 0,
-            .fd = handle,
-            .off = 0,
-            .addr = @intFromPtr(&msg),
-            .len = 0,
-            .rw_flags = linux.MSG.NOSIGNAL,
-            .user_data = @intFromPtr(cancel_region.fiber),
-            .buf_index = 0,
-            .personality = 0,
-            .splice_fd_in = 0,
-            .addr3 = 0,
-            .resv = 0,
+        const err: linux.E, const sent: usize = if (direct) sent: {
+            direct = false;
+            const rc = linux.sendmsg(handle, &msg, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT);
+            const e = linux.errno(rc);
+            if (e == .AGAIN) continue;
+            // A small send costs its system call: count it as a page.
+            if (e == .SUCCESS) Thread.current().direct_sent += @max(rc, 4096);
+            break :sent .{ e, rc };
+        } else sent: {
+            const thread = try cancel_region.awaitIoUring();
+            thread.enqueue().* = .{
+                .opcode = .SENDMSG,
+                .flags = 0,
+                .ioprio = 0,
+                .fd = handle,
+                .off = 0,
+                .addr = @intFromPtr(&msg),
+                .len = 0,
+                .rw_flags = linux.MSG.NOSIGNAL,
+                .user_data = @intFromPtr(cancel_region.fiber),
+                .buf_index = 0,
+                .personality = 0,
+                .splice_fd_in = 0,
+                .addr3 = 0,
+                .resv = 0,
+            };
+            ev.yield(null, .nothing);
+            const completion = cancel_region.completion();
+            const e = completion.errno();
+            break :sent .{ e, if (e == .SUCCESS) @intCast(completion.result) else 0 };
         };
-        ev.yield(null, .nothing);
-        const completion = cancel_region.completion();
-        switch (completion.errno()) {
-            .SUCCESS => return @intCast(completion.result),
+        switch (err) {
+            .SUCCESS => return sent,
             .INTR, .CANCELED => {},
-            .ACCES, .AGAIN, .BADF, .DESTADDRREQ, .FAULT, .INVAL, .ISCONN, .MSGSIZE, .NOTSOCK, .OPNOTSUPP => |err| return errnoBug(err),
+            .ACCES, .AGAIN, .BADF, .DESTADDRREQ, .FAULT, .INVAL, .ISCONN, .MSGSIZE, .NOTSOCK, .OPNOTSUPP => return errnoBug(err),
             .ALREADY => return error.FastOpenAlreadyInProgress,
             .CONNRESET => return error.ConnectionResetByPeer,
             .NOBUFS, .NOMEM => return error.SystemResources,
@@ -5616,7 +5658,7 @@ fn netWrite(
             .NETUNREACH => return error.NetworkUnreachable,
             .TIMEDOUT => return error.ConnectionTimedOut,
             .NETDOWN => return error.NetworkDown,
-            else => |err| return unexpectedErrno(err),
+            else => return unexpectedErrno(err),
         }
     }
 }
@@ -6909,6 +6951,100 @@ test "io_uring TCP: connect, accept, a write larger than the socket buffer, shut
     // Connecting to a closed port is refused.
     const closed: net.IpAddress = .{ .ip4 = .loopback(1) };
     try std.testing.expectError(error.ConnectionRefused, closed.connect(t_io, .{ .mode = .stream }));
+}
+
+const SendProbe = struct {
+    io: Io,
+    to: net.Stream,
+    other_ran: bool = false,
+    /// How much had been sent when the other fiber first ran.
+    sent: usize = 0,
+
+    fn other(p: *SendProbe) void {
+        p.other_ran = true;
+    }
+
+    /// To a client that keeps reading: only the limit lets `other` run.
+    fn sender(p: *SendProbe) !void {
+        const block: [16 * 1024]u8 = @splat('s');
+        var w = p.to.writer(p.io, &.{});
+        p.sent = 0;
+        p.other_ran = false;
+        while (p.sent < 2 * direct_send_max and !p.other_ran) : (p.sent += block.len) try w.interface.writeAll(&block);
+    }
+
+    fn once(p: *SendProbe) net.Stream.Writer.Error!void {
+        var w = p.to.writer(p.io, &.{});
+        sendDirect(true);
+        w.interface.writeAll("s") catch return w.err.?;
+    }
+
+    fn forever(p: *SendProbe) net.Stream.Writer.Error!void {
+        const block: [16 * 1024]u8 = @splat('s');
+        var w = p.to.writer(p.io, &.{});
+        sendDirect(true);
+        while (true) w.interface.writeAll(&block) catch return w.err.?;
+    }
+
+    /// Reads all there is, on a thread of its own outside the Io.
+    fn drainAll(fd: fd_t) void {
+        var buf: [256 * 1024]u8 = undefined;
+        while (true) {
+            const rc = linux.read(fd, &buf, buf.len);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        }
+    }
+};
+
+test "io_uring: a fiber that can send at once lets others run, and is canceled; a reset is reported" {
+    var ev: Evented = undefined;
+    try ev.init(std.testing.allocator, .{ .log2_ring_entries = 6, .thread_limit = 1 });
+    defer ev.deinit();
+    const t_io = ev.io();
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try loopback.listen(t_io, .{ .reuse_address = false });
+    defer server.deinit(t_io);
+    const address: net.IpAddress = .{ .ip4 = .loopback(server.socket.address.getPort()) };
+    const client = try address.connect(t_io, .{ .mode = .stream });
+    const accepted = try server.accept(t_io);
+
+    const reader = try std.Thread.spawn(.{}, SendProbe.drainAll, .{client.socket.handle});
+    var p: SendProbe = .{ .io = t_io, .to = accepted };
+    // Through the ring, every send lets the other run.
+    var other = try t_io.concurrent(SendProbe.other, .{&p});
+    try p.sender();
+    other.await(t_io);
+    try std.testing.expect(p.sent <= 32 * 1024);
+    // At once, only the limit does (or a full socket).
+    sendDirect(true);
+    other = try t_io.concurrent(SendProbe.other, .{&p});
+    try p.sender();
+    other.await(t_io);
+    try std.testing.expect(64 * 1024 <= p.sent and p.sent <= direct_send_max + 64 * 1024);
+
+    // Canceled before it sends: it sends nothing.
+    var early = try t_io.concurrent(SendProbe.once, .{&p});
+    try std.testing.expectError(error.Canceled, early.cancel(t_io));
+
+    var sending = try t_io.concurrent(SendProbe.forever, .{&p});
+    try t_io.sleep(.fromMilliseconds(20), .awake);
+    try std.testing.expectError(error.Canceled, sending.cancel(t_io));
+    try accepted.shutdown(t_io, .send);
+    reader.join();
+    client.close(t_io);
+    accepted.close(t_io);
+
+    // Closed with something unread: a reset, reported once by the kernel.
+    const gone = try address.connect(t_io, .{ .mode = .stream });
+    const left = try server.accept(t_io);
+    defer left.close(t_io);
+    var w = left.writer(t_io, &.{});
+    try w.interface.writeAll("unread");
+    try t_io.sleep(.fromMilliseconds(20), .awake);
+    gone.close(t_io);
+    try t_io.sleep(.fromMilliseconds(20), .awake);
+    try std.testing.expectError(error.WriteFailed, w.interface.writeAll("more"));
+    try std.testing.expectEqual(error.ConnectionResetByPeer, w.err.?);
 }
 
 fn testThreadIndex(ev: *Evented) usize {

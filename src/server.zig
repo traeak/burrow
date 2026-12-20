@@ -23,8 +23,10 @@ const signals = @import("signals.zig");
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
 const body_buffer_len = 64 * 1024;
-/// Each way, for TLS's ciphertext: a record and its header.
+/// For TLS's ciphertext: what is read, a record and its header; what is
+/// sent, several records for one send.
 const tls_buffer_len = 17 * 1024 + 512;
+const tls_out_len = tls.batch_len;
 
 /// The connections accepted between two drains: a burrow that takes over
 /// again from a dead successor accepts new ones, and those it was draining
@@ -288,7 +290,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
     const gpa = h.gpa;
     var t = h.timeouts();
     // For TLS: the ciphertext both ways, and the plaintext written.
-    const tls_len: usize = if (secure) 2 * tls_buffer_len + write_buffer_len else 0;
+    const tls_len: usize = if (secure) tls_buffer_len + tls_out_len + write_buffer_len else 0;
     const buffers = gpa.alloc(u8, read_buffer_len + write_buffer_len + body_buffer_len + tls_len) catch return;
     defer gpa.free(buffers);
     const read_buffer = buffers[0..read_buffer_len];
@@ -298,7 +300,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
     // The socket; for TLS, the ciphertext. Plain, what is written is
     // buffered by `counted` below, so the socket writer has no buffer.
     var raw_in = stream.reader(io, if (secure) tls_buffers[0..tls_buffer_len] else read_buffer);
-    var raw_out = stream.writer(io, if (secure) tls_buffers[tls_buffer_len..][0..tls_buffer_len] else &.{});
+    var raw_out = stream.writer(io, if (secure) tls_buffers[tls_buffer_len..][0..tls_out_len] else &.{});
     var in: *Io.Reader = &raw_in.interface;
     var out: *Io.Writer = &raw_out.interface;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -326,7 +328,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         const g = h.acquire();
         defer g.release();
         const certs = g.certs orelse return;
-        conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, tls_buffers[2 * tls_buffer_len ..]) catch return;
+        conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, tls_buffers[tls_buffer_len + tls_out_len ..]) catch return;
         conn.sock = &raw_out;
         secured = true;
         conn.handshake() catch {

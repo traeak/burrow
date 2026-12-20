@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const as = @import("as");
+const io_uring = @import("io_uring.zig");
 const Io = std.Io;
 
 // The few OpenSSL calls burrow makes, declared by hand: several are
@@ -379,6 +380,15 @@ pub const Client = struct {
     }
 };
 
+/// The most plaintext a record holds (RFC 8446 §5.1).
+const record_len = 16 * 1024;
+/// An `out` with a buffer this long is sent several records at once: four,
+/// each with its header, its content type and padding or nonce, and its tag.
+pub const batch_len = 4 * (record_len + 256);
+/// Writes of at least this much plaintext are sent without io_uring's ring
+/// while the socket has room (`io_uring.sendDirect`).
+const direct_min = 8 * 1024;
+
 /// One TLS connection over a socket's reader and writer. Must not move
 /// once `init` has run.
 pub const Conn = struct {
@@ -399,6 +409,9 @@ pub const Conn = struct {
     /// OpenSSL's next write is a record of this type, not application
     /// data (kTLS sends it with a control message).
     ctrl_type: ?u8 = null,
+    /// In `writeAll`, for more than a record: records gather in `out`'s
+    /// buffer, which `writeAll` then sends.
+    batching: bool = false,
     /// Plaintext, for HTTP.
     reader: Io.Reader,
     writer: Io.Writer,
@@ -637,11 +650,23 @@ pub const Conn = struct {
     fn writeAll(c: *Conn, bytes: []const u8) Io.Writer.Error!void {
         if (bytes.len == 0) return;
         ERR_clear_error();
+        c.batching = record_len < bytes.len and batch_len <= c.out.buffer.len;
+        defer c.batching = false;
+        // Data enough that encrypting what follows it is worth keeping the
+        // CPU's cache for. A small response is one send, which the ring
+        // makes together with other connections'.
+        const direct = direct_min <= bytes.len;
+        if (direct) io_uring.sendDirect(true);
+        defer if (direct) io_uring.sendDirect(false);
         var written: usize = 0;
         if (SSL_write_ex(c.ssl, bytes.ptr, bytes.len, &written) != 1) {
             ERR_clear_error();
             c.failed = true;
             return error.WriteFailed;
+        }
+        if (c.batching) {
+            errdefer c.failed = true;
+            try c.out.flush();
         }
     }
 
@@ -706,7 +731,7 @@ pub const Conn = struct {
 
     // The BIO: OpenSSL's ciphertext through the socket's reader and
     // writer. A read returns what is there (at least a byte); a write is
-    // sent at once.
+    // sent at once, or with the records after it (`batching`).
 
     fn bioRead(b: *BIO, buf: [*]u8, len: c_int) callconv(.c) c_int {
         const c: *Conn = @ptrCast(@alignCast(BIO_get_data(b) orelse return -1));
@@ -748,9 +773,14 @@ pub const Conn = struct {
             c.ctrl_type = null;
             return len;
         }
-        // Straight to the socket, past `out`'s buffer: a record is
-        // sent whole, and copying it there first is a pass over every
-        // byte of the response for nothing.
+        // Several records in one send: that saves more than copying them
+        // costs, while they are in the CPU's cache.
+        if (c.batching) {
+            c.out.writeAll(buf[0..as.usize(len)]) catch return -1;
+            return len;
+        }
+        // One: straight to the socket, past `out`'s buffer, as copying it
+        // there first would be for nothing.
         c.out.flush() catch return -1;
         var rest: []const u8 = buf[0..@intCast(len)];
         while (0 < rest.len) {
@@ -1060,6 +1090,91 @@ fn testShared(ktls: bool) !void {
     const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
     try std.testing.expectEqual(ktls and have_module, ktls_used);
     try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
+}
+
+/// A socket's writer that counts its sends.
+const CountedSends = struct {
+    inner: *Io.Writer,
+    sends: usize = 0,
+    writer: Io.Writer,
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const s: *CountedSends = @alignCast(@fieldParentPtr("writer", w));
+        std.debug.assert(data.len == 1 and splat == 1);
+        s.sends += 1;
+        return w.consume(try s.inner.vtable.drain(s.inner, &.{ w.buffered(), data[0] }, 1));
+    }
+};
+
+/// Serves `test_body` with an `out` whose buffer is `out_len` long, and
+/// returns how many sends it took.
+fn testSends(io: Io, listener: *Io.net.Server, certs: *const Certs, out_len: usize) !usize {
+    const s = try listener.accept(io);
+    defer s.close(io);
+    const obuf = try std.testing.allocator.alloc(u8, out_len);
+    defer std.testing.allocator.free(obuf);
+    var raw_rbuf: [17 * 1024]u8 = undefined;
+    var raw_in = s.reader(io, &raw_rbuf);
+    var raw_out = s.writer(io, &.{});
+    var counted: CountedSends = .{ .inner = &raw_out.interface, .writer = .{ .buffer = obuf, .vtable = &.{ .drain = CountedSends.drain } } };
+    var c: Conn = undefined;
+    try c.init(certs, &raw_in.interface, &counted.writer, &.{}, &.{});
+    defer c.deinit();
+    try c.handshake();
+    counted.sends = 0;
+    try c.writer.writeAll(&test_body);
+    const large = counted.sends;
+    // A small one is not kept back.
+    try c.writer.writeAll("end");
+    try std.testing.expectEqual(large + 1, counted.sends);
+    c.close();
+    return large;
+}
+
+test "several records go out in one send, where the buffer holds them" {
+    try init();
+    const io = std.testing.io;
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{}, .{}, &diag);
+    defer certs.deinit();
+    var sends: [2]usize = undefined;
+    for ([_]usize{ 17 * 1024, batch_len }, &sends) |out_len, *n| {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(io, .{});
+        defer listener.deinit(io);
+        var server = try io.concurrent(testSends, .{ io, &listener, certs, out_len });
+        defer _ = server.cancel(io) catch 0;
+        const s = try Io.net.IpAddress.connect(&listener.socket.address, io, .{ .mode = .stream });
+        defer s.close(io);
+        const T = std.crypto.tls.Client;
+        var raw_rbuf: [T.min_buffer_len]u8 = undefined;
+        var raw_wbuf: [T.min_buffer_len]u8 = undefined;
+        var raw_in = s.reader(io, &raw_rbuf);
+        var raw_out = s.writer(io, &raw_wbuf);
+        var rbuf: [T.min_buffer_len]u8 = undefined;
+        var wbuf: [T.min_buffer_len]u8 = undefined;
+        var entropy: [T.Options.entropy_len]u8 = undefined;
+        io.random(&entropy);
+        var client = try T.init(&raw_in.interface, &raw_out.interface, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .read_buffer = &rbuf,
+            .write_buffer = &wbuf,
+            .entropy = &entropy,
+            .realtime_now = Io.Clock.real.now(io),
+        });
+        var got: Io.Writer.Allocating = .init(std.testing.allocator);
+        defer got.deinit();
+        _ = try client.reader.streamRemaining(&got.writer);
+        try std.testing.expectEqualSlices(u8, &(test_body ++ "end".*), got.written());
+        n.* = try server.await(io);
+    }
+    // test_body is 19 records.
+    try std.testing.expectEqual(19, sends[0]);
+    try std.testing.expect(sends[1] <= 5);
 }
 
 fn testHandshakeOnly(io: Io, listener: *Io.net.Server, certs: *const Certs) !void {
