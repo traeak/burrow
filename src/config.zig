@@ -58,8 +58,9 @@ pub const Config = struct {
     cert_file: []const u8 = "",
     key_file: []const u8 = "",
     /// HTTPS responses encrypted by the kernel (kTLS) where it can: Linux's
-    /// `tls` module loaded and a cipher it has. Otherwise OpenSSL does it.
-    ktls: bool = true,
+    /// `tls` module loaded and a cipher it has. Otherwise OpenSSL does it,
+    /// which took less CPU for large responses where it was measured.
+    ktls: bool = false,
     /// Serve HTTP/2 (RFC 9113): over HTTPS to clients that ask for it
     /// (ALPN), and over plain HTTP to clients that start with its
     /// preface (prior knowledge). Off, every connection is HTTP/1.1.
@@ -341,6 +342,7 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(as.u16(8080), cfg.port);
     try std.testing.expectEqual(as.u64(50000), cfg.cache_size_bytes);
     try std.testing.expectEqual(as.u32(30000), cfg.parent_request_timeout_ms);
+    try std.testing.expect(!cfg.ktls);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     // No name: the store's label gives it.
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
@@ -394,18 +396,19 @@ test "a JSON config loads, with defaults, as ZON does" {
     var diag: Diagnostic = .{};
     const zon = try parse(Config, a.allocator(),
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
-        \\   .cat_replay_tokens = 500,
+        \\   .cat_replay_tokens = 500, .ktls = true,
         \\   .remap_rules_file = "./remap.json",
         \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
     , &diag);
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
-        \\  "cat_replay_tokens": 500,
+        \\  "cat_replay_tokens": 500, "ktls": true,
         \\  "remap_rules_file": "./remap.json",
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
     , &diag);
     try std.testing.expectEqualDeep(zon, json);
     try std.testing.expectEqual(as.u32(500), json.cat_replay_tokens);
+    try std.testing.expect(json.ktls);
     try std.testing.expectEqual(as.u32(30000), json.parent_request_timeout_ms);
 }
 

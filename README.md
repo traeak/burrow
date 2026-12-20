@@ -233,16 +233,18 @@ else `http/1.1`; a client offering only protocols burrow doesn't serve
 
 Keys must not be encrypted (burrow does not ask for a passphrase).
 
-Responses are encrypted by the kernel (kTLS) where it can: with Linux's
-`tls` module loaded (`modprobe tls`; burrow can't load it) and a cipher
-the kernel has (AES-GCM, ChaCha20-Poly1305). OpenSSL makes the
-handshake; after it, a response's head and body go to the socket in one
-write, as for plain HTTP, and the kernel makes the records. Requests are
-still decrypted by OpenSSL. A 64 KiB response then takes about a fifth
-less CPU; a 1 KiB one about the same. `.ktls = false` leaves all of it
-to OpenSSL; without the module that happens anyway. A reload applies it
-to new connections. `/proc/net/tls_stat`'s `TlsTxSw` counts the
-connections the kernel took.
+OpenSSL encrypts responses. With `.ktls = true` the kernel does (kTLS),
+where it can: with Linux's `tls` module loaded (`modprobe tls`; burrow
+can't load it) and a cipher the kernel has (AES-GCM, ChaCha20-Poly1305);
+otherwise OpenSSL still does. OpenSSL makes the handshake; after it, a
+response's head and body go to the socket in one write, as for plain
+HTTP, and the kernel makes the records. Requests are still decrypted by
+OpenSSL. It is off because it took more CPU where it was measured (a
+Ryzen AI Max+ 395, Linux 7.3, AES-256-GCM, HTTP/1.1 on io_uring): 56%
+more for a 1 MiB response and 16% more for a 64 KiB one, and the same for
+1 KiB. Over HTTP/2 that was 7% and 15%. Another CPU may differ, so
+measure before turning it on. A reload applies it to new connections.
+`/proc/net/tls_stat`'s `TlsTxSw` counts the connections the kernel took.
 
 A rule can have its own certificate, chosen by the name the client asks
 for (SNI): the first rule's certificate that covers the name (as
@@ -473,13 +475,12 @@ where both serve.
 burrow serves connections on io_uring fibers (src/io_uring.zig): one
 worker thread per CPU it may run on, each with its own ring, switching
 between connections as their I/O completes. Responses that OpenSSL
-encrypts (no kTLS) go to the socket without the ring while it has room,
-about 64 KiB at a time, and at most 1 MiB before the thread's other
-connections run. New connections go to the
-threads in turn and each stays on its thread, the origin fetches it
-makes too; nothing moves a connection later, so a few heavy ones on one
-thread leave it busier than the rest. Host names (parents,
-proxies) are looked up with the system's resolver on a thread of their
+encrypts (all, without `.ktls`) go to the socket without the ring while
+it has room, about 64 KiB at a time, and at most 1 MiB before the
+thread's other connections run. New connections go to the threads in
+turn and each stays on its thread, the origin fetches it makes too;
+nothing moves a connection later, so a few heavy ones on one thread
+leave it busier than the rest. Host names (parents, proxies) are looked up with the system's resolver on a thread of their
 own, so a slow lookup holds up no other connection. A disk store on
 tmpfs is slower this way, since io_uring passes buffered reads of tmpfs
 files to kernel workers: keep it on a disk filesystem.

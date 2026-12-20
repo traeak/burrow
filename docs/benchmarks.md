@@ -95,8 +95,8 @@ burrow's CPU per request as a share of ATS's, in the clear and over TLS:
 - **Large objects:** the lead narrows as encrypting the body becomes
   most of the work. Over HTTP/1.1 hit-1m costs burrow 1.01 times what it
   costs ATS and disk-256k 1.09 times; over HTTP/2 burrow uses 0.90 and
-  0.86 times, serving 1.13 and 1.23 times the requests. With kTLS
-  burrow would hand that work to the kernel
+  0.86 times, serving 1.13 and 1.23 times the requests. With
+  `.ktls = true` burrow would hand that work to the kernel
   ([HTTPS](../README.md#https)); not measured here.
 - **p99** is lower for burrow in every scenario but miss-1k (1.01
   against 0.18 ms over HTTP/1.1, 0.98 against 0.30 ms over HTTP/2).

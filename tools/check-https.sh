@@ -3,8 +3,8 @@
 # its default certificate, or a rule's chosen by SNI (wildcards too);
 # a rule's scheme is part of what it matches; TLS 1.2 and 1.3; ALPN
 # chooses HTTP/1.1, or refuses a client offering only other protocols; bodies whole, hits and misses, kept-alive connections;
-# a response ends with close_notify; the kernel encrypts (kTLS) where its
-# tls module is loaded, and doesn't with .ktls = false; a SIGHUP takes up
+# a response ends with close_notify; the kernel encrypts (kTLS) with .ktls =
+# true where its tls module is loaded, and doesn't unless asked; a SIGHUP takes up
 # a renewed certificate and refuses one that doesn't match its key; a
 # handshake that never comes is cut off at client_header_timeout_ms; and
 # parents over TLS: trusted through parent_ca_file, refused when untrusted
@@ -174,7 +174,7 @@ probe() { python3 -I "$tmp/probe.py" "$tmp/ca.pem" $sport "$@" 2>&1 | tail -1; }
 
 # --- burrow ---
 
-config() { # KTLS: burrow.zon
+config() { # [KTLS]: burrow.zon, without .ktls if not given
   cat > "$tmp/burrow.zon" <<EOF
 .{
     .port = $port,
@@ -185,7 +185,7 @@ config() { # KTLS: burrow.zon
     .key_file = "$tmp/default.key",
     .parent_ca_file = "$tmp/ca.pem",
     .client_header_timeout_ms = 2000,
-    .ktls = $1,
+${1:+    .ktls = $1,}
 }
 EOF
 }
@@ -295,13 +295,15 @@ if [ -n "$(ktls_tx)" ]; then
   get default.test /obj/70000/t > /dev/null
   after=$(ktls_tx)
   expect "kTLS takes a connection (TlsTxSw)" "$([ "$after" -gt "$before" ] && echo yes || echo "no: $before -> $after")" yes
-  config false
-  reload
-  before=$(ktls_tx)
-  want 70000
-  get default.test /obj/70000/t > /dev/null
-  expect "a body OpenSSL encrypts" "$(same)" same
-  expect ".ktls = false leaves it to OpenSSL" "$(ktls_tx)" "$before"
+  for k in false ""; do
+    config $k
+    reload
+    before=$(ktls_tx)
+    want 70000
+    get default.test /obj/70000/t > /dev/null
+    expect "a body OpenSSL encrypts" "$(same)" same
+    expect "${k:+.ktls = }${k:-no .ktls} leaves it to OpenSSL" "$(ktls_tx)" "$before"
+  done
   config true
   reload
 else
