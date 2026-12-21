@@ -53,6 +53,16 @@ pub var test_slice_give_up: bool = false;
 /// Tests (the control of tools/check-slice.sh's collapsing): a sliced
 /// fill's head is written as it begins.
 pub var test_head_first: bool = false;
+/// Tests (controls of tools/check-slice.sh, step 4): a stale sliced head
+/// is revalidated for a Range request as for any (whole, conditionally);
+/// a new representation's head keeps the old one's id.
+pub var test_no_range_reval: bool = false;
+pub var test_keep_slice_id: bool = false;
+/// Tests (controls of tools/check-slice.sh, step 4): a validation's 206 of
+/// the head's own representation leaves it stale; a sliced object served
+/// stale is sent without its first block checked.
+pub var test_no_run_freshen: bool = false;
+pub var test_stale_unchecked: bool = false;
 /// Tests (the control of tools/check-slice.sh's parent failing for a run):
 /// a run the parent failed drops the head, as a changed one does.
 pub var test_failed_run_drops: bool = false;
@@ -863,7 +873,7 @@ const Request = struct {
                     if (reuse == .must_revalidate_can_stale and rl.got.status >= 500) {
                         rl.got.finish(h.io);
                         r.result = if (from_disk) .disk_stale else .mem_stale;
-                        return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
+                        return r.sendStale(obj);
                     }
                     r.result = .miss;
                     r.freeDiskPiece();
@@ -876,13 +886,16 @@ const Request = struct {
             // fails, unless that is forbidden.
             if (reuse == .must_revalidate_can_stale and (serverFailed(fresh.origin_code) or fill_failed != null)) {
                 r.result = if (from_disk) .disk_stale else .mem_stale;
-                return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
+                return r.sendStale(obj);
             }
             if (fill_failed) |code| {
                 r.result = .miss;
                 return r.sendError(code);
             }
             r.result = if (fresh.origin_code != 304) .miss else if (from_disk) .disk_revalidated else .mem_revalidated;
+            // A sliced object (freshened, or a new head): its first block
+            // read, or fetched, before its head is sent.
+            if (fresh.sliced) |sl| if (!try r.slicedReady(fresh, sl)) return r.sendError(code_connect_failure);
             return r.sendObj(fresh, null);
         }
 
@@ -1042,8 +1055,16 @@ const Request = struct {
             errdefer j.arena.deinit();
             const a = j.arena.allocator();
             j.key = try a.dupe(u8, key);
-            const fields = try a.alloc(Field, r.fields.len);
-            for (fields, r.fields) |*to, f| to.* = .{ .name = try a.dupe(u8, f.name), .value = try a.dupe(u8, f.value) };
+            // Not the client's range: with no client, a whole validation
+            // (and no run of a sliced object left open, docs/slicing.md).
+            var fields = try a.alloc(Field, r.fields.len);
+            var nf: usize = 0;
+            for (r.fields) |f| {
+                if (std.ascii.eqlIgnoreCase(f.name, "Range") or std.ascii.eqlIgnoreCase(f.name, "If-Range")) continue;
+                fields[nf] = .{ .name = try a.dupe(u8, f.name), .value = try a.dupe(u8, f.value) };
+                nf += 1;
+            }
+            fields = fields[0..nf];
             j.req = .{
                 .h = h,
                 .g = r.g,
@@ -1139,7 +1160,28 @@ const Request = struct {
         fn run(f: *Fetch, lease: *thread.Getter.Lease) ?*CacheObj {
             const r = f.r;
             const vals: ?[]const Field = if (f.reval) |o| rfc.validators(r.arena, o.stored()) catch return null else null;
-            var got = r.fetchFromParents(f.rule, vals, .{});
+            // A stale sliced head, for a client that asked for a range: the
+            // run around it, on the same condition (docs/slicing.md, step
+            // 4). The condition is evaluated before Range (RFC 9110
+            // §13.2.2): a 304 if the head is current, else a 206 of the new
+            // representation, made a new head; only this run is fetched.
+            const asked: ?Got = ask: {
+                const old = f.reval orelse break :ask null;
+                const sl = old.sliced orelse break :ask null;
+                const v = vals orelse break :ask null;
+                if (!f.rule.slice or test_no_range_reval or r.rule_set.transforms()) break :ask null;
+                const ask = (r.runAsked(f.rule.slice_bytes) catch return null) orelse break :ask null;
+                const ranged = std.mem.concat(r.arena, Field, &.{ v, &.{.{ .name = "Range", .value = ask.range }} }) catch return null;
+                var got = r.fetchFromParents(f.rule, ranged, .{});
+                // A 304, a 200 (Range ignored), an error: dealt with as
+                // the answer to a whole validation would be.
+                if (got.status != 206) break :ask got;
+                if (r.headFrom206(f.cache, f.key, &got, ask, sl) catch null) |head| return head;
+                // A 206 that cannot be sliced: asked again, whole.
+                got.finish(r.h.io);
+                break :ask null;
+            };
+            var got = asked orelse r.fetchFromParents(f.rule, vals, .{});
             if (f.reval) |old| if (got.status == 304) {
                 got.finish(r.h.io);
                 if (freshenStored(r.arena, old.resp_fields, got.fields, got.resp_time) catch return null) |fields| {
@@ -2922,6 +2964,8 @@ const Request = struct {
     /// fetched as they are reached.
     fn slicedReady(r: *Request, obj: *const CacheObj, sl: *const Sliced) !bool {
         if (test_no_first_read or !std.mem.eql(u8, r.method, "GET")) return true;
+        // Its first run is this request's already (`headFrom206`).
+        if (r.sliced_run != null) return true;
         const s = obj.stored();
         if (rfc.notModified(r.method, r.fields, s)) return true;
         const set = r.slicedSet() orelse return false;
@@ -2974,6 +3018,14 @@ const Request = struct {
         return true;
     }
 
+    /// A stale object served in place of a parent's failure (RFC 9111
+    /// §4.2.4): a sliced one only if its first block can be read or
+    /// fetched, else the failure, never a response cut short at once.
+    fn sendStale(r: *Request, obj: *CacheObj) !void {
+        if (obj.sliced) |sl| if (!test_stale_unchecked) if (!try r.slicedReady(obj, sl)) return r.sendError(code_connect_failure);
+        return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
+    }
+
     /// A Range miss in a sliced rule (docs/slicing.md, "Filling", step 3):
     /// the parent is asked for the block-aligned run around the client's
     /// range (one range, `bytes=A-B` or `bytes=A-`; at most
@@ -2988,77 +3040,122 @@ const Request = struct {
     /// another parent request: only a collapsed fetch can share or keep a
     /// response this size (`shareable`), and this is not one.
     fn sliceRangeMiss(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8) !bool {
-        const io = r.h.io;
-        const set = (cache.disk orelse return false).get() orelse return false;
-        const spec = parseByteRange(http.get(r.fields, "Range") orelse return false) orelse return false;
-        const bb: u64 = rule.slice_bytes;
+        const ask = try r.runAsked(rule.slice_bytes) orelse return false;
+        const vals = [_]Field{.{ .name = "Range", .value = ask.range }};
+        var got = r.fetchFromParents(rule, &vals, .{});
+        const head = r.headFrom206(cache, key, &got, ask, null) catch |err| {
+            got.finish(r.h.io);
+            return err;
+        } orelse {
+            got.finish(r.h.io);
+            return false;
+        };
+        defer head.release();
+        r.result = .miss;
+        try r.sendObj(head, null);
+        return true;
+    }
+
+    /// The block-aligned run around the client's one byte range, in blocks
+    /// of `bb`: up to `max_run_blocks`, as a Range field value. Null for
+    /// anything but one range (`bytes=A-B` or `bytes=A-`) of a GET.
+    fn runAsked(r: *Request, bb_in: u64) !?RunAsk {
+        if (!std.mem.eql(u8, r.method, "GET")) return null;
+        const spec = parseByteRange(http.get(r.fields, "Range") orelse return null) orelse return null;
+        const bb = bb_in;
         const first = spec.start / bb;
         const last = if (spec.end) |e| @min(e / bb, first + max_run_blocks - 1) else first + max_run_blocks - 1;
-        const vals = [_]Field{.{ .name = "Range", .value = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ first * bb, (last + 1) * bb - 1 }) }};
-        var got = r.fetchFromParents(rule, &vals, .{});
-        var kept = false;
-        defer if (!kept) got.finish(io);
-        const body = got.stream orelse return false;
-        if (got.transform != null) return false;
-        // A 200 (a parent that ignores Range) is let go: the miss goes on
-        // as in any rule, where a collapsed fetch can share it.
-        if (got.status != 206) return false;
-        const cr = parseContentRange(http.get(got.fields, "Content-Range") orelse return false) orelse return false;
-        if (cr.start != first * bb or cr.end + 1 != @min((last + 1) * bb, cr.total)) return false;
-        if (body.content_length != cr.end + 1 - cr.start) return false;
+        return .{ .first = first, .last = last, .bb = bb, .range = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ first * bb, (last + 1) * bb - 1 }) };
+    }
+
+    const RunAsk = struct { first: u64, last: u64, bb: u64, range: []const u8 };
+
+    /// A parent's 206 to `ask`, made a sliced object's head (docs/slicing.md,
+    /// step 3 and 4): if it is exactly that run, of a representation longer
+    /// than one block, with a strong validator and no Vary, and storable as
+    /// its 200 would be (RFC 9111 §3.3 lets a stored 206 stand for an
+    /// incomplete 200). Its head is written at once with a new id (or, one
+    /// of the same representation stored meanwhile, that one's id taken),
+    /// and the run is this request's (`sliced_run`, which takes `got`).
+    /// Returned with a reference the caller releases. Null: `got` is left
+    /// as it was. `prev`: the head it replaces (a revalidation's).
+    fn headFrom206(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, ask: RunAsk, prev: ?*const Sliced) !?*CacheObj {
+        const io = r.h.io;
+        const set = (cache.disk orelse return null).get() orelse return null;
+        const body = got.stream orelse return null;
+        if (got.transform != null or got.status != 206) return null;
+        const bb = ask.bb;
+        const cr = parseContentRange(http.get(got.fields, "Content-Range") orelse return null) orelse return null;
+        if (cr.start != ask.first * bb or cr.end + 1 != @min((ask.last + 1) * bb, cr.total)) return null;
+        if (body.content_length != cr.end + 1 - cr.start) return null;
         // As the 200 it stands for (RFC 9110 §15.3.7): no Content-Range,
         // and the complete length.
         var fields = try storedFields(r.arena, got.fields);
         fields = try http.set(r.arena, fields, "Content-Range", null);
         fields = try http.set(r.arena, fields, "Content-Length", try std.fmt.allocPrint(r.arena, "{d}", .{cr.total}));
-        if (http.get(fields, "Vary") != null) return false;
+        if (http.get(fields, "Vary") != null) return null;
         const cc = try rfc.responseCacheControl(r.arena, fields);
-        if (r.no_store or !rfc.canStore("GET", r.fields, r.req_cc, 200, fields, cc)) return false;
+        if (r.no_store or !rfc.canStore("GET", r.fields, r.req_cc, 200, fields, cc)) return null;
         const s: rfc.Stored = .{ .code = 200, .fields = fields, .cc = cc, .request_time = got.req_time, .response_time = got.resp_time };
-        if (rfc.ifRangeValue(s) == null) return false;
-        // One block or less: not sliced, and the miss goes on as in any
-        // rule.
-        if (cr.total <= bb) return false;
-        const head = blk: {
-            // Another first request's head for this representation: its
-            // id, not a second head that would strand its blocks.
-            if (try cache.peekAt(key)) |cur| {
-                if (cur.sliced) |sl| if (sl.info.length == cr.total and sl.info.block_bytes == bb and rfc.sameStrongValidator(cur.stored(), fields)) {
-                    r.sliced_run = .{ .got = got, .writer = set.beginRun(key, sl.info, first) orelse {
+        if (rfc.ifRangeValue(s) == null) return null;
+        // One block or less: not sliced.
+        if (cr.total <= bb) return null;
+        // Another request's head for this representation: its id, not a
+        // second head that would strand its blocks.
+        if (try cache.peekAt(key)) |found| {
+            var cur = found;
+            if (cur.sliced) |sl| if (sl.info.length == cr.total and sl.info.block_bytes == bb and rfc.sameStrongValidator(cur.stored(), fields)) {
+                // By value: `cur` may be released below.
+                const info = sl.info;
+                // A validation answered with the head's own representation
+                // (a parent that ignored the condition): the head
+                // freshened with its fields, as a 304 would (RFC 9111
+                // §4.3.4), so it is not validated again at every request.
+                if (prev != null and !test_no_run_freshen) {
+                    if (freshenStored(r.arena, cur.resp_fields, fields, got.resp_time) catch null) |ff| {
+                        const fo = r.storeFreshened(cache, key, cur, got.*, ff) catch |err| {
+                            cur.release();
+                            return err;
+                        };
                         cur.release();
-                        return false;
-                    }, .next = first, .last = @min(last, sl.info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
-                    break :blk cur;
+                        cur = fo;
+                    }
+                }
+                const w = set.beginRun(key, info, ask.first) orelse {
+                    cur.release();
+                    return null;
                 };
-                cur.release();
-            }
-            const slicer = set.beginSlice(io, key, cr.total, rule.slice_bytes) orelse return false;
-            slicer.index = first;
-            slicer.fed = first * bb;
-            const obj = CacheObj.create(r.h.gpa, .{
-                .body = "",
-                .req_fields = r.fields,
-                .resp_fields = fields,
-                .code = 200,
-                .origin_code = got.origin_status orelse 206,
-                .proxy = got.proxy,
-                .request_time = got.req_time,
-                .response_time = got.resp_time,
-                .storable = true,
-                .sliced = &.{ .info = slicer.info, .key = key },
-            }) catch |err| {
-                slicer.destroy();
-                return err;
+                r.sliced_run = .{ .got = got.*, .writer = w, .next = ask.first, .last = @min(ask.last, info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
+                return cur;
             };
-            _ = slicer.keepHead(obj);
-            r.sliced_run = .{ .got = got, .writer = slicer, .next = first, .last = @min(last, slicer.info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
-            break :blk obj;
+            cur.release();
+        }
+        const slicer = set.beginSlice(io, key, cr.total, as.u32(bb)) orelse return null;
+        // The control of step 4's check: the old representation's id kept,
+        // so its blocks pass for the new one's.
+        if (test_keep_slice_id) if (prev) |p| {
+            slicer.info.id = p.info.id;
         };
-        kept = true;
-        defer head.release();
-        r.result = .miss;
-        try r.sendObj(head, null);
-        return true;
+        slicer.index = ask.first;
+        slicer.fed = ask.first * bb;
+        const obj = CacheObj.create(r.h.gpa, .{
+            .body = "",
+            .req_fields = r.fields,
+            .resp_fields = fields,
+            .code = 200,
+            .origin_code = got.origin_status orelse 206,
+            .proxy = got.proxy,
+            .request_time = got.req_time,
+            .response_time = got.resp_time,
+            .storable = true,
+            .sliced = &.{ .info = slicer.info, .key = key },
+        }) catch |err| {
+            slicer.destroy();
+            return err;
+        };
+        _ = slicer.keepHead(obj);
+        r.sliced_run = .{ .got = got.*, .writer = slicer, .next = ask.first, .last = @min(ask.last, slicer.info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
+        return obj;
     }
 
     /// A sliced hit that cannot be answered: its head dropped, a miss.

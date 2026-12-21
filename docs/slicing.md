@@ -389,8 +389,7 @@ shown failing. End-to-end checks run on both backends.
      (above, "Eviction and crashes").
    - **Stats:** per store `runs_fetched` and `blocks_rewritten`.
    - **Left for step 4:** a stale head is revalidated as before (the
-     whole object asked for, conditionally), and Range requests to it go
-     as `range_miss` says.
+     whole object asked for, conditionally); built there.
 
    Tests: `disk_tier.zig`, a head read near eviction is written again as
    a head and never promoted (control, `no_slice_rewrite`). In
@@ -408,8 +407,50 @@ shown failing. End-to-end checks run on both backends.
    its store's log never fetched again (control,
    `BURROW_TEST_NO_SLICE_REWRITE`: fetched again). The step-2 section
    "a store left out" now expects runs, not a whole miss.
-4. **Revalidation** of heads with Range; a revalidation rule and an
-   unsafe request reach the blocks through the head (control: the old
-   blocks served).
+4. **Revalidation** (built). As built:
+   - **A stale head and a Range request:** validated with the run around
+     the client's range (`Request.runAsked`), `Range` with the head's
+     `If-None-Match` or `If-Modified-Since` and no If-Range: the
+     condition is evaluated before Range (RFC 9110 §13.2.2), so a 304
+     freshens the head (its blocks untouched), and a 206 is of the new
+     representation, made a new head with a new id (`headFrom206`, shared
+     with step 3's first request with Range), only its run fetched; the
+     rest is fetched in runs when asked for. It runs in the collapsed
+     fetch, so requests waiting on it get the head (and fetch their own
+     runs). The run is in the rule's `slice_bytes`, and only while the
+     rule slices. A 200 (Range ignored) or an error is taken as the
+     answer to a whole validation would be (the parent asked once); a 206
+     that cannot be sliced: validated again, whole. A 206 of the head's
+     own representation (a parent that ignored the condition) freshens
+     the head, as a 304 would.
+   - **Without Range:** as before, validated whole; a 200 is sliced anew.
+   - **Revalidation rules** act on the head as on any stored response;
+     **an unsafe request** drops the head, and cancels a fill's head not
+     yet written (as since step 2).
+   - **Sending:** a sliced object sent after a validation, or stale in
+     place of a failing parent, has its first block read or fetched
+     before its head is sent (`slicedReady`); if that fails, the error,
+     not a response cut short at once. A validation in the background
+     (stale-while-revalidate) drops the client's Range: it validates
+     whole.
+   - **Still open:** an access-log result for a hit partly fetched in
+     runs (it is logged a hit); collapsing two clients' fetches of one
+     missing run.
+
+   Checks in `tools/check-slice.sh`, both backends: a stale head changed
+   at the origin, asked for a range, has the new bytes, the origin asked
+   for runs only, never the whole (controls: `BURROW_TEST_NO_RANGE_REVAL`,
+   the whole fetched; `BURROW_TEST_KEEP_SLICE_ID`, the new head keeping
+   the old id, so the whole mixes old blocks in); the same asked for
+   whole, a new head; a revalidation rule makes a long-fresh head stale
+   (control: no rule, the old bytes); a POST during a sliced fill leaves
+   no head (control, `BURROW_TEST_NO_STREAM_CANCEL`: written, served); a
+   stale head unchanged, asked for a range: one 304, the head written
+   again (control, `BURROW_TEST_FRESHEN_UNSLICED`: the answer wrong); a
+   206 of the head's own representation freshens it (control,
+   `BURROW_TEST_NO_RUN_FRESHEN`: the origin asked again); stale with a
+   failing parent, the whole an error and never cut short, a stored range
+   served stale with the parent asked once (control,
+   `BURROW_TEST_STALE_UNCHECKED`: cut short).
 5. **Measurements:** a sequential read from 1, 2 and 3 devices; random
    ranges; index size; CPU a byte against a streamed object.

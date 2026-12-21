@@ -845,6 +845,10 @@ cache must have a disk tier, or burrow refuses the rules.
   the response was begun, cut short, never mixed.
 - **Eviction:** a head or block read near eviction is written again, as
   a whole object is.
+- **Stale:** a stale head asked for with a range is validated with the
+  blocks around it: a 304 freshens the head, and a new representation's
+  206 becomes a new head, the rest fetched when asked for. Without Range,
+  it is validated whole, as any object.
 - **Memory:** heads and blocks stay on disk; a hit reads its head from
   its store.
 

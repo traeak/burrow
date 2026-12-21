@@ -23,7 +23,12 @@ with a 206 (logged as "GET /p/N 206 A-B"), unless If-Range names another
 validator (then a 200); /c/N is it with an ETag that changes at every
 request (a representation that changes under a client); both answer 503
 while a file named LOG.fail exists. /d/N is /l/N's body sent slowly, 64
-KiB every 20 ms (a fill that lasts). Any POST is answered 200
+KiB every 20 ms (a fill that lasts). /e/N is fresh for a second, at the
+version written in LOG.version (0 without it): a body of /l/N's length
+whose bytes depend on it, with an ETag "eN-V"; it answers If-None-Match
+(304), Range and If-Range as /p/N does. From /e/1000 on, fresh for an hour. While LOG.noinm exists, /e/N
+ignores If-None-Match and is fresh for 3 s; /e/N answers 503 too while
+LOG.fail does. Any POST is answered 200
 (so it invalidates, RFC 9111 4.4).
 """
 import functools
@@ -41,6 +46,18 @@ def body(n):
     block = hashlib.sha256(b"object %d" % n).digest()
     while len(out) < size:
         out += block
+        block = hashlib.sha256(block).digest()
+    return bytes(out[:size])
+
+
+@functools.lru_cache(maxsize=8)
+def large_v(n, v):
+    """/e/N's body at version V: /l/N's length, other bytes."""
+    size = 3 * 1024 * 1024 + n * 1013
+    out = bytearray()
+    block = hashlib.sha256(b"large %d v%d" % (n, v)).digest()
+    while len(out) < size:
+        out += block * 64
         block = hashlib.sha256(block).digest()
     return bytes(out[:size])
 
@@ -105,7 +122,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b)
             return
-        if self.path[:3] in ("/p/", "/c/") and os.path.exists(self.server.log + ".fail"):
+        if self.path[:3] in ("/p/", "/c/", "/e/") and os.path.exists(self.server.log + ".fail"):
             # Failing for now: the log's name with .fail beside it.
             self.record(" 503")
             self.send_response(503)
@@ -126,6 +143,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b[i : i + 65536])
                 self.wfile.flush()
                 time.sleep(0.02)
+            return
+        if self.path.startswith("/e/"):
+            n = int(self.path[3:])
+            max_age = 3600 if 1000 <= n else 1
+            # LOG.noinm: If-None-Match ignored, fresh for 3 s.
+            noinm = os.path.exists(self.server.log + ".noinm")
+            if noinm:
+                max_age = 3
+            try:
+                with open(self.server.log + ".version") as f:
+                    v = int(f.read().strip() or "0")
+            except FileNotFoundError:
+                v = 0
+            etag = '"e%d-%d"' % (n, v)
+            if not noinm and self.headers.get("If-None-Match") == etag:
+                self.record(" 304")
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "max-age=%d" % max_age)
+                self.end_headers()
+                return
+            b = large_v(n, v)
+            rng = self.headers.get("Range")
+            if_range = self.headers.get("If-Range")
+            if rng and rng.startswith("bytes=") and "," not in rng and (if_range is None or if_range == etag):
+                first, _, last = rng[6:].partition("-")
+                start = int(first)
+                end = min(int(last), len(b) - 1) if last else len(b) - 1
+                if start < len(b) and start <= end:
+                    self.record(" 206 %d-%d" % (start, end))
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, len(b)))
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "max-age=%d" % max_age)
+                    self.end_headers()
+                    self.wfile.write(b[start : end + 1])
+                    return
+            self.record()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "max-age=%d" % max_age)
+            self.end_headers()
+            self.wfile.write(b)
             return
         if self.path[:3] in ("/p/", "/c/"):
             n = int(self.path[3:])
@@ -222,6 +284,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def main():
     if sys.argv[1] == "body":
         sys.stdout.buffer.write(body(int(sys.argv[2])))
+        return
+    if sys.argv[1] == "large_v":
+        sys.stdout.buffer.write(large_v(int(sys.argv[2]), int(sys.argv[3])))
         return
     if sys.argv[1] == "large":
         sys.stdout.buffer.write(large(int(sys.argv[2])))

@@ -104,6 +104,7 @@ pub fn main(init: std.process.Init) !void {
     test_ignore_mark = init.environ_map.get("BURROW_TEST_IGNORE_MARK") != null;
     test_blocks_with_head = init.environ_map.get("BURROW_TEST_BLOCKS_WITH_HEAD") != null;
     test_no_slice_rewrite = init.environ_map.get("BURROW_TEST_NO_SLICE_REWRITE") != null;
+    test_no_stream_cancel = init.environ_map.get("BURROW_TEST_NO_STREAM_CANCEL") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where
@@ -314,6 +315,10 @@ pub fn main(init: std.process.Init) !void {
     burrow.handler.test_run_any_validator = init.environ_map.get("BURROW_TEST_RUN_ANY_VALIDATOR") != null;
     burrow.handler.test_slice_give_up = init.environ_map.get("BURROW_TEST_SLICE_GIVE_UP") != null;
     burrow.handler.test_head_first = init.environ_map.get("BURROW_TEST_HEAD_FIRST") != null;
+    burrow.handler.test_no_range_reval = init.environ_map.get("BURROW_TEST_NO_RANGE_REVAL") != null;
+    burrow.handler.test_keep_slice_id = init.environ_map.get("BURROW_TEST_KEEP_SLICE_ID") != null;
+    burrow.handler.test_no_run_freshen = init.environ_map.get("BURROW_TEST_NO_RUN_FRESHEN") != null;
+    burrow.handler.test_stale_unchecked = init.environ_map.get("BURROW_TEST_STALE_UNCHECKED") != null;
     burrow.handler.test_no_range_slice = init.environ_map.get("BURROW_TEST_NO_RANGE_SLICE") != null;
     burrow.handler.test_failed_run_drops = init.environ_map.get("BURROW_TEST_FAILED_RUN_DROPS") != null;    var passed = burrow.listen.Passed.fromEnv(init.environ_map, &why_passed) catch fatal("{s}", .{why_passed});
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
@@ -804,6 +809,7 @@ var threads_io: ?Io = null;
 var test_no_remanifest = false;
 var test_blocks_with_head = false;
 var test_no_slice_rewrite = false;
+var test_no_stream_cancel = false;
 
 /// Tests (tools/check-disk.sh): a negative control, the mark of an open
 /// that wrote no checkpoint not read (`disk.store.Hooks.ignore_mark`).
@@ -832,6 +838,7 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         .no_remanifest = test_no_remanifest,
         .blocks_with_head = test_blocks_with_head,
         .no_slice_rewrite = test_no_slice_rewrite,
+        .no_stream_cancel = test_no_stream_cancel,
         .hooks = .{ .ignore_mark = test_ignore_mark },
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,

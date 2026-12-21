@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of slicing a full fetch (docs/slicing.md, step 2), one
+# End-to-end check of slicing (docs/slicing.md, steps 2 to 4), one
 # cache on three disk stores, a rule that slices in 64 KiB blocks:
 #  - a response longer than one block is written as a head and blocks as
 #    it streams through; a later GET, a Range request across blocks, and
@@ -38,9 +38,26 @@
 #  - a sliced object read often outlives laps of the log: its head and
 #    blocks written again near eviction. Control
 #    (BURROW_TEST_NO_SLICE_REWRITE): fetched from the origin again.
+#  - step 4, a stale head changed at the origin: a Range request fetches
+#    the run of the new one (conditionally), then the whole is had in
+#    runs, never whole. Controls: BURROW_TEST_NO_RANGE_REVAL (the whole
+#    fetched), BURROW_TEST_KEEP_SLICE_ID (old blocks mixed in). Without
+#    Range, the new one fetched whole.
+#  - step 4, a stale head unchanged, asked for a range: one 304, the head
+#    written again. Control (BURROW_TEST_FRESHEN_UNSLICED): answer wrong.
+#  - step 4, a parent that ignores the condition (a 206 of the head's own
+#    representation): the head freshened. Control
+#    (BURROW_TEST_NO_RUN_FRESHEN): it stays stale, the origin asked again.
+#  - step 4, stale with a failing parent: the whole an error, never cut
+#    short; a stored range served stale, the parent asked once. Control
+#    (BURROW_TEST_STALE_UNCHECKED): cut short.
+#  - step 4, a revalidation rule makes a head stale: the new one. Control:
+#    no rule, the old one.
+#  - step 4, a POST during a sliced fill: no head after it. Control
+#    (BURROW_TEST_NO_STREAM_CANCEL): the head written, served.
 #  - a rule that slices, on a cache without a disk tier, refuses to start.
 #
-# usage: tools/check-slice.sh   (after zig build; needs python3 and curl.
+# usage: tools/check-slice.sh   (after zig build; needs python3, curl and openssl.
 # BURROW_IO is passed on.)
 set -eu
 
@@ -75,7 +92,7 @@ bport=$(free_port)
 python3 -I "$here/disk-origin.py" serve "$oport" "$T/origin.log" &
 origin_pid=$!
 
-rules() { # SLICE [BLOCK BYTES, default 65536]
+rules() { # SLICE [BLOCK BYTES, default 65536] [MORE OF THE RULE]
     cat > "$T/remap.zon" <<ZON
 .{
     .retry_num = 0,
@@ -84,7 +101,7 @@ rules() { # SLICE [BLOCK BYTES, default 65536]
     .parent_selection = .round_robin,
     .stats = .{ .allow = .{"127.0.0.1/32"} },
     .rules = .{
-        .{ .name = "t", .from = "http://127.0.0.1:$bport", .slice = $1, .slice_bytes = ${2:-65536}, .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "t", .from = "http://127.0.0.1:$bport", .slice = $1, .slice_bytes = ${2:-65536}, ${3:-} .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
     },
 }
 ZON
@@ -599,6 +616,256 @@ if [ "$1" -eq 0 ] && [ 0 -lt $(($2 + $3)) ] && [ "$5" -eq 0 ]; then
     ok "control: not written again, fetched from the origin again ($2 whole, $3 206(s))"
 else
     problem "control: $1 answer(s) wrong; the origin sent $2 whole and $3 206(s); $5 blocks written again"
+fi
+
+# --- step 4: a stale head whose representation changed ---
+want_v() { python3 -I "$here/disk-origin.py" large_v "$1" "$2" > "$T/want"; }
+# /e/14 sliced at version 0, then the origin at version 1 and the head
+# stale: a GET with Range has the new bytes, and the origin is asked only
+# for the run around it (conditionally: RFC 9110 §13.2.2); a GET of the
+# whole then has the new bytes, its other blocks fetched in runs, the
+# origin never asked for the whole.
+stale_setup() { # [ENV]: started, /e/14 sliced at version 0, now stale at 1
+    rm -f "$T/origin.log.version"
+    fresh_stores
+    rules true
+    config a b c
+    start "$@"
+    want_v 14 0
+    get /e/14
+    wait_heads 1
+    echo 1 > "$T/origin.log.version"
+    want_v 14 1
+    sleep 1.3
+    : > "$T/origin.log"
+}
+reval_check() { # [ENV]: the Range answer right, the whole right, the origin's whole GETs and 206s of /e/14
+    stale_setup "$@"
+    part=no
+    curl -sf --max-time 30 -H 'Range: bytes=1000000-1099999' -o "$T/part" "http://127.0.0.1:$bport/e/14" &&
+        tail -c +1000001 "$T/want" | head -c 100000 | cmp -s - "$T/part" && part=yes
+    whole=no
+    get /e/14 && same && whole=yes
+    echo "$part $whole $(asked /e/14) $(grep -c '^GET /e/14 206 ' "$T/origin.log" || true)"
+    stop
+}
+set -- $(reval_check)
+if [ "$1" = yes ] && [ "$2" = yes ] && [ "$3" -eq 0 ] && [ 0 -lt "$4" ]; then
+    ok "a stale head, changed at the origin, asked for a range: the run of the new one fetched, then the rest in runs ($4), never the whole"
+else
+    problem "stale and changed: range right $1, whole right $2; the origin sent $3 whole and $4 206(s)"
+fi
+set -- $(reval_check BURROW_TEST_NO_RANGE_REVAL=1)
+if [ 0 -lt "$3" ]; then
+    ok "control: validated whole, the origin asked for the whole ($3)"
+else
+    problem "control (whole validation): the origin sent $3 whole and $4 206(s)"
+fi
+set -- $(reval_check BURROW_TEST_KEEP_SLICE_ID=1)
+if [ "$2" = no ]; then
+    ok "control: the new head with the old id, the whole mixes old blocks in"
+else
+    problem "control (old id): range right $1, whole right $2"
+fi
+# The same without Range: the new one fetched whole, a new head.
+stale_setup
+get /e/14 && same && whole=yes || whole=no
+heads=$(disk heads_written)
+stop
+# Two: version 0's, and version 1's.
+if [ "$whole" = yes ] && [ "$heads" -eq 2 ]; then
+    ok "a stale head, changed at the origin, asked for whole: the new one, a new head"
+else
+    problem "stale and changed, whole: right $whole, $heads head(s)"
+fi
+
+# --- step 4: a stale head, unchanged, asked for a range ---
+# One 304 (no 206, no whole GET), the head written again, the bytes right.
+# Control (BURROW_TEST_FRESHEN_UNSLICED): the 304's object loses the
+# head's shape, and the answer is wrong.
+same_check() { # [ENV]: the answer right, the origin's 304s, 206s and whole GETs, heads written after
+    rm -f "$T/origin.log.version"
+    fresh_stores
+    rules true
+    config a b c
+    start "$@"
+    want_v 14 0
+    get /e/14
+    wait_heads 1
+    sleep 1.3
+    : > "$T/origin.log"
+    right=no
+    curl -sf --max-time 30 -H 'Range: bytes=1000000-1099999' -o "$T/part" "http://127.0.0.1:$bport/e/14" &&
+        tail -c +1000001 "$T/want" | head -c 100000 | cmp -s - "$T/part" && right=yes
+    sleep 0.3
+    echo "$right $(grep -c '^GET /e/14 304' "$T/origin.log" || true) $(grep -c '^GET /e/14 206 ' "$T/origin.log" || true) $(asked /e/14) $(disk heads_written)"
+    stop
+}
+set -- $(same_check)
+if [ "$1" = yes ] && [ "$2" -eq 1 ] && [ "$3" -eq 0 ] && [ "$4" -eq 0 ] && [ "$5" -eq 2 ]; then
+    ok "a stale head, unchanged, asked for a range: one 304, the head written again, the bytes right"
+else
+    problem "stale and unchanged: right $1; $2 304(s), $3 206(s), $4 whole; $5 head(s)"
+fi
+set -- $(same_check BURROW_TEST_FRESHEN_UNSLICED=1)
+if [ "$1" = no ]; then
+    ok "control: the 304's object without the head's shape, the answer wrong"
+else
+    problem "control (unsliced freshen): right $1"
+fi
+
+# --- step 4: a parent that ignores the condition ---
+# With LOG.noinm the origin answers a stale head's ranged validation with
+# a 206 of the same representation: the head is freshened by it, and the
+# next request is a hit. Control (BURROW_TEST_NO_RUN_FRESHEN): the head
+# stays stale, and the next request asks the origin again.
+noinm_check() { # [ENV]: the answers right (of two), the origin's requests for /e/16 after the head went stale
+    rm -f "$T/origin.log.version"
+    : > "$T/origin.log.noinm"
+    fresh_stores
+    rules true
+    config a b c
+    start "$@"
+    want_v 16 0
+    get /e/16
+    wait_heads 1
+    sleep 3.3
+    : > "$T/origin.log"
+    right=0
+    for r in 1000000-1099999 2000000-2099999; do
+        a=${r%-*}
+        curl -sf --max-time 30 -H "Range: bytes=$r" -o "$T/part" "http://127.0.0.1:$bport/e/16" &&
+            tail -c +$((a + 1)) "$T/want" | head -c 100000 | cmp -s - "$T/part" && right=$((right + 1))
+    done
+    echo "$right $(grep -c '^GET /e/16' "$T/origin.log" || true)"
+    rm -f "$T/origin.log.noinm"
+    stop
+}
+set -- $(noinm_check)
+if [ "$1" -eq 2 ] && [ "$2" -eq 1 ]; then
+    ok "a validation answered with the head's own representation (206): the head freshened, the next request a hit"
+else
+    problem "condition ignored: $1 of 2 right, the origin asked $2 times"
+fi
+set -- $(noinm_check BURROW_TEST_NO_RUN_FRESHEN=1)
+if [ "$2" -eq 2 ]; then
+    ok "control: the head left stale, the origin asked again"
+else
+    problem "control (not freshened): the origin asked $2 times"
+fi
+
+# --- step 4: a stale sliced object and a failing parent ---
+# A head made by a first request with Range (blocks 15 to 18), then stale,
+# the origin failing (503): a GET of the whole gets an error (its first
+# block missing, and not to be had), never a response cut short; a Range
+# within the stored blocks is served stale, right, the origin asked once.
+# Control (BURROW_TEST_STALE_UNCHECKED): the whole sent stale at once, and
+# cut short.
+stale_fail_check() { # [ENV]: the whole GET's status and curl exit, the Range answer right, the origin's 503s for it
+    rm -f "$T/origin.log.version" "$T/origin.log.fail"
+    fresh_stores
+    rules true
+    config a b c
+    start "$@"
+    want_v 17 0
+    curl -sf --max-time 30 -H 'Range: bytes=1000000-1099999' -o /dev/null "http://127.0.0.1:$bport/e/17"
+    wait_heads 1
+    sleep 1.3
+    : > "$T/origin.log.fail"
+    status=0
+    code=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$bport/e/17") || status=$?
+    : > "$T/origin.log"
+    right=no
+    curl -sf --max-time 30 -H 'Range: bytes=1000000-1099999' -o "$T/part" "http://127.0.0.1:$bport/e/17" &&
+        tail -c +1000001 "$T/want" | head -c 100000 | cmp -s - "$T/part" && right=yes
+    echo "$code $status $right $(grep -c '^GET /e/17 503' "$T/origin.log" || true)"
+    rm -f "$T/origin.log.fail"
+    stop
+}
+set -- $(stale_fail_check)
+if [ "$1" -eq 502 ] && [ "$2" -eq 0 ] && [ "$3" = yes ] && [ "$4" -eq 1 ]; then
+    ok "stale with a failing parent: the whole an error (502), not cut short; a stored range served stale, the parent asked once"
+else
+    problem "stale, parent failing: whole $1 (curl $2); range right $3; the parent asked $4 times for it"
+fi
+set -- $(stale_fail_check BURROW_TEST_STALE_UNCHECKED=1)
+if [ "$2" -ne 0 ]; then
+    ok "control: the whole sent stale unchecked, cut short (curl $2)"
+else
+    problem "control (unchecked): whole $1, curl $2"
+fi
+
+# --- step 4: a revalidation rule reaches the blocks through the head ---
+# /e/1015 (fresh for an hour) sliced at version 0; the origin at 1; a
+# rule for it (docs/revalidate.md): the new bytes. Control: no rule, the old.
+for k in key; do
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$T/$k.pem" 2>/dev/null
+    openssl pkey -in "$T/$k.pem" -pubout -out "$T/$k.pub" 2>/dev/null
+done
+reval_file() { # RULES
+    printf '.{ .keys = .{.{ .alg = .es256, .public_key_file = "%s" }}, .accept = false, .rules = .{ %s } }\n' "$T/key.pub" "$1" > "$T/reval.zon"
+}
+rule_check() { # WITH RULE (true/false): the answer is version 1's
+    rm -f "$T/origin.log.version"
+    fresh_stores
+    reval_file ""
+    rules true 65536 ".revalidate = \"$T/reval.zon\","
+    config a b c
+    start
+    want_v 1015 0
+    get /e/1015
+    wait_heads 1
+    stop
+    echo 1 > "$T/origin.log.version"
+    now=$(date +%s)
+    while [ "$(date +%s)" -le "$now" ]; do sleep 0.05; done
+    if [ "$1" = true ]; then
+        reval_file "$("$burrow" -sign-revalidate "$T/key.pem" -alg es256 -for 600 -at "$now" -regex '/e/1015')"
+    fi
+    start
+    want_v 1015 1
+    get /e/1015 && same && echo yes || echo no
+    stop
+}
+if [ "$(rule_check true)" = yes ]; then
+    ok "a revalidation rule makes a sliced object's head stale: the new one served"
+else
+    problem "a revalidation rule: the old one served"
+fi
+if [ "$(rule_check false)" = no ]; then
+    ok "control: no rule, the old one served"
+else
+    problem "control (no rule): the new one served"
+fi
+
+# --- step 4: an unsafe request during a fill ---
+# A POST to /d/9 while it is being fetched and sliced: no head is written
+# after it (RFC 9111 §4.4), and the next GET is a miss.
+post_check() { # [ENV]: the origin's GETs of /d/9 after the fill
+    fresh_stores
+    rules true
+    config a b c
+    start "$@"
+    curl -s --max-time 30 -o /dev/null "http://127.0.0.1:$bport/d/9" &
+    p=$!
+    sleep 0.2
+    curl -s --max-time 10 -o /dev/null -X POST -d x "http://127.0.0.1:$bport/d/9"
+    wait "$p" || true
+    sleep 0.5
+    : > "$T/origin.log"
+    curl -s --max-time 30 -o /dev/null "http://127.0.0.1:$bport/d/9"
+    echo "$(asked /d/9)"
+    stop
+}
+if [ "$(post_check)" -eq 1 ]; then
+    ok "a POST during a sliced fill: no head after it, the next GET fetched"
+else
+    problem "a POST during a fill: the next GET served from a head"
+fi
+if [ "$(post_check BURROW_TEST_NO_STREAM_CANCEL=1)" -eq 0 ]; then
+    ok "control: the fill's head written after the POST, served"
+else
+    problem "control (no cancel): fetched"
 fi
 
 # --- a rule that slices, and no disk tier ---
