@@ -149,6 +149,12 @@ start() {
         i=$((i + 1)); [ "$i" -lt 200 ] || { cat "$work/burrow.log" >&2; exit 1; }
         sleep 0.05
     done
+    # The disk tier opens after the listener: wait for it.
+    i=0
+    until curl -s "http://127.0.0.1:$pport/_stats" | python3 -I -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["caches"][0]["disk"] else 1)' 2>/dev/null; do
+        i=$((i + 1)); [ "$i" -lt 200 ] || { cat "$work/burrow.log" >&2; exit 1; }
+        sleep 0.05
+    done
 }
 stop() { kill -TERM "$burrow_pid"; wait "$burrow_pid" 2>/dev/null || true; burrow_pid=""; }
 stats() { curl -s "http://127.0.0.1:$pport/_stats" > "$work/stats.json"; }

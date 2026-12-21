@@ -132,6 +132,16 @@ start() { # [ENV=VALUE...]
         if [ 100 -lt $i ]; then cat "$T/burrow.out" >&2; echo "burrow did not start" >&2; exit 1; fi
         sleep 0.1
     done
+    # The disk tier opens after the listener: a request before it is open
+    # is not kept on disk (nor sliced).
+    if grep -q '\.disk' "$T/burrow.zon"; then
+        i=0
+        until stats | python3 -I -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if [c for c in s["caches"] if c["name"]==""][0]["disk"] else 1)' 2>/dev/null; do
+            i=$((i + 1))
+            if [ 100 -lt $i ]; then cat "$T/burrow.out" >&2; echo "the disk tier did not open" >&2; exit 1; fi
+            sleep 0.1
+        done
+    fi
 }
 
 stop() {
