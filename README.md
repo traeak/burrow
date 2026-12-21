@@ -529,6 +529,11 @@ connection dropped, and the next parent is tried (up to `retry_num` retries). If
 timed out the client gets 504 (502 when they refused or failed), or a stale
 cached copy where RFC 9111 allows serving stale.
 
+`retry_num` and `retry_codes` are set at the top level of remap.zon or in
+a rule, the rule's winning. A retry moves on to another parent, so they
+belong to the rule, not to a parent: one set in a `to` is refused when
+the rules load.
+
 Client timeouts, all in burrow.zon (0 for none):
 
 | Key | Default | Description |

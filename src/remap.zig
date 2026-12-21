@@ -48,8 +48,6 @@ pub const To = struct {
     /// Time from having a connection to the whole response head; null:
     /// `parent_response_header_timeout_ms` from the config.
     header_timeout_ms: ?u32 = null,
-    retry_num: u32,
-    retry_codes: []const u16,
 };
 
 pub const Rule = struct {
@@ -308,11 +306,14 @@ pub const Cidr = struct {
 const ToFile = struct {
     url: []const u8,
     weight: ?f64 = null,
+    /// Refused when set: one request's retries run across the rule's
+    /// parents, so they are the rule's (or the top level's) to set.
     retry_num: ?u32 = null,
     proxy_url: ?[]const u8 = null,
     protocol: parent.Protocol = .auto,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
+    /// Refused when set, as `retry_num`.
     retry_codes: ?[]const u16 = null,
 };
 
@@ -415,10 +416,11 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
     var built: usize = 0;
     errdefer for (rules[0..built]) |*r| if (r.ring) |*ring| ring.deinit(gpa);
     for (j.rules, rules) |jr, *r| {
-        const retry_codes = jr.retry_codes orelse j.retry_codes;
-        if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
         const ps = jr.parent_selection orelse j.parent_selection orelse
             return fail(diag, arena, "rule {s}: no parent_selection - must be set at the top level or in the rule", .{jr.name});
+        const retry_codes = jr.retry_codes orelse j.retry_codes orelse
+            return fail(diag, arena, "rule {s}: no retry_codes - must be set at the top level or in the rule", .{jr.name});
+        if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
         const from = target.normalize(arena, jr.from) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return fail(diag, arena, "rule {s}: from must be http:// or https://, a host, and a port and path if any: {s}", .{ jr.name, jr.from }),
@@ -427,24 +429,24 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
         const range_miss = jr.range_miss orelse j.range_miss orelse .full;
         const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
         const rule_header_timeout = jr.header_timeout_ms orelse j.header_timeout_ms;
-        const rule_retry_num = jr.retry_num orelse j.retry_num;
+        const retry_num = jr.retry_num orelse j.retry_num orelse
+            return fail(diag, arena, "rule {s}: no retry_num - must be set at the top level or in the rule", .{jr.name});
 
         const tos = try arena.alloc(To, jr.to.len);
         for (jr.to, tos) |jt, *t| {
-            const retry_num = jt.retry_num orelse rule_retry_num orelse
-                return fail(diag, arena, "to {s}: no retry_num - must be set at the top level, in the rule, or in the to", .{jt.url});
+            // A request's retries move from parent to parent, so a
+            // parent's own count or codes would have no clear meaning.
+            if (jt.retry_num != null or jt.retry_codes != null)
+                return fail(diag, arena, "to {s}: retry_num and retry_codes belong to the rule or the top level, not a to", .{jt.url});
             const timeout = jt.timeout_ms orelse rule_timeout orelse
                 return fail(diag, arena, "to {s}: no timeout_ms - must be set at the top level, in the rule, or in the to", .{jt.url});
-            const codes = jt.retry_codes orelse retry_codes orelse
-                return fail(diag, arena, "to {s}: no retry_codes - must be set at the top level, in the rule, or in the to", .{jt.url});
-            if (jt.retry_codes) |cs| for (cs) |c| if (!validCode(c)) return fail(diag, arena, "to {s}: retry code invalid: {d}", .{ jt.url, c });
             const proxy_url = nonEmpty(jt.proxy_url);
             const proxy = if (proxy_url) |p| try parseProxy(arena, jt.url, p, diag) else null;
             // Through a proxy, an http parent's requests go to the proxy,
             // in HTTP/1.1; only an https parent's tunnel can carry HTTP/2.
             if (jt.protocol == .http2 and proxy != null and !std.ascii.startsWithIgnoreCase(jt.url, "https://"))
                 return fail(diag, arena, "to {s}: protocol http2 through proxy_url needs an https parent", .{jt.url});
-            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .protocol = jt.protocol, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .retry_num = retry_num, .retry_codes = codes };
+            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .protocol = jt.protocol, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout };
         }
 
         r.* = .{
@@ -459,8 +461,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .query_string = jr.query_string,
             .concurrent_rule_requests = jr.concurrent_rule_requests,
             // Go grove leaves these nil when unset and fails at request
-            // time; the to-level checks above already guarantee values.
-            .retry_num = rule_retry_num orelse tos[0].retry_num,
+            // time; the to-level check above already guarantees a value.
+            .retry_num = retry_num,
             .dscp = jr.dscp,
             .mark = jr.mark,
             .timeout_ms = rule_timeout orelse tos[0].timeout_ms,
@@ -468,7 +470,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .to = tos,
             .allow = try cidrs(arena, jr.allow, diag),
             .deny = try cidrs(arena, jr.deny, diag),
-            .retry_codes = retry_codes orelse tos[0].retry_codes,
+            .retry_codes = retry_codes,
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
             .share_errors = jr.share_errors orelse j.share_errors orelse false,
@@ -588,7 +590,7 @@ test "rules" {
         \\            .connection_close = true,
         \\            .to = .{
         \\                .{ .url = "https://www.example.com" },
-        \\                .{ .url = "https://b.example.com", .weight = 0.5, .retry_codes = .{503} },
+        \\                .{ .url = "https://b.example.com", .weight = 0.5 },
         \\            },
         \\        },
         \\    },
@@ -604,11 +606,55 @@ test "rules" {
     try testing.expect(r.connection_close);
     try testing.expectEqual(as.u32(2), r.retry_num);
     try testing.expectEqual(as.usize(1024 + 512), r.ring.?.points.len);
-    try testing.expectEqual(as.u16(503), r.to[1].retry_codes[0]);
-    try testing.expectEqual(as.u16(500), r.to[0].retry_codes[0]);
+    try testing.expectEqualSlices(u16, &.{ 500, 502 }, r.retry_codes);
     try testing.expect(r.allowed(try Ip.parse("::1")));
     try testing.expect(rs.statsAllowed(try Ip.parse("127.0.0.1")));
     try testing.expect(!rs.statsAllowed(try Ip.parse("127.0.0.2")));
+}
+
+test "retry_num and retry_codes: the rule's or the top level's, never a to's" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const cases = [_]struct { zon: []const u8, json: []const u8, message: []const u8 }{
+        .{
+            .zon = ".{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, .rules = .{.{ .from = \"http://a\", .to = .{.{ .url = \"http://p\", .retry_num = 2 }} }} }",
+            .json = "{ \"retry_num\": 1, \"timeout_ms\": 1, \"retry_codes\": [], \"parent_selection\": \"round_robin\", \"rules\": [{ \"from\": \"http://a\", \"to\": [{ \"url\": \"http://p\", \"retry_num\": 2 }] }] }",
+            .message = "to http://p: retry_num and retry_codes belong to the rule or the top level, not a to",
+        },
+        .{
+            .zon = ".{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, .rules = .{.{ .from = \"http://a\", .to = .{.{ .url = \"http://p\", .retry_codes = .{503} }} }} }",
+            .json = "{ \"retry_num\": 1, \"timeout_ms\": 1, \"retry_codes\": [], \"parent_selection\": \"round_robin\", \"rules\": [{ \"from\": \"http://a\", \"to\": [{ \"url\": \"http://p\", \"retry_codes\": [503] }] }] }",
+            .message = "to http://p: retry_num and retry_codes belong to the rule or the top level, not a to",
+        },
+        .{
+            .zon = ".{ .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, .rules = .{.{ .name = \"r\", .from = \"http://a\", .to = .{.{ .url = \"http://p\" }} }} }",
+            .json = "{ \"timeout_ms\": 1, \"retry_codes\": [], \"parent_selection\": \"round_robin\", \"rules\": [{ \"name\": \"r\", \"from\": \"http://a\", \"to\": [{ \"url\": \"http://p\" }] }] }",
+            .message = "rule r: no retry_num - must be set at the top level or in the rule",
+        },
+        .{
+            .zon = ".{ .retry_num = 1, .timeout_ms = 1, .parent_selection = .round_robin, .rules = .{.{ .name = \"r\", .from = \"http://a\", .to = .{.{ .url = \"http://p\" }} }} }",
+            .json = "{ \"retry_num\": 1, \"timeout_ms\": 1, \"parent_selection\": \"round_robin\", \"rules\": [{ \"name\": \"r\", \"from\": \"http://a\", \"to\": [{ \"url\": \"http://p\" }] }] }",
+            .message = "rule r: no retry_codes - must be set at the top level or in the rule",
+        },
+    };
+    for (cases) |c| for ([_]struct { config.Format, []const u8 }{ .{ .zon, c.zon }, .{ .json, c.json } }) |f| {
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.InvalidRules, parseAs(testing.allocator, a.allocator(), f[0], f[1], &diag));
+        try testing.expectEqualStrings(c.message, diag.message);
+    };
+    // The rule's own values win over the top level's.
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(),
+        \\.{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{500}, .parent_selection = .round_robin, .rules = .{
+        \\    .{ .from = "http://a", .retry_num = 3, .retry_codes = .{ 502, 503 }, .to = .{ .{ .url = "http://p" }, .{ .url = "http://q" } } },
+        \\    .{ .from = "http://b", .to = .{.{ .url = "http://p" }} },
+        \\} }
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    try testing.expectEqual(as.u32(3), rs.rules[0].retry_num);
+    try testing.expectEqualSlices(u16, &.{ 502, 503 }, rs.rules[0].retry_codes);
+    try testing.expectEqual(as.u32(1), rs.rules[1].retry_num);
+    try testing.expectEqualSlices(u16, &.{500}, rs.rules[1].retry_codes);
 }
 
 test "a rule's host is matched whole, and what follows from never changes the parent's" {
