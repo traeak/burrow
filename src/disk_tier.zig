@@ -53,7 +53,13 @@ pub const Options = struct {
     open_threads: u16 = 1,
     /// Bytes of objects waiting to be written; past it, a store is
     /// dropped (and counted).
-    queue_bytes: u64 = 64 * 1024 * 1024,
+    queue_bytes: u64 = 256 * 1024 * 1024,
+    /// How long a stream's piece may wait for room in the queue before
+    /// the stream is cut short (0: not at all). A fill's bytes come from
+    /// the parent in bursts (a socket's buffer read at once, tens of MiB),
+    /// which the writer clears in milliseconds; meanwhile the fill, and
+    /// the clients it feeds, wait.
+    stream_wait_ms: u32 = 50,
     /// Seconds between checkpoints (0: only at shutdown and when the
     /// writer needs one).
     checkpoint_interval_s: u32 = 60,
@@ -178,6 +184,9 @@ pub const Counters = struct {
     streams_written: std.atomic.Value(u64) = .init(0),
     streams_abandoned: std.atomic.Value(u64) = .init(0),
     streams_refused: std.atomic.Value(u64) = .init(0),
+    /// Pieces of streams (and blocks) that waited for room in the queue
+    /// (`Options.stream_wait_ms`), cut short after or not.
+    stream_waits: std.atomic.Value(u64) = .init(0),
     /// Hits on objects in fragments (`OnDisk`), counted in `hits` too,
     /// and their manifests written again with a 304's fields (counted in
     /// `updates` too).
@@ -328,9 +337,10 @@ pub const SliceWrite = struct {
 /// step 7B): too large for memory, it is never whole anywhere. A fill
 /// begins it (`DiskTier.beginStream`), `feed`s it every byte as they
 /// come, and then calls `finish` or `abandon`, once. None of them waits
-/// on the disk: the bytes are copied out and queued a piece at a time
-/// (`Options.stream_piece_bytes`), and the writer writes each as a
-/// fragment, then the manifest. Cut short (the queue too full, the tier
+/// on the disk, but `feed` may wait for room in the queue, a while
+/// (`Options.stream_wait_ms`): the bytes are copied out and queued a
+/// piece at a time (`Options.stream_piece_bytes`), and the writer writes
+/// each as a fragment, then the manifest. Cut short (the queue too full, the tier
 /// stopping, the key kept or dropped meanwhile, the fill failing), the
 /// rest is not written, and no manifest: a miss, as before it began.
 pub const Stream = struct {
@@ -441,7 +451,8 @@ pub const Stream = struct {
 
     /// Queues the piece filled, unless the stream has ended, the tier is
     /// stopping, or the queue would pass half its bytes (all of them with
-    /// `stream_whole_queue`): then the stream is cut short.
+    /// `stream_whole_queue`) and still does after waiting up to
+    /// `stream_wait_ms` for the writer: then the stream is cut short.
     fn queuePiece(s: *Stream) void {
         const t = s.tier;
         const n = s.used;
@@ -451,6 +462,17 @@ pub const Stream = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         const room = if (t.opts.stream_whole_queue) t.opts.queue_bytes else t.opts.queue_bytes / 2;
+        // A piece that would fit an emptier queue waits for the writer,
+        // which frees room as it takes each job (`room_cond`), a while.
+        if (t.opts.stream_wait_ms != 0 and n <= room and room < t.queued_bytes + n and
+            !s.cancel.load(.acquire) and !t.stopping.load(.acquire))
+        {
+            _ = t.counters.stream_waits.fetchAdd(1, .monotonic);
+            const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(t.opts.stream_wait_ms), .clock = .awake } }).toDeadline(t.io);
+            while (room < t.queued_bytes + n and !s.cancel.load(.acquire) and !t.stopping.load(.acquire)) {
+                t.room_cond.waitTimeout(t.io, &t.mutex, deadline) catch break;
+            }
+        }
         const cut = s.cancel.load(.acquire) or t.stopping.load(.acquire) or room < t.queued_bytes + n;
         const job = if (cut) null else t.gpa.create(Job) catch null;
         if (job == null) {
@@ -568,6 +590,9 @@ pub const DiskTier = struct {
     tombs_done: u64 = 0,
     /// Signaled as tombstones are written.
     tombs_cond: Io.Condition = .init,
+    /// Broadcast as the writer takes a job, and as the tier stops: for
+    /// stream pieces waiting for room (`Stream.queuePiece`).
+    room_cond: Io.Condition = .init,
     /// Each key's newest job, queued or being written.
     pending: Pending = .empty,
     /// Jobs put in `pending` (`Job.seq`).
@@ -664,6 +689,7 @@ pub const DiskTier = struct {
             t.mutex.lockUncancelable(t.io);
             defer t.mutex.unlock(t.io);
             t.cond.broadcast(t.io);
+            t.room_cond.broadcast(t.io);
         }
         if (t.writer) |*f| f.await(t.io);
         t.writer = null;
@@ -940,6 +966,8 @@ pub const DiskTier = struct {
             kv.value.cancel.store(true, .release);
             _ = t.counters.canceled.fetchAdd(1, .monotonic);
             was.job = true;
+            // Its piece may be waiting for room.
+            t.room_cond.broadcast(t.io);
         }
         // A sliced object's blocks being written: no head after them.
         if (t.opts.no_stream_cancel) {} else if (t.slices.fetchSwapRemove(hash)) |kv| {
@@ -1294,6 +1322,7 @@ pub const DiskTier = struct {
         streams_written: u64,
         streams_abandoned: u64,
         streams_refused: u64,
+        stream_waits: u64,
         fragmented_hits: u64,
         fragmented_updates: u64,
         heads_written: u64,
@@ -1350,6 +1379,7 @@ pub const DiskTier = struct {
             .streams_written = c.streams_written.load(.monotonic),
             .streams_abandoned = c.streams_abandoned.load(.monotonic),
             .streams_refused = c.streams_refused.load(.monotonic),
+            .stream_waits = c.stream_waits.load(.monotonic),
             .fragmented_hits = c.fragmented_hits.load(.monotonic),
             .fragmented_updates = c.fragmented_updates.load(.monotonic),
             .heads_written = c.heads_written.load(.monotonic),
@@ -1381,6 +1411,7 @@ pub const DiskTier = struct {
                 const node = t.tombs.popFirst() orelse t.queue.popFirst() orelse return;
                 const job: *Job = @alignCast(@fieldParentPtr("node", node));
                 t.queued_bytes -= job.bytes;
+                if (job.bytes != 0) t.room_cond.broadcast(t.io);
                 break :blk job;
             };
             const at = if (!job.cancel.load(.acquire)) t.write(job) else null;
@@ -2216,6 +2247,75 @@ test "a stream that would fill more than half the queue is cut short" {
         t.quiesceForTest();
         try testing.expectEqual(@as(u64, if (control) 1 else 0), t.counters.streams_written.load(.monotonic));
         try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.dropped.load(.monotonic));
+    }
+}
+
+/// An `after_write` hook: each write takes `ms` more.
+const SlowWrites = struct {
+    io: Io,
+    ms: i64,
+    fn hook(ctx: *anyopaque) void {
+        const w: *SlowWrites = @ptrCast(@alignCast(ctx));
+        w.io.sleep(.fromMilliseconds(w.ms), .awake) catch {};
+    }
+};
+
+test "a stream's piece waits for room while the writer catches up, and is written" {
+    // Control: no waiting (`stream_wait_ms` 0): the burst is cut short.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var slow: SlowWrites = .{ .io = testing.io, .ms = 5 };
+        var o = streamOpts();
+        o.queue_bytes = 64 * 1024; // two pieces for streams
+        o.stream_wait_ms = if (control) 0 else 5000;
+        o.hooks.after_write = .{ .ctx = &slow, .f = SlowWrites.hook };
+        const t = try tt.open(o);
+        defer t.stop();
+        const body = streamBody();
+        const meta = try testObj("", 200);
+        defer meta.release();
+        // Seven pieces at once, faster than the writer takes them.
+        const s = t.beginStream("GET:http://big/1", body.len).?;
+        feedAll(s, &body, 0);
+        s.finish(meta);
+        t.quiesceForTest();
+        try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.streams_written.load(.monotonic));
+        try testing.expectEqual(@as(u64, if (control) 1 else 0), t.counters.streams_abandoned.load(.monotonic));
+        if (!control) try testing.expect(0 < t.counters.stream_waits.load(.monotonic));
+    }
+}
+
+test "a stream's piece waits for room at most stream_wait_ms, then the stream is cut short" {
+    // Control: a wait longer than the writer's: it waits, and is written.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var slow: SlowWrites = .{ .io = testing.io, .ms = 200 };
+        var o = streamOpts();
+        o.queue_bytes = 64 * 1024;
+        o.stream_wait_ms = if (control) 10_000 else 10;
+        o.hooks.after_write = .{ .ctx = &slow, .f = SlowWrites.hook };
+        const t = try tt.open(o);
+        defer t.stop();
+        const body = streamBody();
+        const meta = try testObj("", 200);
+        defer meta.release();
+        const s = t.beginStream("GET:http://big/1", body.len).?;
+        const t0 = Io.Clock.awake.now(testing.io);
+        feedAll(s, &body, 0);
+        const fed_ms = t0.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds();
+        s.finish(meta);
+        t.quiesceForTest();
+        if (control) {
+            try testing.expectEqual(1, t.counters.streams_written.load(.monotonic));
+            // It waited out the writer's 200 ms writes.
+            try testing.expect(150 <= fed_ms);
+        } else {
+            try testing.expectEqual(1, t.counters.streams_abandoned.load(.monotonic));
+            // One 10 ms wait, not the writer's 200 ms.
+            try testing.expect(fed_ms < 150);
+        }
     }
 }
 

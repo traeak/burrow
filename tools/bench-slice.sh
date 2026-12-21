@@ -6,7 +6,9 @@
 #   tools/bench-slice.sh --burrow BIN --devices "DEV1 DEV2 DEV3"
 #                        [--size BYTES] [--objects N] [--rounds N]
 #                        [--cores N] [--work DIR] [--only CASE,...]
-#                        [--fill-rate RATE]
+#                        [--fill-rate RATE] [--fill-client curl|paced]
+#                        [--queue-bytes N] [--stream-wait-ms N]
+#                        [--checkpoint-s N] [--sample]
 #
 # Cases: whole (the first device, not sliced), slice1, slice2, slice3 (the
 # first one, two or three devices). Each round fills every case afresh (the
@@ -19,10 +21,12 @@
 #  - conc: N clients at once, one object each, cold; MB/s in all.
 #  - warm: seq again without dropping the cache: what the path costs when
 #    the device is not the limit.
-#  - (The fill is paced, by its client, to --fill-rate (curl's
-#    --limit-rate, default 400M), and the stores' queue is 512 MiB: with
-#    the default 64 MiB, a sliced fill at 400 MB/s into one store lost
-#    blocks (the whole objects did not).)
+#  - (The fill is paced, by its client, to --fill-rate: curl's
+#    --limit-rate (default 400M), which reads in bursts, or with --fill-client
+#    paced tools/paced-get.py, which reads steadily. fill.log has each
+#    object's time and when all was written. --queue-bytes and
+#    --stream-wait-ms set .disk's (else burrow's defaults); --sample
+#    records the stores' queue every 10 ms while filling (queue.log).)
 #  - ranges: 400 random 256 KiB ranges over 8 connections, cold, the same
 #    offsets in every case (tools/bench-ranges.py); p50 and p99 in ms.
 #    Then the same again, warm: the client's and the path's share, apart
@@ -44,7 +48,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-burrow="" devices="" size=$((1 << 30)) objects=4 rounds=3 cores=4 work="" only="" fill_rate=400M
+burrow="" devices="" size=$((1 << 30)) objects=4 rounds=3 cores=4 work="" only="" fill_rate=400M queue_bytes="" stream_wait="" checkpoint_s=60 fill_client=curl sample=0
 while [ $# -ne 0 ]; do
     case $1 in
     --burrow) burrow=$2; shift 2 ;;
@@ -56,6 +60,11 @@ while [ $# -ne 0 ]; do
     --work) work=$2; shift 2 ;;
     --only) only=$2; shift 2 ;;
     --fill-rate) fill_rate=$2; shift 2 ;;
+    --queue-bytes) queue_bytes=$2; shift 2 ;;
+    --checkpoint-s) checkpoint_s=$2; shift 2 ;;
+    --stream-wait-ms) stream_wait=$2; shift 2 ;;
+    --fill-client) fill_client=$2; shift 2 ;;
+    --sample) sample=1; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -125,7 +134,7 @@ ZON
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",
     .remap_rules_file = "$work/remap.zon",
-    .disk = .{ .paths = .{$list }, .state = "$work/disk.state", .max_streamed_bytes = $size, .rewrite_window_pct = 0, .queue_bytes = 536870912 },
+    .disk = .{ .paths = .{$list }, .state = "$work/disk.state", .max_streamed_bytes = $size, .rewrite_window_pct = 0, ${queue_bytes:+.queue_bytes = $queue_bytes, }${stream_wait:+.stream_wait_ms = $stream_wait, }.checkpoint_interval_s = $checkpoint_s },
 }
 ZON
     rm -f "$work/disk.state"
@@ -173,10 +182,41 @@ cold() { # fails unless the devices' cache was dropped (Buffers under 1 GiB afte
 url() { echo "http://127.0.0.1:$pport/obj/$size/$1"; }
 fail() { echo "GATE: $*" >&2; exit 1; }
 
+peak_line() { # CASE: the most queued, against what streams may take (half)
+    [ -s "$work/queue.log" ] || return 0
+    echo "$1: peak queued $(( $(sort -k2 -n "$work/queue.log" | tail -1 | cut -d' ' -f2) >> 20 )) MiB, streams may take $(( ${queue_bytes:-268435456} >> 21 ))" >> "$work/fill.log"
+}
+
 fill() { # CASE
     configure "$1"
     start
-    for i in $(seq 1 "$objects"); do taskset -c "$client_cpus" curl -sf --limit-rate "$fill_rate" -o /dev/null "$(url "$i")"; done
+    # --sample: the queue for the stores, every 10 ms while it fills, by
+    # one process on the clients' CPUs (queue.log; the peak in fill.log).
+    local sampler=""
+    rm -f "$work/queue.log"
+    if [ "$sample" = 1 ]; then
+        taskset -c "$client_cpus" python3 -I - "$pport" "$work/queue.log" <<'PY' &
+import json, sys, time, urllib.request
+url = "http://127.0.0.1:%s/_stats" % sys.argv[1]
+with open(sys.argv[2], "w") as out:
+    while True:
+        try: q = json.load(urllib.request.urlopen(url))["caches"][0]["disk"]["queued_bytes"]
+        except Exception: break
+        out.write("%.4f %d\n" % (time.time(), q)); out.flush()
+        time.sleep(0.01)
+PY
+        sampler=$!
+    fi
+    local t f0
+    f0=$(date +%s.%N)
+    for i in $(seq 1 "$objects"); do
+        if [ "$fill_client" = paced ]; then
+            t=$(taskset -c "$client_cpus" python3 -I "$here/paced-get.py" "$pport" "/obj/$size/$i" "$(numfmt --from=iec "$fill_rate")" | cut -d' ' -f2)
+        else
+            t=$(taskset -c "$client_cpus" curl -sf --limit-rate "$fill_rate" -o /dev/null -w '%{time_total}' "$(url "$i")")
+        fi
+        echo "$1 object $i: client $t s" >> "$work/fill.log"
+    done
     local i=0
     while :; do
         stats
@@ -189,11 +229,14 @@ fill() { # CASE
             [ "$heads" -eq "$objects" ] || done=0
             want=$((objects * blocks))
         fi
-        [ "$lost" -eq 0 ] || fail "$1: $lost lost in the fill"
+        [ "$lost" -eq 0 ] || { [ -z "$sampler" ] || kill "$sampler" 2>/dev/null; peak_line "$1"; fail "$1: $lost lost in the fill"; }
         [ "$done" -lt "$want" ] || break
         i=$((i + 1)); [ "$i" -lt 600 ] || fail "$1: $done of $want written after 60 s"
         sleep 0.1
     done
+    [ -z "$sampler" ] || { kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null || true; }
+    python3 -I -c "import time; s = time.time() - $f0; print('$1: all written in %.2f s, %.0f MB/s' % (s, $objects * $size / s / 1e6))" >> "$work/fill.log"
+    peak_line "$1"
     read -r entries dropped <<< "$(disk objects dropped)"
     [ "$dropped" -eq 0 ] || fail "$1: $dropped dropped in the fill"
     stop

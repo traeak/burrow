@@ -499,9 +499,18 @@ shown failing. End-to-end checks run on both backends.
      memory: a 14 TB store filled only with sliced objects holds about
      3.3 M block entries, 1.6% of the 214 M slots the default
      `-avg-object` (64 KiB) gives it.
-   - **Filling:** with the default `queue_bytes` (64 MiB, half of it for
-     streams), a sliced fill at 400 MB/s into one store lost 19 of 1024
-     blocks; whole objects filled at the same rate lost none. Why is not
-     measured. The bench paces its fill to 400 MB/s with a 512 MiB queue.
-     A lost block is fetched as a run when asked for (step 3).
+   - **Filling:** with the then default `queue_bytes` (64 MiB, half of
+     it for streams), fills at 400 MB/s into one store lost pieces: sliced
+     fills lost blocks in 5 runs of 5 (4 to 39 of 1024), whole ones an
+     object in 2 of 5 (each loss a whole 1 GiB object); the threaded
+     backend lost about 300 blocks a run. The store was not behind: its
+     writer took 2 GB/s, and no write or wait in it took 20 ms. The
+     parent's bytes come in bursts: when a piece was cut the queue held
+     its 32 MiB, the oldest of it 7 to 9 ms old (`tcp_rmem` lets a socket
+     buffer 32 MiB). Fixed two ways, each enough alone here: a piece waits
+     up to `stream_wait_ms` (50) for room before its stream is cut short,
+     and `queue_bytes` is 256 MiB by default. Measured again: nothing
+     lost in 9 fills with both (whole, 1 and 3 stores), 6 with the wait
+     alone, 6 with the queue alone, 6 on the threaded backend; both off,
+     sliced fills lost 49 and 25 blocks.
    - **Not measured here:** separate devices.
