@@ -89,7 +89,7 @@ pub const Key = union(Algorithm) {
         defer ERR_clear_error();
         var at = der.ptr;
         var why: []const u8 = "";
-        return checked(alg, d2i_PUBKEY(null, &at, as.i64(der.len)) orelse return error.InvalidKey, &why);
+        return checked(alg, d2i_PUBKEY(null, &at, as.c_long(der.len)) orelse return error.InvalidKey, &why);
     }
 
     /// `key`, if it is one for `alg`; else it is freed.

@@ -319,7 +319,7 @@ pub const Certs = struct {
         const p = choose(served, in[0..inlen]) orelse return SSL_TLSEXT_ERR_ALERT_FATAL;
         const name = p.id();
         out.* = name.ptr;
-        outlen.* = @intCast(name.len);
+        outlen.* = as.u8(name.len);
         return SSL_TLSEXT_ERR_OK;
     }
 
@@ -457,12 +457,12 @@ pub const Conn = struct {
             var list: [32]u8 = undefined;
             var n: usize = 0;
             for (offer) |p| {
-                list[n] = @intCast(p.id().len);
+                list[n] = as.u8(p.id().len);
                 @memcpy(list[n + 1 ..][0..p.id().len], p.id());
                 n += 1 + p.id().len;
             }
             // 0 on success, unlike most of OpenSSL.
-            if (SSL_set_alpn_protos(c.ssl, &list, @intCast(n)) != 0) return error.OutOfMemory;
+            if (SSL_set_alpn_protos(c.ssl, &list, as.c_uint(n)) != 0) return error.OutOfMemory;
         }
         ERR_clear_error();
     }
@@ -761,7 +761,7 @@ pub const Conn = struct {
         const k = @min(avail.len, as.usize(len));
         @memcpy(buf[0..k], avail[0..k]);
         c.in.toss(k);
-        return @intCast(k);
+        return as.c_int(k);
     }
 
     fn bioWrite(b: *BIO, buf: [*]const u8, len: c_int) callconv(.c) c_int {
@@ -769,7 +769,7 @@ pub const Conn = struct {
         BIO_clear_flags(b, BIO_FLAGS_READ | BIO_FLAGS_WRITE | BIO_FLAGS_IO_SPECIAL | BIO_FLAGS_SHOULD_RETRY);
         if (len <= 0) return 0;
         if (c.ctrl_type) |record_type| {
-            c.sendRecord(record_type, buf[0..@intCast(len)]) catch return -1;
+            c.sendRecord(record_type, buf[0..as.usize(len)]) catch return -1;
             c.ctrl_type = null;
             return len;
         }
@@ -782,7 +782,7 @@ pub const Conn = struct {
         // One: straight to the socket, past `out`'s buffer, as copying it
         // there first would be for nothing.
         c.out.flush() catch return -1;
-        var rest: []const u8 = buf[0..@intCast(len)];
+        var rest: []const u8 = buf[0..as.usize(len)];
         while (0 < rest.len) {
             const n = c.out.vtable.drain(c.out, &.{rest}, 1) catch return -1;
             rest = rest[n..];
@@ -807,7 +807,7 @@ pub const Conn = struct {
             BIO_CTRL_GET_KTLS_SEND => @intFromBool(c.ktls_tx),
             BIO_CTRL_GET_KTLS_RECV => 0,
             BIO_CTRL_SET_KTLS_TX_SEND_CTRL_MSG => blk: {
-                c.ctrl_type = @intCast(larg);
+                c.ctrl_type = as.u8(larg);
                 break :blk 0;
             },
             BIO_CTRL_CLEAR_KTLS_TX_CTRL_MSG => blk: {
@@ -1287,7 +1287,7 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     try c.initClient(&client, name, &.{}, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
     // OpenSSL's one inverted return: 0 is success.
-    if (offer) |o| try std.testing.expectEqual(as.c_int(0), SSL_set_alpn_protos(c.ssl, o.ptr, @intCast(o.len)));
+    if (offer) |o| try std.testing.expectEqual(as.c_int(0), SSL_set_alpn_protos(c.ssl, o.ptr, as.c_uint(o.len)));
     var why: []const u8 = "";
     const connected = if (c.connect(&why)) true else |_| false;
     var told: ?[]const u8 = null;

@@ -78,14 +78,31 @@ pub inline fn @"c_uint"(v: anytype) c_uint {
     return convert(c_uint, v);
 }
 
+pub inline fn @"c_short"(v: anytype) c_short {
+    return convert(c_short, v);
+}
+
+pub inline fn @"c_ushort"(v: anytype) c_ushort {
+    return convert(c_ushort, v);
+}
+
+pub inline fn @"c_long"(v: anytype) c_long {
+    return convert(c_long, v);
+}
+
+pub inline fn @"c_ulong"(v: anytype) c_ulong {
+    return convert(c_ulong, v);
+}
+
 const testing = @import("std").testing;
 
 test "each function gives its own type" {
     inline for (.{
-        .{ f32, @"f32" },     .{ f64, @"f64" },       .{ i8, @"i8" },       .{ i16, @"i16" },
-        .{ i32, @"i32" },     .{ i64, @"i64" },       .{ u8, @"u8" },       .{ u16, @"u16" },
-        .{ u32, @"u32" },     .{ u64, @"u64" },       .{ usize, @"usize" }, .{ isize, @"isize" },
-        .{ c_int, @"c_int" }, .{ c_uint, @"c_uint" },
+        .{ f32, @"f32" },       .{ f64, @"f64" },         .{ i8, @"i8" },           .{ i16, @"i16" },
+        .{ i32, @"i32" },       .{ i64, @"i64" },         .{ u8, @"u8" },           .{ u16, @"u16" },
+        .{ u32, @"u32" },       .{ u64, @"u64" },         .{ usize, @"usize" },     .{ isize, @"isize" },
+        .{ c_int, @"c_int" },   .{ c_uint, @"c_uint" },   .{ c_short, @"c_short" }, .{ c_ushort, @"c_ushort" },
+        .{ c_long, @"c_long" }, .{ c_ulong, @"c_ulong" },
     }) |c| {
         const T, const cast = c;
         // From a literal, a whole number, a float, and its own type.
