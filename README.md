@@ -812,6 +812,33 @@ longer than `timeout_ms`; a client sent nothing yet of a body sent as it
 arrives gets the same if the parent stops sending for `timeout_ms`. Without a Content-Length, an
 HTTP/1.0 client gets the body delimited by the connection's close.
 
+### Sliced objects
+
+A rule with `slice = true` (remap.zon, at the top level or in a rule;
+default false) keeps a response longer than one block as blocks of
+`slice_bytes` (default 4 MiB, at least 64 KiB) spread over the stores
+of its cache's disk tier, not whole: a long download or progressive
+video is read from several devices, and never takes the memory cache.
+Design and steps in [docs/slicing.md](docs/slicing.md). A sliced rule's
+cache must have a disk tier, or burrow refuses the rules.
+
+- **Which:** a storable 200 to a GET without Range, with a
+  Content-Length over one block and a strong validator, as a shared
+  response needs (above). It is shared through a window while it
+  arrives, and each block is written to its store as it completes. The
+  object's head (its fields, length and block size) is written once
+  every block is, under the object's key. A response of one block or
+  less is kept whole, as it would be without slicing.
+- **Hits:** a request finds the head, and checks that every block its
+  answer needs is in its store's index, then is answered from them,
+  ranges included, a 1 MiB fragment at a time, each checked before it is
+  sent. A block missing (its store left out, written over) makes the
+  hit a miss: the head is dropped, and the object fetched whole and
+  sliced again. Fetching only the missing blocks, and a first request
+  with Range, come in later steps.
+- **Memory:** heads and blocks stay on disk; a hit reads its head from
+  its store.
+
 ### Held requests
 
 [docs/live.md](docs/live.md) has an edge and a mid set up for this.
@@ -1071,7 +1098,9 @@ one:
                 "updates_whole": 0, "tombstones": 0, "streams": 0,
                 "streams_written": 0, "streams_abandoned": 0,
                 "streams_refused": 0, "fragmented_hits": 0,
-                "fragmented_updates": 0,
+                "fragmented_updates": 0, "heads_written": 0,
+                "sliced_hits": 0, "blocks": 0, "blocks_written": 0,
+                "blocks_lost": 0, "block_reads": 0, "blocks_missing": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
                               "stop": "older_record", ... } },
       "disk_stores": [
@@ -1145,7 +1174,12 @@ requests are not counted.
   `streams_abandoned` cut short and `streams_refused` refused for
   another of the key under way, `fragmented_hits` hits on such objects
   (in `hits` too), `fragmented_updates` their manifests written again
-  with a 304's fields (in `updates` too), and
+  with a 304's fields (in `updates` too), for sliced objects
+  ([Sliced objects](#sliced-objects)) `heads_written` heads (in
+  `written` too) and `sliced_hits` hits on them (in `hits` too),
+  `blocks` blocks begun, `blocks_written` written whole (in `written`
+  too), `blocks_lost` cut short or refused, `block_reads` read to be
+  sent and `blocks_missing` needed but not there, and
   `recovery` what opening the store found. `objects` counts the index's
   entries, those already written over among them until they are cleared
   (within one pass over the store), so it can be more than the store

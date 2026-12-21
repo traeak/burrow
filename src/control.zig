@@ -28,6 +28,8 @@ pub const Control = struct {
     /// compared with.
     running: *const config.Config,
     cache_names: []const []const u8,
+    /// The caches with a disk tier (`Live.Sources.disk_caches`).
+    disk_caches: []const []const u8 = &.{},
     counters: *stats.Counters,
     serving_https: bool,
     mutex: Io.Mutex = .init,
@@ -164,6 +166,7 @@ pub const Control = struct {
         var ldiag: Live.Diagnostic = .{};
         var from = sources;
         from.plugin_dir = c.running.plugin_dir;
+        from.disk_caches = c.disk_caches;
         const new = Live.loadFrom(c.gpa, c.io, from, c.cache_names, c.counters, &ldiag) catch |err|
             return failed(arena, if (err == error.OutOfMemory) 500 else 400, "{s}", .{if (err == error.OutOfMemory) "out of memory" else ldiag.message});
         if (c.serving_https and new.certs == null) {

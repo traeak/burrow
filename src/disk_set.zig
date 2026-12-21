@@ -614,6 +614,163 @@ pub const DiskSet = struct {
         return set.of(key).beginStream(key, len);
     }
 
+    /// A sliced object's blocks being written as its fill arrives
+    /// (docs/slicing.md, step 2), each to the store its block's key goes
+    /// to; its head, at the end, to the key's (`keepHead`), once every
+    /// block is filed. One a key at a time (`DiskTier.claimSlice`).
+    pub const Slicer = struct {
+        set: *DiskSet,
+        /// The key's store, where the head is written.
+        head_tier: *DiskTier,
+        /// The key the head is written under (owned).
+        key: []u8,
+        info: format.SliceInfo,
+        sw: *disk_tier.SliceWrite,
+        /// The block being fed, and its bytes so far; all bytes so far.
+        index: u64 = 0,
+        in_block: u64 = 0,
+        fed: u64 = 0,
+        cur: ?*disk_tier.Stream = null,
+        /// A block could not be begun: no head.
+        lost: bool = false,
+
+        /// The fill's next bytes, cut into blocks: each block's stream
+        /// finished as its last byte comes.
+        pub fn feed(s: *Slicer, bytes: []const u8) void {
+            var rest = bytes;
+            while (rest.len != 0 and s.index < s.info.blocks()) {
+                const len = s.info.blockLen(s.index);
+                if (s.in_block == 0) {
+                    s.cur = s.set.beginBlock(s.key, s.info, s.index, s.sw);
+                    if (s.cur == null) s.lost = true;
+                }
+                const n: usize = @intCast(@min(rest.len, len - s.in_block));
+                if (s.cur) |c| c.feed(rest[0..n]);
+                s.in_block += n;
+                s.fed += n;
+                rest = rest[n..];
+                if (s.in_block == len) {
+                    if (s.cur) |c| c.finishBlock();
+                    s.cur = null;
+                    s.in_block = 0;
+                    s.index += 1;
+                }
+            }
+            s.fed += rest.len;
+        }
+
+        /// The fill has ended (`whole`: with every byte). Waits up to
+        /// `wait_ms` for every block to be filed or lost, polling: true if
+        /// they were all filed, and every byte came. A block not ended is
+        /// given up.
+        pub fn settle(s: *Slicer, io: Io, whole: bool, wait_ms: u32) bool {
+            if (s.cur) |c| c.abandon();
+            s.cur = null;
+            if (!whole or s.lost or s.fed != s.info.length or s.index != s.info.blocks()) return false;
+            var waited: u32 = 0;
+            while (!s.sw.settled()) {
+                if (wait_ms <= waited) return false;
+                io.sleep(.fromMilliseconds(5), .awake) catch return false;
+                waited += 5;
+            }
+            return s.sw.whole();
+        }
+
+        /// Queues `head` (its `sliced` this slicer's) under the key,
+        /// unless a newer object of the key, or a drop, came meanwhile.
+        pub fn keepHead(s: *Slicer, head: *CacheObj) bool {
+            return s.head_tier.keepHead(s.key, head, s.sw);
+        }
+
+        pub fn destroy(s: *Slicer) void {
+            if (s.cur) |c| c.abandon();
+            s.head_tier.unclaimSlice(s.key, s.sw);
+            s.sw.release();
+            const gpa = s.set.gpa;
+            gpa.free(s.key);
+            gpa.destroy(s);
+        }
+    };
+
+    /// A slicer for `key`, an object of `length` bytes, in blocks of
+    /// `block_bytes`, under a new representation id; null if another
+    /// one's blocks are being written for the key (or out of memory).
+    pub fn beginSlice(set: *DiskSet, io: Io, key: []const u8, length: u64, block_bytes: u32) ?*Slicer {
+        var id_bytes: [8]u8 = undefined;
+        io.random(&id_bytes);
+        const gpa = set.gpa;
+        const sw = gpa.create(disk_tier.SliceWrite) catch return null;
+        sw.* = .{ .gpa = gpa };
+        const s = gpa.create(Slicer) catch {
+            sw.release();
+            return null;
+        };
+        const own = gpa.dupe(u8, key) catch {
+            gpa.destroy(s);
+            sw.release();
+            return null;
+        };
+        const head_tier = set.of(key);
+        s.* = .{
+            .set = set,
+            .head_tier = head_tier,
+            .key = own,
+            .info = .{ .length = length, .block_bytes = block_bytes, .id = std.mem.readInt(u64, &id_bytes, .little) },
+            .sw = sw,
+        };
+        if (!head_tier.claimSlice(key, sw)) {
+            gpa.free(own);
+            gpa.destroy(s);
+            sw.release();
+            return null;
+        }
+        return s;
+    }
+
+    /// The store block `index` of `key` (in `info`) goes to: its block
+    /// key's (`bk`), so one object's blocks spread over the stores.
+    fn blockTier(set: *const DiskSet, bk: []const u8, key: []const u8) *DiskTier {
+        if (set.tiers[0].opts.blocks_with_head) return set.of(key);
+        return set.of(bk);
+    }
+
+    fn beginBlock(set: *DiskSet, key: []const u8, info: format.SliceInfo, index: u64, sw: *disk_tier.SliceWrite) ?*disk_tier.Stream {
+        const bk = format.blockKey(set.gpa, key, info.id, index) catch return null;
+        defer set.gpa.free(bk);
+        return set.blockTier(bk, key).beginBlock(bk, key, info, index, sw);
+    }
+
+    /// Block `index` of the sliced object `sl`, to be sent a fragment at
+    /// a time (`OnDisk`, in `arena`), or null: not there, or damaged.
+    pub fn block(set: *DiskSet, arena: std.mem.Allocator, sl: *const disk_tier.Sliced, index: u64) error{OutOfMemory}!?disk_tier.OnDisk {
+        const bk = try format.blockKey(arena, sl.key, sl.info.id, index);
+        const t = set.blockTier(bk, sl.key);
+        const got = t.store.getBlock(arena, sl.key, sl.info, index) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                _ = t.counters.read_failures.fetchAdd(1, .monotonic);
+                std.debug.print("burrow: disk: reading block {d} of {s}: {s}\n", .{ index, sl.key, @errorName(err) });
+                return null;
+            },
+        };
+        const f = got orelse {
+            _ = t.counters.blocks_missing.fetchAdd(1, .monotonic);
+            return null;
+        };
+        _ = t.counters.block_reads.fetchAdd(1, .monotonic);
+        return .{ .tier = t, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .len = f.body_len, .frags = f.frags };
+    }
+
+    /// Whether the index of its store has block `index` of `sl` (not
+    /// read: `block` checks it). Counted if not.
+    pub fn hasBlock(set: *DiskSet, arena: std.mem.Allocator, sl: *const disk_tier.Sliced, index: u64) error{OutOfMemory}!bool {
+        const bk = try format.blockKey(arena, sl.key, sl.info.id, index);
+        const t = set.blockTier(bk, sl.key);
+        if (t.store.hasBlock(sl.key, sl.info, index)) return true;
+        _ = t.counters.blocks_missing.fetchAdd(1, .monotonic);
+        return false;
+    }
+
     /// Whether an object of `len` bytes may be streamed (`DiskTier.streamable`;
     /// the stores' options are the same).
     pub fn streamable(set: *DiskSet, len: u64) bool {
@@ -814,8 +971,12 @@ const TestStores = struct {
     }
 
     fn open(ts: *TestStores, paths: []const []const u8, ctl: DiskSet.Controls) !*DiskSet {
+        return ts.openOpts(paths, ctl, .{ .checkpoint_interval_s = 0 });
+    }
+
+    fn openOpts(ts: *TestStores, paths: []const []const u8, ctl: DiskSet.Controls, opts: disk_tier.Options) !*DiskSet {
         var why: []const u8 = "";
-        return DiskSet.openWith(testing.allocator, testing.io, ts.arena.allocator(), paths, try ts.path("set.state"), .{ .checkpoint_interval_s = 0 }, ctl, &why);
+        return DiskSet.openWith(testing.allocator, testing.io, ts.arena.allocator(), paths, try ts.path("set.state"), opts, ctl, &why);
     }
 };
 
@@ -1422,4 +1583,152 @@ test "a tier opening in the background that noted too much is emptied before its
         }
         if (!control) try testing.expectEqual(as.u64(0), set.stats().objects);
     }
+}
+
+// docs/slicing.md, step 2: a sliced object written through a set.
+
+fn sliceBody(buf: []u8) void {
+    for (buf, 0..) |*x, i| x.* = @truncate(i * 13 + i / 4093);
+}
+
+/// Slices `body` under `key` in blocks of `block_bytes`, fed in uneven
+/// bites, and writes its head; whether it was (every block filed, the
+/// claim not canceled). `between` runs after the blocks, before the head.
+fn sliceInto(set: *DiskSet, key: []const u8, body: []const u8, block_bytes: u32, between: ?*const fn (*DiskSet, []const u8) void) !bool {
+    const s = set.beginSlice(testing.io, key, body.len, block_bytes) orelse return error.NotClaimed;
+    defer s.destroy();
+    var at: usize = 0;
+    while (at < body.len) {
+        const n = @min(9001, body.len - at);
+        s.feed(body[at..][0..n]);
+        at += n;
+    }
+    if (!s.settle(testing.io, true, 5000)) return false;
+    if (between) |f| f(set, key);
+    const head = try CacheObj.create(testing.allocator, .{
+        .body = "",
+        .req_fields = &.{},
+        .resp_fields = &.{.{ .name = "ETag", .value = "\"v1\"" }},
+        .code = 200,
+        .origin_code = 200,
+        .request_time = 100,
+        .response_time = 101,
+        .storable = true,
+        .sliced = &.{ .info = s.info, .key = key },
+    });
+    defer head.release();
+    const t = s.head_tier;
+    const before = t.counters.heads_written.load(.acquire);
+    if (!s.keepHead(head)) return false;
+    for (0..400) |_| {
+        if (before < t.counters.heads_written.load(.acquire)) return true;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NeverWritten;
+}
+
+/// The sliced object `key` read back through its head and blocks, into
+/// `out`; null if its head or a block is missing.
+fn readSliced(set: *DiskSet, key: []const u8, out: []u8) !?[]const u8 {
+    const hit = try set.find(key) orelse return null;
+    defer hit.obj.release();
+    const sl = hit.obj.sliced orelse return error.NotSliced;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var at: usize = 0;
+    var i: u64 = 0;
+    while (i < sl.info.blocks()) : (i += 1) {
+        const od = try set.block(arena.allocator(), sl, i) orelse return null;
+        const buf = try arena.allocator().alloc(u8, od.longestFragment());
+        for (0..od.frags.len) |fi| {
+            const piece = try od.readFragment(fi, buf);
+            @memcpy(out[at..][0..piece.len], piece);
+            at += piece.len;
+        }
+    }
+    return out[0..at];
+}
+
+test "a sliced object's blocks spread over the stores, and its head finds them, after a restart too" {
+    for ([_]bool{ false, true }) |control| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const paths = [_][]const u8{ try ts.add("a", 8), try ts.add("b", 8), try ts.add("c", 8) };
+        const opts: disk_tier.Options = .{ .checkpoint_interval_s = 0, .stream_piece_bytes = 16 * 1024, .blocks_with_head = control };
+        const key = "GET:http://big/1";
+        // 40 blocks and a short one: a store with none of them is a chance
+        // of 3 * (2/3)^41, about one in 10^7.
+        var body: [40 * 64 * 1024 + 1000]u8 = undefined;
+        sliceBody(&body);
+        var out: [body.len]u8 = undefined;
+        {
+            const set = try ts.openOpts(&paths, .{}, opts);
+            defer set.stop();
+            try testing.expect(try sliceInto(set, key, &body, 64 * 1024, null));
+            try testing.expectEqualSlices(u8, &body, (try readSliced(set, key, &out)).?);
+            // Control: every block in the head's store.
+            const head_store = set.tierOf(key);
+            for (set.tiers, 0..) |t, i| {
+                const n = t.counters.blocks_written.load(.monotonic);
+                if (control) try testing.expectEqual(@as(u64, if (i == head_store) 41 else 0), n) else try testing.expect(0 < n);
+            }
+        }
+        const set = try ts.openOpts(&paths, .{}, opts);
+        defer set.stop();
+        try testing.expectEqualSlices(u8, &body, (try readSliced(set, key, &out)).?);
+    }
+}
+
+test "a sliced object's head is not written if the key is dropped while its blocks are" {
+    for ([_]bool{ false, true }) |control| {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const paths = [_][]const u8{ try ts.add("a", 8), try ts.add("b", 8) };
+        const set = try ts.openOpts(&paths, .{}, .{ .checkpoint_interval_s = 0, .stream_piece_bytes = 16 * 1024, .no_stream_cancel = control });
+        defer set.stop();
+        var body: [5 * 64 * 1024 + 7]u8 = undefined;
+        sliceBody(&body);
+        const drop = struct {
+            fn f(s: *DiskSet, key: []const u8) void {
+                s.awaitTombstone(s.drop(key));
+            }
+        }.f;
+        // Control: the drop leaves the claim, and the head is written.
+        try testing.expectEqual(control, try sliceInto(set, "GET:http://big/2", &body, 64 * 1024, &drop));
+        var out: [body.len]u8 = undefined;
+        try testing.expectEqual(control, try readSliced(set, "GET:http://big/2", &out) != null);
+    }
+}
+
+test "one slicer a key at a time; a block cut short leaves no head" {
+    // Control: no claims, a second slicer begins.
+    {
+        var ts = try TestStores.init();
+        defer ts.deinit();
+        const paths = [_][]const u8{try ts.add("a", 8)};
+        const set = try ts.openOpts(&paths, .{}, .{ .checkpoint_interval_s = 0, .no_slice_claims = true });
+        defer set.stop();
+        const one = set.beginSlice(testing.io, "GET:http://big/3", 3 * 64 * 1024, 64 * 1024).?;
+        defer one.destroy();
+        const two = set.beginSlice(testing.io, "GET:http://big/3", 3 * 64 * 1024, 64 * 1024);
+        try testing.expect(two != null);
+        two.?.destroy();
+    }
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const paths = [_][]const u8{try ts.add("a", 8)};
+    const set = try ts.openOpts(&paths, .{}, .{ .checkpoint_interval_s = 0, .stream_piece_bytes = 16 * 1024 });
+    defer set.stop();
+    const key = "GET:http://big/3";
+    const first = set.beginSlice(testing.io, key, 3 * 64 * 1024, 64 * 1024).?;
+    try testing.expectEqual(null, set.beginSlice(testing.io, key, 3 * 64 * 1024, 64 * 1024));
+    var body: [3 * 64 * 1024]u8 = undefined;
+    sliceBody(&body);
+    // Short by a byte: no head.
+    first.feed(body[0 .. body.len - 1]);
+    try testing.expect(!first.settle(testing.io, true, 5000));
+    first.destroy();
+    // The claim is let go with it.
+    const again = set.beginSlice(testing.io, key, body.len, 64 * 1024).?;
+    again.destroy();
 }

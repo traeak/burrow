@@ -22,6 +22,11 @@
 //! (`Stream`), and a hit on one is not read whole: it is sent from the
 //! store a fragment at a time (`OnDisk`; docs/index-size.md, step 7C).
 //!
+//! A sliced object (docs/slicing.md) is a head and blocks: each block a
+//! stream of its own (`beginBlock`), in the store its key goes to
+//! (`DiskSet.Slicer`), and the head, written last, an object with no
+//! body whose `sliced` gives its shape (`Sliced`).
+//!
 //! Locks: `mutex` (the queue and `pending`), then the store's own.
 
 const std = @import("std");
@@ -123,6 +128,15 @@ pub const Options = struct {
     /// A negative control: a head (docs/slicing.md) is read as if it were
     /// an object, its shape for a body.
     heads_as_objects: bool = false,
+    /// A negative control: a head is queued as its caller says (an
+    /// object, an update), not as what it is.
+    heads_queued_as_objects: bool = false,
+    /// A negative control: `claimSlice` claims nothing, so two slicers of
+    /// a key may write at once.
+    no_slice_claims: bool = false,
+    /// A negative control: a sliced object's blocks all go to its head's
+    /// store, not each to its own key's (`DiskSet.beginSlice`).
+    blocks_with_head: bool = false,
 };
 
 pub const Counters = struct {
@@ -165,6 +179,18 @@ pub const Counters = struct {
     /// `updates` too).
     fragmented_hits: std.atomic.Value(u64) = .init(0),
     fragmented_updates: std.atomic.Value(u64) = .init(0),
+    /// Sliced objects (docs/slicing.md): heads written (counted in
+    /// `written` too), and hits on them (in `hits` too); blocks begun
+    /// here, written whole (manifests filed; in `written` too), and cut
+    /// short or refused; blocks read to be served, and blocks a sliced hit
+    /// needed that were not there.
+    heads_written: std.atomic.Value(u64) = .init(0),
+    sliced_hits: std.atomic.Value(u64) = .init(0),
+    blocks: std.atomic.Value(u64) = .init(0),
+    blocks_written: std.atomic.Value(u64) = .init(0),
+    blocks_lost: std.atomic.Value(u64) = .init(0),
+    block_reads: std.atomic.Value(u64) = .init(0),
+    blocks_missing: std.atomic.Value(u64) = .init(0),
 };
 
 /// Where a store has an object held in memory (`CacheObj.in_store`): set
@@ -232,6 +258,63 @@ pub const OnDisk = struct {
     }
 };
 
+/// A hit on a sliced object's head (docs/slicing.md): its shape, and the
+/// key it is stored under (a variant's, with Vary), from which its blocks'
+/// keys are made. Held by its object (`CacheObj.sliced`, in the object's
+/// arena). The blocks are found in the cache's disk set at the time
+/// (`DiskSet.block`).
+pub const Sliced = struct {
+    info: disk.store.SliceInfo,
+    key: []const u8,
+
+    pub fn dupe(sl: *const Sliced, a: std.mem.Allocator) error{OutOfMemory}!*const Sliced {
+        const out = try a.create(Sliced);
+        out.* = .{ .info = sl.info, .key = try a.dupe(u8, sl.key) };
+        return out;
+    }
+};
+
+/// What a sliced object's blocks became while its fill writes them
+/// (`DiskSet.Slicer`): shared by the fill and each block's `Stream`, the
+/// last to let go freeing it. Counted with atomics only: a block's stream
+/// ends under its own tier's mutex.
+pub const SliceWrite = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    /// Blocks begun, and of them ended, and filed whole.
+    begun: std.atomic.Value(u64) = .init(0),
+    ended: std.atomic.Value(u64) = .init(0),
+    filed: std.atomic.Value(u64) = .init(0),
+    /// A newer object of the key, or a drop of it, came while the blocks
+    /// were written (`DiskTier.cancelLocked`): no head is written.
+    canceled: std.atomic.Value(bool) = .init(false),
+
+    pub fn retain(sw: *SliceWrite) *SliceWrite {
+        _ = sw.refs.fetchAdd(1, .monotonic);
+        return sw;
+    }
+
+    pub fn release(sw: *SliceWrite) void {
+        if (sw.refs.fetchSub(1, .acq_rel) != 1) return;
+        sw.gpa.destroy(sw);
+    }
+
+    /// Every block begun has ended, filed or not.
+    pub fn settled(sw: *const SliceWrite) bool {
+        return sw.ended.load(.acquire) == sw.begun.load(.acquire);
+    }
+
+    /// Every block begun was filed.
+    pub fn whole(sw: *const SliceWrite) bool {
+        return sw.filed.load(.acquire) == sw.begun.load(.acquire);
+    }
+
+    fn blockEnded(sw: *SliceWrite, filed: bool) void {
+        if (filed) _ = sw.filed.fetchAdd(1, .acq_rel);
+        _ = sw.ended.fetchAdd(1, .acq_rel);
+    }
+};
+
 /// An object written to the store as it arrives (docs/index-size.md,
 /// step 7B): too large for memory, it is never whole anywhere. A fill
 /// begins it (`DiskTier.beginStream`), `feed`s it every byte as they
@@ -264,6 +347,20 @@ pub const Stream = struct {
     /// The filler's reference, and one for each job of it queued; under
     /// the tier's `mutex`.
     refs: u32 = 1,
+    /// A sliced object's block (docs/slicing.md): its manifest is written
+    /// with `Store.putBlock` (`key` is then the block's key), and what
+    /// became of it is told to `slice` as it ends.
+    block: ?Block = null,
+    slice: ?*SliceWrite = null,
+    /// Its manifest was filed.
+    filed: bool = false,
+
+    pub const Block = struct {
+        /// The sliced object's key (owned), its shape, and which block.
+        key: []u8,
+        info: disk.store.SliceInfo,
+        index: u64,
+    };
 
     /// The fill's next bytes.
     pub fn feed(s: *Stream, bytes: []const u8) void {
@@ -295,6 +392,22 @@ pub const Stream = struct {
         if (s.cancel.load(.acquire) or s.fed != s.total or t.stopping.load(.acquire)) return s.endLocked();
         const job = t.gpa.create(Job) catch return s.endLocked();
         job.* = .{ .key = &.{}, .hash = s.hash, .kind = .manifest, .obj = obj.retain(), .bytes = 0, .stream = s };
+        s.refs += 1;
+        t.queue.append(&job.node);
+        t.cond.signal(t.io);
+    }
+
+    /// As `finish`, for a block (`beginBlock`): its manifest has no
+    /// metadata of its own.
+    pub fn finishBlock(s: *Stream) void {
+        const t = s.tier;
+        if (s.used != 0) s.queuePiece();
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        defer s.releaseLocked();
+        if (s.cancel.load(.acquire) or s.fed != s.total or t.stopping.load(.acquire)) return s.endLocked();
+        const job = t.gpa.create(Job) catch return s.endLocked();
+        job.* = .{ .key = &.{}, .hash = s.hash, .kind = .manifest, .obj = null, .bytes = 0, .stream = s };
         s.refs += 1;
         t.queue.append(&job.node);
         t.cond.signal(t.io);
@@ -349,7 +462,7 @@ pub const Stream = struct {
         const t = s.tier;
         if (s.cancel.swap(true, .acq_rel)) return;
         if (t.streams.get(s.hash) == s) _ = t.streams.swapRemove(s.hash);
-        _ = t.counters.streams_abandoned.fetchAdd(1, .monotonic);
+        _ = (if (s.block != null) &t.counters.blocks_lost else &t.counters.streams_abandoned).fetchAdd(1, .monotonic);
         if (s.took_old and !t.opts.no_tombstones) _ = t.queueTombstone(s.hash, s.key);
     }
 
@@ -361,6 +474,11 @@ pub const Stream = struct {
         // failed before the store): the key's stream no more.
         if (t.streams.get(s.hash) == s) _ = t.streams.swapRemove(s.hash);
         const gpa = t.gpa;
+        if (s.slice) |sw| {
+            sw.blockEnded(s.filed);
+            sw.release();
+        }
+        if (s.block) |b| gpa.free(b.key);
         gpa.free(s.buf);
         s.st.deinit(gpa);
         gpa.free(s.key);
@@ -402,8 +520,10 @@ pub const Job = struct {
     seq: u64 = 0,
 
     /// `remanifest`: an object in fragments freshened (`OnDisk`), its
-    /// manifest written again over the same fragments.
-    pub const Kind = enum { object, update, tombstone, piece, manifest, remanifest };
+    /// manifest written again over the same fragments. `head`: a sliced
+    /// object's head (docs/slicing.md), its object's `sliced` set, kept or
+    /// freshened alike: written whole (`Store.putHead`), never an update.
+    pub const Kind = enum { object, update, tombstone, piece, manifest, remanifest, head };
 };
 
 /// What `cancelLocked` took away.
@@ -445,6 +565,9 @@ pub const DiskTier = struct {
     jobs_pending: u64 = 0,
     /// The streams being written, by key: at most one a key.
     streams: std.AutoArrayHashMapUnmanaged(KeyHash, *Stream) = .empty,
+    /// The sliced objects whose blocks are being written, by their key
+    /// (heads are written here): at most one a key (`claimSlice`).
+    slices: std.AutoArrayHashMapUnmanaged(KeyHash, *SliceWrite) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
     /// `freeze` called: nothing is written from then on, by the stop
     /// either.
@@ -512,6 +635,8 @@ pub const DiskTier = struct {
         };
         t.pending.deinit(t.gpa);
         t.streams.deinit(t.gpa);
+        for (t.slices.values()) |sw| sw.release();
+        t.slices.deinit(t.gpa);
         t.store.close();
         t.gpa.destroy(t);
     }
@@ -570,10 +695,14 @@ pub const DiskTier = struct {
     }
 
     fn queueObject(t: *DiskTier, key: []const u8, obj: *CacheObj, freshened: bool) void {
-        const hash = disk.store.keyHash(key);
-        const bytes = obj.body.len + key.len;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
+        t.queueObjectLocked(key, obj, freshened);
+    }
+
+    fn queueObjectLocked(t: *DiskTier, key: []const u8, obj: *CacheObj, freshened: bool) void {
+        const hash = disk.store.keyHash(key);
+        const bytes = obj.body.len + key.len;
         // What the store has for the key is out of date, full queue or not.
         const full = t.stopping.load(.acquire) or t.queued_bytes + bytes > t.opts.queue_bytes;
         const was: Canceled = if (!(full and t.opts.keep_old_on_full)) t.cancelLocked(hash, key) else .{};
@@ -601,7 +730,9 @@ pub const DiskTier = struct {
                 return t.dropOnOom(hash, key, was);
             },
             .hash = hash,
-            .kind = if (obj.on_disk != null) .remanifest else if (base != null) .update else .object,
+            // By what the object is, whoever queues it: a head's record
+            // is never an object's (`Kind`).
+            .kind = if (obj.sliced != null and !t.opts.heads_queued_as_objects) .head else if (obj.on_disk != null) .remanifest else if (base != null) .update else .object,
             .obj = obj.retain(),
             .base = base,
             .bytes = bytes,
@@ -629,6 +760,30 @@ pub const DiskTier = struct {
     /// `keep`.
     pub fn beginStream(t: *DiskTier, key: []const u8, len: u64) ?*Stream {
         if (!t.streamable(len)) return null;
+        return t.begin(key, len, null, null);
+    }
+
+    /// A stream for block `index` of the sliced object `key`, whose head
+    /// will have `info` (docs/slicing.md), under the block's key `bk`:
+    /// as `beginStream`, whatever `max_streamed_bytes` says (a block is
+    /// never longer than half the log, or it is refused). Its end is told
+    /// to `sw`, which it holds.
+    pub fn beginBlock(t: *DiskTier, bk: []const u8, key: []const u8, info: disk.store.SliceInfo, index: u64, sw: *SliceWrite) ?*Stream {
+        const len = info.blockLen(index);
+        if (len == 0 or t.store.sb.logLen() / 2 < len) {
+            _ = t.counters.blocks_lost.fetchAdd(1, .monotonic);
+            return null;
+        }
+        const own = t.gpa.dupe(u8, key) catch return null;
+        const s = t.begin(bk, len, .{ .key = own, .info = info, .index = index }, sw) orelse {
+            t.gpa.free(own);
+            _ = t.counters.blocks_lost.fetchAdd(1, .monotonic);
+            return null;
+        };
+        return s;
+    }
+
+    fn begin(t: *DiskTier, key: []const u8, len: u64, block: ?Stream.Block, sw: ?*SliceWrite) ?*Stream {
         const hash = disk.store.keyHash(key);
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
@@ -648,10 +803,54 @@ pub const DiskTier = struct {
             return null;
         };
         const was = t.cancelLocked(hash, key);
-        s.* = .{ .tier = t, .key = own, .hash = hash, .total = len, .took_old = was.any() };
+        s.* = .{ .tier = t, .key = own, .hash = hash, .total = len, .took_old = was.any(), .block = block, .slice = if (sw) |w| w.retain() else null };
+        if (sw) |w| _ = w.begun.fetchAdd(1, .acq_rel);
         t.streams.putAssumeCapacity(hash, s);
-        _ = t.counters.streams.fetchAdd(1, .monotonic);
+        _ = (if (block != null) &t.counters.blocks else &t.counters.streams).fetchAdd(1, .monotonic);
         return s;
+    }
+
+    /// Claims `key` for a sliced object whose blocks are about to be
+    /// written (docs/slicing.md): false if another one's are (the first is
+    /// kept, as for streams). `keepHead` or `unclaimSlice` ends it; a
+    /// newer object of the key, or a drop, cancels it (`cancelLocked`).
+    pub fn claimSlice(t: *DiskTier, key: []const u8, sw: *SliceWrite) bool {
+        const hash = disk.store.keyHash(key);
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.opts.no_slice_claims) return true;
+        if (t.stopping.load(.acquire) or t.slices.contains(hash)) return false;
+        t.slices.put(t.gpa, hash, sw.retain()) catch {
+            sw.release();
+            return false;
+        };
+        return true;
+    }
+
+    /// Ends `sw`'s claim of `key` without a head.
+    pub fn unclaimSlice(t: *DiskTier, key: []const u8, sw: *SliceWrite) void {
+        const hash = disk.store.keyHash(key);
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.slices.get(hash) != sw) return;
+        _ = t.slices.swapRemove(hash);
+        sw.release();
+    }
+
+    /// Queues `obj`, a sliced object's head (`CacheObj.sliced`), under
+    /// `key`, once its blocks are written: unless the claim was canceled
+    /// meanwhile (in the same lock, so a drop after this cancels the
+    /// head's job instead). Whether it was queued.
+    pub fn keepHead(t: *DiskTier, key: []const u8, obj: *CacheObj, sw: *SliceWrite) bool {
+        const hash = disk.store.keyHash(key);
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.slices.get(hash) != sw) return false;
+        _ = t.slices.swapRemove(hash);
+        defer sw.release();
+        if (sw.canceled.load(.acquire)) return false;
+        t.queueObjectLocked(key, obj, false);
+        return true;
     }
 
     /// Whether an object of `len` bytes may be streamed to the store.
@@ -733,6 +932,11 @@ pub const DiskTier = struct {
             _ = t.counters.canceled.fetchAdd(1, .monotonic);
             was.job = true;
         }
+        // A sliced object's blocks being written: no head after them.
+        if (t.opts.no_stream_cancel) {} else if (t.slices.fetchSwapRemove(hash)) |kv| {
+            kv.value.canceled.store(true, .release);
+            kv.value.release();
+        }
         was.entry = t.store.take(key);
         return was;
     }
@@ -797,7 +1001,9 @@ pub const DiskTier = struct {
         // An object in fragments is not held to be written again: it goes
         // when its first fragment is written over (docs/index-size.md,
         // step 7C).
-        if (t.opts.rewrite_window_pct == 0 or hit.obj.on_disk != null) return hit;
+        // Nor is a head: one record of a few hundred bytes, read on every
+        // request for its object, it is written again by a 304 (step 4).
+        if (t.opts.rewrite_window_pct == 0 or hit.obj.on_disk != null or hit.obj.sliced != null) return hit;
         const obj = hit.obj;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
@@ -914,8 +1120,8 @@ pub const DiskTier = struct {
     /// `mutex`, which `keep` and `drop` take before they change memory, so
     /// a hit read before them never lands in memory after them.
     pub fn promote(t: *DiskTier, key: []const u8, hit: Hit, mem: anytype) void {
-        // Memory holds whole bodies only: not one in fragments.
-        if (hit.obj.on_disk != null) return;
+        // Memory holds whole bodies only: not one in fragments, nor a head.
+        if (hit.obj.on_disk != null or hit.obj.sliced != null) return;
         if (t.opts.before_promote) |cb| cb.f(cb.ctx);
         const hash = disk.store.keyHash(key);
         t.mutex.lockUncancelable(t.io);
@@ -938,13 +1144,26 @@ pub const DiskTier = struct {
             _ = t.counters.misses.fetchAdd(1, .monotonic);
             return null;
         };
-        // A sliced object's head (docs/slicing.md) is not an object: until
-        // heads are served, a miss, never an empty body.
-        if (f.head != null and !t.opts.heads_as_objects) {
-            _ = t.counters.misses.fetchAdd(1, .monotonic);
-            return null;
-        }
         const m = f.meta;
+        // A sliced object's head (docs/slicing.md): its object, with no
+        // body; its blocks are read as it is sent.
+        if (f.head) |info| if (!t.opts.heads_as_objects) {
+            const obj = try CacheObj.create(t.gpa, .{
+                .body = "",
+                .req_fields = m.req_fields,
+                .resp_fields = m.resp_fields,
+                .code = m.code,
+                .origin_code = m.origin_code,
+                .proxy = m.proxy,
+                .request_time = m.request_time,
+                .response_time = m.response_time,
+                .storable = m.storable,
+                .sliced = &.{ .info = info, .key = key },
+            });
+            _ = t.counters.hits.fetchAdd(1, .monotonic);
+            _ = t.counters.sliced_hits.fetchAdd(1, .monotonic);
+            return .{ .obj = obj, .from = .{ .pos = .{ .pos = f.pos, .body_pos = f.body_pos } } };
+        };
         if (f.frags.len != 0) {
             // Not read whole into memory: sent from the store a fragment at
             // a time (`OnDisk`; docs/index-size.md, step 7C).
@@ -1052,6 +1271,13 @@ pub const DiskTier = struct {
         streams_refused: u64,
         fragmented_hits: u64,
         fragmented_updates: u64,
+        heads_written: u64,
+        sliced_hits: u64,
+        blocks: u64,
+        blocks_written: u64,
+        blocks_lost: u64,
+        block_reads: u64,
+        blocks_missing: u64,
         /// What opening the store found.
         recovery: disk.store.Recovery,
     };
@@ -1099,6 +1325,13 @@ pub const DiskTier = struct {
             .streams_refused = c.streams_refused.load(.monotonic),
             .fragmented_hits = c.fragmented_hits.load(.monotonic),
             .fragmented_updates = c.fragmented_updates.load(.monotonic),
+            .heads_written = c.heads_written.load(.monotonic),
+            .sliced_hits = c.sliced_hits.load(.monotonic),
+            .blocks = c.blocks.load(.monotonic),
+            .blocks_written = c.blocks_written.load(.monotonic),
+            .blocks_lost = c.blocks_lost.load(.monotonic),
+            .block_reads = c.block_reads.load(.monotonic),
+            .blocks_missing = c.blocks_missing.load(.monotonic),
             .recovery = t.store.recovery,
         };
     }
@@ -1174,6 +1407,11 @@ pub const DiskTier = struct {
             t.writePiece(job);
             return null;
         }
+        // A block's manifest: no metadata of its own.
+        if (job.kind == .manifest and job.stream.?.block != null) {
+            t.writeManifest(job.stream.?, Store.block_meta);
+            return null;
+        }
         var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
         defer arena_state.deinit();
         const obj = job.obj.?;
@@ -1198,6 +1436,19 @@ pub const DiskTier = struct {
         };
         if (job.kind == .manifest or job.kind == .remanifest) {
             if (job.kind == .manifest) t.writeManifest(job.stream.?, meta) else t.writeRemanifest(job, meta);
+            return null;
+        }
+        if (job.kind == .head) {
+            const filed = t.store.putHead(job.key, meta, obj.sliced.?.info, &job.cancel) catch |err| {
+                _ = t.counters.write_errors.fetchAdd(1, .monotonic);
+                std.debug.print("burrow: disk: writing the head of {s}: {s}\n", .{ job.key, @errorName(err) });
+                return null;
+            };
+            if (filed != null) {
+                _ = t.counters.written.fetchAdd(1, .monotonic);
+                _ = t.counters.heads_written.fetchAdd(1, .monotonic);
+            }
+            // Not in memory: no place to note.
             return null;
         }
         if (job.kind == .update) update: {
@@ -1249,7 +1500,8 @@ pub const DiskTier = struct {
     /// replay files a manifest on disk, canceled or not).
     fn writeManifest(t: *DiskTier, s: *Stream, meta: disk.Meta) void {
         if (s.cancel.load(.acquire)) return;
-        const filed = t.store.putManifest(s.key, meta, &s.st, &s.cancel) catch |err| {
+        const put = if (s.block) |b| t.store.putBlock(b.key, b.info, b.index, &s.st, &s.cancel) else t.store.putManifest(s.key, meta, &s.st, &s.cancel);
+        const filed = put catch |err| {
             // Too long for the log, as for a piece: not an error of the
             // disk.
             if (err != error.TooLarge) {
@@ -1265,9 +1517,10 @@ pub const DiskTier = struct {
         defer t.mutex.unlock(t.io);
         if (t.streams.get(s.hash) == s) _ = t.streams.swapRemove(s.hash);
         if (filed != null) {
+            s.filed = true;
             _ = t.counters.written.fetchAdd(1, .monotonic);
-            _ = t.counters.streams_written.fetchAdd(1, .monotonic);
-        }
+            _ = (if (s.block != null) &t.counters.blocks_written else &t.counters.streams_written).fetchAdd(1, .monotonic);
+        } else if (s.block != null) _ = t.counters.blocks_lost.fetchAdd(1, .monotonic);
     }
 
     /// A freshened object in fragments (`OnDisk`): its manifest written
@@ -1472,7 +1725,7 @@ fn waitWritten(t: *DiskTier, n: u64) !void {
     return error.NeverWritten;
 }
 
-test "a sliced object's head is a miss to the tier, never an object" {
+test "a sliced object's head is read as one, with no body, never as an object" {
     for ([_]bool{ false, true }) |control| {
         var tt = try TestTier.init();
         defer tt.deinit();
@@ -1480,14 +1733,71 @@ test "a sliced object's head is a miss to the tier, never an object" {
         defer t.stop();
         const key = "GET:http://big/1";
         const meta: disk.Meta = .{ .code = 200, .origin_code = 200, .storable = true, .request_time = 1, .response_time = 2, .proxy = "", .req_fields = &.{}, .resp_fields = &.{} };
-        _ = (try t.store.putHead(key, meta, .{ .length = 10 << 20, .block_bytes = 4 << 20, .id = 5 }, null)).?;
-        const hit = try t.find(key);
-        defer if (hit) |h| h.obj.release();
+        const info: disk.store.SliceInfo = .{ .length = 10 << 20, .block_bytes = 4 << 20, .id = 5 };
+        _ = (try t.store.putHead(key, meta, info, null)).?;
+        const hit = (try t.find(key)).?;
+        defer hit.obj.release();
         // Control: read as an object, its body the head's 24 bytes.
-        try testing.expectEqual(control, hit != null);
-        if (hit) |h| try testing.expectEqual(24, h.obj.body.len);
+        try testing.expectEqual(@as(usize, if (control) 24 else 0), hit.obj.body.len);
+        try testing.expectEqual(control, hit.obj.sliced == null);
+        if (hit.obj.sliced) |sl| {
+            try testing.expectEqual(info, sl.info);
+            try testing.expectEqualStrings(key, sl.key);
+        }
     }
 }
+
+test "a head kept or freshened is written as a head, and never held for a rewrite or promoted" {
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const t = try tt.open(.{ .checkpoint_interval_s = 0, .heads_queued_as_objects = control, .rewrite_window_pct = 100 });
+        defer t.stop();
+        const key = "GET:http://big/1";
+        const info: disk.store.SliceInfo = .{ .length = 10 << 20, .block_bytes = 4 << 20, .id = 9 };
+        const head = try CacheObj.create(testing.allocator, .{
+            .body = "",
+            .req_fields = &.{},
+            .resp_fields = &.{.{ .name = "ETag", .value = "\"a\"" }},
+            .code = 200,
+            .origin_code = 200,
+            .request_time = 1,
+            .response_time = 2,
+            .storable = true,
+            .sliced = &.{ .info = info, .key = key },
+        });
+        defer head.release();
+        for ([_]bool{ false, true }) |freshened| {
+            if (freshened) t.freshen(key, head) else t.keep(key, head);
+            try waitWritten(t, if (freshened) 2 else 1);
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const f = (try t.store.get(arena.allocator(), key)).?;
+            // Control: written as an object, with an empty body.
+            try testing.expectEqual(control, f.head == null);
+            if (control) continue;
+            try testing.expectEqual(info, f.head.?);
+            // Read back (within the whole log's rewrite window): not
+            // queued to be written again, and memory never takes it.
+            const rewrites = t.counters.rewrites.load(.monotonic);
+            const hit = (try t.find(key)).?;
+            defer hit.obj.release();
+            try testing.expect(hit.from == .pos);
+            try testing.expectEqual(rewrites, t.counters.rewrites.load(.monotonic));
+            var mem: NoMem = .{};
+            t.promote(key, hit, &mem);
+            try testing.expect(!mem.added);
+        }
+    }
+}
+
+/// A memory cache that notes whether `promote` gave it anything.
+const NoMem = struct {
+    added: bool = false,
+    fn add(m: *NoMem, _: []const u8, _: *CacheObj) !void {
+        m.added = true;
+    }
+};
 
 // docs/index-size.md, step 7B: objects written as they arrive.
 

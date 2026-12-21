@@ -102,6 +102,7 @@ pub fn main(init: std.process.Init) !void {
     // Before any store opens (`tierOptions`).
     test_no_remanifest = init.environ_map.get("BURROW_TEST_NO_REMANIFEST") != null;
     test_ignore_mark = init.environ_map.get("BURROW_TEST_IGNORE_MARK") != null;
+    test_blocks_with_head = init.environ_map.get("BURROW_TEST_BLOCKS_WITH_HEAD") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where
@@ -242,13 +243,15 @@ pub fn main(init: std.process.Init) !void {
 
     const cache_names = try arena.alloc([]const u8, caches.items.len);
     for (caches.items, cache_names) |c, *n| n.* = c.name;
+    var disk_caches: std.ArrayList([]const u8) = .empty;
+    for (caches.items) |c| if (c.disk != null) try disk_caches.append(arena, c.name);
 
     var counters: burrow.stats.Counters = .init(gpa, io);
     defer counters.deinit();
 
     // The rules and the settings a reload can change.
     var ldiag: burrow.live.Live.Diagnostic = .{};
-    const live = burrow.live.Live.load(gpa, io, cfg_path.?, cache_names, &counters, &ldiag) catch |err| switch (err) {
+    const live = burrow.live.Live.loadFrom(gpa, io, .{ .cfg_path = cfg_path.?, .disk_caches = disk_caches.items }, cache_names, &counters, &ldiag) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => fatal("{s}", .{ldiag.message}),
     };
@@ -304,6 +307,8 @@ pub fn main(init: std.process.Init) !void {
     // Tests (the control of tools/check-disk.sh's streamed revalidation).
     burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
     burrow.handler.test_no_first_read = init.environ_map.get("BURROW_TEST_NO_FIRST_READ") != null;
+    burrow.handler.test_slice_small = init.environ_map.get("BURROW_TEST_SLICE_SMALL") != null;
+    burrow.handler.test_freshen_unsliced = init.environ_map.get("BURROW_TEST_FRESHEN_UNSLICED") != null;
     var passed = burrow.listen.Passed.fromEnv(init.environ_map, &why_passed) catch fatal("{s}", .{why_passed});
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
     const http_l = burrow.listen.listenOrTake(&passed, addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
@@ -364,6 +369,7 @@ pub fn main(init: std.process.Init) !void {
         .cfg_path = cfg_path.?,
         .running = &cfg,
         .cache_names = cache_names,
+        .disk_caches = disk_caches.items,
         .counters = &counters,
         .serving_https = tls_listener != null,
     };
@@ -790,6 +796,7 @@ var threads_io: ?Io = null;
 /// freshened by a 304 dropped from disk, not its manifest written again
 /// (`disk_tier.Options.no_remanifest`).
 var test_no_remanifest = false;
+var test_blocks_with_head = false;
 
 /// Tests (tools/check-disk.sh): a negative control, the mark of an open
 /// that wrote no checkpoint not read (`disk.store.Hooks.ignore_mark`).
@@ -816,6 +823,7 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         .verify_bodies = dc.verify_bodies,
         .max_streamed_bytes = dc.max_streamed_bytes,
         .no_remanifest = test_no_remanifest,
+        .blocks_with_head = test_blocks_with_head,
         .hooks = .{ .ignore_mark = test_ignore_mark },
         .max_body = @max(cfg.cache_size_bytes, cfg.file_mem_bytes),
         .cache_name = name,

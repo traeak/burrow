@@ -22,6 +22,7 @@ const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const DiskSlot = @import("disk_slot.zig").DiskSlot;
 const OnDisk = @import("disk_tier.zig").OnDisk;
+const Sliced = @import("disk_tier.zig").Sliced;
 const handover = @import("handover.zig");
 
 /// The successor this burrow hands over to, while it drains: every
@@ -33,6 +34,12 @@ pub var test_drop_after_stream: bool = false;
 /// Tests (tools/check-disk.sh): a negative control, a hit in fragments is
 /// answered without reading the first one it needs (`Request.readFirst`).
 pub var test_no_first_read: bool = false;
+/// Tests (the control of tools/check-slice.sh's objects kept whole): a
+/// sliced rule slices a response of one block or less too.
+pub var test_slice_small: bool = false;
+/// Tests (the control of tools/check-slice.sh's 304): a 304 over a sliced
+/// object makes an object without its head's shape.
+pub var test_freshen_unsliced: bool = false;
 
 pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
@@ -165,7 +172,11 @@ pub const NamedCache = struct {
         // older than this one, and is dropped as it opens.
         const disk = if (c.disk) |slot| slot.getOrNote(key) else null;
         if (disk) |d| {
-            if (obj.on_disk != null and obj.storable) {
+            if (obj.sliced != null) {
+                // A head (docs/slicing.md): written again with a 304's
+                // fields, over the same blocks; never kept in memory.
+                if (obj.storable) d.freshen(key, obj) else tombstone = d.drop(key);
+            } else if (obj.on_disk != null and obj.storable) {
                 // In fragments (a 304 over a hit on one): its manifest
                 // written again, with the new fields (docs/index-size.md,
                 // step 7C).
@@ -183,7 +194,7 @@ pub const NamedCache = struct {
         c.elsewhere(key, disk);
         // Memory holds whole bodies only: one in fragments stays on disk,
         // and what memory had for the key goes.
-        if (obj.on_disk != null) return c.mem.remove(key);
+        if (obj.on_disk != null or obj.sliced != null) return c.mem.remove(key);
         try c.mem.add(key, obj);
     }
 
@@ -642,6 +653,9 @@ const Request = struct {
     /// The fragment last read of a hit in the disk tier's store
     /// (`diskPiece`): the first one is read before the head is sent.
     disk_piece: DiskPiece = .{},
+    /// The rule's cache, once chosen: where a sliced hit's blocks are
+    /// (`writeSliced`).
+    named_cache: ?*const NamedCache = null,
 
     const DiskPiece = struct {
         buf: []u8 = &.{},
@@ -745,6 +759,7 @@ const Request = struct {
         }
         r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
+        r.named_cache = cache;
         // A plugin may change bodies: they are fetched unencoded (RFC 9110
         // §12.5.3), so it can read them, and one stored body then stands
         // for every encoding the client accepts. Stored and matched so
@@ -779,6 +794,9 @@ const Request = struct {
             // miss, as a small object's failed read is. Before a stale
             // one is validated too: a 304 would leave no body to send.
             if (obj.on_disk) |od| if (!try r.readFirst(obj, od)) break :mem;
+            // Sliced, and a block the answer needs is not there: a miss,
+            // its head dropped (`slicedReady`).
+            if (obj.sliced) |sl| if (!try r.slicedReady(obj, sl)) break :mem;
             var fresh_enough = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
             // Fresh by its own fields, but a rule says otherwise: validated
             // now, not behind this response. If the parent cannot be
@@ -1220,11 +1238,16 @@ const Request = struct {
         if (!storable and !noParent(got.status) and !try r.sharesError(got.status, fields)) if (lease) |l| l.release();
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.maxObject());
         if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
+        // A sliced rule's response longer than one block, whatever its
+        // size: kept as blocks on disk (docs/slicing.md), shared through a
+        // window as it arrives.
+        if (body.content_length) |n| if (try r.sliceable(cache, got, fields, storable, n, lease)) |block_bytes|
+            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(r.g.share_window_bytes), block_bytes) };
         if (body.content_length) |n| if (n > cap) {
             // Too large to keep, but shared with requests collapsed onto
             // this one, and those that come while it arrives.
             if (try r.shareable(got, fields, storable, lease))
-                return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(r.g.share_window_bytes)) };
+                return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(r.g.share_window_bytes), null) };
             if (lease) |l| l.release();
             return .{ .relay = .{ .got = got.* } };
         };
@@ -1232,7 +1255,7 @@ const Request = struct {
         // (and to collapsed requests) as it arrives, while it is read and
         // then stored.
         if (storable and got.status == 200) if (body.content_length) |n| if (n > fill_min_bytes) {
-            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, null) };
+            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, null, null) };
         };
         // Read the body as it comes, with no client deadline; all of it
         // within the parent's `timeout_ms`, as a body read whole always
@@ -1272,6 +1295,10 @@ const Request = struct {
 
     /// Bodies up to this size are read whole before anything is sent.
     const fill_min_bytes = 256 * 1024;
+
+    /// How long a sliced fill waits for its blocks to be written before
+    /// it writes the head (`FillJob.finishSlice`): past it, no head.
+    const slice_wait_ms = 30_000;
 
     /// A body a plugin makes (`Got.transform`), on this request's task:
     /// kept whole, and stored as a parent's would be, up to `cap` bytes;
@@ -1424,6 +1451,21 @@ const Request = struct {
         }
     };
 
+    /// The block size a response is sliced in (docs/slicing.md), or null:
+    /// its rule does not slice, its cache's disk tier is not open, it is no
+    /// longer than one block, or it could not be shared through a window
+    /// (`shareable`: a storable 200 to a whole GET, with a strong
+    /// validator, which shows blocks fetched apart to be of one
+    /// representation, RFC 9111 §3.4).
+    fn sliceable(r: *Request, cache: *const NamedCache, got: *const Got, fields: []const Field, storable: bool, len: u64, lease: ?*thread.Getter.Lease) !?u32 {
+        const rule = r.rule orelse return null;
+        if (!rule.slice or (len <= rule.slice_bytes and !test_slice_small)) return null;
+        const slot = cache.disk orelse return null;
+        if (slot.get() == null) return null;
+        if (!try r.shareable(got, fields, storable, lease)) return null;
+        return rule.slice_bytes;
+    }
+
     /// Whether a response too large to keep is shared through a window
     /// (`CacheObj.Fill.windowed`): a storable 200 to a whole GET, with a
     /// flight to share it on, and a strong validator, so a client that
@@ -1449,7 +1491,7 @@ const Request = struct {
     /// is decided now. With a `window`, only that much is held at once,
     /// and it is never stored. The fill takes over `got`'s body and
     /// throttler.
-    fn startFill(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, len: usize, replaces: Replaces, lease: ?*thread.Getter.Lease, window: ?usize) !*CacheObj {
+    fn startFill(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, len: usize, replaces: Replaces, lease: ?*thread.Getter.Lease, window: ?usize, slice_bytes: ?u32) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
         const obj = try CacheObj.createFilling(h.gpa, h.io, .{
@@ -1472,7 +1514,7 @@ const Request = struct {
         const set: ?*DiskSet = if (obj.windowed()) if (cache.disk) |slot| slot.get() else null else null;
         // Under memory's admission rules, as what `keep` writes: the
         // disk holds what memory would have kept.
-        const streams = if (set) |d| d.streamable(len) and (replaces == .memory or cache.admit(key)) else false;
+        const streams = if (set) |d| slice_bytes == null and d.streamable(len) and (replaces == .memory or cache.admit(key)) else false;
 
         const job = try h.gpa.create(FillJob);
         errdefer h.gpa.destroy(job);
@@ -1493,6 +1535,16 @@ const Request = struct {
             .url = url_copy,
             .add = add,
             .hold = if (lease) |l| l.publish(obj) else null,
+        };
+        if (slice_bytes) |bb| if (set) |d| if (replaces == .memory or cache.admit(key)) {
+            // As a stream: what it supersedes, first.
+            if (replaces == .memory) cache.drop(key);
+            obj.streamed = true;
+            // Under the key a `keep` would use (RFC 9111 §4.1). Not sliced
+            // if another fill's blocks of the key are being written:
+            // shared, and not kept.
+            const at: ?[]const u8 = if (cache.variantKey(r.arena, key, obj) catch null) |v| v else if (http.get(obj.resp_fields, "Vary") == null) key else null;
+            if (at) |k| job.slicer = d.beginSlice(h.io, k, len, bb);
         };
         if (streams) {
             // What it supersedes, first: `dropSuperseded` after would
@@ -1542,6 +1594,30 @@ const Request = struct {
         /// Written to disk as it comes (docs/index-size.md, step 7B):
         /// finished or abandoned as the fill ends.
         stream: ?*@import("disk_tier.zig").Stream = null,
+        /// Sliced (docs/slicing.md): cut into blocks written to disk as it
+        /// comes, and its head written once they all are.
+        slicer: ?*DiskSet.Slicer = null,
+
+        /// Waits for a sliced fill's blocks to be written (`Slicer.settle`),
+        /// then writes its head, if every block was, and every byte came.
+        fn finishSlice(j: *FillJob, s: *DiskSet.Slicer, whole: bool) void {
+            if (!s.settle(j.h.io, whole, slice_wait_ms)) return;
+            const o = j.obj;
+            const head = CacheObj.create(j.h.gpa, .{
+                .body = "",
+                .req_fields = o.req_fields,
+                .resp_fields = o.resp_fields,
+                .code = o.code,
+                .origin_code = o.origin_code,
+                .proxy = o.proxy,
+                .request_time = o.request_time,
+                .response_time = o.response_time,
+                .storable = true,
+                .sliced = &.{ .info = s.info, .key = s.key },
+            }) catch return;
+            defer head.release();
+            _ = s.keepHead(head);
+        }
 
         fn run(j: *FillJob) void {
             const io = j.h.io;
@@ -1573,6 +1649,7 @@ const Request = struct {
                 }
                 // Copied out before the ring can be written over.
                 if (j.stream) |s| s.feed(dest[0..n]);
+                if (j.slicer) |s| s.feed(dest[0..n]);
                 filled += n;
                 f.add(n);
             }
@@ -1597,6 +1674,12 @@ const Request = struct {
                 if (j.add) j.cache.keep(j.key, j.obj) catch {};
             }
             if (j.hold) |hd| hd.end();
+            // After the clients have had it: the blocks' writes are
+            // waited for here.
+            if (j.slicer) |s| {
+                j.finishSlice(s, failure == null);
+                s.destroy();
+            }
             j.obj.release();
             j.live.release();
             j.h.gpa.free(j.key);
@@ -1918,6 +2001,7 @@ const Request = struct {
             .response_time = got.resp_time,
             .storable = storable,
             .on_disk = old.on_disk,
+            .sliced = if (test_freshen_unsliced) null else old.sliced,
         });
         errdefer obj.release();
         if (storable) try cache.freshen(key, obj);
@@ -2368,6 +2452,7 @@ const Request = struct {
     }
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
+        if (obj.sliced) |sl| return r.sendContent(obj.stored(), .{ .sliced = sl }, age);
         if (obj.on_disk) |od| return r.sendContent(obj.stored(), .{ .disk = od }, age);
         // Read for a stale hit that a whole response replaced.
         r.freeDiskPiece();
@@ -2382,12 +2467,15 @@ const Request = struct {
         filling: *CacheObj,
         /// A body in the disk tier's store, in fragments (`OnDisk`).
         disk: *const OnDisk,
+        /// A sliced object's, in its blocks (docs/slicing.md).
+        sliced: *const Sliced,
 
         fn size(c: Content) u64 {
             return switch (c) {
                 .memory => |b| b.len,
                 .filling => |o| o.fill.?.total,
                 .disk => |od| od.len,
+                .sliced => |sl| sl.info.length,
             };
         }
     };
@@ -2541,7 +2629,95 @@ const Request = struct {
                 }
             },
             .disk => |od| try r.writeFromDisk(bw, od, range),
+            .sliced => |sl| try r.writeSliced(bw, sl, range),
         }
+    }
+
+    /// Bytes `range` of a sliced object (docs/slicing.md): block by block,
+    /// each from its own store, a fragment at a time (`writeFromDisk`). A
+    /// block gone since `slicedReady` cuts the response short, as a
+    /// damaged fragment does, and drops the head: until step 3 a missing
+    /// block is fetched only with the whole object.
+    fn writeSliced(r: *Request, bw: *Body, sl: *const Sliced, range: rfc.ByteRange) !void {
+        if (range.end <= range.start) return;
+        const set = r.slicedSet() orelse return r.diskCut();
+        const bb: u64 = sl.info.block_bytes;
+        // Each block's manifest read into a scratch arena of its own,
+        // reset for the next: a long object does not grow the request's.
+        var scratch: std.heap.ArenaAllocator = .init(r.h.gpa);
+        defer scratch.deinit();
+        var i = range.start / bb;
+        while (i * bb < range.end) : (i += 1) {
+            _ = scratch.reset(.retain_capacity);
+            const from = i * bb;
+            const od = try set.block(scratch.allocator(), sl, i) orelse {
+                r.named_cache.?.drop(sl.key);
+                return r.diskCut();
+            };
+            try r.writeFromDisk(bw, &od, .{ .start = @max(range.start, from) - from, .end = @min(range.end, from + od.len) - from });
+        }
+    }
+
+    fn slicedSet(r: *const Request) ?*DiskSet {
+        const c = r.named_cache orelse return null;
+        return (c.disk orelse return null).get();
+    }
+
+    /// Whether a hit on a sliced object's head can be answered: every
+    /// block the answer needs is in its store's index, and the first
+    /// fragment it sends is read and checked before the head is sent (as
+    /// `readFirst`). If not, the head is dropped and the hit is a miss:
+    /// the object is fetched whole and sliced again (step 3 will fetch
+    /// the missing blocks alone). An answer with no bytes of the body
+    /// (HEAD, a 304, a 416) needs none.
+    fn slicedReady(r: *Request, obj: *const CacheObj, sl: *const Sliced) !bool {
+        if (test_no_first_read or !std.mem.eql(u8, r.method, "GET")) return true;
+        const s = obj.stored();
+        if (rfc.notModified(r.method, r.fields, s)) return true;
+        const set = r.slicedSet() orelse return false;
+        const whole = [_]rfc.ByteRange{.{ .start = 0, .end = sl.info.length }};
+        const ranges: []const rfc.ByteRange = switch (try rfc.rangePlan(r.arena, r.method, r.fields, s, sl.info.length)) {
+            .full => &whole,
+            .unsatisfiable => return true,
+            .partial => |rs| rs,
+        };
+        const bb: u64 = sl.info.block_bytes;
+        var scratch: std.heap.ArenaAllocator = .init(r.h.gpa);
+        defer scratch.deinit();
+        for (ranges) |range| {
+            if (range.end <= range.start) continue;
+            var i = range.start / bb;
+            while (i * bb < range.end) : (i += 1) {
+                _ = scratch.reset(.retain_capacity);
+                if (!try set.hasBlock(scratch.allocator(), sl, i)) return r.slicedGone(sl);
+            }
+        }
+        _ = scratch.reset(.retain_capacity);
+        const first = ranges[0];
+        if (first.end <= first.start) return true;
+        const i = first.start / bb;
+        const od = try set.block(scratch.allocator(), sl, i) orelse return r.slicedGone(sl);
+        const at = first.start - i * bb;
+        var end: u64 = 0;
+        for (od.frags, 0..) |f, fi| {
+            end += f.len;
+            if (end <= at) continue;
+            _ = r.diskPiece(&od, fi) catch |err| switch (err) {
+                error.DiskReadFailed => {
+                    r.freeDiskPiece();
+                    return r.slicedGone(sl);
+                },
+                error.OutOfMemory => return err,
+            };
+            break;
+        }
+        return true;
+    }
+
+    /// A sliced hit that cannot be answered: its head dropped, a miss.
+    fn slicedGone(r: *Request, sl: *const Sliced) bool {
+        r.named_cache.?.drop(sl.key);
+        return false;
     }
 
     /// Bytes `range` of a body in the disk tier's store, in fragments

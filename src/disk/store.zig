@@ -958,6 +958,14 @@ pub const Store = struct {
         return f;
     }
 
+    /// Whether the index has block `index` of the sliced object `key`
+    /// (docs/slicing.md): not read, so not checked (`getBlock` does).
+    pub fn hasBlock(s: *Store, key: []const u8, info: SliceInfo, index: u64) bool {
+        const bk = s.blockKey(key, info, index) catch return false;
+        defer s.gpa.free(bk);
+        return s.entryPos(bk) != null;
+    }
+
     fn blockKey(s: *const Store, key: []const u8, info: SliceInfo, index: u64) ![]u8 {
         return format.blockKey(s.gpa, key, if (s.hooks.block_key_without_id) 0 else info.id, index);
     }

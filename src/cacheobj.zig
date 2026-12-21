@@ -12,6 +12,7 @@ const http = @import("http.zig");
 const rfc = @import("rfc.zig");
 const Field = http.Field;
 const OnDisk = @import("disk_tier.zig").OnDisk;
+const Sliced = @import("disk_tier.zig").Sliced;
 const Stored = @import("disk_tier.zig").Stored;
 
 pub const CacheObj = struct {
@@ -65,6 +66,10 @@ pub const CacheObj = struct {
     /// (docs/index-size.md, step 7C): `body` is empty, and the body is
     /// sent from the store a fragment at a time. Never kept in memory.
     on_disk: ?*const OnDisk = null,
+    /// A sliced object's head (docs/slicing.md): `body` is empty, and the
+    /// body is sent from its blocks, in the disk tier's stores. Never kept
+    /// in memory.
+    sliced: ?*const Sliced = null,
     /// Where the disk tier's store has it, so that one served from memory
     /// is written again before that is written over (`DiskTier.renew`).
     in_store: Stored = .{},
@@ -372,6 +377,8 @@ pub const CacheObj = struct {
         shared_error: bool = false,
         /// Copied with its fragments' list.
         on_disk: ?*const OnDisk = null,
+        /// Copied with its key.
+        sliced: ?*const Sliced = null,
     };
 
     /// Copies `in` into a new object with one reference.
@@ -399,6 +406,7 @@ pub const CacheObj = struct {
             .shared_error = in.shared_error,
             .size = in.body.len + fieldBytes(resp),
             .on_disk = if (in.on_disk) |od| try od.dupe(a) else null,
+            .sliced = if (in.sliced) |sl| try sl.dupe(a) else null,
         };
         return obj;
     }

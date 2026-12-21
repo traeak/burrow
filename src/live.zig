@@ -100,6 +100,9 @@ pub const Live = struct {
         /// Where plugins load from: burrow's at start (`plugin_dir` is
         /// taken up only by a restart); null for the config's own.
         plugin_dir: ?[]const u8 = null,
+        /// The caches with a disk tier, which a rule that slices needs
+        /// (docs/slicing.md); null: not checked.
+        disk_caches: ?[]const []const u8 = null,
     };
 
     /// `load`, from `sources`.
@@ -147,6 +150,15 @@ pub const Live = struct {
                 diag.set("rule {s}: cache name '{s}' not found", .{ r.name, r.cache_name });
                 return error.UnknownCache;
             }
+            // Blocks are kept on disk only.
+            if (r.slice) if (sources.disk_caches) |dcs| {
+                for (dcs) |n| {
+                    if (std.mem.eql(u8, n, r.cache_name)) break;
+                } else {
+                    diag.set("rule {s}: slice needs a disk tier, and cache '{s}' has none", .{ r.name, r.cache_name });
+                    return error.InvalidRules;
+                }
+            };
         }
         const throttlers = try arena.alloc(thread.Throttler, rules.rules.len);
         for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
@@ -541,4 +553,33 @@ test "restart-only changes are named; reloadable ones are not" {
     }
     // Every reloadable key is a config key.
     inline for (reloadable) |n| try std.testing.expect(@hasField(config.Config, n));
+}
+
+test "a rule that slices needs a cache with a disk tier" {
+    var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
+    defer counters.deinit();
+    const rules =
+        \\.{ .retry_num = 1, .retry_codes = .{502}, .timeout_ms = 1000, .parent_selection = .consistent_hash,
+        \\   .rules = .{
+        \\       .{ .name = "plain", .from = "http://a", .to = .{.{ .url = "http://p" }} },
+        \\       .{ .name = "big", .from = "http://b", .cache_name = "vod", .slice = true, .to = .{.{ .url = "http://p" }} },
+        \\   } }
+    ;
+    const sources: Live.Sources = .{ .cfg_path = "burrow.zon", .cfg_bytes = ".{}", .remap_bytes = rules };
+    const names = [_][]const u8{ "", "vod" };
+    // "vod" has a disk tier: loaded. Then not: refused. Control: not
+    // checked (`disk_caches` null), loaded.
+    for ([_]?[]const []const u8{ &.{"vod"}, &.{""}, null }, [_]bool{ true, false, true }) |disk_caches, ok| {
+        var s = sources;
+        s.disk_caches = disk_caches;
+        var diag: Live.Diagnostic = .{};
+        if (Live.loadFrom(std.testing.allocator, std.testing.io, s, &names, &counters, &diag)) |l| {
+            l.release();
+            try std.testing.expect(ok);
+        } else |err| {
+            try std.testing.expect(!ok);
+            try std.testing.expectEqual(error.InvalidRules, err);
+            try std.testing.expectEqualStrings("rule big: slice needs a disk tier, and cache 'vod' has none", diag.message);
+        }
+    }
 }

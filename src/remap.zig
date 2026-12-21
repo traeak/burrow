@@ -50,6 +50,12 @@ pub const To = struct {
     header_timeout_ms: ?u32 = null,
 };
 
+/// A sliced object's block size unless a rule says (docs/slicing.md).
+pub const default_slice_bytes: u32 = 4 << 20;
+/// The smallest block size a rule may have: smaller, a large object would
+/// be millions of records.
+pub const min_slice_bytes: u32 = 64 * 1024;
+
 pub const Rule = struct {
     name: []const u8,
     from: []const u8,
@@ -94,6 +100,12 @@ pub const Rule = struct {
     /// waiting for it, instead of each asking the parent
     /// (`rfc.mayShareError`).
     share_errors: bool = false,
+    /// Responses longer than one block (`slice_bytes`) are kept as blocks
+    /// spread over the stores of the cache's disk tier (docs/slicing.md),
+    /// not whole; the cache must have one.
+    slice: bool = false,
+    /// A sliced object's block size: at least `min_slice_bytes`.
+    slice_bytes: u32 = default_slice_bytes,
     /// The rule's own rules file (burrow rules), run after the top-level
     /// one; null for none.
     rules_file: ?[]const u8 = null,
@@ -341,6 +353,8 @@ const RuleFile = struct {
     cache_name: ?[]const u8 = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
+    slice: ?bool = null,
+    slice_bytes: ?u32 = null,
     rules_file: ?[]const u8 = null,
     plugins: []const PluginRef = &.{},
 };
@@ -367,6 +381,8 @@ pub const RulesFile = struct {
     parent_selection: ?ParentSelection = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
+    slice: ?bool = null,
+    slice_bytes: ?u32 = null,
     rules_file: ?[]const u8 = null,
     plugins: []const PluginRef = &.{},
     stats: StatsFile = .{},
@@ -427,6 +443,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
         };
         if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
         const range_miss = jr.range_miss orelse j.range_miss orelse .full;
+        const slice_bytes = jr.slice_bytes orelse j.slice_bytes orelse default_slice_bytes;
+        if (slice_bytes < min_slice_bytes) return fail(diag, arena, "rule {s}: slice_bytes must be at least {d}", .{ jr.name, min_slice_bytes });
         const rule_timeout = jr.timeout_ms orelse j.timeout_ms;
         const rule_header_timeout = jr.header_timeout_ms orelse j.header_timeout_ms;
         const retry_num = jr.retry_num orelse j.retry_num orelse
@@ -474,6 +492,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
             .share_errors = jr.share_errors orelse j.share_errors orelse false,
+            .slice = jr.slice orelse j.slice orelse false,
+            .slice_bytes = slice_bytes,
             .rules_file = nonEmpty(jr.rules_file),
             .plugins = jr.plugins,
         };
@@ -1136,4 +1156,53 @@ test "range_miss: the rule's, else the top level's, else full" {
     defer rs.deinit(testing.allocator);
     try testing.expectEqual(RangeMiss.forward, rs.rules[0].range_miss);
     try testing.expectEqual(RangeMiss.full, rs.rules[1].range_miss);
+}
+
+test "slice and slice_bytes: the rule's, else the top level's, else off and 4 MiB; ZON and JSON" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const zon =
+        \\.{
+        \\    .retry_num = 1, .retry_codes = .{502}, .timeout_ms = 1000, .parent_selection = .consistent_hash,
+        \\    .slice_bytes = 1048576,
+        \\    .rules = .{
+        \\        .{ .name = "plain", .from = "http://a", .to = .{.{ .url = "http://p" }} },
+        \\        .{ .name = "sliced", .from = "http://b", .slice = true, .to = .{.{ .url = "http://p" }} },
+        \\        .{ .name = "own", .from = "http://c", .slice = true, .slice_bytes = 8388608, .to = .{.{ .url = "http://p" }} },
+        \\    },
+        \\}
+    ;
+    var rs = try parse(testing.allocator, a.allocator(), zon, &diag);
+    defer rs.deinit(testing.allocator);
+    try testing.expect(!rs.rules[0].slice);
+    try testing.expectEqual(@as(u32, 1 << 20), rs.rules[0].slice_bytes);
+    try testing.expect(rs.rules[1].slice);
+    try testing.expectEqual(@as(u32, 1 << 20), rs.rules[1].slice_bytes);
+    try testing.expectEqual(@as(u32, 8 << 20), rs.rules[2].slice_bytes);
+
+    const json =
+        \\{ "retry_num": 1, "retry_codes": [502], "timeout_ms": 1000, "parent_selection": "consistent_hash", "slice": true,
+        \\  "rules": [ { "from": "http://a", "to": [ { "url": "http://p" } ] },
+        \\             { "from": "http://b", "slice": false, "slice_bytes": 2097152, "to": [ { "url": "http://p" } ] } ] }
+    ;
+    var js = try parseAs(testing.allocator, a.allocator(), .json, json, &diag);
+    defer js.deinit(testing.allocator);
+    try testing.expect(js.rules[0].slice);
+    try testing.expectEqual(default_slice_bytes, js.rules[0].slice_bytes);
+    try testing.expect(!js.rules[1].slice);
+    try testing.expectEqual(@as(u32, 2 << 20), js.rules[1].slice_bytes);
+
+    // Too small a block, in either format.
+    const small_zon =
+        \\.{ .retry_num = 1, .retry_codes = .{502}, .timeout_ms = 1000, .parent_selection = .consistent_hash,
+        \\   .rules = .{.{ .from = "http://a", .slice = true, .slice_bytes = 4096, .to = .{.{ .url = "http://p" }} }} }
+    ;
+    try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(), small_zon, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message, "slice_bytes must be at least") != null);
+    const small_json =
+        \\{ "retry_num": 1, "retry_codes": [502], "timeout_ms": 1000, "parent_selection": "consistent_hash",
+        \\  "rules": [ { "from": "http://a", "slice_bytes": 0, "to": [ { "url": "http://p" } ] } ] }
+    ;
+    try testing.expectError(error.InvalidRules, parseAs(testing.allocator, a.allocator(), .json, small_json, &diag));
 }

@@ -127,7 +127,9 @@ index entry; the object lives while its first fragment does.
 A sliced object ([slicing.md](slicing.md)) is a `head` record, indexed
 as an object, whose body is its shape (complete length, block size, the
 representation's id), and its blocks: each a manifest under a key of
-its own made from the cache key, the id and the block's index.
+its own made from the cache key, the id and the block's index. A
+lookup that finds a head gives an object with no body, served from the
+blocks.
 
 The label says which cache the store is for (`-format-disk -cache NAME`;
 none, the default cache). The config's `.disk.name` may leave it to the

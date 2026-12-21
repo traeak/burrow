@@ -116,8 +116,8 @@ block   a manifest (step 7A) under the block's key, its body written as
   head's shape makes it (`Store.getBlock`); `Store.putBlock` refuses a
   block of the wrong length. A record that fails is a miss, refetched,
   never other bytes.
-- **Not an object:** a lookup that finds a head is a miss to the tier
-  until heads are served (step 2), never an empty body; a head has no
+- **Not an object:** a lookup that finds a head gives a sliced object,
+  with no body, never an empty body (`CacheObj.sliced`); a head has no
   body an update could freshen (a 304 writes the head again).
 
 ### Where blocks are kept: on disk only
@@ -241,6 +241,12 @@ sliced; it still applies to those that cannot be.
   block. A partial object is the normal state: the head stays while the
   parts that are watched stay. The head, read on every request for its
   object, is the record most often rewritten.
+  *As built (step 2): neither is written again yet.* A head read from
+  its store is not held for a rewrite, nor is a block (a manifest), so
+  a sliced object lives one lap of its stores' logs, then is fetched
+  whole and sliced again. Rewriting heads (a head job, not an object's)
+  and the blocks read comes with step 3, when one block can be fetched
+  alone.
 - **Crashes:** a head and its blocks are in different stores, each
   checkpointed on its own. After a crash a head can outlive some of its
   blocks (misses, fetched again) and blocks their head (unreachable,
@@ -288,18 +294,62 @@ shown failing. End-to-end checks run on both backends.
    of one key replace each other; crash runs with heads (seeds 41 to 46,
    racing checkpoints in two), every hit a head where the twin has one,
    its shape the newest (control, `replay_skip_heads`: they disagree).
-   In `disk_tier.zig`: a head is a miss, never an object (control,
-   `heads_as_objects`: its 24 bytes served as a body). Blocks are
+   In `disk_tier.zig`: a head is not read as an object (control,
+   `heads_as_objects`: its 24 bytes served as a body); since step 2 it is
+   read as a sliced object. Blocks are
    manifests, so the crash runs with objects in fragments cover their
    replay.
-2. **Slicing a full fetch.** `.slice` and `.slice_bytes` (ZON and JSON,
-   a test each; a sliced rule without a disk tier refused); a response
-   longer than one block writes its head and blocks as it streams; a
-   later GET and Range request are served from the blocks, the origin not
-   asked (control: `.slice = false`, the object streamed or fetched
-   again); one of one block or less kept whole (control: its record is
-   an object, not a head); blocks spread over the stores of a set
-   (control: one store holds them all).
+2. **Slicing a full fetch** (built). `.slice` and `.slice_bytes` (at
+   least 64 KiB) in a rule or at the top level, ZON and JSON
+   (`remap.zig`); a sliced rule on a cache without a disk tier refused
+   (`live.zig`, control: not checked, loaded). As built:
+   - **Writing:** a response sliced (above) is shared through a window,
+     as one too large to keep is, and cut into blocks as it arrives
+     (`DiskSet.Slicer`), each a 7B stream to its own store
+     (`DiskTier.beginBlock`), not limited by `max_streamed_bytes`.
+   - **The head last:** it is written once every block is filed (the
+     fill waits for them, up to 30 s, after its clients have it); a block
+     lost (a full queue, the fill failing or given up, as in 7B) means
+     no head. A key has one slicer at a time (`DiskTier.claimSlice`): a
+     second fill of it meanwhile is shared, not kept. A newer object of
+     the key, or a drop of it, cancels the claim, so no head is written
+     after an invalidation.
+   - **Serving:** a lookup that finds a head gives an object with no
+     body (`CacheObj.sliced`); before its head is sent, every block the
+     answer needs is looked for in its store's index and the first
+     fragment sent is read and checked. A block missing drops the head:
+     a miss, fetched whole and sliced again (until step 3 fetches the
+     missing blocks alone). One gone after the head was sent cuts the
+     response short, and drops the head. A 304 writes the head again,
+     with its new fields, over the same blocks.
+   - **Not yet:** a first request with Range (handled as before), a
+     revalidation's 200 (sliced only if it can be shared), heads in
+     memory (read from the store at every hit), read-ahead of the next
+     block. A rule that stops slicing still serves the heads it has.
+   - **Stats:** per store `heads_written`, `sliced_hits`, `blocks`,
+     `blocks_written`, `blocks_lost`, `block_reads`,
+     `blocks_missing`.
+
+   Tests: in `disk_set.zig`, a sliced object read back through its head
+   and blocks, after a restart too, its blocks on every store (control,
+   `blocks_with_head`: all on the head's); no head after a drop while
+   the blocks are written (control, `no_stream_cancel`: written); one
+   slicer a key (control, `no_slice_claims`: a second begins), and none
+   whole if a byte is short. In `disk_tier.zig`:
+   a head is read as a sliced object (control, `heads_as_objects`); a
+   head kept or freshened is written as a head, never rewritten as a hit
+   or promoted to memory (control, `heads_queued_as_objects`: written as
+   an empty object). `tools/check-slice.sh`, both backends: a GET, a
+   Range across blocks and a variant (Vary) served from the blocks,
+   after a restart too, the origin asked once (control: `.slice =
+   false`, asked every time); a stale one revalidated with a 304, served
+   from its blocks and its head written again, after a restart too
+   (control, `BURROW_TEST_FRESHEN_UNSLICED`: the answers wrong); one block or less kept whole (control,
+   `BURROW_TEST_SLICE_SMALL`: a head written); 49 blocks spread over
+   three stores (control, `BURROW_TEST_BLOCKS_WITH_HEAD`: all on one);
+   a store with blocks left out at start: a miss, fetched whole, never
+   cut short (control, `BURROW_TEST_NO_FIRST_READ`: cut short); a sliced
+   rule without a disk tier refuses to start.
 3. **Missing blocks.** Runs with Range and If-Range; a first request
    with Range stores only its run (control: `range_miss` behaviour, the
    whole object or nothing); a block damaged or missing is fetched alone
