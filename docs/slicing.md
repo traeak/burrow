@@ -452,5 +452,56 @@ shown failing. End-to-end checks run on both backends.
    failing parent, the whole an error and never cut short, a stored range
    served stale with the parent asked once (control,
    `BURROW_TEST_STALE_UNCHECKED`: cut short).
-5. **Measurements:** a sequential read from 1, 2 and 3 devices; random
-   ranges; index size; CPU a byte against a streamed object.
+5. **Measurements** (measured 2026-12-21, `tools/bench-slice.sh` on strix:
+   a ReleaseFast build of c53a3ca; three 8 GiB loop devices with
+   direct I/O, all on one NVMe; burrow on 4 CPUs (2 cores), the origin
+   on 2 and the clients on 4, a physical core at a time; 4 objects of 1
+   GiB in 4 MiB blocks; medians of 5 rounds, the cases interleaved).
+   "Whole" is the same objects not sliced, streamed in fragments to one
+   store (`max_streamed_bytes`). Cold reads had the devices' page cache
+   dropped first (`tools/drop-cache.py`, `posix_fadvise`, no root; a run
+   fails unless `Buffers` fell under 1 GiB). Every run passed its gates:
+   every block (or object) written, none lost; while measuring the origin
+   not asked, no block missing, nothing rewritten.
+
+   | case | seq MB/s cold | CPU s/GiB cold (min-max) | 4 clients MB/s cold | seq MB/s warm | CPU s/GiB warm | 256 KiB ranges p50 / p99 ms, cold | the same, warm | index entries |
+   |---|---|---|---|---|---|---|---|---|
+   | whole, 1 store | 3437 | 0.268 (0.265-0.275) | 4648 | 5117 | 0.198 | 2.75 / 5.62 | 0.57 / 2.61 | 4 |
+   | sliced, 1 store | 3051 | 0.287 (0.282-0.292) | 4196 | 4996 | 0.203 | 2.87 / 6.01 | 0.59 / 2.90 | 1028 |
+   | sliced, 2 stores | 3048 | 0.295 (0.282-0.302) | 4038 | 5082 | 0.198 | 3.05 / 6.41 | 0.55 / 3.43 | 1028 |
+   | sliced, 3 stores | 3095 | 0.287 (0.280-0.287) | 3970 | 5123 | 0.193 | 3.21 / 6.73 | 0.57 / 3.00 | 1028 |
+
+   - **Spreading:** blocks spread evenly (3 stores: 1672, 1525 and 1535
+     block reads in a round). On one NVMe that cannot add bandwidth, and
+     it did not: these figures say what spreading costs burrow, not what
+     separate drives give. That needs a machine with several.
+   - **Sequential, cold:** sliced is about 10% slower than whole with
+     one client (no round overlaps), and 10 to 15% with four. Likely
+     cause, not confirmed: each block's manifest is read from the store
+     before its first fragment, a small synchronous read every 4 MiB that
+     a whole object does once; the read-ahead of the next block (not
+     built) would hide it.
+   - **Warm:** level (about 5 GB/s, the client and loopback the limit),
+     so the path itself costs about the same.
+   - **CPU per byte:** sliced 7 to 10% more cold, the rounds' ranges
+     apart (0.280 at least, against 0.275 at most); level warm. burrow's
+     user and system time only: the loop devices' I/O runs in kernel
+     threads, not charged to it.
+   - **Random ranges:** warm, level (p50 0.55 to 0.59 ms): the client and
+     path cost the same. Cold, p50 rises with every store added (2.75
+     whole, 2.87, 3.05, 3.21 ms), in every round, and p99 with it (5.62
+     to 6.73 ms): the device's share. Why more stores on one device cost
+     more is not known.
+   - **Index:** a sliced object is 1 entry for its head plus 1 a block:
+     257 for 1 GiB in 4 MiB blocks, measured, against 1 for a whole one.
+     The table's memory is set when a store is formatted (15 B for each
+     entry it can hold, `-avg-object`), so slicing uses slots, not
+     memory: a 14 TB store filled only with sliced objects holds about
+     3.3 M block entries, 1.6% of the 214 M slots the default
+     `-avg-object` (64 KiB) gives it.
+   - **Filling:** with the default `queue_bytes` (64 MiB, half of it for
+     streams), a sliced fill at 400 MB/s into one store lost 19 of 1024
+     blocks; whole objects filled at the same rate lost none. Why is not
+     measured. The bench paces its fill to 400 MB/s with a 512 MiB queue.
+     A lost block is fetched as a run when asked for (step 3).
+   - **Not measured here:** separate devices.
