@@ -9,7 +9,7 @@ video is then cached in the parts that are asked for, read from several
 devices at once, and fetched from the parent only where it is missing.
 
 This draft succeeds [blocks.md](blocks.md) (2026-12-09), whose design it
-keeps (a head record and block records, generations, placement over the
+keeps (a head record and block records, representation ids, placement over the
 stores, filling in runs with `If-Range`). Decided 2026-12-20, and
 different from that draft:
 
@@ -71,39 +71,54 @@ one is refused when the rules load.
 
 ## Records
 
-A sliced object is a **head** and its **blocks**, records of the store
-format beside `object`, `update`, `fragment`, `manifest` and
-`tombstone`:
+A sliced object is a **head** and its **blocks** (built, step 1):
 
 ```
-head    key:  the cache key (rule.cacheKey; a variant's key with Vary)
-        meta: the stored fields, as an object's, and the complete
-              length (u64), block size (u32) and generation (u64)
-        body: none
-block   key:  the cache key, the generation and the block's index
-        body: the block's bytes, written as 1 MiB fragments under a
-              manifest (step 7A); every block is a whole block long
-              but the last
+head    a record of its own kind (`head`), indexed as an object is:
+        key:  the cache key (rule.cacheKey; a variant's key with Vary)
+        meta: the stored fields, as an object's
+        body: its shape (`SliceInfo`, 24 bytes, under the body CRC): the
+              complete length (u64), the block size (u32) and the
+              representation's id (u64)
+block   a manifest (step 7A) under the block's key, its body written as
+        1 MiB fragments before it; every block is a whole block long
+        but the last
+        key:  0x01, the cache key, 0x00, the id (16 hex digits), "/",
+              the block's index (`format.blockKey`)
+        meta: none of its own (`Store.block_meta`): the head's are the
+              object's
 ```
 
-- **Generation:** a random 64-bit id chosen when a head is first written
-  for a representation (a validator). Every block's key carries it, so
-  blocks of two representations are never combined: a new
-  representation gets a new head and generation, and the old blocks
-  are unreachable and age out with the ring. This is also how an
-  invalidation reaches the blocks: it drops the head (below).
+- **The representation's id:** a random 64-bit number chosen when a head
+  is first written for a representation (a validator); the tier picks
+  it, the store is given it. Every block's key carries it, so blocks of
+  two representations are never combined: a new representation gets a
+  new head and id, and the old blocks are unreachable and age out with
+  the ring. This is also how an invalidation reaches the blocks: it
+  drops the head (below). (blocks.md called it the generation; in the
+  code that word is the disk set's.)
+- **A block key** starts with a byte no cache key starts with (they
+  start with the method), and ends with the id and index, fixed in
+  place: no cache key, and no other block's key, is equal to it.
 - **A block in fragments** keeps reads as they are for streamed objects:
   each 1 MiB fragment is read whole and its CRC checked before any of it
   is sent, so a request holds a 1 MiB buffer, not 4 MiB. A block's
   index entry is its manifest's: one entry a block. The writer path is
   7B's `Stream`, one a block.
 - **Index:** a head under the key's hash, as an object (a key has a head
-  or an object, never both: filing one drops the other); a block under
-  the hash of (key, generation, index). At 4 MiB a block, a 14 TB store
-  holds about 3.3 M blocks.
-- **Checks:** a block read checks what any record read does (store id,
-  seq, CRCs, the write limit after each read) and its key's generation
-  and index. A block that fails is a miss, refetched, never other bytes.
+  or an object, the newest: filing one replaces the other); a block
+  under its block key's. At 4 MiB a block, a 14 TB store holds about
+  3.3 M blocks.
+- **Checks:** a head's shape is read whole and checked by its CRC, and a
+  block size of 0 is damage. A block read checks what any manifest read
+  does (store id, seq, CRCs, the write limit after each read, the key
+  string, so the id and the index), and its length against what the
+  head's shape makes it (`Store.getBlock`); `Store.putBlock` refuses a
+  block of the wrong length. A record that fails is a miss, refetched,
+  never other bytes.
+- **Not an object:** a lookup that finds a head is a miss to the tier
+  until heads are served (step 2), never an empty body; a head has no
+  body an update could freshen (a 304 writes the head again).
 
 ### Where blocks are kept: on disk only
 
@@ -179,7 +194,7 @@ blocks a client needs is one request to the parent, with
 - **200:** the parent ignored Range, or the representation changed. With
   the head's validator it is read from the run's start and used as a
   206 would be. With another, it is a new representation: a new head and
-  generation, and a client response already begun is cut short (closed,
+  id, and a client response already begun is cut short (closed,
   never mixed), as a shared response that falls behind is now.
 - **Anything else** fails like a parent failure (retries as now).
 
@@ -208,7 +223,7 @@ sliced; it still applies to those that cannot be.
   block-aligned Range, and `If-None-Match` or `If-Modified-Since` from
   the head (RFC 9111 §4.3.1). A 304 freshens the head (an `update`, as
   now; RFC 9111 §4.3.4); the blocks are untouched. A 206 or 200 with
-  another validator is a new representation: a new head and generation.
+  another validator is a new representation: a new head and id.
 - **Revalidation rules** ([revalidate.md](revalidate.md)) act when a
   lookup finds an entry: for a sliced object, the head. The blocks
   follow it.
@@ -260,10 +275,23 @@ store (`disk_stores`): blocks held, to show the spread.
 Each check has its control: the same check run with the behaviour off,
 shown failing. End-to-end checks run on both backends.
 
-1. **Head and block records.** The two kinds, generations, index keys,
-   replay and checkpoints, the block checks. Checked with the store's
-   crash tests, extended to heads and blocks (control: replay skipping
-   heads, the twins disagree).
+1. **Head and block records** (built). The `head` kind, block keys,
+   `Store.putHead`, `putBlock` and `getBlock`, replay. Tests in
+   `disk/store.zig` and `disk/format.zig`, each with its control: a head
+   and its blocks read back after a clean restart and after a crash
+   (control, `replay_skip_heads`: the head is gone); a block of an older
+   representation is a miss under a new head (control,
+   `block_key_without_id`: it passes for the new one's); a block of the
+   wrong length is refused when written and a miss when read (control,
+   `skip_block_length_check`: served); a head whose shape fails its CRC
+   is a miss (control, `skip_header_check`: taken); a head and an object
+   of one key replace each other; crash runs with heads (seeds 41 to 46,
+   racing checkpoints in two), every hit a head where the twin has one,
+   its shape the newest (control, `replay_skip_heads`: they disagree).
+   In `disk_tier.zig`: a head is a miss, never an object (control,
+   `heads_as_objects`: its 24 bytes served as a body). Blocks are
+   manifests, so the crash runs with objects in fragments cover their
+   replay.
 2. **Slicing a full fetch.** `.slice` and `.slice_bytes` (ZON and JSON,
    a test each; a sliced rule without a disk tier refused); a response
    longer than one block writes its head and blocks as it streams; a
@@ -276,7 +304,7 @@ shown failing. End-to-end checks run on both backends.
    with Range stores only its run (control: `range_miss` behaviour, the
    whole object or nothing); a block damaged or missing is fetched alone
    (control: the whole object fetched); a changed representation (a new
-   generation; a client cut short, never mixed).
+   id; a client cut short, never mixed).
 4. **Revalidation** of heads with Range; a revalidation rule and an
    unsafe request reach the blocks through the head (control: the old
    blocks served).

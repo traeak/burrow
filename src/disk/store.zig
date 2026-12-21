@@ -16,6 +16,7 @@ const Meta = @import("meta.zig").Meta;
 
 const block = format.block;
 const Header = format.Header;
+pub const SliceInfo = format.SliceInfo;
 const table_mod = @import("table.zig");
 const Table = table_mod.Table;
 const Superblock = format.Superblock;
@@ -371,6 +372,15 @@ pub const Hooks = struct {
     no_stream_lap_check: bool = false,
     /// Replay passes over manifests (a negative control).
     replay_skip_manifests: bool = false,
+    /// Replay passes over heads (a negative control, docs/slicing.md).
+    replay_skip_heads: bool = false,
+    /// A block's key leaves out its representation's id (a negative
+    /// control: a block of an older representation passes for the new
+    /// one's).
+    block_key_without_id: bool = false,
+    /// A block read is not checked against the length its head gives it
+    /// (a negative control).
+    skip_block_length_check: bool = false,
 
     /// Crash at `crash`, once, after passing it `crash_skip` times.
     crash: ?Crash = null,
@@ -808,13 +818,26 @@ pub const Store = struct {
     /// entry from this put: the flag is read under `lock`, which `remove`
     /// takes after setting it.
     pub fn putUnless(s: *Store, key: []const u8, meta: Meta, body: []const u8, cancel: ?*const std.atomic.Value(bool)) PutError!?u64 {
+        return s.putRecord(.object, key, meta, body, cancel);
+    }
+
+    /// Writes `key`'s head (docs/slicing.md): its metadata and `info`,
+    /// replacing any older record of the key, object or head. Filed as
+    /// `putUnless` files. The blocks are written apart (`putBlock`).
+    pub fn putHead(s: *Store, key: []const u8, meta: Meta, info: SliceInfo, cancel: ?*const std.atomic.Value(bool)) PutError!?u64 {
+        var b: [SliceInfo.len_bytes]u8 = undefined;
+        info.encode(&b);
+        return s.putRecord(.head, key, meta, &b, cancel);
+    }
+
+    fn putRecord(s: *Store, kind: format.Kind, key: []const u8, meta: Meta, body: []const u8, cancel: ?*const std.atomic.Value(bool)) PutError!?u64 {
         const meta_bytes = try meta.encode(s.gpa);
         defer s.gpa.free(meta_bytes);
         s.write_lock.lockUncancelable(s.io);
         defer s.write_lock.unlock(s.io);
         if (s.table_passed) return error.TablePassed;
 
-        const probe: Header = .{ .kind = .object, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = body.len };
+        const probe: Header = .{ .kind = kind, .store_id = s.sb.store_id, .seq = 0, .key_len = @intCast(key.len), .meta_len = @intCast(meta_bytes.len), .body_len = body.len };
         const n = probe.recordLen();
         // Half a lap at most: a record must leave room for others.
         if (n > s.sb.logLen() / 2 or probe.prefixLen() > max_prefix) return error.TooLarge;
@@ -909,6 +932,39 @@ pub const Store = struct {
         if (!try s.fileUpdate(keyHash(key), seq, n, frags[0].seq, body_pos, cancel)) return null;
         return pos;
     }
+
+    pub const PutBlockError = PutError || error{WrongLength};
+
+    /// Writes the manifest of `st` as block `index` of the sliced object
+    /// `key`, whose head has `info` (docs/slicing.md): under its block
+    /// key, as `putManifest` writes. `WrongLength` (nothing written) if
+    /// `st` is not as long as `info` makes that block.
+    pub fn putBlock(s: *Store, key: []const u8, info: SliceInfo, index: u64, st: *const Stream, cancel: ?*const std.atomic.Value(bool)) PutBlockError!?u64 {
+        if (st.total != info.blockLen(index) or st.total == 0) return error.WrongLength;
+        const bk = try s.blockKey(key, info, index);
+        defer s.gpa.free(bk);
+        return s.putManifest(bk, block_meta, st, cancel);
+    }
+
+    /// Block `index` of the sliced object `key`, whose head has `info`, or
+    /// null: not stored, overwritten, or found damaged (then dropped). A
+    /// block must be a manifest as long as `info` makes it.
+    pub fn getBlock(s: *Store, arena: std.mem.Allocator, key: []const u8, info: SliceInfo, index: u64) GetError!?Found {
+        const bk = try s.blockKey(key, info, index);
+        defer s.gpa.free(bk);
+        const f = try s.get(arena, bk) orelse return null;
+        if (f.frags.len == 0 or f.head != null) return s.damaged(f.hash, f.pos);
+        if (f.body_len != info.blockLen(index) and !s.hooks.skip_block_length_check) return s.damaged(f.hash, f.pos);
+        return f;
+    }
+
+    fn blockKey(s: *const Store, key: []const u8, info: SliceInfo, index: u64) ![]u8 {
+        return format.blockKey(s.gpa, key, if (s.hooks.block_key_without_id) 0 else info.id, index);
+    }
+
+    /// The metadata a block is written with: it has none of its own (its
+    /// head's are the object's).
+    pub const block_meta: Meta = .{ .code = 0, .origin_code = 0, .storable = true, .request_time = 0, .response_time = 0, .proxy = "", .req_fields = &.{}, .resp_fields = &.{} };
 
     /// Drops every entry `owns` says is not the store's (all of them with
     /// `owns` null): only in memory, until the next checkpoint. Returns
@@ -1707,7 +1763,7 @@ pub const Store = struct {
                 // or a manifest (its body the fragments' list), filed if
                 // its first fragment is still live, as the writer filed it.
                 // A manifest's fragments are not read: a read checks them.
-                .object, .fragment, .manifest => {
+                .object, .head, .fragment, .manifest => {
                     const body = try s.gpa.alloc(u8, @intCast(hd.body_len));
                     defer s.gpa.free(body);
                     if (try s.file.readPositionalAll(s.io, body, h + prefix_len) != body.len) break .{ .why = .bad_body, .reach = n };
@@ -1716,6 +1772,10 @@ pub const Store = struct {
                     const hash = keyHash(prefix[format.header_len..][0..hd.key_len]);
                     switch (hd.kind) {
                         .object => _ = try s.fileRecord(hash, hd.seq, n, null),
+                        .head => {
+                            const skip: std.atomic.Value(bool) = .init(s.hooks.replay_skip_heads);
+                            _ = try s.fileRecord(hash, hd.seq, n, &skip);
+                        },
                         .fragment => _ = try s.fileUpdate(0, hd.seq, n, 0, null, null),
                         else => {
                             const pos = s.headPos();
@@ -1838,6 +1898,9 @@ pub const Store = struct {
         /// order (`body_off` and `body_crc` unused; `body_len` is the
         /// object's). Empty for one record's body.
         frags: []const Frag = &.{},
+        /// A head's (docs/slicing.md): the sliced object's shape. Its body
+        /// (`body_off`, `body_len`) is this, encoded. Null for an object.
+        head: ?SliceInfo = null,
     };
 
     pub const GetError = error{OutOfMemory} || Io.File.ReadPositionalError;
@@ -1889,7 +1952,7 @@ pub const Store = struct {
             }
             if (@as(u16, @truncate(h.seq)) != e.seq or table_mod.roundLen(h.recordLen()) != e.len) return s.damaged(hash, pos);
             switch (h.kind) {
-                .object => {},
+                .object, .head => {},
                 // The body is the older record: checking it checks both.
                 .update => body_pos = s.bodyPos(pos, e.off, h) orelse return s.damaged(hash, pos),
                 // The first fragment is the oldest: while it is live, so
@@ -1900,6 +1963,24 @@ pub const Store = struct {
         } else if (h.kind == .update or h.kind == .manifest) body_pos = s.bodyPos(pos, e.off, h) orelse pos;
         if (!s.stillValid(body_pos)) return null;
         var frags: []const Frag = &.{};
+        var head: ?SliceInfo = null;
+        if (h.kind == .head) {
+            // Its body, the object's shape: read whole, and checked.
+            const need = h.prefixLen() + h.body_len;
+            if (h.body_len != SliceInfo.len_bytes or reach < need) return s.damaged(hash, pos);
+            if (got < need) {
+                buf = try arena.alloc(u8, @intCast(need));
+                got = try s.file.readPositionalAll(s.io, buf, e.off);
+                if (!s.stillValid(pos)) return null;
+                if (got < need) return s.damaged(hash, pos);
+                if (!std.meta.eql(s.checkPrefix(buf[0..got]) catch return s.damaged(hash, pos), h)) return s.damaged(hash, pos);
+            }
+            const b = buf[h.prefixLen()..][0..SliceInfo.len_bytes];
+            if (!s.hooks.skip_header_check and format.Crc.hash(b) != h.body_crc) return s.damaged(hash, pos);
+            const info = SliceInfo.decode(b);
+            if (info.block_bytes == 0) return s.damaged(hash, pos);
+            head = info;
+        }
         if (h.kind == .manifest) {
             // The fragments' list: the manifest's body, read whole.
             const need = h.prefixLen() + h.body_len;
@@ -1943,6 +2024,7 @@ pub const Store = struct {
             .body_off = if (h.kind == .update) h.body_at else e.off + h.prefixLen(),
             .body_len = h.body_len,
             .body_crc = h.body_crc,
+            .head = head,
         };
     }
 
@@ -2600,6 +2682,168 @@ test "an object in fragments, its first ones before the checkpoint's head, is re
         defer if (got) |g| gpa.free(g);
         try testing.expectEqual(control, got == null);
         if (got) |g| try testing.expectEqualSlices(u8, &body, g);
+    }
+}
+
+
+/// Writes `body` as block `index` of `key`, in fragments of `piece` bytes.
+fn putBlockOf(s: *Store, key: []const u8, info: SliceInfo, index: u64, body: []const u8, piece: usize) !?u64 {
+    var st: Stream = .{};
+    defer st.deinit(testing.allocator);
+    var at: usize = 0;
+    while (at < body.len) : (at += piece) try s.putFragment(&st, body[at..@min(body.len, at + piece)]);
+    return s.putBlock(key, info, index, &st, null);
+}
+
+fn readBlock(s: *Store, key: []const u8, info: SliceInfo, index: u64) !?[]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const f = try s.getBlock(arena_state.allocator(), key, info, index) orelse return null;
+    var r = s.bodyReader(f);
+    return try readAll(testing.allocator, &r);
+}
+
+fn headOf(s: *Store, key: []const u8) !?SliceInfo {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const f = try s.get(arena_state.allocator(), key) orelse return null;
+    return f.head;
+}
+
+/// A sliced object written (a head and its 3 blocks, the last short), then
+/// read back after a reopen: clean, or after a crash with `hooks`.
+fn slicedRoundTrip(crash: bool, hooks: Hooks) !struct { head: ?SliceInfo, blocks: usize } {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try formatStore(testing.io, tmp.dir, "s", 4 << 20, .{ .avg_object_bytes = 4096 });
+    const key = "GET http://a/big";
+    const info: SliceInfo = .{ .length = 2 * 40000 + 1234, .block_bytes = 40000, .id = 0x1234_5678_9abc_def0 };
+    var bodies: [3][]u8 = undefined;
+    for (&bodies, 0..) |*b, i| {
+        b.* = try gpa.alloc(u8, @intCast(info.blockLen(i)));
+        @memset(b.*, @intCast(i + 1));
+    }
+    defer for (bodies) |b| gpa.free(b);
+    {
+        var s = try Store.open(gpa, testing.io, tmp.dir, "s", .{});
+        defer s.close();
+        // A clean restart checkpoints first; a crash replays what was
+        // written since the open's checkpoint.
+        defer if (!crash) s.checkpoint() catch {};
+        _ = try s.put("GET http://a/other", testMeta(200), "x");
+        _ = (try s.putHead(key, testMeta(200), info, null)).?;
+        for (bodies, 0..) |b, i| _ = (try putBlockOf(&s, key, info, i, b, 16 * 1024)).?;
+        try testing.expectEqual(info, (try headOf(&s, key)).?);
+    }
+    var s = try Store.open(gpa, testing.io, tmp.dir, "s", .{ .hooks = hooks });
+    defer s.close();
+    var found: usize = 0;
+    for (bodies, 0..) |b, i| if (try readBlock(&s, key, info, i)) |got| {
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u8, b, got);
+        found += 1;
+    };
+    return .{ .head = try headOf(&s, key), .blocks = found };
+}
+
+test "a sliced object's head and blocks read back after a clean restart and after a crash" {
+    const info: SliceInfo = .{ .length = 2 * 40000 + 1234, .block_bytes = 40000, .id = 0x1234_5678_9abc_def0 };
+    for ([_]bool{ false, true }) |crash| {
+        const r = try slicedRoundTrip(crash, .{});
+        try testing.expectEqual(info, r.head.?);
+        try testing.expectEqual(3, r.blocks);
+    }
+    // Control: replay passes over heads, and the head written since the
+    // last checkpoint is gone after the crash (the blocks, manifests, stay).
+    const c = try slicedRoundTrip(true, .{ .replay_skip_heads = true });
+    try testing.expectEqual(null, c.head);
+    try testing.expectEqual(3, c.blocks);
+}
+
+test "a head and an object of one key replace each other, and a head has no body to update" {
+    var t = try T.init(4 << 20, 4096);
+    defer t.deinit();
+    const s = &t.store;
+    const key = "GET http://a/k";
+    const info: SliceInfo = .{ .length = 100000, .block_bytes = 40000, .id = 7 };
+    _ = try s.put(key, testMeta(200), "whole");
+    try testing.expectEqual(null, try headOf(s, key));
+    _ = (try s.putHead(key, testMeta(203), info, null)).?;
+    try testing.expectEqual(info, (try headOf(s, key)).?);
+    // An update needs a body of the key's: a head has none to give.
+    try testing.expectEqual(null, try s.refOf(key, s.lookup(key).?));
+    _ = try s.put(key, testMeta(200), "whole again");
+    try testing.expectEqual(null, try headOf(s, key));
+    const got = (try readStreamed(s, key)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("whole again", got);
+}
+
+test "a block of an older representation is a miss under a new head" {
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        const s = &t.store;
+        s.hooks.block_key_without_id = control;
+        const key = "GET http://a/k";
+        const old: SliceInfo = .{ .length = 50000, .block_bytes = 40000, .id = 1 };
+        const new: SliceInfo = .{ .length = 50000, .block_bytes = 40000, .id = 2 };
+        _ = (try s.putHead(key, testMeta(200), old, null)).?;
+        _ = (try putBlockOf(s, key, old, 0, &@as([40000]u8, @splat('o')), 16 * 1024)).?;
+        _ = (try s.putHead(key, testMeta(200), new, null)).?;
+        const got = try readBlock(s, key, new, 0);
+        defer if (got) |g| testing.allocator.free(g);
+        // Control: with no id in the key, the old block passes for the new.
+        try testing.expectEqual(control, got != null);
+    }
+}
+
+test "a block is checked against the length its head gives it" {
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        const s = &t.store;
+        s.hooks.skip_block_length_check = control;
+        const key = "GET http://a/k";
+        const info: SliceInfo = .{ .length = 50000, .block_bytes = 40000, .id = 9 };
+        // Refused when written: block 0 is 40000 bytes, block 1 10000.
+        var st: Stream = .{};
+        defer st.deinit(testing.allocator);
+        try s.putFragment(&st, &@as([30000]u8, @splat('a')));
+        try testing.expectError(error.WrongLength, s.putBlock(key, info, 0, &st, null));
+        try testing.expectError(error.WrongLength, s.putBlock(key, info, 1, &st, null));
+        try testing.expectError(error.WrongLength, s.putBlock(key, info, 2, &st, null));
+        // Written under the block's key all the same (a head since changed,
+        // say): a miss, counted damaged.
+        const bk = try format.blockKey(testing.allocator, key, info.id, 1);
+        defer testing.allocator.free(bk);
+        _ = (try s.putManifest(bk, Store.block_meta, &st, null)).?;
+        const got = try readBlock(s, key, info, 1);
+        defer if (got) |g| testing.allocator.free(g);
+        // Control: the length unchecked, the wrong block is served.
+        try testing.expectEqual(control, got != null);
+        try testing.expectEqual(@as(u64, @intFromBool(!control)), s.corrupt.load(.monotonic));
+    }
+}
+
+test "a head whose shape fails its CRC is a miss" {
+    for ([_]bool{ false, true }) |control| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        const s = &t.store;
+        s.hooks.skip_header_check = control;
+        const key = "GET http://a/k";
+        _ = (try s.putHead(key, testMeta(200), .{ .length = 50000, .block_bytes = 40000, .id = 9 }, null)).?;
+        const e = s.lookup(key).?;
+        // One byte of the head's body (its length), changed on disk.
+        const at = e.off + format.header_len + key.len + testMeta(200).encodedLen();
+        var b: [1]u8 = undefined;
+        _ = try s.file.readPositionalAll(s.io, &b, at);
+        b[0] ^= 0xff;
+        try s.file.writePositionalAll(s.io, &b, at);
+        // Control: unchecked, the damaged shape is taken.
+        try testing.expectEqual(control, try headOf(s, key) != null);
     }
 }
 
@@ -3350,6 +3594,9 @@ const CrashRun = struct {
     /// Per hundred stores: objects in fragments instead (docs/index-size.md,
     /// step 7A), a fragment an operation, others between them.
     stream_pct: u32 = 0,
+    /// Per hundred stores: heads instead (docs/slicing.md), each with a
+    /// shape of its own.
+    head_pct: u32 = 0,
     /// Opens crash too, at random, in their mark or their checkpoint.
     open_crashes: bool = false,
 };
@@ -3376,6 +3623,8 @@ const Outcome = struct {
     /// (a crash between their fragments, or too long for the log).
     streams_done: usize = 0,
     streams_lost: usize = 0,
+    /// Heads written on both.
+    heads: usize = 0,
 };
 
 /// The state of a crash run, and one random operation on both stores.
@@ -3387,6 +3636,10 @@ const RunState = struct {
     latest: [keys_in_run]?[]u8 = @splat(null),
     /// Each key's newest status code: an update changes it, not the body.
     codes: [keys_in_run]u16 = @splat(200),
+    /// Whether each key's newest record is a head (`latest` its shape,
+    /// encoded).
+    is_head: [keys_in_run]bool = @splat(false),
+    heads: usize = 0,
     updates: usize = 0,
     tombstones: usize = 0,
     /// Within a checkpoint's copy (`between`).
@@ -3460,6 +3713,7 @@ const RunState = struct {
         if (rs.latest[x.k]) |old| gpa.free(old);
         rs.latest[x.k] = x.body;
         rs.codes[x.k] = 200;
+        rs.is_head[x.k] = false;
         x.body = &.{};
         x.s.deinit(gpa);
         x.t.deinit(gpa);
@@ -3486,6 +3740,24 @@ const RunState = struct {
             rs.stream = .{ .k = k, .body = b, .piece = 4096 + rand.uintLessThan(usize, 48 * 1024) };
             return rs.streamStep();
         }
+        if (rand.uintLessThan(u32, 100) < run.head_pct) {
+            const info: SliceInfo = .{ .length = rand.int(u64), .block_bytes = 1 + rand.int(u32) / 2, .id = rand.int(u64) };
+            const b = try gpa.alloc(u8, SliceInfo.len_bytes);
+            info.encode(b[0..SliceInfo.len_bytes]);
+            if (s.putHead(key, testMeta(200), info, null)) |_| {
+                _ = try t.putHead(key, testMeta(200), info, null);
+                if (rs.latest[k]) |old| gpa.free(old);
+                rs.latest[k] = b;
+                rs.codes[k] = 200;
+                rs.is_head[k] = true;
+                rs.heads += 1;
+            } else |err| {
+                gpa.free(b);
+                if (err != error.Crashed) return err;
+                return true;
+            }
+            return false;
+        }
         const o = rand.uintLessThan(u32, 100);
         const update_pct = if (rs.racing_now) 50 else run.update_pct;
         if (update_pct + run.tombstone_pct <= o or rs.latest[k] == null) {
@@ -3496,6 +3768,7 @@ const RunState = struct {
                 if (rs.latest[k]) |old| gpa.free(old);
                 rs.latest[k] = b;
                 rs.codes[k] = 200;
+                rs.is_head[k] = false;
             } else |err| {
                 gpa.free(b);
                 if (err != error.Crashed) return err;
@@ -3525,6 +3798,7 @@ const RunState = struct {
                 _ = try t.putTombstone(key);
                 if (rs.latest[k]) |old| gpa.free(old);
                 rs.latest[k] = null;
+                rs.is_head[k] = false;
                 rs.tombstones += 1;
             } else |err| {
                 if (err != error.Crashed) return err;
@@ -3640,7 +3914,7 @@ fn crashRun(run: CrashRun) !Outcome {
             // keeps: the twin, which never made the write, pads too.
             if (crashed and o.head == o.sb.log_start and t.head != o.head and t.head != t.sb.log_end and
                 o.recovery.dropped_from == o.sb.log_start) try t.wrap();
-            if (!try agree(o, &t, &rs.latest, &rs.codes, &dropped, clean, if (run.racing) &out.lost else null)) {
+            if (!try agree(o, &t, &rs.latest, &rs.codes, &rs.is_head, &dropped, clean, if (run.racing) &out.lost else null)) {
                 out.agreed = false;
                 break;
             }
@@ -3654,6 +3928,7 @@ fn crashRun(run: CrashRun) !Outcome {
     out.race_updates = rs.race_updates;
     out.streams_done = rs.streams_done;
     out.streams_lost = rs.streams_lost;
+    out.heads = rs.heads;
     if (!out.agreed) return out;
     try testing.expect(10 <= crashes);
     if (0 < run.update_pct) try testing.expect(20 <= rs.updates);
@@ -3666,7 +3941,7 @@ fn crashRun(run: CrashRun) !Outcome {
 /// stopped, never on a clean restart, and with `lost` those a checkpoint
 /// raced, counted there), and every hit read back whole as the key's
 /// newest body, a miss only where the twin misses too.
-fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const [keys_in_run]u16, dropped: *std.AutoHashMapUnmanaged(KeyHash, u64), clean: bool, lost: ?*u64) !bool {
+fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const [keys_in_run]u16, is_head: *const [keys_in_run]bool, dropped: *std.AutoHashMapUnmanaged(KeyHash, u64), clean: bool, lost: ?*u64) !bool {
     const gpa = testing.allocator;
     // The end of the log is its start (recovery says the start).
     const t_head = if (t.head == t.sb.log_end) t.sb.log_start else t.head;
@@ -3719,6 +3994,8 @@ fn agree(s: *Store, t: *Store, latest: *const [keys_in_run]?[]u8, codes: *const 
             continue;
         };
         if (try t.get(arena, key) == null) return false;
+        // A head is a head on both, its shape (its body) the newest.
+        if ((sf.head != null) != is_head[k]) return false;
         var r = s.bodyReader(sf);
         const b = readAll(gpa, &r) catch return false;
         defer gpa.free(b);
@@ -3751,6 +4028,29 @@ test "crash runs with objects in fragments: every hit whole, a stream cut short 
     var failed = false;
     for ([_]u64{ 31, 32, 33, 34 }) |seed| {
         const c = try crashRun(.{ .seed = seed, .stream_pct = 20, .hooks = .{ .replay_skip_manifests = true } });
+        if (!c.agreed) failed = true;
+    }
+    try testing.expect(failed);
+}
+
+test "crash runs with heads: every hit a head where the twin has one, its shape the newest" {
+    var heads: usize = 0;
+    for ([_]u64{ 41, 42, 43, 44 }) |seed| {
+        const o = try crashRun(.{ .seed = seed, .head_pct = 20, .stream_pct = 10 });
+        try testing.expect(o.agreed);
+        heads += o.heads;
+    }
+    try testing.expect(200 <= heads);
+    for ([_]u64{ 45, 46 }) |seed| {
+        const o = try crashRun(.{ .seed = seed, .racing = true, .head_pct = 20 });
+        try testing.expect(o.agreed);
+        try testing.expect(o.lost <= o.race_updates);
+    }
+    // Negative control: replay passes over heads, and a head the twin has,
+    // written since the last checkpoint, is a miss.
+    var failed = false;
+    for ([_]u64{ 41, 42, 43, 44 }) |seed| {
+        const c = try crashRun(.{ .seed = seed, .head_pct = 20, .stream_pct = 10, .hooks = .{ .replay_skip_heads = true } });
         if (!c.agreed) failed = true;
     }
     try testing.expect(failed);

@@ -103,7 +103,7 @@ A record starts on a 4 KiB boundary:
 
 ```
 header   magic, version (2), kind (object | update | tombstone | pad |
-         fragment | manifest),
+         fragment | manifest | head),
          store id, seq (u64, +1 per record, never reused),
          key length, metadata length, body length,
          body reference (update only: the seq and offset of the record
@@ -123,6 +123,11 @@ An object written in pieces (docs/index-size.md, step 7A) is
 then a `manifest`: the key, the metadata, and as its body the
 fragments' list (offset, seq, length, CRC). Only the manifest has an
 index entry; the object lives while its first fragment does.
+
+A sliced object ([slicing.md](slicing.md)) is a `head` record, indexed
+as an object, whose body is its shape (complete length, block size, the
+representation's id), and its blocks: each a manifest under a key of
+its own made from the cache key, the id and the block's index.
 
 The label says which cache the store is for (`-format-disk -cache NAME`;
 none, the default cache). The config's `.disk.name` may leave it to the

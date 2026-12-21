@@ -394,8 +394,56 @@ pub const Kind = enum(u8) {
     /// `body_off` are its first fragment's (the oldest: the object lives
     /// as long as it does), and `body_at` is the object's length.
     manifest = 6,
+    /// A sliced object's head (docs/slicing.md): the key, the metadata,
+    /// and as its body its `SliceInfo`. Indexed as an object is: a key
+    /// has an object or a head, the newest. Its blocks are manifests
+    /// under `blockKey`s.
+    head = 7,
     _,
 };
+
+/// A sliced object's shape, a head's body: the representation's complete
+/// length, the block size, and the id of the representation (chosen when
+/// its head is first written), which every block's key carries: blocks
+/// of two representations are never combined (RFC 9111 §3.4).
+pub const SliceInfo = struct {
+    length: u64,
+    block_bytes: u32,
+    id: u64,
+
+    pub const len_bytes = 24;
+
+    pub fn encode(i: SliceInfo, out: *[len_bytes]u8) void {
+        @memset(out, 0);
+        put(u64, out, 0, i.length);
+        put(u32, out, 8, i.block_bytes);
+        put(u64, out, 16, i.id);
+    }
+
+    pub fn decode(b: *const [len_bytes]u8) SliceInfo {
+        return .{ .length = get(u64, b, 0), .block_bytes = get(u32, b, 8), .id = get(u64, b, 16) };
+    }
+
+    /// How many blocks the representation has.
+    pub fn blocks(i: SliceInfo) u64 {
+        if (i.block_bytes == 0) return 0;
+        return (i.length + i.block_bytes - 1) / i.block_bytes;
+    }
+
+    /// Block `index`'s length: a whole block but the last; 0 past the end.
+    pub fn blockLen(i: SliceInfo, index: u64) u64 {
+        if (i.blocks() <= index) return 0;
+        return @min(as.u64(i.block_bytes), i.length - index * i.block_bytes);
+    }
+};
+
+/// The key block `index` of the sliced object `key` (a cache key) is
+/// stored under. It starts with a byte no cache key starts with (they
+/// start with the method), and ends with the representation's id and the
+/// index, fixed in place: no cache key and no other block's key is equal.
+pub fn blockKey(gpa: std.mem.Allocator, key: []const u8, id: u64, index: u64) ![]u8 {
+    return std.fmt.allocPrint(gpa, "\x01{s}\x00{x:0>16}/{d}", .{ key, id, index });
+}
 
 /// A manifest's entry for one of its fragments: where the fragment's
 /// record is, its seq, and its body's length and CRC (which its own
@@ -685,4 +733,27 @@ test "an open's mark: the newer of two slots, one torn leaves the other, and onl
     try std.testing.expectEqual(OpenMark{}, OpenMark.read(&b, @splat(4)));
     b[@intCast(OpenMark.slots[@intCast(m.serial % 2)] + 40)] ^= 1;
     try std.testing.expectEqual(3, OpenMark.read(&b, id).gen);
+}
+
+test "a slice's blocks, and their keys: one for each representation and index, none a cache key" {
+    const info: SliceInfo = .{ .length = 2 * 4096 + 1, .block_bytes = 4096, .id = 0xab };
+    try std.testing.expectEqual(3, info.blocks());
+    try std.testing.expectEqual(4096, info.blockLen(0));
+    try std.testing.expectEqual(1, info.blockLen(2));
+    try std.testing.expectEqual(0, info.blockLen(3));
+    const even: SliceInfo = .{ .length = 2 * 4096, .block_bytes = 4096, .id = 1 };
+    try std.testing.expectEqual(2, even.blocks());
+    try std.testing.expectEqual(4096, even.blockLen(1));
+    var b: [SliceInfo.len_bytes]u8 = undefined;
+    info.encode(&b);
+    try std.testing.expectEqual(info, SliceInfo.decode(&b));
+    const gpa = std.testing.allocator;
+    const k = try blockKey(gpa, "GET:http://a/x", 0xab, 2);
+    defer gpa.free(k);
+    try std.testing.expectEqualStrings("\x01GET:http://a/x\x00" ++ "00000000000000ab/2", k);
+    const other_id = try blockKey(gpa, "GET:http://a/x", 0xac, 2);
+    defer gpa.free(other_id);
+    const other_index = try blockKey(gpa, "GET:http://a/x", 0xab, 12);
+    defer gpa.free(other_index);
+    try std.testing.expect(!std.mem.eql(u8, k, other_id) and !std.mem.eql(u8, k, other_index));
 }

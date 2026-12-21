@@ -120,6 +120,9 @@ pub const Options = struct {
     /// A negative control: a freshened object in fragments is dropped,
     /// not its manifest written again (`queueObject`).
     no_remanifest: bool = false,
+    /// A negative control: a head (docs/slicing.md) is read as if it were
+    /// an object, its shape for a body.
+    heads_as_objects: bool = false,
 };
 
 pub const Counters = struct {
@@ -935,6 +938,12 @@ pub const DiskTier = struct {
             _ = t.counters.misses.fetchAdd(1, .monotonic);
             return null;
         };
+        // A sliced object's head (docs/slicing.md) is not an object: until
+        // heads are served, a miss, never an empty body.
+        if (f.head != null and !t.opts.heads_as_objects) {
+            _ = t.counters.misses.fetchAdd(1, .monotonic);
+            return null;
+        }
         const m = f.meta;
         if (f.frags.len != 0) {
             // Not read whole into memory: sent from the store a fragment at
@@ -1461,6 +1470,23 @@ fn waitWritten(t: *DiskTier, n: u64) !void {
         try testing.io.sleep(.fromMilliseconds(5), .awake);
     }
     return error.NeverWritten;
+}
+
+test "a sliced object's head is a miss to the tier, never an object" {
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const t = try tt.open(.{ .checkpoint_interval_s = 0, .heads_as_objects = control });
+        defer t.stop();
+        const key = "GET:http://big/1";
+        const meta: disk.Meta = .{ .code = 200, .origin_code = 200, .storable = true, .request_time = 1, .response_time = 2, .proxy = "", .req_fields = &.{}, .resp_fields = &.{} };
+        _ = (try t.store.putHead(key, meta, .{ .length = 10 << 20, .block_bytes = 4 << 20, .id = 5 }, null)).?;
+        const hit = try t.find(key);
+        defer if (hit) |h| h.obj.release();
+        // Control: read as an object, its body the head's 24 bytes.
+        try testing.expectEqual(control, hit != null);
+        if (hit) |h| try testing.expectEqual(24, h.obj.body.len);
+    }
 }
 
 // docs/index-size.md, step 7B: objects written as they arrive.
