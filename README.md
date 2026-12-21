@@ -826,16 +826,25 @@ cache must have a disk tier, or burrow refuses the rules.
   Content-Length over one block and a strong validator, as a shared
   response needs (above). It is shared through a window while it
   arrives, and each block is written to its store as it completes. The
-  object's head (its fields, length and block size) is written once
-  every block is, under the object's key. A response of one block or
-  less is kept whole, as it would be without slicing.
-- **Hits:** a request finds the head, and checks that every block its
-  answer needs is in its store's index, then is answered from them,
+  object's head (its fields, length and block size) is written under the
+  object's key once no newcomer can join the fetch any more, or when it
+  ends. A response of one block or less is kept whole, as it would be
+  without slicing. A client that leaves mid-download lets the fetch
+  finish the block under way, then it stops.
+- **A first request with Range** (one range) asks the parent for the
+  blocks around it (up to four); a 206 of an object longer than one block
+  is kept as them and the head, and the rest of the object comes when it
+  is asked for. Anything else (a 200, a shorter object) goes on as in a
+  rule that does not slice.
+- **Hits:** a request finds the head and is answered from the blocks,
   ranges included, a 1 MiB fragment at a time, each checked before it is
-  sent. A block missing (its store left out, written over) makes the
-  hit a miss: the head is dropped, and the object fetched whole and
-  sliced again. Fetching only the missing blocks, and a first request
-  with Range, come in later steps.
+  sent. Missing blocks (their store left out, written over, not written
+  yet) are fetched from the parent, up to four at a time, with Range and
+  If-Range, and stored as they pass. If the parent has another
+  representation now, the head is dropped: the request is a miss, or, if
+  the response was begun, cut short, never mixed.
+- **Eviction:** a head or block read near eviction is written again, as
+  a whole object is.
 - **Memory:** heads and blocks stay on disk; a hit reads its head from
   its store.
 
@@ -1101,6 +1110,7 @@ one:
                 "fragmented_updates": 0, "heads_written": 0,
                 "sliced_hits": 0, "blocks": 0, "blocks_written": 0,
                 "blocks_lost": 0, "block_reads": 0, "blocks_missing": 0,
+                "runs_fetched": 0, "blocks_rewritten": 0,
                 "recovery": { "gen": 3, "replayed": 0, "replayed_bytes": 0,
                               "stop": "older_record", ... } },
       "disk_stores": [
@@ -1179,7 +1189,9 @@ requests are not counted.
   `written` too) and `sliced_hits` hits on them (in `hits` too),
   `blocks` blocks begun, `blocks_written` written whole (in `written`
   too), `blocks_lost` cut short or refused, `block_reads` read to be
-  sent and `blocks_missing` needed but not there, and
+  sent and `blocks_missing` needed but not there, `runs_fetched` runs of
+  missing blocks fetched from the parent and `blocks_rewritten` blocks
+  written again near eviction, and
   `recovery` what opening the store found. `objects` counts the index's
   entries, those already written over among them until they are cleared
   (within one pass over the store), so it can be more than the store

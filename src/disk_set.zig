@@ -676,6 +676,12 @@ pub const DiskSet = struct {
             return s.sw.whole();
         }
 
+        /// Bytes still to come of the block being fed: 0 between blocks.
+        pub fn blockLeft(s: *const Slicer) u64 {
+            if (s.in_block == 0) return 0;
+            return s.info.blockLen(s.index) - s.in_block;
+        }
+
         /// Queues `head` (its `sliced` this slicer's) under the key,
         /// unless a newer object of the key, or a drop, came meanwhile.
         pub fn keepHead(s: *Slicer, head: *CacheObj) bool {
@@ -724,6 +730,50 @@ pub const DiskSet = struct {
             sw.release();
             return null;
         }
+        return s;
+    }
+
+    /// A slicer for blocks `first` on of an object whose head is stored
+    /// (`info`, its id included): a run fetched to fill missing blocks
+    /// (docs/slicing.md, step 3). It claims nothing and writes no head;
+    /// fed from block `first`'s start, each block whole is written.
+    pub fn beginRun(set: *DiskSet, key: []const u8, info: format.SliceInfo, first: u64) ?*Slicer {
+        const s = set.slicerAt(key, info, first) orelse return null;
+        _ = set.of(key).counters.runs_fetched.fetchAdd(1, .monotonic);
+        return s;
+    }
+
+    /// A slicer for block `index` of `sl`, read from its store near
+    /// eviction (`blockDue`), to write it again (docs/slicing.md, step 3).
+    pub fn beginRewrite(set: *DiskSet, sl: *const disk_tier.Sliced, index: u64) ?*Slicer {
+        const s = set.slicerAt(sl.key, sl.info, index) orelse return null;
+        _ = set.of(sl.key).counters.blocks_rewritten.fetchAdd(1, .monotonic);
+        return s;
+    }
+
+    /// Whether block `index` of `sl`, read as `od` (`block`), is about to
+    /// be written over, and is to be written again as it is served: as a
+    /// hit near eviction is (`DiskTier.rewriteIfOld`).
+    pub fn blockDue(set: *const DiskSet, arena: std.mem.Allocator, sl: *const disk_tier.Sliced, index: u64, od: *const disk_tier.OnDisk) error{OutOfMemory}!bool {
+        _ = set;
+        const bk = try format.blockKey(arena, sl.key, sl.info.id, index);
+        return od.tier.blockDue(bk, od);
+    }
+
+    fn slicerAt(set: *DiskSet, key: []const u8, info: format.SliceInfo, first: u64) ?*Slicer {
+        const gpa = set.gpa;
+        const sw = gpa.create(disk_tier.SliceWrite) catch return null;
+        sw.* = .{ .gpa = gpa };
+        const s = gpa.create(Slicer) catch {
+            sw.release();
+            return null;
+        };
+        const own = gpa.dupe(u8, key) catch {
+            gpa.destroy(s);
+            sw.release();
+            return null;
+        };
+        s.* = .{ .set = set, .head_tier = set.of(key), .key = own, .info = info, .sw = sw, .index = first, .fed = first * info.block_bytes };
         return s;
     }
 

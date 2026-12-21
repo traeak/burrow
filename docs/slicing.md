@@ -241,12 +241,13 @@ sliced; it still applies to those that cannot be.
   block. A partial object is the normal state: the head stays while the
   parts that are watched stay. The head, read on every request for its
   object, is the record most often rewritten.
-  *As built (step 2): neither is written again yet.* A head read from
-  its store is not held for a rewrite, nor is a block (a manifest), so
-  a sliced object lives one lap of its stores' logs, then is fetched
-  whole and sliced again. Rewriting heads (a head job, not an object's)
-  and the blocks read comes with step 3, when one block can be fetched
-  alone.
+  *As built (step 3):* a head read near eviction is queued again as a
+  head (its entry kept until the new record is filed), as any hit is; a
+  block read near eviction is written again as it is served: read whole
+  from its store, the client given its part, the whole fed to a new
+  block stream. That stream replaces the block's entry when it begins,
+  so a rewrite cut short loses the block, which the next request then
+  fetches in a run.
 - **Crashes:** a head and its blocks are in different stores, each
   checkpointed on its own. After a crash a head can outlive some of its
   blocks (misses, fetched again) and blocks their head (unreachable,
@@ -337,8 +338,7 @@ shown failing. End-to-end checks run on both backends.
    slicer a key (control, `no_slice_claims`: a second begins), and none
    whole if a byte is short. In `disk_tier.zig`:
    a head is read as a sliced object (control, `heads_as_objects`); a
-   head kept or freshened is written as a head, never rewritten as a hit
-   or promoted to memory (control, `heads_queued_as_objects`: written as
+   head kept or freshened is written as a head, never promoted to memory (control, `heads_queued_as_objects`: written as
    an empty object). `tools/check-slice.sh`, both backends: a GET, a
    Range across blocks and a variant (Vary) served from the blocks,
    after a restart too, the origin asked once (control: `.slice =
@@ -348,13 +348,66 @@ shown failing. End-to-end checks run on both backends.
    `BURROW_TEST_SLICE_SMALL`: a head written); 49 blocks spread over
    three stores (control, `BURROW_TEST_BLOCKS_WITH_HEAD`: all on one);
    a store with blocks left out at start: a miss, fetched whole, never
-   cut short (control, `BURROW_TEST_NO_FIRST_READ`: cut short); a sliced
+   cut short (control, `BURROW_TEST_NO_FIRST_READ`: cut short; replaced
+   in step 3); a sliced
    rule without a disk tier refuses to start.
-3. **Missing blocks.** Runs with Range and If-Range; a first request
-   with Range stores only its run (control: `range_miss` behaviour, the
-   whole object or nothing); a block damaged or missing is fetched alone
-   (control: the whole object fetched); a changed representation (a new
-   id; a client cut short, never mixed).
+3. **Missing blocks** (built). As built:
+   - **Runs:** a hit whose first needed block is missing fetches it
+     before the response head is sent, with the next missing ones (up to
+     4), with Range and If-Range (`Request.fetchRun`). Its answer is
+     taken if it is a 206 of exactly that range and the head's length,
+     or a 200 of that length (the run read past its start, up to 64 MiB
+     in), and has the head's strong validator. Blocks missing further on
+     are fetched the same way as they are reached. Each block is written
+     to its store as it passes (`DiskSet.beginRun`). An answer of
+     another representation: before the response head, the head is
+     dropped and the request is a miss, fetched whole and sliced again;
+     after it, the response is cut short (never mixed) and the head
+     dropped.
+   - **The head when the fill can no longer be joined:** a sliced fill
+     writes its head when no newcomer can join it any more (its window
+     moved on, or its hold ended), or as it ends, however it ends, if a
+     block was begun. It does not wait for the blocks: those missing then
+     are fetched in runs. Requests that come while the fill can be
+     joined share it, as before.
+   - **A client that leaves:** a sliced fill given up for want of clients
+     reads the block under way to its end, at most one block more, so it
+     is written.
+   - **A first request with Range** (`Request.sliceRangeMiss`): one
+     range (`bytes=A-B` or `bytes=A-`), no transforms. The parent is asked
+     for the block-aligned run around it (up to 4 blocks), without
+     If-Range. A 206 of a representation longer than one block, with a
+     strong validator, no Vary, and storable as its 200 would be
+     (Content-Range dropped, the complete length), is sliced: its head
+     written at once, or, if one of the same representation is there,
+     its id taken. Anything else, one block or less and a 200 (a parent
+     that ignores Range) included, goes on as in any rule (`range_miss`),
+     with a second parent request: only a collapsed fetch can keep or
+     share a response that size, and this one is not (designed: kept
+     whole as a 200; not built).
+   - **Eviction:** heads and blocks read near eviction are written again
+     (above, "Eviction and crashes").
+   - **Stats:** per store `runs_fetched` and `blocks_rewritten`.
+   - **Left for step 4:** a stale head is revalidated as before (the
+     whole object asked for, conditionally), and Range requests to it go
+     as `range_miss` says.
+
+   Tests: `disk_tier.zig`, a head read near eviction is written again as
+   a head and never promoted (control, `no_slice_rewrite`). In
+   `tools/check-slice.sh`, both backends: the blocks on a store left out
+   at start fetched alone, in runs, the response whole (control,
+   `BURROW_TEST_REFETCH_WHOLE`: the whole object); a representation
+   changed at the origin: the run refused, never mixed, a new head
+   written (control, `BURROW_TEST_RUN_ANY_VALIDATOR`: taken, no new
+   head); a client that leaves mid-download: no block lost, the head
+   written, the rest fetched later (control,
+   `BURROW_TEST_SLICE_GIVE_UP`: the block under way lost); a first
+   request with Range: one run fetched, a head written, then the whole
+   served without a whole fetch (control, `BURROW_TEST_NO_RANGE_SLICE`:
+   forwarded, no head); a sliced object read often over three laps of
+   its store's log never fetched again (control,
+   `BURROW_TEST_NO_SLICE_REWRITE`: fetched again). The step-2 section
+   "a store left out" now expects runs, not a whole miss.
 4. **Revalidation** of heads with Range; a revalidation rule and an
    unsafe request reach the blocks through the head (control: the old
    blocks served).

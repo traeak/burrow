@@ -88,6 +88,10 @@ pub const Options = struct {
     /// A negative control: objects served from memory are written again
     /// however little else is written.
     unpaid_renewals: bool = false,
+    /// Tests (the control of tools/check-slice.sh's eviction section): a
+    /// sliced object's head and blocks are not written again near
+    /// eviction.
+    no_slice_rewrite: bool = false,
     /// A negative control: a hit that queues a rewrite is returned as
     /// read from the store (which `promote` then refuses).
     rewrite_hit_as_read: bool = false,
@@ -191,6 +195,11 @@ pub const Counters = struct {
     blocks_lost: std.atomic.Value(u64) = .init(0),
     block_reads: std.atomic.Value(u64) = .init(0),
     blocks_missing: std.atomic.Value(u64) = .init(0),
+    /// Runs of missing blocks fetched from the parent (step 3), counted
+    /// in the head's store.
+    runs_fetched: std.atomic.Value(u64) = .init(0),
+    /// Blocks written again as they were served, near eviction.
+    blocks_rewritten: std.atomic.Value(u64) = .init(0),
 };
 
 /// Where a store has an object held in memory (`CacheObj.in_store`): set
@@ -1001,9 +1010,11 @@ pub const DiskTier = struct {
         // An object in fragments is not held to be written again: it goes
         // when its first fragment is written over (docs/index-size.md,
         // step 7C).
-        // Nor is a head: one record of a few hundred bytes, read on every
-        // request for its object, it is written again by a 304 (step 4).
-        if (t.opts.rewrite_window_pct == 0 or hit.obj.on_disk != null or hit.obj.sliced != null) return hit;
+        // A sliced object's head is (docs/slicing.md, step 3): a record of
+        // a few hundred bytes, read on every request for its object. Its
+        // blocks are written again as they are served (`blockDue`).
+        if (t.opts.rewrite_window_pct == 0 or hit.obj.on_disk != null) return hit;
+        if (hit.obj.sliced != null and t.opts.no_slice_rewrite) return hit;
         const obj = hit.obj;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
@@ -1012,6 +1023,19 @@ pub const DiskTier = struct {
         const job = t.queueRewriteLocked(key, hash, obj) orelse return hit;
         if (t.opts.rewrite_hit_as_read) return hit;
         return .{ .obj = obj, .from = .{ .job = .{ .seq = job.seq, .job = job } } };
+    }
+
+    /// Whether block `bk`, read as `od`, is near eviction and is to be
+    /// written again as it is served (`DiskSet.blockDue`): not while it is
+    /// being written already, nor while stopping.
+    pub fn blockDue(t: *DiskTier, bk: []const u8, od: *const OnDisk) bool {
+        if (t.opts.rewrite_window_pct == 0 or t.opts.no_slice_rewrite) return false;
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.stopping.load(.acquire) or t.streams.contains(disk.store.keyHash(bk))) return false;
+        }
+        return t.store.nearEviction(bk, od.pos, od.body_pos, t.rewriteWindow());
     }
 
     fn rewriteWindow(t: *const DiskTier) u64 {
@@ -1039,6 +1063,7 @@ pub const DiskTier = struct {
             .obj = obj.retain(),
             .bytes = bytes,
             .seq = t.jobs_pending + 1,
+            .kind = if (obj.sliced != null) .head else .object,
         };
         t.pending.put(t.gpa, hash, job) catch {
             obj.release();
@@ -1278,6 +1303,8 @@ pub const DiskTier = struct {
         blocks_lost: u64,
         block_reads: u64,
         blocks_missing: u64,
+        runs_fetched: u64,
+        blocks_rewritten: u64,
         /// What opening the store found.
         recovery: disk.store.Recovery,
     };
@@ -1332,6 +1359,8 @@ pub const DiskTier = struct {
             .blocks_lost = c.blocks_lost.load(.monotonic),
             .block_reads = c.block_reads.load(.monotonic),
             .blocks_missing = c.blocks_missing.load(.monotonic),
+            .runs_fetched = c.runs_fetched.load(.monotonic),
+            .blocks_rewritten = c.blocks_rewritten.load(.monotonic),
             .recovery = t.store.recovery,
         };
     }
@@ -1747,7 +1776,7 @@ test "a sliced object's head is read as one, with no body, never as an object" {
     }
 }
 
-test "a head kept or freshened is written as a head, and never held for a rewrite or promoted" {
+test "a head kept or freshened is written as a head, and written again as one near eviction, never promoted" {
     for ([_]bool{ false, true }) |control| {
         var tt = try TestTier.init();
         defer tt.deinit();
@@ -1768,8 +1797,9 @@ test "a head kept or freshened is written as a head, and never held for a rewrit
         });
         defer head.release();
         for ([_]bool{ false, true }) |freshened| {
+            const before = t.counters.written.load(.monotonic);
             if (freshened) t.freshen(key, head) else t.keep(key, head);
-            try waitWritten(t, if (freshened) 2 else 1);
+            try waitWritten(t, before + 1);
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
             const f = (try t.store.get(arena.allocator(), key)).?;
@@ -1777,16 +1807,26 @@ test "a head kept or freshened is written as a head, and never held for a rewrit
             try testing.expectEqual(control, f.head == null);
             if (control) continue;
             try testing.expectEqual(info, f.head.?);
-            // Read back (within the whole log's rewrite window): not
-            // queued to be written again, and memory never takes it.
-            const rewrites = t.counters.rewrites.load(.monotonic);
-            const hit = (try t.find(key)).?;
-            defer hit.obj.release();
-            try testing.expect(hit.from == .pos);
-            try testing.expectEqual(rewrites, t.counters.rewrites.load(.monotonic));
-            var mem: NoMem = .{};
-            t.promote(key, hit, &mem);
-            try testing.expect(!mem.added);
+            // Read back (within the whole log's rewrite window): queued to
+            // be written again, as a head (docs/slicing.md, step 3), and
+            // memory never takes it. Control: `no_slice_rewrite`.
+            for ([_]bool{ true, false }) |rewrite| {
+                t.opts.no_slice_rewrite = !rewrite;
+                const rewrites = t.counters.rewrites.load(.monotonic);
+                const written = t.counters.written.load(.monotonic);
+                const hit = (try t.find(key)).?;
+                defer hit.obj.release();
+                try testing.expectEqual(rewrites + (if (rewrite) @as(u64, 1) else 0), t.counters.rewrites.load(.monotonic));
+                try testing.expect((hit.from == .job) == rewrite);
+                var mem: NoMem = .{};
+                t.promote(key, hit, &mem);
+                try testing.expect(!mem.added);
+                if (!rewrite) continue;
+                try waitWritten(t, written + 1);
+                var a2: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer a2.deinit();
+                try testing.expectEqual(info, (try t.store.get(a2.allocator(), key)).?.head.?);
+            }
         }
     }
 }

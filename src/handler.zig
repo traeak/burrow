@@ -3,6 +3,7 @@
 //! parents with retries.
 
 const std = @import("std");
+const as = @import("as");
 const Io = std.Io;
 const http = @import("http.zig");
 const exchange = @import("exchange.zig");
@@ -40,6 +41,24 @@ pub var test_slice_small: bool = false;
 /// Tests (the control of tools/check-slice.sh's 304): a 304 over a sliced
 /// object makes an object without its head's shape.
 pub var test_freshen_unsliced: bool = false;
+/// Tests (the control of tools/check-slice.sh's missing blocks): a sliced
+/// hit missing any block it needs is a miss, fetched whole (step 2).
+pub var test_refetch_whole: bool = false;
+/// Tests (the control of tools/check-slice.sh's changed representation):
+/// a run is taken whatever validator its answer has.
+pub var test_run_any_validator: bool = false;
+/// Tests (the control of tools/check-slice.sh's client that leaves): a
+/// sliced fill given up drops the block under way (7B's rule).
+pub var test_slice_give_up: bool = false;
+/// Tests (the control of tools/check-slice.sh's collapsing): a sliced
+/// fill's head is written as it begins.
+pub var test_head_first: bool = false;
+/// Tests (the control of tools/check-slice.sh's parent failing for a run):
+/// a run the parent failed drops the head, as a changed one does.
+pub var test_failed_run_drops: bool = false;
+/// Tests (the control of tools/check-slice.sh's first request with Range):
+/// a Range miss in a sliced rule goes on as in any other rule.
+pub var test_no_range_slice: bool = false;
 
 pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
@@ -656,6 +675,9 @@ const Request = struct {
     /// The rule's cache, once chosen: where a sliced hit's blocks are
     /// (`writeSliced`).
     named_cache: ?*const NamedCache = null,
+    /// A run of a sliced object's missing blocks being fetched
+    /// (`fetchRun`), ended with the request at the latest.
+    sliced_run: ?SlicedRun = null,
 
     const DiskPiece = struct {
         buf: []u8 = &.{},
@@ -724,6 +746,7 @@ const Request = struct {
     fn run(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
         defer r.freeDiskPiece();
+        defer r.endRun();
         // burrow is a reverse proxy and never tunnels (RFC 9110 §9.3.6):
         // 501, "not capable of supporting it for any resource" (§15.6.2).
         // The connection closes, since a client may already be sending
@@ -794,9 +817,6 @@ const Request = struct {
             // miss, as a small object's failed read is. Before a stale
             // one is validated too: a 304 would leave no body to send.
             if (obj.on_disk) |od| if (!try r.readFirst(obj, od)) break :mem;
-            // Sliced, and a block the answer needs is not there: a miss,
-            // its head dropped (`slicedReady`).
-            if (obj.sliced) |sl| if (!try r.slicedReady(obj, sl)) break :mem;
             var fresh_enough = rfc.reuse(r.req_cc, obj.stored(), r.now, g.heuristic);
             // Fresh by its own fields, but a rule says otherwise: validated
             // now, not behind this response. If the parent cannot be
@@ -810,6 +830,11 @@ const Request = struct {
                 // validates it; or, where that cannot be done, validated
                 // first, as any stale response.
                 .stale_while_revalidate => if (r.mayRevalidateLater()) {
+                    // Sliced: its first block read or fetched first; if
+                    // the parent has another representation, a miss
+                    // (`slicedReady`). Not before a validation, whose
+                    // fetch it would hold the rule's turn against.
+                    if (obj.sliced) |sl| if (!try r.slicedReady(obj, sl)) break :mem;
                     r.cache_status = "hit-stale";
                     r.result = if (from_disk) .disk_stale else .mem_stale;
                     r.revalidateLater(rule, cache, key, obj);
@@ -819,6 +844,7 @@ const Request = struct {
             };
             r.cache_status = if (reuse == .can) "hit-fresh" else "hit-stale";
             if (reuse == .can) {
+                if (obj.sliced) |sl| if (!try r.slicedReady(obj, sl)) break :mem;
                 r.result = if (from_disk) .disk_hit else .mem_hit;
                 return r.sendObj(obj, rfc.currentAge(obj.stored(), r.now));
             }
@@ -866,6 +892,9 @@ const Request = struct {
         // it is.
         // (Not where a plugin may change the body: it is fetched whole, so
         // the ranges are of the changed one.)
+        // A sliced rule: the blocks around the client's range, sliced
+        // (docs/slicing.md, step 3); if that does not do, as below.
+        if (rule.slice and !test_no_range_slice and r.rangeRequested() and !r.rule_set.transforms()) if (try r.sliceRangeMiss(rule, cache, key)) return;
         if (rule.range_miss == .forward and r.rangeRequested() and !r.rule_set.transforms()) return r.forward(rule);
         r.result = .miss;
         const obj = switch (r.fetch(rule, cache, key, null)) {
@@ -1296,9 +1325,6 @@ const Request = struct {
     /// Bodies up to this size are read whole before anything is sent.
     const fill_min_bytes = 256 * 1024;
 
-    /// How long a sliced fill waits for its blocks to be written before
-    /// it writes the head (`FillJob.finishSlice`): past it, no head.
-    const slice_wait_ms = 30_000;
 
     /// A body a plugin makes (`Got.transform`), on this request's task:
     /// kept whole, and stored as a parent's would be, up to `cap` bytes;
@@ -1545,6 +1571,8 @@ const Request = struct {
             // shared, and not kept.
             const at: ?[]const u8 = if (cache.variantKey(r.arena, key, obj) catch null) |v| v else if (http.get(obj.resp_fields, "Vary") == null) key else null;
             if (at) |k| job.slicer = d.beginSlice(h.io, k, len, bb);
+            // The control of the fill's collapsing: the head at once.
+            if (test_head_first) if (job.slicer) |s| job.writeHead(s);
         };
         if (streams) {
             // What it supersedes, first: `dropSuperseded` after would
@@ -1597,11 +1625,21 @@ const Request = struct {
         /// Sliced (docs/slicing.md): cut into blocks written to disk as it
         /// comes, and its head written once they all are.
         slicer: ?*DiskSet.Slicer = null,
+        /// Its head is written, or will not be (`writeHead`).
+        head_done: bool = false,
 
         /// Waits for a sliced fill's blocks to be written (`Slicer.settle`),
         /// then writes its head, if every block was, and every byte came.
-        fn finishSlice(j: *FillJob, s: *DiskSet.Slicer, whole: bool) void {
-            if (!s.settle(j.h.io, whole, slice_wait_ms)) return;
+        /// Writes a sliced fill's head (docs/slicing.md, step 3), once: when
+        /// no newcomer can join the fill any more (so those that could have
+        /// joined are not sent to the head and its missing blocks), or as
+        /// the fill ends, however it ends, once a block was begun. Blocks
+        /// not written by then are fetched when asked for. Not after the key
+        /// was dropped or replaced meanwhile (`Slicer.keepHead`).
+        fn writeHead(j: *FillJob, s: *DiskSet.Slicer) void {
+            if (j.head_done) return;
+            j.head_done = true;
+            if (s.sw.begun.load(.acquire) == 0 and !test_head_first) return;
             const o = j.obj;
             const head = CacheObj.create(j.h.gpa, .{
                 .body = "",
@@ -1617,6 +1655,18 @@ const Request = struct {
             }) catch return;
             defer head.release();
             _ = s.keepHead(head);
+        }
+
+        /// No client is left: the block being filled is read to its end
+        /// from the parent (at most a block more), so that it is not lost,
+        /// then the fill stops (docs/slicing.md, "Decisions").
+        fn finishBlock(j: *FillJob, s: *DiskSet.Slicer) void {
+            var buf: [64 * 1024]u8 = undefined;
+            while (0 < s.blockLeft()) {
+                const n = j.body.read(buf[0..as.usize(@min(buf.len, s.blockLeft()))]) catch return;
+                if (n == 0) return;
+                s.feed(buf[0..n]);
+            }
         }
 
         fn run(j: *FillJob) void {
@@ -1638,6 +1688,7 @@ const Request = struct {
                 if (j.hold) |hd| if (!f.joinable()) {
                     hd.end();
                     j.hold = null;
+                    if (j.slicer) |s| j.writeHead(s);
                 };
                 const n = b.read(dest) catch |err| {
                     failure = err;
@@ -1656,6 +1707,9 @@ const Request = struct {
             // Whole, its manifest; else the stream is given up (the
             // parent failed, or no client is left to read it).
             if (j.stream) |s| if (failure == null) s.finish(j.obj) else s.abandon();
+            // Sliced, and given up for want of clients: the block under way
+            // is finished first.
+            if (j.slicer) |s| if (failure) |err| if (err == error.Abandoned and !test_slice_give_up) j.finishBlock(s);
             b.destroy(j.pool);
             if (j.throttler) |t| t.release(io);
             if (failure) |err| {
@@ -1674,10 +1728,8 @@ const Request = struct {
                 if (j.add) j.cache.keep(j.key, j.obj) catch {};
             }
             if (j.hold) |hd| hd.end();
-            // After the clients have had it: the blocks' writes are
-            // waited for here.
             if (j.slicer) |s| {
-                j.finishSlice(s, failure == null);
+                j.writeHead(s);
                 s.destroy();
             }
             j.obj.release();
@@ -2452,7 +2504,7 @@ const Request = struct {
     }
 
     fn sendObj(r: *Request, obj: *CacheObj, age: ?i64) !void {
-        if (obj.sliced) |sl| return r.sendContent(obj.stored(), .{ .sliced = sl }, age);
+        if (obj.sliced != null) return r.sendContent(obj.stored(), .{ .sliced = obj }, age);
         if (obj.on_disk) |od| return r.sendContent(obj.stored(), .{ .disk = od }, age);
         // Read for a stale hit that a whole response replaced.
         r.freeDiskPiece();
@@ -2467,15 +2519,16 @@ const Request = struct {
         filling: *CacheObj,
         /// A body in the disk tier's store, in fragments (`OnDisk`).
         disk: *const OnDisk,
-        /// A sliced object's, in its blocks (docs/slicing.md).
-        sliced: *const Sliced,
+        /// A sliced object's, in its blocks (docs/slicing.md): the head's
+        /// object.
+        sliced: *const CacheObj,
 
         fn size(c: Content) u64 {
             return switch (c) {
                 .memory => |b| b.len,
                 .filling => |o| o.fill.?.total,
                 .disk => |od| od.len,
-                .sliced => |sl| sl.info.length,
+                .sliced => |o| o.sliced.?.info.length,
             };
         }
     };
@@ -2629,17 +2682,19 @@ const Request = struct {
                 }
             },
             .disk => |od| try r.writeFromDisk(bw, od, range),
-            .sliced => |sl| try r.writeSliced(bw, sl, range),
+            .sliced => |o| try r.writeSliced(bw, o, range),
         }
     }
 
     /// Bytes `range` of a sliced object (docs/slicing.md): block by block,
-    /// each from its own store, a fragment at a time (`writeFromDisk`). A
-    /// block gone since `slicedReady` cuts the response short, as a
-    /// damaged fragment does, and drops the head: until step 3 a missing
-    /// block is fetched only with the whole object.
-    fn writeSliced(r: *Request, bw: *Body, sl: *const Sliced, range: rfc.ByteRange) !void {
+    /// each from its own store, a fragment at a time (`writeFromDisk`), or,
+    /// missing, from the parent: a run of the missing blocks from there on
+    /// (`fetchRun`), each block sent and written to its store as it
+    /// comes (step 3). A run that cannot be had, or a damaged fragment,
+    /// cuts the response short.
+    fn writeSliced(r: *Request, bw: *Body, obj: *const CacheObj, range: rfc.ByteRange) !void {
         if (range.end <= range.start) return;
+        const sl = obj.sliced.?;
         const set = r.slicedSet() orelse return r.diskCut();
         const bb: u64 = sl.info.block_bytes;
         // Each block's manifest read into a scratch arena of its own,
@@ -2648,14 +2703,64 @@ const Request = struct {
         defer scratch.deinit();
         var i = range.start / bb;
         while (i * bb < range.end) : (i += 1) {
-            _ = scratch.reset(.retain_capacity);
             const from = i * bb;
-            const od = try set.block(scratch.allocator(), sl, i) orelse {
-                r.named_cache.?.drop(sl.key);
-                return r.diskCut();
+            const sub: rfc.ByteRange = .{ .start = @max(range.start, from) - from, .end = @min(range.end, from + sl.info.blockLen(i)) - from };
+            if (r.sliced_run) |cur| if (cur.next == i) {
+                try r.runBlock(bw, sub);
+                continue;
             };
-            try r.writeFromDisk(bw, &od, .{ .start = @max(range.start, from) - from, .end = @min(range.end, from + od.len) - from });
+            r.endRun();
+            _ = scratch.reset(.retain_capacity);
+            if (try set.block(scratch.allocator(), sl, i)) |od| {
+                if (try set.blockDue(scratch.allocator(), sl, i, &od)) if (set.beginRewrite(sl, i)) |w| {
+                    try r.rewriteBlock(bw, &od, sub, w);
+                    continue;
+                };
+                try r.writeFromDisk(bw, &od, sub);
+                continue;
+            }
+            switch (try r.fetchRun(obj, i, (range.end - 1) / bb)) {
+                .run => |sr| r.sliced_run = sr,
+                .changed => {
+                    // The parent no longer has it as the head says: the
+                    // head goes, and the next request fetches it whole.
+                    r.named_cache.?.drop(sl.key);
+                    return r.cutShort();
+                },
+                .failed => {
+                    if (test_failed_run_drops) r.named_cache.?.drop(sl.key);
+                    return r.cutShort();
+                },
+            }
+            try r.runBlock(bw, sub);
         }
+    }
+
+    /// Block `od`, about to be written over, read whole and written again
+    /// by `w` as it is served (`sub` of it to the client): so a sliced
+    /// object read often lives on as a whole one does (docs/slicing.md,
+    /// step 3). A client that fails meanwhile: the block is read to its
+    /// end even so, then the error returned. A fragment that cannot be
+    /// read: the rewrite given up, and the response cut short.
+    fn rewriteBlock(r: *Request, bw: *Body, od: *const OnDisk, sub: rfc.ByteRange, w: *DiskSet.Slicer) !void {
+        defer w.destroy();
+        var client_err: ?anyerror = null;
+        var start: u64 = 0;
+        for (od.frags, 0..) |f, i| {
+            const from = start;
+            start += f.len;
+            const piece = r.diskPiece(od, i) catch return r.diskCut();
+            w.feed(piece);
+            const lo = @max(from, sub.start);
+            const hi = @min(start, sub.end);
+            if (client_err == null and lo < hi and !bw.isEliding()) {
+                r.armWrite();
+                passOn(bw.writer(), piece[as.usize(lo - from)..as.usize(hi - from)]) catch |err| {
+                    client_err = err;
+                };
+            }
+        }
+        if (client_err) |err| return err;
     }
 
     fn slicedSet(r: *const Request) ?*DiskSet {
@@ -2663,13 +2768,158 @@ const Request = struct {
         return (c.disk orelse return null).get();
     }
 
-    /// Whether a hit on a sliced object's head can be answered: every
-    /// block the answer needs is in its store's index, and the first
-    /// fragment it sends is read and checked before the head is sent (as
-    /// `readFirst`). If not, the head is dropped and the hit is a miss:
-    /// the object is fetched whole and sliced again (step 3 will fetch
-    /// the missing blocks alone). An answer with no bytes of the body
-    /// (HEAD, a 304, a 416) needs none.
+    /// A run of a sliced object's missing blocks being fetched from the
+    /// parent (docs/slicing.md, step 3), `next` to `last`, written to the
+    /// stores as they come (`writer`).
+    const SlicedRun = struct {
+        got: Got,
+        writer: *DiskSet.Slicer,
+        next: u64,
+        last: u64,
+        /// A 200 (a parent that ignores Range): bytes to read past before
+        /// block `next`.
+        skip: u64,
+        buf: []u8,
+    };
+
+    /// The most blocks a run asks for (docs/slicing.md, "Filling").
+    const max_run_blocks = 4;
+    /// The most of a 200 (a parent that ignores Range) read past to reach
+    /// a run: further in, the run is not had.
+    const max_run_skip = 64 << 20;
+
+    /// Asks the parent for the run of blocks of `obj` (sliced) from
+    /// `first`, which is missing, through the next ones missing, up to
+    /// `last_needed` and `max_run_blocks`: with Range, and If-Range its
+    /// validator (RFC 9110 §13.1.5). Taken if it is those bytes of the same
+    /// representation (§15.3.7.3): a 206 for exactly them, or a 200 of the
+    /// whole with the same strong validator, the run within `max_run_skip`
+    /// of its start. `.changed` if it shows another representation, or
+    /// none (a 404); `.failed` if the parent failed (a 5xx, none
+    /// answering), or the run cannot be had for now.
+    fn fetchRun(r: *Request, obj: *const CacheObj, first: u64, last_needed: u64) !RunFetch {
+        const io = r.h.io;
+        const sl = obj.sliced.?;
+        const rule = r.rule orelse return .failed;
+        const set = r.slicedSet() orelse return .failed;
+        const s = obj.stored();
+        const validator = rfc.ifRangeValue(s) orelse return .failed;
+        var last = first;
+        {
+            var scratch: std.heap.ArenaAllocator = .init(r.h.gpa);
+            defer scratch.deinit();
+            while (last < last_needed and last - first + 1 < max_run_blocks) : (last += 1) {
+                _ = scratch.reset(.retain_capacity);
+                if (try set.hasBlock(scratch.allocator(), sl, last + 1)) break;
+            }
+        }
+        const bb: u64 = sl.info.block_bytes;
+        const start = first * bb;
+        const end = @min((last + 1) * bb, sl.info.length);
+        const vals = [_]Field{
+            .{ .name = "Range", .value = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ start, end - 1 }) },
+            .{ .name = "If-Range", .value = validator },
+        };
+        var got = r.fetchFromParents(rule, &vals, .{ .catch_up = true });
+        var kept = false;
+        defer if (!kept) got.finish(io);
+        // No parent answered, or it failed (RFC 9110 §15.6): the head and
+        // its blocks stand; only this request goes without.
+        if (got.failed or 500 <= got.status) return .failed;
+        const body = got.stream orelse return .failed;
+        var skip: u64 = 0;
+        switch (got.status) {
+            206 => {
+                const want = try rfc.contentRange(r.arena, .{ .start = start, .end = end }, sl.info.length);
+                const have = http.get(got.fields, "Content-Range") orelse return .changed;
+                if (!std.mem.eql(u8, std.mem.trim(u8, have, " \t"), want)) return .changed;
+                if (body.content_length) |n| if (n != end - start) return .changed;
+            },
+            200 => {
+                if (body.content_length != sl.info.length) return .changed;
+                // Right, but too far in to read past: not had this time.
+                if (max_run_skip < start) return if (rfc.sameStrongValidator(s, got.fields)) .failed else .changed;
+                skip = start;
+            },
+            // A 404, a 410: the object is gone (or moved) at the parent.
+            else => return .changed,
+        }
+        if (!test_run_any_validator and !rfc.sameStrongValidator(s, got.fields)) return .changed;
+        const writer = set.beginRun(sl.key, sl.info, first) orelse return .failed;
+        kept = true;
+        return .{ .run = .{ .got = got, .writer = writer, .next = first, .last = last, .skip = skip, .buf = try r.arena.alloc(u8, 64 * 1024) } };
+    }
+
+    /// What `fetchRun` had: the run; the parent has another
+    /// representation now (or none), so the head goes; or the parent failed,
+    /// and the head stays.
+    const RunFetch = union(enum) {
+        run: SlicedRun,
+        changed,
+        failed,
+    };
+
+    /// Block `run.next` of the run under way, read whole from the parent
+    /// and written to its store; its bytes `sub` (within the block) sent.
+    /// A client gone meanwhile does not stop the block: it is read to its
+    /// end, then the error returned. The run ends after its last block.
+    fn runBlock(r: *Request, bw: *Body, sub: rfc.ByteRange) !void {
+        const sr = &r.sliced_run.?;
+        const sl_info = sr.writer.info;
+        const body = sr.got.stream.?;
+        r.deadline.disarm();
+        while (0 < sr.skip) {
+            const n = body.read(sr.buf[0..as.usize(@min(sr.buf.len, sr.skip))]) catch |err| return r.runFailed(err);
+            if (n == 0) return r.runFailed(error.ParentFailed);
+            sr.skip -= n;
+        }
+        const len = sl_info.blockLen(sr.next);
+        var at: u64 = 0;
+        var client_err: ?anyerror = null;
+        while (at < len) {
+            r.deadline.disarm();
+            const n = body.read(sr.buf[0..as.usize(@min(sr.buf.len, len - at))]) catch |err| return r.runFailed(err);
+            if (n == 0) return r.runFailed(error.ParentFailed);
+            sr.writer.feed(sr.buf[0..n]);
+            const lo = @max(at, sub.start);
+            const hi = @min(at + n, sub.end);
+            if (client_err == null and lo < hi and !bw.isEliding()) {
+                r.armWrite();
+                passOn(bw.writer(), sr.buf[as.usize(lo - at)..as.usize(hi - at)]) catch |err| {
+                    client_err = err;
+                };
+            }
+            at += n;
+        }
+        sr.next += 1;
+        if (sr.last < sr.next) r.endRun();
+        r.armWrite();
+        if (client_err) |err| return err;
+    }
+
+    fn runFailed(r: *Request, err: anyerror) error{ParentBodyFailed} {
+        if (r.sliced_run) |*sr| sr.got.bodyFailed(err);
+        std.debug.print("burrow: parent body for {s} (a run of blocks): {s}\n", .{ r.from_uri, @errorName(err) });
+        r.endRun();
+        return r.cutShort();
+    }
+
+    /// Ends the run under way, if any: a block it left half read is not
+    /// written.
+    fn endRun(r: *Request) void {
+        var sr = r.sliced_run orelse return;
+        r.sliced_run = null;
+        sr.writer.destroy();
+        sr.got.finish(r.h.io);
+    }
+
+    /// Before a hit on a sliced object's head is answered: the first block
+    /// the answer sends is read (its first fragment, checked), or, missing,
+    /// fetched (`fetchRun`, kept for `writeSliced`). If that cannot be
+    /// had (the parent has another representation now), the head is
+    /// dropped and the hit is a miss. An answer with no bytes of the body
+    /// (HEAD, a 304, a 416) needs none. Blocks missing further on are
+    /// fetched as they are reached.
     fn slicedReady(r: *Request, obj: *const CacheObj, sl: *const Sliced) !bool {
         if (test_no_first_read or !std.mem.eql(u8, r.method, "GET")) return true;
         const s = obj.stored();
@@ -2684,33 +2934,130 @@ const Request = struct {
         const bb: u64 = sl.info.block_bytes;
         var scratch: std.heap.ArenaAllocator = .init(r.h.gpa);
         defer scratch.deinit();
-        for (ranges) |range| {
+        // The control: step 2's way, any block missing makes it a miss.
+        if (test_refetch_whole) for (ranges) |range| {
             if (range.end <= range.start) continue;
             var i = range.start / bb;
             while (i * bb < range.end) : (i += 1) {
                 _ = scratch.reset(.retain_capacity);
                 if (!try set.hasBlock(scratch.allocator(), sl, i)) return r.slicedGone(sl);
             }
-        }
-        _ = scratch.reset(.retain_capacity);
+        };
         const first = ranges[0];
         if (first.end <= first.start) return true;
         const i = first.start / bb;
-        const od = try set.block(scratch.allocator(), sl, i) orelse return r.slicedGone(sl);
-        const at = first.start - i * bb;
-        var end: u64 = 0;
-        for (od.frags, 0..) |f, fi| {
-            end += f.len;
-            if (end <= at) continue;
-            _ = r.diskPiece(&od, fi) catch |err| switch (err) {
-                error.DiskReadFailed => {
-                    r.freeDiskPiece();
-                    return r.slicedGone(sl);
-                },
-                error.OutOfMemory => return err,
-            };
-            break;
+        if (try set.block(scratch.allocator(), sl, i)) |od| {
+            const at = first.start - i * bb;
+            var end: u64 = 0;
+            for (od.frags, 0..) |f, fi| {
+                end += f.len;
+                if (end <= at) continue;
+                _ = r.diskPiece(&od, fi) catch |err| switch (err) {
+                    // Damaged (and dropped by the store): fetched below.
+                    error.DiskReadFailed => {
+                        r.freeDiskPiece();
+                        break;
+                    },
+                    error.OutOfMemory => return err,
+                };
+                return true;
+            }
         }
+        switch (try r.fetchRun(obj, i, (first.end - 1) / bb)) {
+            .run => |sr| r.sliced_run = sr,
+            .changed => return r.slicedGone(sl),
+            // A miss (asked for whole, or as sliceRangeMiss asks), the
+            // head kept: if the parent fails again, the client has its
+            // error; if not, its answer.
+            .failed => return if (test_failed_run_drops) r.slicedGone(sl) else false,
+        }
+        return true;
+    }
+
+    /// A Range miss in a sliced rule (docs/slicing.md, "Filling", step 3):
+    /// the parent is asked for the block-aligned run around the client's
+    /// range (one range, `bytes=A-B` or `bytes=A-`; at most
+    /// `max_run_blocks`), without If-Range. A 206 of a representation
+    /// longer than one block, storable as a 200 would be (RFC 9111 §3.3
+    /// lets a stored 206 stand for an incomplete 200), with a strong
+    /// validator and no Vary, is sliced: its head written (or, written
+    /// meanwhile for the same representation, its id taken), the run's
+    /// blocks written as they pass, and the client answered from them, and
+    /// from runs for the rest. Anything else (a 200, one block or less):
+    /// false, nothing sent, and the miss goes on as in any rule, with
+    /// another parent request: only a collapsed fetch can share or keep a
+    /// response this size (`shareable`), and this is not one.
+    fn sliceRangeMiss(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8) !bool {
+        const io = r.h.io;
+        const set = (cache.disk orelse return false).get() orelse return false;
+        const spec = parseByteRange(http.get(r.fields, "Range") orelse return false) orelse return false;
+        const bb: u64 = rule.slice_bytes;
+        const first = spec.start / bb;
+        const last = if (spec.end) |e| @min(e / bb, first + max_run_blocks - 1) else first + max_run_blocks - 1;
+        const vals = [_]Field{.{ .name = "Range", .value = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ first * bb, (last + 1) * bb - 1 }) }};
+        var got = r.fetchFromParents(rule, &vals, .{});
+        var kept = false;
+        defer if (!kept) got.finish(io);
+        const body = got.stream orelse return false;
+        if (got.transform != null) return false;
+        // A 200 (a parent that ignores Range) is let go: the miss goes on
+        // as in any rule, where a collapsed fetch can share it.
+        if (got.status != 206) return false;
+        const cr = parseContentRange(http.get(got.fields, "Content-Range") orelse return false) orelse return false;
+        if (cr.start != first * bb or cr.end + 1 != @min((last + 1) * bb, cr.total)) return false;
+        if (body.content_length != cr.end + 1 - cr.start) return false;
+        // As the 200 it stands for (RFC 9110 §15.3.7): no Content-Range,
+        // and the complete length.
+        var fields = try storedFields(r.arena, got.fields);
+        fields = try http.set(r.arena, fields, "Content-Range", null);
+        fields = try http.set(r.arena, fields, "Content-Length", try std.fmt.allocPrint(r.arena, "{d}", .{cr.total}));
+        if (http.get(fields, "Vary") != null) return false;
+        const cc = try rfc.responseCacheControl(r.arena, fields);
+        if (r.no_store or !rfc.canStore("GET", r.fields, r.req_cc, 200, fields, cc)) return false;
+        const s: rfc.Stored = .{ .code = 200, .fields = fields, .cc = cc, .request_time = got.req_time, .response_time = got.resp_time };
+        if (rfc.ifRangeValue(s) == null) return false;
+        // One block or less: not sliced, and the miss goes on as in any
+        // rule.
+        if (cr.total <= bb) return false;
+        const head = blk: {
+            // Another first request's head for this representation: its
+            // id, not a second head that would strand its blocks.
+            if (try cache.peekAt(key)) |cur| {
+                if (cur.sliced) |sl| if (sl.info.length == cr.total and sl.info.block_bytes == bb and rfc.sameStrongValidator(cur.stored(), fields)) {
+                    r.sliced_run = .{ .got = got, .writer = set.beginRun(key, sl.info, first) orelse {
+                        cur.release();
+                        return false;
+                    }, .next = first, .last = @min(last, sl.info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
+                    break :blk cur;
+                };
+                cur.release();
+            }
+            const slicer = set.beginSlice(io, key, cr.total, rule.slice_bytes) orelse return false;
+            slicer.index = first;
+            slicer.fed = first * bb;
+            const obj = CacheObj.create(r.h.gpa, .{
+                .body = "",
+                .req_fields = r.fields,
+                .resp_fields = fields,
+                .code = 200,
+                .origin_code = got.origin_status orelse 206,
+                .proxy = got.proxy,
+                .request_time = got.req_time,
+                .response_time = got.resp_time,
+                .storable = true,
+                .sliced = &.{ .info = slicer.info, .key = key },
+            }) catch |err| {
+                slicer.destroy();
+                return err;
+            };
+            _ = slicer.keepHead(obj);
+            r.sliced_run = .{ .got = got, .writer = slicer, .next = first, .last = @min(last, slicer.info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
+            break :blk obj;
+        };
+        kept = true;
+        defer head.release();
+        r.result = .miss;
+        try r.sendObj(head, null);
         return true;
     }
 
@@ -3125,6 +3472,49 @@ fn freshenStored(arena: std.mem.Allocator, stored: []const Field, not_modified: 
     const as_parent = try http.set(arena, stored, "ETag", from);
     const out = (try rfc.freshen(arena, as_parent, not_modified, received)) orelse return null;
     return try transformedFields(arena, out);
+}
+
+/// One range of a Range field, `bytes=A-B` or `bytes=A-` (RFC 9110
+/// §14.1.2): null for anything else (suffix, several, another unit).
+fn parseByteRange(v: []const u8) ?struct { start: u64, end: ?u64 } {
+    const t = std.mem.trim(u8, v, " \t");
+    if (!std.ascii.startsWithIgnoreCase(t, "bytes=")) return null;
+    const spec = std.mem.trim(u8, t[6..], " \t");
+    if (std.mem.indexOfScalar(u8, spec, ',') != null) return null;
+    const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return null;
+    if (dash == 0) return null;
+    const start = std.fmt.parseInt(u64, spec[0..dash], 10) catch return null;
+    if (dash + 1 == spec.len) return .{ .start = start, .end = null };
+    const end = std.fmt.parseInt(u64, spec[dash + 1 ..], 10) catch return null;
+    if (end < start) return null;
+    return .{ .start = start, .end = end };
+}
+
+/// A 206's Content-Range, `bytes A-B/N` (RFC 9110 §14.4), with a known
+/// complete length: null for anything else.
+fn parseContentRange(v: []const u8) ?struct { start: u64, end: u64, total: u64 } {
+    const t = std.mem.trim(u8, v, " \t");
+    if (!std.ascii.startsWithIgnoreCase(t, "bytes ")) return null;
+    const spec = t[6..];
+    const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return null;
+    const slash = std.mem.indexOfScalar(u8, spec, '/') orelse return null;
+    if (slash < dash) return null;
+    const start = std.fmt.parseInt(u64, spec[0..dash], 10) catch return null;
+    const end = std.fmt.parseInt(u64, spec[dash + 1 .. slash], 10) catch return null;
+    const total = std.fmt.parseInt(u64, spec[slash + 1 ..], 10) catch return null;
+    if (end < start or total <= end) return null;
+    return .{ .start = start, .end = end, .total = total };
+}
+
+test "parseByteRange and parseContentRange" {
+    const a = parseByteRange("bytes=100-199").?;
+    try std.testing.expectEqual(@as(u64, 100), a.start);
+    try std.testing.expectEqual(@as(?u64, 199), a.end);
+    try std.testing.expectEqual(@as(?u64, null), parseByteRange("bytes=5-").?.end);
+    for ([_][]const u8{ "bytes=-5", "bytes=1-2,4-5", "items=1-2", "bytes=9-3", "bytes=x-" }) |bad| try std.testing.expectEqual(null, parseByteRange(bad));
+    const c = parseContentRange("bytes 0-99/1000").?;
+    try std.testing.expectEqual(@as(u64, 1000), c.total);
+    for ([_][]const u8{ "bytes 0-99/*", "bytes 5-3/10", "bytes 0-10/10", "bytes */10" }) |bad| try std.testing.expectEqual(null, parseContentRange(bad));
 }
 
 fn storedFields(arena: std.mem.Allocator, fields: []const Field) ![]const Field {
