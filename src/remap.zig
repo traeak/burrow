@@ -70,6 +70,9 @@ pub const Rule = struct {
     /// The rules that make its stored responses stale
     /// (`revalidate.File`); null: none.
     revalidate: ?[]const u8 = null,
+    /// How its responses are compressed (`compress.File`, docs/compress.md);
+    /// null: they are not.
+    compress: ?[]const u8 = null,
     connection_close: bool = false,
     query_string: QueryString = .{},
     /// 0: the global limit.
@@ -337,6 +340,7 @@ const RuleFile = struct {
     url_sig: ?[]const u8 = null,
     cat: ?[]const u8 = null,
     revalidate: ?[]const u8 = null,
+    compress: ?[]const u8 = null,
     connection_close: bool = false,
     query_string: QueryString = .{},
     concurrent_rule_requests: u32 = 0,
@@ -475,6 +479,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .url_sig = nonEmpty(jr.url_sig),
             .cat = nonEmpty(jr.cat),
             .revalidate = nonEmpty(jr.revalidate),
+            .compress = nonEmpty(jr.compress),
             .connection_close = jr.connection_close,
             .query_string = jr.query_string,
             .concurrent_rule_requests = jr.concurrent_rule_requests,
@@ -757,6 +762,7 @@ test "the example rules read the same in ZON and JSON" {
         \\            .url_sig = "conf/www-keys.zon",
         \\            .cat = "conf/www-cat.zon",
         \\            .revalidate = "conf/www-revalidate.zon",
+        \\            .compress = "conf/www-compress.zon",
         \\            .query_string = .{ .remap = true, .cache = true },
         \\            .rules_file = "conf/rules/www.zig",
         \\            .to = .{
@@ -810,6 +816,7 @@ test "the example rules read the same in ZON and JSON" {
         \\      "url_sig": "conf/www-keys.zon",
         \\      "cat": "conf/www-cat.zon",
         \\      "revalidate": "conf/www-revalidate.zon",
+        \\      "compress": "conf/www-compress.zon",
         \\      "query_string": { "remap": true, "cache": true },
         \\      "rules_file": "conf/rules/www.zig",
         \\      "to": [
@@ -845,6 +852,7 @@ test "the example rules read the same in ZON and JSON" {
     , &diag);
     try testing.expectEqualDeep(zon, json);
     try testing.expectEqual(cast(u32, 0x1f00), zon.rules[1].mark);
+    try testing.expectEqualStrings("conf/www-compress.zon", json.rules[0].compress.?);
     try testing.expectEqual(@as(?bool, true), json.rules[1].share_errors);
 }
 

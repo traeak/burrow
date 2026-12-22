@@ -22,6 +22,7 @@ const plugin = @import("plugin.zig");
 const url_sig = @import("plugins/url_sig/url_sig.zig");
 const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
+const compress = @import("plugins/compress/compress.zig");
 const access_log = @import("access_log.zig");
 
 pub const Live = struct {
@@ -43,6 +44,8 @@ pub const Live = struct {
     cats: []?cat.Cat,
     /// The rules that make each rule's stored responses stale, likewise.
     revalidates: []?revalidate.Revalidate,
+    /// How each rule's responses are compressed, likewise.
+    compresses: []?compress.Compress,
     /// The rules files each rule runs, in rule order.
     rule_sets: []rules_host.Set,
     /// Every rules file loaded, each once.
@@ -195,6 +198,17 @@ pub const Live = struct {
             };
         };
 
+        const compresses = try arena.alloc(?compress.Compress, rules.rules.len);
+        @memset(compresses, null);
+        errdefer freeCompresses(compresses);
+        for (rules.rules, compresses) |r, *z| if (r.compress) |path| {
+            var why: []const u8 = "";
+            z.* = compress.Compress.load(arena, io, path, &why) catch |err| {
+                if (err == error.InvalidRules) diag.set("rule {s}: compress '{s}': {s}", .{ r.name, path, why });
+                return err;
+            };
+        };
+
         var files: std.ArrayList(*rules_host.File) = .empty;
         errdefer for (files.items) |f| f.destroy(gpa);
         var plugins: Plugins = .{ .dir = sources.plugin_dir orelse cfg.plugin_dir };
@@ -228,6 +242,7 @@ pub const Live = struct {
             .url_sigs = url_sigs,
             .cats = cats,
             .revalidates = revalidates,
+            .compresses = compresses,
             .rule_sets = rule_sets,
             .rule_files = files.items,
             .plugins = plugins,
@@ -273,6 +288,7 @@ pub const Live = struct {
         freeUrlSigs(l.url_sigs);
         freeCats(l.cats);
         freeRevalidates(l.revalidates);
+        freeCompresses(l.compresses);
         l.rules.deinit(l.gpa);
         l.arena_state.deinit();
         l.gpa.destroy(l);
@@ -287,6 +303,10 @@ pub const Live = struct {
     }
 
     fn freeRevalidates(all: []const ?revalidate.Revalidate) void {
+        for (all) |*v| if (v.*) |*x| x.deinit();
+    }
+
+    fn freeCompresses(all: []const ?compress.Compress) void {
         for (all) |*v| if (v.*) |*x| x.deinit();
     }
 

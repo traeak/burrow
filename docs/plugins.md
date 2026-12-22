@@ -234,6 +234,10 @@ cannot change this response's body:
 burrow can still leave the body alone after `transformBody()` was true,
 if a later step changes the response so that one of these holds.
 
+A rule that has both such a plugin and `compress`
+([compress.md](compress.md)) compresses nothing: its requests are for
+`identity`.
+
 What burrow then does with the changed body:
 
 - **Its fields** lose what describes the parent's bytes: Content-Length,

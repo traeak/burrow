@@ -39,6 +39,7 @@ zig build test                     # unit tests
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
+tools/check-compress.sh            # compression: codings, copies, ranges, revalidation
 tools/check-hold.sh                # a parent that holds its answer back, through two tiers
 tools/check-targets.sh             # request targets and Host: no client picks the parent
 tools/check-rules-keys.sh          # rules' cache keys without some parameters, and parent keys
@@ -294,6 +295,15 @@ to the edge tier, which passes them up, signed, with its requests;
 `burrow -sign-revalidate` makes them. See
 [docs/revalidate.md](docs/revalidate.md).
 
+## Compression
+
+`.compress = "conf/www-compress.zon"` in a remap rule compresses its
+text responses (a port of Traffic Server's compress plugin): each client
+gets gzip, zstd or br, whichever it accepts best, from a stored copy for
+that coding, so a hit costs no compression. The parent is asked for the
+plain body. A Range request gets the plain copy. zstd and br need the
+system's libzstd and libbrotlienc. See [docs/compress.md](docs/compress.md).
+
 ## HTTP/2
 
 `.http2 = true` serves HTTP/2 (RFC 9113) to clients: over HTTPS to those
@@ -395,7 +405,7 @@ keeps running with what it had. Requests already in progress finish with
 the rules and settings they started with; new ones use the new ones.
 
 A reload takes up the remap rules (and the `stats` lists, and the
-rules files, `url_sig`, `cat` and `revalidate` files they name), plus these
+rules files, `url_sig`, `cat`, `revalidate` and `compress` files they name), plus these
 burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,

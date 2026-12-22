@@ -52,7 +52,7 @@ jobs:
       - name: Install libraries and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev libpcre2-dev python3-hpack python3-hyperframe nghttp2-client nghttp2-server curl openssl iproute2 util-linux
+          sudo apt-get install -y --no-install-recommends libssl-dev libpcre2-dev libzstd1 libbrotli1 python3-hpack python3-hyperframe nghttp2-client nghttp2-server curl openssl iproute2 util-linux
 
       - name: Unit tests
         if: matrix.run == 'unit'

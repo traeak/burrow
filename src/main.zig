@@ -300,6 +300,11 @@ pub fn main(init: std.process.Init) !void {
     defer handler.live.release();
     defer handler.getter.deinit();
     defer handler.cat_used.deinit(gpa);
+    // Half the CPUs at most compress; none started until a response is.
+    var encoders: burrow.compress.Encoders = .{ .io = init.io, .gpa = gpa, .limit = @max(1, (std.Thread.getCpuCount() catch 2) / 2) };
+    defer encoders.deinit();
+    // Benchmarks: compressing on the threads that serve, to compare.
+    if (init.environ_map.get("BURROW_TEST_COMPRESS_INLINE") == null) handler.encoders = &encoders;
     defer handler.revalidate_rules.deinit(gpa);
 
     burrow.signals.install();
@@ -320,6 +325,10 @@ pub fn main(init: std.process.Init) !void {
     burrow.handler.test_no_run_freshen = init.environ_map.get("BURROW_TEST_NO_RUN_FRESHEN") != null;
     burrow.handler.test_stale_unchecked = init.environ_map.get("BURROW_TEST_STALE_UNCHECKED") != null;
     burrow.handler.test_no_range_slice = init.environ_map.get("BURROW_TEST_NO_RANGE_SLICE") != null;
+    burrow.handler.test_compress_raw_accept = init.environ_map.get("BURROW_TEST_COMPRESS_RAW_ACCEPT") != null;
+    burrow.handler.test_compress_no_vary = init.environ_map.get("BURROW_TEST_COMPRESS_NO_VARY") != null;
+    burrow.handler.test_compress_ranges = init.environ_map.get("BURROW_TEST_COMPRESS_RANGES") != null;
+    burrow.handler.test_compress_encoded = init.environ_map.get("BURROW_TEST_COMPRESS_ENCODED") != null;
     burrow.handler.test_failed_run_drops = init.environ_map.get("BURROW_TEST_FAILED_RUN_DROPS") != null;
     var passed = burrow.listen.Passed.fromEnv(init.environ_map, &why_passed) catch fatal("{s}", .{why_passed});
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };

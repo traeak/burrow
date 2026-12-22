@@ -16,6 +16,7 @@ const target_mod = @import("target.zig");
 const url_sig = @import("plugins/url_sig/url_sig.zig");
 const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
+const compress = @import("plugins/compress/compress.zig");
 const parent = @import("parent.zig");
 const CacheObj = @import("cacheobj.zig").CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
@@ -69,6 +70,28 @@ pub var test_failed_run_drops: bool = false;
 /// Tests (the control of tools/check-slice.sh's first request with Range):
 /// a Range miss in a sliced rule goes on as in any other rule.
 pub var test_no_range_slice: bool = false;
+/// Negative controls of tools/check-compress.sh (docs/compress.md): the
+/// client's Accept-Encoding kept as it came, not narrowed to its coding;
+/// no `Vary: Accept-Encoding` on what a rule compresses; a Range request
+/// given a compressed copy.
+pub var test_compress_raw_accept: bool = false;
+pub var test_compress_no_vary: bool = false;
+pub var test_compress_ranges: bool = false;
+/// Another: a body the parent encoded is compressed again.
+pub var test_compress_encoded: bool = false;
+
+/// How this request's response is compressed (docs/compress.md): the
+/// rule's settings, and the coding the client gets.
+const Compressing = struct {
+    c: *const compress.Compress,
+    coding: compress.Coding,
+};
+
+/// What makes a response's body in place of the parent's.
+const Transform = union(enum) {
+    plugin: *const plugin.Instance,
+    compress: Compressing,
+};
 
 pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
@@ -305,6 +328,9 @@ pub const Handler = struct {
     /// Revalidation rules other burrows passed up. A reload keeps them
     /// too.
     revalidate_rules: revalidate.Table = .{},
+    /// Threads that compress responses (docs/compress.md); null: on the
+    /// request's own.
+    encoders: ?*compress.Encoders = null,
     /// Connections to the parents.
     pool: *parent.Pool,
     /// Bounds reads of parent bodies passed on as they arrive.
@@ -672,6 +698,8 @@ const Request = struct {
     /// Set by a rules file's `setHttpCntl(.server_no_store, true)`: the
     /// parent's response is treated as one marked no-store.
     no_store: bool = false,
+    /// How the response is compressed, on a rule with `compress`.
+    compressing: ?Compressing = null,
     /// Set by a rules file's `setEffectiveAddress`: `clientIp()` from then
     /// on, and logged as `effective`.
     effective_ip: ?remap.Ip = null,
@@ -797,8 +825,16 @@ const Request = struct {
         // §12.5.3), so it can read them, and one stored body then stands
         // for every encoding the client accepts. Stored and matched so
         // too, so a `Vary: Accept-Encoding` does not split it per client.
-        if (cacheableMethod(r.method) and r.rule_set.transforms())
+        if (cacheableMethod(r.method) and r.rule_set.transforms()) {
             r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", "identity");
+        } else if (cacheableMethod(r.method)) if (g.compresses[g.ruleIndex(rule)]) |*z| {
+            // docs/compress.md: the request asks for the one coding this
+            // client gets, so that it is matched to that copy whatever
+            // way it put it. A Range request gets the identity copy.
+            const coding: compress.Coding = if (http.get(r.fields, "Range") != null and !test_compress_ranges) .identity else z.choose(r.fields);
+            if (!test_compress_raw_accept) r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", coding.name());
+            r.compressing = .{ .c = z, .coding = coding };
+        };
 
         // RFC 9111 §4: unsafe methods are written through, never answered
         // from or collapsed onto a cache entry.
@@ -1264,9 +1300,9 @@ const Request = struct {
         /// The most a body read whole may take (0 for no limit): the
         /// parent's `timeout_ms`, or the rules' `.active`.
         whole_body_ms: u32 = 0,
-        /// The plugin that makes the body in place of `stream`'s
-        /// (`readResponseHook`).
-        transform: ?*const plugin.Instance = null,
+        /// What makes the body in place of `stream`'s: a plugin, or the
+        /// rule's compression (`readResponseHook`).
+        transform: ?Transform = null,
 
         /// Closes the body (the connection is reused only if it was read
         /// to its end) and lets the rule's next request go.
@@ -1388,7 +1424,10 @@ const Request = struct {
         // read whole is; no limit once passed on (`Transforming.write`).
         r.deadline.disarm();
         if (got.whole_body_ms != 0) body.read_until_ms = watchdog.nowMs(io) + got.whole_body_ms;
-        const ok = got.transform.?.transform(&raw);
+        const ok = switch (got.transform.?) {
+            .plugin => |p| p.transform(&raw),
+            .compress => |z| z.c.transform(r.h.gpa, z.coding, body.content_length, &raw, if (r.h.encoders) |e| .{ .encoders = e, .io = io } else null),
+        };
         body.read_until_ms = null;
         r.armWrite();
         // Read to its end or not: the connection is reused only if so.
@@ -1921,6 +1960,9 @@ const Request = struct {
         defer if (!held) g.throttlers[ri].release(h.io);
 
         var fields = r.fields;
+        // A compressing rule's parent is asked for the plain body, which
+        // burrow compresses (docs/compress.md).
+        if (r.compressing != null) fields = http.set(r.arena, fields, "Accept-Encoding", "identity") catch return r.failedGot();
         // A HEAD miss is fetched as a GET: HEAD shares GET's cache key, so
         // what is stored must have the body.
         const method = if (std.mem.eql(u8, r.method, "HEAD")) "GET" else r.method;
@@ -2026,6 +2068,14 @@ const Request = struct {
                 return r.rulesFailedGot();
             }
         }
+        // After the rules, as a plugin's transform is chosen there: a body
+        // a plugin makes is not compressed (docs/compress.md).
+        if (!last.failed and !fo.catch_up and !fo.as_sent and streamed and last.transform == null) if (r.compressing) |z| {
+            r.compressResponse(&last, z) catch {
+                if (last.stream) |b| b.destroy(h.pool);
+                return r.failedGot();
+            };
+        };
         if (last.stream != null) {
             held = true;
             last.throttler = &g.throttlers[ri];
@@ -2350,10 +2400,28 @@ const Request = struct {
         }
         if (host.body_from) |from| try r.answerWithBodyFrom(got, from.url, from.content_type);
         if (host.transform) |t| if (got.stream != null and try transformable(r.arena, got.status, got.fields)) {
-            got.transform = t;
+            got.transform = .{ .plugin = t };
             got.fields = try transformedFields(r.arena, got.fields);
         };
         return true;
+    }
+
+    /// docs/compress.md: a response the rule may compress varies by
+    /// Accept-Encoding, every copy of it, identity too, so each client is
+    /// matched to the copy for its coding (RFC 9110 §12.5.5); a copy for
+    /// a coding is made as the body is read (`settleTransformed`). One
+    /// longer than burrow keeps is left alone, for every client.
+    fn compressResponse(r: *Request, got: *Got, z: Compressing) !void {
+        const body = got.stream orelse return;
+        const judged = if (test_compress_encoded) try http.set(r.arena, got.fields, "Content-Encoding", null) else got.fields;
+        if (!try transformable(r.arena, got.status, judged)) return;
+        const cap: u64 = if (r.named_cache) |c| @min(r.g.max_object_bytes, c.mem.maxObject()) else r.g.max_object_bytes;
+        if (body.content_length) |n| if (cap < n) return;
+        if (!z.c.compressible(r.target, http.get(got.fields, "Content-Type"), body.content_length)) return;
+        if (!test_compress_no_vary) got.fields = try withVary(r.arena, got.fields, "Accept-Encoding");
+        if (z.coding == .identity) return;
+        got.transform = .{ .compress = z };
+        got.fields = try http.set(r.arena, try transformedFields(r.arena, got.fields), "Content-Encoding", z.coding.name());
     }
 
     /// `setBodyFrom`: the body of `url` in place of the parent's
@@ -3556,6 +3624,23 @@ fn transformedFields(arena: std.mem.Allocator, fields: []const Field) ![]const F
         out.appendAssumeCapacity(f);
     }
     if (strong) |v| out.appendAssumeCapacity(.{ .name = http.transformed_from, .value = v });
+    return out.items;
+}
+
+/// `fields` with `name` in their Vary (RFC 9110 §12.5.5), unless it is
+/// there already, or `*` is.
+fn withVary(arena: std.mem.Allocator, fields: []const Field, name: []const u8) ![]const Field {
+    var it = http.values(fields, "Vary");
+    while (it.next()) |v| {
+        var items = std.mem.splitScalar(u8, v, ',');
+        while (items.next()) |item| {
+            const t = std.mem.trim(u8, item, " \t");
+            if (std.mem.eql(u8, t, "*") or std.ascii.eqlIgnoreCase(t, name)) return fields;
+        }
+    }
+    var out: std.ArrayList(Field) = try .initCapacity(arena, fields.len + 1);
+    out.appendSliceAssumeCapacity(fields);
+    out.appendAssumeCapacity(.{ .name = "Vary", .value = name });
     return out.items;
 }
 
