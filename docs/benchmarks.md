@@ -758,3 +758,29 @@ What the fill did to itself:
 
 With this writeback, 50 ms is not always enough room for a burst. The
 bench paces its preload.
+
+### Fills that wait for the drive
+
+So a full queue no longer drops: a write waits for room up to
+`queue_wait_ms` (30 s by default; it was `stream_wait_ms`, 50 ms, for
+stream pieces only), whole objects too. The fill, the parent, and the
+clients the fill feeds go at the drive's speed instead.
+
+To show it, the fill outruns the drive: 800 MB/s, read in 1 s bursts
+(`--fill-rate 800M --fill-burst 1 --secs 5 --h2load-secs 2`), against
+the old wait (`--queue-wait-ms 50`) and the new default. Each round
+"lost" is streams cut short and blocks and objects dropped:
+
+| wait | arm | lost, each round | waits a round | hits/s | closed-loop p99 |
+|---|---|---|---:|---:|---:|
+| 50 ms | whole | 2, 2, 0 | 609 | 120,812 | 0.87 |
+| 50 ms | slice | 0, 2, 0 | 250 | 118,436 | 0.96 |
+| 30 s | whole | 0, 0, 0, then 0, 0, 0, 0, 0 | 678, 865 | 127,892, 162,976 | 0.86, 0.59 |
+| 30 s | slice | 0, 0, 0, then 0, 0, 0, 0, 0 | 228, 163 | 119,795, 167,292 | 1.01, 0.58 |
+
+(the 30 s rows are two runs, 3 and 5 rounds.) The old wait lost in 3 of
+6 rounds, the new one in none of 16. The waits were short: under a
+second a round in all. Hits were as before: memory and page-cache p50
+0.18–0.22 ms in every run. At 400 MB/s in 1 s bursts, under the drive's
+speed, neither lost anything; at 400 MB/s in 0.25 s bursts nothing even
+waited.

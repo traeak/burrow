@@ -7,7 +7,7 @@
 #                        [--size BYTES] [--objects N] [--rounds N]
 #                        [--cores N] [--work DIR] [--only CASE,...]
 #                        [--fill-rate RATE] [--fill-client curl|paced]
-#                        [--queue-bytes N] [--stream-wait-ms N]
+#                        [--queue-bytes N] [--queue-wait-ms N]
 #                        [--checkpoint-s N] [--sample]
 #
 # Cases: whole (the first device, not sliced), slice1, slice2, slice3 (the
@@ -25,7 +25,7 @@
 #    --limit-rate (default 400M), which reads in bursts, or with --fill-client
 #    paced tools/paced-get.py, which reads steadily. fill.log has each
 #    object's time and when all was written. --queue-bytes and
-#    --stream-wait-ms set .disk's (else burrow's defaults); --sample
+#    --queue-wait-ms set .disk's (else burrow's defaults); --sample
 #    records the stores' queue every 10 ms while filling (queue.log).)
 #  - ranges: 400 random 256 KiB ranges over 8 connections, cold, the same
 #    offsets in every case (tools/bench-ranges.py); p50 and p99 in ms.
@@ -48,7 +48,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-burrow="" devices="" size=$((1 << 30)) objects=4 rounds=3 cores=4 work="" only="" fill_rate=400M queue_bytes="" stream_wait="" checkpoint_s=60 fill_client=curl sample=0
+burrow="" devices="" size=$((1 << 30)) objects=4 rounds=3 cores=4 work="" only="" fill_rate=400M queue_bytes="" queue_wait="" checkpoint_s=60 fill_client=curl sample=0
 while [ $# -ne 0 ]; do
     case $1 in
     --burrow) burrow=$2; shift 2 ;;
@@ -62,7 +62,7 @@ while [ $# -ne 0 ]; do
     --fill-rate) fill_rate=$2; shift 2 ;;
     --queue-bytes) queue_bytes=$2; shift 2 ;;
     --checkpoint-s) checkpoint_s=$2; shift 2 ;;
-    --stream-wait-ms) stream_wait=$2; shift 2 ;;
+    --queue-wait-ms) queue_wait=$2; shift 2 ;;
     --fill-client) fill_client=$2; shift 2 ;;
     --sample) sample=1; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
@@ -134,7 +134,7 @@ ZON
     .max_object_bytes = 1048576,
     .stats_path = "/_stats",
     .remap_rules_file = "$work/remap.zon",
-    .disk = .{ .paths = .{$list }, .state = "$work/disk.state", .max_streamed_bytes = $size, .rewrite_window_pct = 0, ${queue_bytes:+.queue_bytes = $queue_bytes, }${stream_wait:+.stream_wait_ms = $stream_wait, }.checkpoint_interval_s = $checkpoint_s },
+    .disk = .{ .paths = .{$list }, .state = "$work/disk.state", .max_streamed_bytes = $size, .rewrite_window_pct = 0, ${queue_bytes:+.queue_bytes = $queue_bytes, }${queue_wait:+.queue_wait_ms = $queue_wait, }.checkpoint_interval_s = $checkpoint_s },
 }
 ZON
     rm -f "$work/disk.state"

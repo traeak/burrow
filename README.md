@@ -132,8 +132,8 @@ file named by two tiers. See
 | `paths` | Several stores, instead of `path`: one set (same set id and label). |
 | `state` | The set's state file; needed with `paths`. |
 | `name` | The `cache_name` remap rules use for this tier: `""` puts it behind the default memory cache; another name gets a memory cache of its own (`file_mem_bytes`). Not given, it is the store's label (`-format-disk -cache`); given, burrow refuses to start on a store labelled otherwise. |
-| `queue_bytes` | Objects waiting to be written, for each store (default 256 MiB); past it, a new object is not written. Responses written as they arrive (`max_streamed_bytes`, sliced blocks) take at most half. |
-| `stream_wait_ms` | How long a piece of a response written as it arrives may wait for room in the queue before that response is cut short (default 50; 0: not at all). A parent's bytes come in bursts, a socket's buffer at once, which the writer clears in milliseconds; meanwhile the fill, and the clients it feeds, wait. |
+| `queue_bytes` | Objects waiting to be written, for each store (default 256 MiB); past it, a new object waits for room (`queue_wait_ms`). Responses written as they arrive (`max_streamed_bytes`, sliced blocks) take at most half. |
+| `queue_wait_ms` | How long a write may wait for room in the queue (an object kept, or a piece of a response written as it arrives) before it is dropped or cut short (default 30000; 0: not at all). Meanwhile the fill, and the clients it feeds, go at the drive's speed rather than lose the object. The limit is for a drive that stopped, not one that is slow. |
 | `checkpoint_interval_s` | Seconds between checkpoints of the index (default 60): what was written since the last one is replayed at start. |
 | `rewrite_window_pct` | A disk hit whose object is within this percentage of the store ahead of the writer, soon overwritten, is written again, and so is an object served from memory (default 25; 0: never). Those from memory are at most half of what is written. |
 | `max_streamed_bytes` | The largest response written to disk as it arrives, in fragments (docs/index-size.md, step 7B): a storable 200 to a GET, of known length, too large for memory and shared through a window. 0 (the default): none. At most half the store. A hit on such an object is sent from the store a fragment at a time (step 7C), each checked before it is sent, and never kept in memory. |
@@ -1111,7 +1111,7 @@ one:
                 "removed": 0, "rewrites": 0, "memory_rewrites": 0, "updates": 0,
                 "updates_whole": 0, "tombstones": 0, "streams": 0,
                 "streams_written": 0, "streams_abandoned": 0,
-                "streams_refused": 0, "stream_waits": 0, "fragmented_hits": 0,
+                "streams_refused": 0, "queue_waits": 0, "queue_wait_ms": 0, "fragmented_hits": 0,
                 "fragmented_updates": 0, "heads_written": 0,
                 "sliced_hits": 0, "blocks": 0, "blocks_written": 0,
                 "blocks_lost": 0, "block_reads": 0, "blocks_missing": 0,
@@ -1187,8 +1187,8 @@ requests are not counted.
   `streams` responses too large for memory begun as streams to disk
   (`max_streamed_bytes`), of them `streams_written` whole,
   `streams_abandoned` cut short and `streams_refused` refused for
-  another of the key under way, `stream_waits` pieces of them (and of
-  sliced blocks) that waited for room in the queue (`stream_wait_ms`), `fragmented_hits` hits on such objects
+  another of the key under way, `queue_waits` writes (pieces of them, sliced
+  blocks and whole objects) that waited for room in the queue (`queue_wait_ms`), `queue_wait_ms` how long in all, `fragmented_hits` hits on such objects
   (in `hits` too), `fragmented_updates` their manifests written again
   with a 304's fields (in `updates` too), for sliced objects
   ([Sliced objects](#sliced-objects)) `heads_written` heads (in

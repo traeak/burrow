@@ -832,7 +832,7 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
         // other half go on serving (docs/fast-restart.md, step 3).
         .open_threads = if (threads_io == null) 1 else @intCast(@max(1, @min(std.math.maxInt(u16), (std.Thread.getCpuCount() catch 2) / 2))),
         .queue_bytes = dc.queue_bytes,
-        .stream_wait_ms = dc.stream_wait_ms,
+        .queue_wait_ms = dc.queue_wait_ms,
         .checkpoint_interval_s = dc.checkpoint_interval_s,
         .rewrite_window_pct = @min(dc.rewrite_window_pct, 100),
         .verify_bodies = dc.verify_bodies,

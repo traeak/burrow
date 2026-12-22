@@ -51,15 +51,20 @@ pub const Options = struct {
     /// stores (`DiskSet.open`; each at most `disk.store.max_open_threads`).
     /// 1: each store's open on its own thread alone.
     open_threads: u16 = 1,
-    /// Bytes of objects waiting to be written; past it, a store is
-    /// dropped (and counted).
+    /// Bytes of objects waiting to be written; past it, a store waits
+    /// for room (`queue_wait_ms`), then is dropped (and counted).
     queue_bytes: u64 = 256 * 1024 * 1024,
-    /// How long a stream's piece may wait for room in the queue before
-    /// the stream is cut short (0: not at all). A fill's bytes come from
-    /// the parent in bursts (a socket's buffer read at once, tens of MiB),
-    /// which the writer clears in milliseconds; meanwhile the fill, and
-    /// the clients it feeds, wait.
-    stream_wait_ms: u32 = 50,
+    /// How long a write may wait for room in the queue (a stream's piece,
+    /// or a whole object) before it is dropped, a stream cut short (0:
+    /// not at all). Waiting holds the fill back, and so the parent (TCP's
+    /// flow control) and the clients it feeds, to the drive's speed: a
+    /// cache that loses what it fetched fetches it again. The limit is for
+    /// a drive that stopped, not one that is slow.
+    queue_wait_ms: u32 = 30_000,
+    /// A negative control: a write waiting for room is not told of a
+    /// newer write or drop of its key meanwhile, and so may queue after
+    /// it (an older version over a newer one).
+    unordered_waits: bool = false,
     /// Seconds between checkpoints (0: only at shutdown and when the
     /// writer needs one).
     checkpoint_interval_s: u32 = 60,
@@ -184,9 +189,11 @@ pub const Counters = struct {
     streams_written: std.atomic.Value(u64) = .init(0),
     streams_abandoned: std.atomic.Value(u64) = .init(0),
     streams_refused: std.atomic.Value(u64) = .init(0),
-    /// Pieces of streams (and blocks) that waited for room in the queue
-    /// (`Options.stream_wait_ms`), cut short after or not.
-    stream_waits: std.atomic.Value(u64) = .init(0),
+    /// Writes (stream pieces, blocks' and whole objects) that waited for
+    /// room in the queue (`Options.queue_wait_ms`), dropped after or not,
+    /// and the milliseconds they waited in all.
+    queue_waits: std.atomic.Value(u64) = .init(0),
+    queue_wait_ms: std.atomic.Value(u64) = .init(0),
     /// Hits on objects in fragments (`OnDisk`), counted in `hits` too,
     /// and their manifests written again with a 304's fields (counted in
     /// `updates` too).
@@ -337,8 +344,8 @@ pub const SliceWrite = struct {
 /// step 7B): too large for memory, it is never whole anywhere. A fill
 /// begins it (`DiskTier.beginStream`), `feed`s it every byte as they
 /// come, and then calls `finish` or `abandon`, once. None of them waits
-/// on the disk, but `feed` may wait for room in the queue, a while
-/// (`Options.stream_wait_ms`): the bytes are copied out and queued a
+/// on the disk, but `feed` waits for room in the queue
+/// (`Options.queue_wait_ms`): the bytes are copied out and queued a
 /// piece at a time (`Options.stream_piece_bytes`), and the writer writes
 /// each as a fragment, then the manifest. Cut short (the queue too full, the tier
 /// stopping, the key kept or dropped meanwhile, the fill failing), the
@@ -452,7 +459,7 @@ pub const Stream = struct {
     /// Queues the piece filled, unless the stream has ended, the tier is
     /// stopping, or the queue would pass half its bytes (all of them with
     /// `stream_whole_queue`) and still does after waiting up to
-    /// `stream_wait_ms` for the writer: then the stream is cut short.
+    /// `queue_wait_ms` for the writer: then the stream is cut short.
     fn queuePiece(s: *Stream) void {
         const t = s.tier;
         const n = s.used;
@@ -462,18 +469,8 @@ pub const Stream = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         const room = if (t.opts.stream_whole_queue) t.opts.queue_bytes else t.opts.queue_bytes / 2;
-        // A piece that would fit an emptier queue waits for the writer,
-        // which frees room as it takes each job (`room_cond`), a while.
-        if (t.opts.stream_wait_ms != 0 and n <= room and room < t.queued_bytes + n and
-            !s.cancel.load(.acquire) and !t.stopping.load(.acquire))
-        {
-            _ = t.counters.stream_waits.fetchAdd(1, .monotonic);
-            const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(t.opts.stream_wait_ms), .clock = .awake } }).toDeadline(t.io);
-            while (room < t.queued_bytes + n and !s.cancel.load(.acquire) and !t.stopping.load(.acquire)) {
-                t.room_cond.waitTimeout(t.io, &t.mutex, deadline) catch break;
-            }
-        }
-        const cut = s.cancel.load(.acquire) or t.stopping.load(.acquire) or room < t.queued_bytes + n;
+        const cut = s.cancel.load(.acquire) or t.stopping.load(.acquire) or
+            t.roomLocked(n, room, &s.cancel, null) != .room or s.cancel.load(.acquire) or t.stopping.load(.acquire);
         const job = if (cut) null else t.gpa.create(Job) catch null;
         if (job == null) {
             t.gpa.free(piece);
@@ -595,6 +592,10 @@ pub const DiskTier = struct {
     room_cond: Io.Condition = .init,
     /// Each key's newest job, queued or being written.
     pending: Pending = .empty,
+    /// Keys whose whole object waits for room (`roomLocked`): the
+    /// newest waiter's ticket, 0 once a newer write or drop came.
+    waiting: std.AutoArrayHashMapUnmanaged(KeyHash, u64) = .empty,
+    wait_seq: u64 = 0,
     /// Jobs put in `pending` (`Job.seq`).
     jobs_pending: u64 = 0,
     /// The streams being written, by key: at most one a key.
@@ -668,6 +669,7 @@ pub const DiskTier = struct {
             std.debug.print("burrow: disk: checkpoint at shutdown: {s}\n", .{@errorName(err)});
         };
         t.pending.deinit(t.gpa);
+        t.waiting.deinit(t.gpa);
         t.streams.deinit(t.gpa);
         for (t.slices.values()) |sw| sw.release();
         t.slices.deinit(t.gpa);
@@ -717,7 +719,8 @@ pub const DiskTier = struct {
     }
 
     /// Queues `obj` (a whole object the memory cache kept) to be written
-    /// under `key`. Never waits for the disk: a full queue drops it.
+    /// under `key`. A full queue makes it wait for room
+    /// (`Options.queue_wait_ms`), then drops it.
     pub fn keep(t: *DiskTier, key: []const u8, obj: *CacheObj) void {
         t.queueObject(key, obj, false);
     }
@@ -730,9 +733,60 @@ pub const DiskTier = struct {
     }
 
     fn queueObject(t: *DiskTier, key: []const u8, obj: *CacheObj, freshened: bool) void {
+        const hash = disk.store.keyHash(key);
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
+        // A newer write or drop of the key came while it waited: that one
+        // stands (and canceled what the store had).
+        if (t.roomLocked(obj.body.len + key.len, t.opts.queue_bytes, null, hash) == .superseded) {
+            _ = t.counters.canceled.fetchAdd(1, .monotonic);
+            return;
+        }
         t.queueObjectLocked(key, obj, freshened);
+    }
+
+    const Room = enum { room, full, superseded };
+
+    /// Whether the queue has room for `n` more bytes within `limit` (all
+    /// of it, or the streams' half), waiting under `t.mutex` for the
+    /// writer, which frees room as it takes each job (`room_cond`), up to
+    /// `queue_wait_ms`. The caller (a fill, and the clients it feeds)
+    /// waits rather than lose what it writes. Never waits for what an
+    /// empty queue could not take, nor once the tier stops or `cancel` is
+    /// set. With `hash`, a newer write or drop of the key meanwhile
+    /// (`cancelLocked`, or another write waiting) ends the wait:
+    /// `.superseded`, and the newer one stands.
+    fn roomLocked(t: *DiskTier, n: u64, limit: u64, cancel: ?*const std.atomic.Value(bool), hash: ?KeyHash) Room {
+        if (t.queued_bytes + n <= limit) return .room;
+        if (t.opts.queue_wait_ms == 0 or limit < n or t.stopping.load(.acquire)) return .full;
+        var ticket: u64 = 0;
+        if (hash) |h| if (!t.opts.unordered_waits) {
+            t.wait_seq += 1;
+            ticket = t.wait_seq;
+            t.waiting.put(t.gpa, h, ticket) catch return .full;
+        };
+        defer if (ticket != 0) {
+            // The last to wait for the key, or told of a newer write: no
+            // one waits under this ticket now.
+            const h = hash.?;
+            if (t.waiting.get(h)) |v| if (v == ticket or v == 0) {
+                _ = t.waiting.swapRemove(h);
+            };
+        };
+        _ = t.counters.queue_waits.fetchAdd(1, .monotonic);
+        const t0 = Io.Clock.awake.now(t.io);
+        defer _ = t.counters.queue_wait_ms.fetchAdd(cast(u64, t0.durationTo(Io.Clock.awake.now(t.io)).toMilliseconds()), .monotonic);
+        const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(t.opts.queue_wait_ms), .clock = .awake } }).toDeadline(t.io);
+        while (true) {
+            if (ticket != 0 and (t.waiting.get(hash.?) orelse 0) != ticket) return .superseded;
+            if (t.queued_bytes + n <= limit) return .room;
+            if (t.stopping.load(.acquire)) return .full;
+            if (cancel) |c| if (c.load(.acquire)) return .full;
+            t.room_cond.waitTimeout(t.io, &t.mutex, deadline) catch {
+                if (ticket != 0 and (t.waiting.get(hash.?) orelse 0) != ticket) return .superseded;
+                return if (t.queued_bytes + n <= limit) .room else .full;
+            };
+        }
     }
 
     fn queueObjectLocked(t: *DiskTier, key: []const u8, obj: *CacheObj, freshened: bool) void {
@@ -880,6 +934,8 @@ pub const DiskTier = struct {
         const hash = disk.store.keyHash(key);
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
+        // Waits for room as `keep` does; a cancel meanwhile is seen below.
+        _ = t.roomLocked(obj.body.len + key.len, t.opts.queue_bytes, &sw.canceled, null);
         if (t.slices.get(hash) != sw) return false;
         _ = t.slices.swapRemove(hash);
         defer sw.release();
@@ -956,6 +1012,12 @@ pub const DiskTier = struct {
     /// so a write being filed now is either not filed or dropped after.
     fn cancelLocked(t: *DiskTier, hash: KeyHash, key: []const u8) Canceled {
         var was: Canceled = .{};
+        // A write of the key waiting for room (`roomLocked`) gives up:
+        // this one is newer.
+        if (t.waiting.getPtr(hash)) |p| {
+            p.* = 0;
+            t.room_cond.broadcast(t.io);
+        }
         if (t.pending.fetchSwapRemove(hash)) |kv| {
             kv.value.cancel.store(true, .release);
             _ = t.counters.canceled.fetchAdd(1, .monotonic);
@@ -973,6 +1035,8 @@ pub const DiskTier = struct {
         if (t.opts.no_stream_cancel) {} else if (t.slices.fetchSwapRemove(hash)) |kv| {
             kv.value.canceled.store(true, .release);
             kv.value.release();
+            // Its head may be waiting for room.
+            t.room_cond.broadcast(t.io);
         }
         was.entry = t.store.take(key);
         return was;
@@ -1322,7 +1386,8 @@ pub const DiskTier = struct {
         streams_written: u64,
         streams_abandoned: u64,
         streams_refused: u64,
-        stream_waits: u64,
+        queue_waits: u64,
+        queue_wait_ms: u64,
         fragmented_hits: u64,
         fragmented_updates: u64,
         heads_written: u64,
@@ -1379,7 +1444,8 @@ pub const DiskTier = struct {
             .streams_written = c.streams_written.load(.monotonic),
             .streams_abandoned = c.streams_abandoned.load(.monotonic),
             .streams_refused = c.streams_refused.load(.monotonic),
-            .stream_waits = c.stream_waits.load(.monotonic),
+            .queue_waits = c.queue_waits.load(.monotonic),
+            .queue_wait_ms = c.queue_wait_ms.load(.monotonic),
             .fragmented_hits = c.fragmented_hits.load(.monotonic),
             .fragmented_updates = c.fragmented_updates.load(.monotonic),
             .heads_written = c.heads_written.load(.monotonic),
@@ -1775,6 +1841,19 @@ const TestTier = struct {
         return DiskTier.open(testing.allocator, testing.io, tt.path, opts);
     }
 };
+
+/// Waits for the writer to have taken every job queued.
+fn waitTaken(t: *DiskTier) !void {
+    for (0..400) |_| {
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.queue.first == null) return;
+        }
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NeverTaken;
+}
 
 /// Waits for the writer to have written `n` objects in all.
 fn waitWritten(t: *DiskTier, n: u64) !void {
@@ -2261,14 +2340,14 @@ const SlowWrites = struct {
 };
 
 test "a stream's piece waits for room while the writer catches up, and is written" {
-    // Control: no waiting (`stream_wait_ms` 0): the burst is cut short.
+    // Control: no waiting (`queue_wait_ms` 0): the burst is cut short.
     for ([_]bool{ false, true }) |control| {
         var tt = try TestTier.init();
         defer tt.deinit();
         var slow: SlowWrites = .{ .io = testing.io, .ms = 5 };
         var o = streamOpts();
         o.queue_bytes = 64 * 1024; // two pieces for streams
-        o.stream_wait_ms = if (control) 0 else 5000;
+        o.queue_wait_ms = if (control) 0 else 5000;
         o.hooks.after_write = .{ .ctx = &slow, .f = SlowWrites.hook };
         const t = try tt.open(o);
         defer t.stop();
@@ -2282,11 +2361,11 @@ test "a stream's piece waits for room while the writer catches up, and is writte
         t.quiesceForTest();
         try testing.expectEqual(@as(u64, if (control) 0 else 1), t.counters.streams_written.load(.monotonic));
         try testing.expectEqual(@as(u64, if (control) 1 else 0), t.counters.streams_abandoned.load(.monotonic));
-        if (!control) try testing.expect(0 < t.counters.stream_waits.load(.monotonic));
+        if (!control) try testing.expect(0 < t.counters.queue_waits.load(.monotonic));
     }
 }
 
-test "a stream's piece waits for room at most stream_wait_ms, then the stream is cut short" {
+test "a stream's piece waits for room at most queue_wait_ms, then the stream is cut short" {
     // Control: a wait longer than the writer's: it waits, and is written.
     for ([_]bool{ false, true }) |control| {
         var tt = try TestTier.init();
@@ -2294,7 +2373,7 @@ test "a stream's piece waits for room at most stream_wait_ms, then the stream is
         var slow: SlowWrites = .{ .io = testing.io, .ms = 200 };
         var o = streamOpts();
         o.queue_bytes = 64 * 1024;
-        o.stream_wait_ms = if (control) 10_000 else 10;
+        o.queue_wait_ms = if (control) 10_000 else 10;
         o.hooks.after_write = .{ .ctx = &slow, .f = SlowWrites.hook };
         const t = try tt.open(o);
         defer t.stop();
@@ -2316,6 +2395,88 @@ test "a stream's piece waits for room at most stream_wait_ms, then the stream is
             // One 10 ms wait, not the writer's 200 ms.
             try testing.expect(fed_ms < 150);
         }
+    }
+}
+
+test "a whole object kept while the queue is full waits for room, and is written" {
+    // Control: no waiting (`queue_wait_ms` 0): it is dropped.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        var slow: SlowWrites = .{ .io = testing.io, .ms = 100 };
+        const t = try tt.open(.{ .queue_bytes = 64 * 1024, .queue_wait_ms = if (control) 0 else 10_000 });
+        defer t.stop();
+        t.store.hooks.after_write = .{ .ctx = &slow, .f = SlowWrites.hook };
+        const big: [60 * 1024]u8 = @splat('a');
+        const a = try testObj(&big, 200);
+        defer a.release();
+        // One being written, one filling the queue.
+        t.keep("GET:http://a0", a);
+        try waitTaken(t);
+        t.keep("GET:http://a1", a);
+        // 5 KiB: past the room left.
+        const five: [5 * 1024]u8 = @splat('c');
+        const c = try testObj(&five, 200);
+        defer c.release();
+        t.keep("GET:http://c", c);
+        try testing.expectEqual(@as(u64, if (control) 1 else 0), t.counters.dropped.load(.monotonic));
+        const got = try t.lookup("GET:http://c");
+        defer if (got) |o| o.release();
+        try testing.expectEqual(!control, got != null);
+        if (!control) try testing.expect(0 < t.counters.queue_waits.load(.monotonic));
+    }
+}
+
+fn keepFor(t: *DiskTier, key: []const u8, obj: *CacheObj) void {
+    t.keep(key, obj);
+}
+
+test "a whole object waiting for room gives way to a newer one of its key" {
+    // Control (`unordered_waits`): the older one, queued after the
+    // newer, takes its place.
+    for ([_]bool{ false, true }) |control| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const t = try tt.open(.{ .queue_bytes = 64 * 1024, .unordered_waits = control });
+        defer t.stop();
+        // The writer is held after writing a0, with a1 filling the queue.
+        var gate: Gate = .{};
+        t.store.hooks.after_write = .{ .ctx = &gate, .f = Gate.hook };
+        // A failed check lets the writer go, or `stop` waits for it.
+        errdefer gate.open.store(true, .release);
+        const big: [60 * 1024]u8 = @splat('a');
+        const a = try testObj(&big, 200);
+        defer a.release();
+        t.keep("GET:http://a0", a);
+        for (0..400) |_| {
+            if (gate.held.load(.acquire)) break;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try testing.expect(gate.held.load(.acquire));
+        t.keep("GET:http://a1", a);
+        // Version one, 5 KiB: no room, it waits.
+        const one: [5 * 1024]u8 = @splat('1');
+        const v1 = try testObj(&one, 200);
+        defer v1.release();
+        var f = try testing.io.concurrent(keepFor, .{ t, "GET:http://k", v1 });
+        errdefer {
+            gate.open.store(true, .release);
+            f.await(testing.io);
+        }
+        for (0..400) |_| {
+            if (t.counters.queue_waits.load(.acquire) == 1) break;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try testing.expectEqual(1, t.counters.queue_waits.load(.acquire));
+        // Version two, smaller, fits the room left: queued at once.
+        const v2 = try testObj("2", 200);
+        defer v2.release();
+        t.keep("GET:http://k", v2);
+        gate.open.store(true, .release);
+        f.await(testing.io);
+        const got = (try t.lookup("GET:http://k")).?;
+        defer got.release();
+        try testing.expectEqualStrings(if (control) &one else "2", got.body);
     }
 }
 

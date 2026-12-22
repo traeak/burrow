@@ -185,14 +185,16 @@ pub const Disk = struct {
     /// ".noted"), for the next start if burrow crashes then.
     state: []const u8 = "",
     /// Objects waiting to be written, in bytes, for each store; past it, a
-    /// new object is not written (and the key's older copy on disk is
-    /// dropped).
+    /// new object waits for room (`queue_wait_ms`), and then is not
+    /// written (and the key's older copy on disk is dropped).
     queue_bytes: u64 = 256 * mib,
-    /// How long, in ms, a piece of a response being written as it arrives
-    /// (`max_streamed_bytes`, or a sliced block) may wait for room in the
-    /// queue before it is cut short (0: not at all). A parent's bytes come
-    /// in bursts; meanwhile the fill, and the clients it feeds, wait.
-    stream_wait_ms: u32 = 50,
+    /// How long, in ms, a write may wait for room in the queue (an object
+    /// kept, or a piece of a response written as it arrives:
+    /// `max_streamed_bytes`, or a sliced block) before it is dropped or
+    /// cut short (0: not at all). Meanwhile the fill, and the clients it
+    /// feeds, wait: they go at the drive's speed rather than lose the
+    /// object. The limit is for a drive that stopped, not one that is slow.
+    queue_wait_ms: u32 = 30_000,
     /// Seconds between checkpoints of the index (0: only at shutdown, and
     /// when the writer needs one). What was written since the last one
     /// is replayed at start.
@@ -404,23 +406,23 @@ test "a disk tier's max_streamed_bytes, in ZON and in JSON; off unless given" {
     try std.testing.expectEqual(cast(u64, 0), none.disk.?.max_streamed_bytes);
 }
 
-test "a disk tier's queue_bytes and stream_wait_ms, in ZON and in JSON; their defaults" {
+test "a disk tier's queue_bytes and queue_wait_ms, in ZON and in JSON; their defaults" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     var diag: Diagnostic = .{};
-    const zon = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\", .queue_bytes = 1073741824, .stream_wait_ms = 0 } }", &diag);
+    const zon = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\", .queue_bytes = 1073741824, .queue_wait_ms = 0 } }", &diag);
     try std.testing.expectEqual(cast(u64, 1 << 30), zon.disk.?.queue_bytes);
-    try std.testing.expectEqual(cast(u32, 0), zon.disk.?.stream_wait_ms);
-    const json = try parseAs(Config, .json, a.allocator(), "{ \"disks\": [ { \"path\": \"/x\", \"queue_bytes\": 1073741824, \"stream_wait_ms\": 0 } ] }", &diag);
+    try std.testing.expectEqual(cast(u32, 0), zon.disk.?.queue_wait_ms);
+    const json = try parseAs(Config, .json, a.allocator(), "{ \"disks\": [ { \"path\": \"/x\", \"queue_bytes\": 1073741824, \"queue_wait_ms\": 0 } ] }", &diag);
     const j = (try diskTiers(&json))[0];
     try std.testing.expectEqual(cast(u64, 1 << 30), j.queue_bytes);
-    try std.testing.expectEqual(cast(u32, 0), j.stream_wait_ms);
+    try std.testing.expectEqual(cast(u32, 0), j.queue_wait_ms);
     const none = try parse(Config, a.allocator(), ".{ .disk = .{ .path = \"/x\" } }", &diag);
     try std.testing.expectEqual(cast(u64, 256 * mib), none.disk.?.queue_bytes);
-    try std.testing.expectEqual(cast(u32, 50), none.disk.?.stream_wait_ms);
+    try std.testing.expectEqual(cast(u32, 30_000), none.disk.?.queue_wait_ms);
     const none_json = try parseAs(Config, .json, a.allocator(), "{ \"disk\": { \"path\": \"/x\" } }", &diag);
     try std.testing.expectEqual(cast(u64, 256 * mib), none_json.disk.?.queue_bytes);
-    try std.testing.expectEqual(cast(u32, 50), none_json.disk.?.stream_wait_ms);
+    try std.testing.expectEqual(cast(u32, 30_000), none_json.disk.?.queue_wait_ms);
 }
 
 test "a JSON config loads, with defaults, as ZON does" {

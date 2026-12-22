@@ -6,7 +6,8 @@ much a fill, written to the stores, slows the hits served from them.
                           [--secs 15] [--rounds 3] [--fill-rate 400M]
                           [--fill-size 256M] [--fill-clients 4]
                           [--arms none,nostore,whole,slice] [--cores 4]
-                          [--work DIR] [--h2load-secs 8]
+                          [--work DIR] [--h2load-secs 8] [--fill-burst S]
+                          [--queue-wait-ms N]
 
 Each arm formats the devices as one set, preloads the hit objects, drops
 the devices' page cache, and then, while a fill runs (or none), sends
@@ -38,7 +39,9 @@ The arms:
 whole and slice less nostore is what writing costs the hits.
 
 The fill is --fill-clients clients, each reading objects of --fill-size
-one after another, steadily, at --fill-rate / --fill-clients. The
+one after another, at --fill-rate / --fill-clients: steadily, or with
+--fill-burst S in bursts, S s of bytes read at once and then a pause
+(as curl --limit-rate reads, and a parent's bytes arrive). The
 arms run in turn, round after round; each figure is the median of the
 rounds.
 
@@ -47,8 +50,10 @@ origin answered exactly the fill's requests); the drive kinds were read
 from the drive (burrow's read_bytes at least 90% of their bytes); with
 nostore, nothing written; with whole and slice, every fill object
 written or abandoned, no write failed. "lost" is each round's streams
-abandoned and blocks lost (cut short: .stream_wait_ms ran out), "waits"
-the stream pieces that waited for room. raw-ARM-ROUND.json in the work
+abandoned, blocks lost and objects dropped (.queue_wait_ms ran out),
+"waits" the writes that waited for room in the queue, "wait s" how long
+in all. --queue-wait-ms sets burrow's .disk.queue_wait_ms (else its
+default). raw-ARM-ROUND.json in the work
 directory has each hit's due and end times. A failed gate ends the run.
 Whole objects go to one store each, not evenly, so the bench refuses a
 fill of which half, with a store's share of the preload, would not fit
@@ -201,11 +206,13 @@ def writeback(devs, every, stop):
             os.close(fd)
 
 
-def filler(port, kind, size, rate, name, cpus, stop, nbytes, started, errors):
+def filler(port, kind, size, rate, burst, name, cpus, stop, nbytes, started, errors):
     """One fill client: GETs /KIND/SIZE/NAME-J, J = 0, 1, ..., one after
     another, until STOP (the object it is reading finished first), each
-    read at a steady RATE bytes a second (as tools/paced-get.py), adding
-    what it reads to NBYTES as it goes."""
+    read at RATE bytes a second (as tools/paced-get.py), steadily or, with
+    BURST, BURST s of bytes at once and then a pause, adding what it reads
+    to NBYTES as it goes."""
+    chunk = max(1, int(rate * burst))
     os.sched_setaffinity(0, cpus)
     buf = bytearray(262144)
     view = memoryview(buf)
@@ -228,7 +235,7 @@ def filler(port, kind, size, rate, name, cpus, stop, nbytes, started, errors):
         with nbytes.get_lock():
             nbytes.value += got
         while ok and got < size:
-            due = t0 + got / rate
+            due = t0 + (got // chunk * chunk if burst else got) / rate
             now = time.monotonic()
             if now < due:
                 time.sleep(due - now)
@@ -288,8 +295,8 @@ class Run:
                     '   .cache_size_bytes = 4194304,\n'
                     '   .remap_rules_file = "%s/remap.zon",\n'
                     '   .disk = .{ .paths = .{ %s }, .state = "%s/disk.state", .max_streamed_bytes = %d,\n'
-                    '              .rewrite_window_pct = 0, .checkpoint_interval_s = 3600 } }\n'
-                    % (self.port, W, devs, W, a.fill_size))
+                    '              .rewrite_window_pct = 0, .checkpoint_interval_s = 3600%s } }\n'
+                    % (self.port, W, devs, W, a.fill_size, "" if a.queue_wait_ms is None else ", .queue_wait_ms = %d" % a.queue_wait_ms))
         try:
             os.unlink(W + "/disk.state")
         except FileNotFoundError:
@@ -425,7 +432,7 @@ class Run:
         small = ["/obj/%d/r%d-s%d" % (SMALL, rnd, i) for i in range(4 * (need["cached"] + need["drive"]))]
         large = ["/obj/%d/r%d-l%d" % (LARGE, rnd, i) for i in range(4 * need["drive1m"])]
         # Paced (eight h2loads at RPS each: 256 and 400 MB/s): unpaced, at
-        # several GB/s, a stream can outrun .stream_wait_ms and be cut.
+        # several GB/s, the preload would wait on the writer.
         self.each("pre", small, 1000)
         self.each("pre", large, 50)
         self.drained(len(small) + len(large))
@@ -448,7 +455,7 @@ class Run:
         if fill_kind:
             fcpus = {int(c) for c in self.fill_cpus.split(",")}
             for k in range(a.fill_clients):
-                fts.append(mp.Process(target=filler, args=(self.port, fill_kind, a.fill_size, a.fill_rate / a.fill_clients, "r%d-f%d" % (rnd, k),
+                fts.append(mp.Process(target=filler, args=(self.port, fill_kind, a.fill_size, a.fill_rate / a.fill_clients, a.fill_burst, "r%d-f%d" % (rnd, k),
                                                            fcpus, stop, fbytes, fstarted, ferrors)))
             for p in fts:
                 p.start()
@@ -498,7 +505,7 @@ class Run:
         if arm == "nostore" and dd("written") != 0:
             fail("%d written with no-store" % dd("written"))
         if arm in ("whole", "slice"):
-            lost = dd("streams_abandoned") + dd("blocks_lost")
+            lost = dd("streams_abandoned") + dd("blocks_lost") + dd("dropped")
             done = dd("streams_written") if arm == "whole" else dd("heads_written")
             if done + dd("streams_abandoned") != started[0] or dd("write_errors"):
                 fail("%d of %d fill objects written, %d abandoned, %d write errors" % (done, started[0], dd("streams_abandoned"), dd("write_errors")))
@@ -521,7 +528,7 @@ class Run:
             "fill_MBs": (w1[1] - w0[1]) / (w1[0] - w0[0]) / 1e6,
             "dev_MBs": sum(b[1] - a_[1] for a_, b in zip(dv0, dv1)) * 512 / el / 1e6,
             "under_MBs": sum(b[1] - a_[1] for a_, b in zip(un0, un1)) * 512 / el / 1e6,
-            "waits": dd("stream_waits"), "fragmented": (dw["fragmented_hits"] - d0["fragmented_hits"]) / max(1, dw["hits"] - d0["hits"]), "lost": dd("streams_abandoned") + dd("blocks_lost"),
+            "waits": dd("queue_waits"), "wait_s": dd("queue_wait_ms") / 1000, "fragmented": (dw["fragmented_hits"] - d0["fragmented_hits"]) / max(1, dw["hits"] - d0["hits"]), "lost": dd("streams_abandoned") + dd("blocks_lost") + dd("dropped"),
         }
 
 
@@ -544,6 +551,8 @@ def main():
     p.add_argument("--cores", type=int, default=4)
     p.add_argument("--work")
     p.add_argument("--writeback", type=float, default=1.0)
+    p.add_argument("--fill-burst", type=float, default=0.0)
+    p.add_argument("--queue-wait-ms", type=int)
     a = p.parse_args()
     a.work = a.work or tempfile.mkdtemp(prefix="bench-hit-fill.")
     os.makedirs(a.work, exist_ok=True)
@@ -581,10 +590,10 @@ def main():
         for k in kinds:
             print("%-8s %-8s %8.2f %8.2f %8.2f %8.1f" % ((arm, k) + tuple(med([x["lat"][k][i] for x in res[arm]]) for i in range(4))))
     print()
-    print("%-8s %9s %8s %8s %10s %9s %9s %9s %6s %6s %5s %5s" % ("arm", "hits/s", "p50", "p99", "cpu-s/10k", "fill MB/s", "dev MB/s", "under", "waits", "lost", "frag", "disk"))
+    print("%-8s %9s %8s %8s %10s %9s %9s %9s %6s %6s %6s %5s %5s" % ("arm", "hits/s", "p50", "p99", "cpu-s/10k", "fill MB/s", "dev MB/s", "under", "waits", "wait s", "lost", "frag", "disk"))
     for arm in arms:
         m = lambda k: med([x[k] for x in res[arm]])
-        print("%-8s %9.0f %8.2f %8.2f %10.2f %9.0f %9.0f %9.0f %6d %6s %5.2f %5.2f" % (arm, m("hits_s"), m("h_p50"), m("h_p99"), m("cpu_10k"), m("fill_MBs"), m("dev_MBs"), m("under_MBs"), m("waits"),
+        print("%-8s %9.0f %8.2f %8.2f %10.2f %9.0f %9.0f %9.0f %6d %6.1f %6s %5.2f %5.2f" % (arm, m("hits_s"), m("h_p50"), m("h_p99"), m("cpu_10k"), m("fill_MBs"), m("dev_MBs"), m("under_MBs"), m("waits"), m("wait_s"),
                                                                        ",".join(str(x["lost"]) for x in res[arm]), m("fragmented"), m("disk_share")))
 
 

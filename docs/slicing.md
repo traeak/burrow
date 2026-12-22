@@ -150,8 +150,11 @@ consecutive blocks mostly land on different devices.
   blocks that store held, fetched again when asked for.
 - **A store added** takes only its own share of blocks.
 - **Writing:** one writer and queue per store, as now. A full queue
-  drops a block (fetched again when next asked for), never delaying a
-  response.
+  holds the fill back until the writer makes room (`queue_wait_ms`, 30 s
+  at most), and so the parent and the clients the fill feeds, to the
+  drive's speed: a cache should not lose what it fetched. Only past the
+  limit (a drive that stopped) is a block dropped, fetched again when
+  next asked for.
 
 ## Serving
 
@@ -513,4 +516,15 @@ shown failing. End-to-end checks run on both backends.
      lost in 9 fills with both (whole, 1 and 3 stores), 6 with the wait
      alone, 6 with the queue alone, 6 on the threaded backend; both off,
      sliced fills lost 49 and 25 blocks.
+
+     These fills left their writes in the page cache (strix has 124 GB of
+     memory), so little of them reached the devices while the fill ran.
+     With writeback started every second (tools/bench-hit-fill.py), bursty
+     fills still lost a stream now and then: the 50 ms made a loss rare,
+     not impossible. So a piece now waits until there is room, up to
+     `queue_wait_ms` (30 s), whole objects too: a fill goes at the drive's
+     speed rather than lose what it fetched. Measured (benchmarks.md,
+     "Hits while filling"): fills at 800 MB/s in 1 s bursts, faster than
+     the drive takes them, lost streams in 3 of 6 runs with a 50 ms wait,
+     none in 16 with the new one.
    - **Not measured here:** separate devices.
