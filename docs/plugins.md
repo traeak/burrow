@@ -175,6 +175,8 @@ way to wait on the network, but for `transformBody`'s reads of the body.
   without its leading slash, as in rules files.
 - `clientAddr`, `cacheStatus`, `id` (the request's id, as in the access
   log).
+- `tlsFingerprint("ja3")` and `("ja4")`: the client's, null without one
+  (burrow.zon's `tls_fingerprints`).
 - In `remap` only: `setCacheKey`, `redirect`, `respond`.
 - `state`, `setState`: the request's states, which its rules files share
   (`burrow.state`).

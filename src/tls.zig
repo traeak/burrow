@@ -21,6 +21,7 @@
 const std = @import("std");
 const cast = @import("cast").cast;
 const io_uring = @import("io_uring.zig");
+pub const fingerprint = @import("tls_fingerprint.zig");
 const Io = std.Io;
 
 // The few OpenSSL calls burrow makes, declared by hand: several are
@@ -67,6 +68,8 @@ extern fn SSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
 extern fn SSL_get_version(ssl: *const SSL) [*:0]const u8;
 const AlpnSelect = fn (ssl: *SSL, out: *[*]const u8, outlen: *u8, in: [*]const u8, inlen: c_uint, arg: ?*anyopaque) callconv(.c) c_int;
 extern fn SSL_CTX_set_alpn_select_cb(ctx: *SSL_CTX, cb: *const AlpnSelect, arg: ?*anyopaque) void;
+const MsgCallback = fn (write_p: c_int, version: c_int, content_type: c_int, buf: ?*const anyopaque, len: usize, ssl: *SSL, arg: ?*anyopaque) callconv(.c) void;
+extern fn SSL_set_msg_callback(ssl: *SSL, cb: ?*const MsgCallback) void;
 extern fn SSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
 extern fn SSL_set_alpn_protos(ssl: *SSL, protos: [*]const u8, len: c_uint) c_int;
 extern fn X509_check_host(x: *X509, chk: [*]const u8, chklen: usize, flags: c_uint, peername: ?*?[*:0]u8) c_int;
@@ -94,6 +97,9 @@ extern fn BIO_set_init(b: *BIO, init: c_int) void;
 extern fn BIO_set_flags(b: *BIO, flags: c_int) void;
 extern fn BIO_clear_flags(b: *BIO, flags: c_int) void;
 
+const SSL_CTRL_SET_MSG_CALLBACK_ARG = 16;
+const SSL3_RT_HANDSHAKE = 22;
+const SSL3_MT_CLIENT_HELLO = 1;
 const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB = 53;
 const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG = 54;
 const SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
@@ -228,6 +234,8 @@ pub const Certs = struct {
         ktls: bool = false,
         /// Serve HTTP/2 to clients that ask for it (ALPN).
         h2: bool = false,
+        /// The fingerprints computed of each client (`Conn.fingerprints`).
+        fingerprints: fingerprint.Wanted = .empty,
     };
 
     pub const Error = error{ InvalidCertificate, OutOfMemory };
@@ -412,6 +420,10 @@ pub const Conn = struct {
     /// In `writeAll`, for more than a record: records gather in `out`'s
     /// buffer, which `writeAll` then sends.
     batching: bool = false,
+    /// Of the client's first ClientHello, those `wanted`; known once the
+    /// handshake has read it.
+    fingerprints: fingerprint.Fingerprints = .{},
+    wanted: fingerprint.Wanted = .empty,
     /// Plaintext, for HTTP.
     reader: Io.Reader,
     writer: Io.Writer,
@@ -428,7 +440,22 @@ pub const Conn = struct {
     /// Starts a connection with `certs`' default certificate. `rbuf` and
     /// `wbuf` buffer the plaintext.
     pub fn init(c: *Conn, certs: *const Certs, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{OutOfMemory}!void {
-        return c.initCtx(certs.default, in, out, rbuf, wbuf);
+        try c.initCtx(certs.default, in, out, rbuf, wbuf);
+        c.wanted = certs.options.fingerprints;
+    }
+
+    /// OpenSSL's message callback: the first ClientHello, whole, however
+    /// many records it came in. A second (after a HelloRetryRequest, RFC
+    /// 8446 §4.1.2) is changed to suit the server.
+    fn onMessage(write_p: c_int, tls_version: c_int, content_type: c_int, buf: ?*const anyopaque, len: usize, ssl: *SSL, arg: ?*anyopaque) callconv(.c) void {
+        _ = tls_version;
+        if (write_p != 0 or content_type != SSL3_RT_HANDSHAKE or len == 0) return;
+        const msg = @as([*]const u8, @ptrCast(buf orelse return))[0..len];
+        if (msg[0] != SSL3_MT_CLIENT_HELLO) return;
+        const c: *Conn = @ptrCast(@alignCast(arg orelse return));
+        c.fingerprints = .of(msg, c.wanted);
+        // Not called again, for the rest of the connection.
+        SSL_set_msg_callback(ssl, null);
     }
 
     /// Starts the client side of a connection to `server`, a name or an
@@ -530,6 +557,10 @@ pub const Conn = struct {
     /// The TLS handshake. Nothing can be answered when it fails.
     pub fn handshake(c: *Conn) error{Handshake}!void {
         ERR_clear_error();
+        if (c.wanted.count() != 0) {
+            _ = SSL_ctrl(c.ssl, SSL_CTRL_SET_MSG_CALLBACK_ARG, 0, c);
+            SSL_set_msg_callback(c.ssl, onMessage);
+        }
         if (SSL_accept(c.ssl) != 1) {
             ERR_clear_error();
             c.failed = true;
@@ -1249,7 +1280,7 @@ test "ALPN: the first protocol of ours the client offers" {
     try std.testing.expectEqual(@as(?Protocol, null), choose(&.{.http1_1}, "\x04http"));
 }
 
-const AlpnResult = struct { ok: bool = false, protocol: Protocol = .h2 };
+const AlpnResult = struct { ok: bool = false, protocol: Protocol = .h2, fingerprints: fingerprint.Fingerprints = .{} };
 
 fn testAlpnServe(io: Io, listener: *Io.net.Server, certs: *const Certs, result: *AlpnResult) !void {
     const s = try listener.accept(io);
@@ -1262,7 +1293,7 @@ fn testAlpnServe(io: Io, listener: *Io.net.Server, certs: *const Certs, result: 
     try c.init(certs, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
     c.handshake() catch return;
-    result.* = .{ .ok = true, .protocol = c.protocol() };
+    result.* = .{ .ok = true, .protocol = c.protocol(), .fingerprints = c.fingerprints };
 }
 
 /// A handshake for `name`, trusting `ca_file`, offering `offer` (an ALPN list; null for no extension).
@@ -1301,6 +1332,35 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     try server.await(io);
     try std.testing.expectEqual(connected, result.ok);
     return .{ result, told };
+}
+
+test "fingerprints in the handshake: those asked for, of the hello as sent" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const ca = t.default.cert_file;
+    var last: [2]fingerprint.Fingerprints = undefined;
+    for (&last) |*f| {
+        const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .fingerprints = .full }, &diag);
+        defer certs.deinit();
+        const r, const told = try testAlpn(certs, ca, "localhost", "\x08http/1.1");
+        defer if (told) |x| std.testing.allocator.free(x);
+        try std.testing.expect(r.ok);
+        f.* = r.fingerprints;
+    }
+    // The same client: the same both times; a name and http/1.1.
+    try std.testing.expectEqualStrings(last[0].text(.ja4).?, last[1].text(.ja4).?);
+    try std.testing.expectEqualStrings(last[0].text(.ja3).?, last[1].text(.ja3).?);
+    try std.testing.expectStringStartsWith(last[0].text(.ja4).?, "t13d");
+    try std.testing.expectEqualStrings("h1", last[0].text(.ja4).?[8..10]);
+    // None asked for: none.
+    const plain = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{}, &diag);
+    defer plain.deinit();
+    const r, const told = try testAlpn(plain, ca, "localhost", "\x08http/1.1");
+    defer if (told) |x| std.testing.allocator.free(x);
+    try std.testing.expect(r.ok and r.fingerprints.ja3 == null and r.fingerprints.ja4 == null);
 }
 
 test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {

@@ -45,6 +45,7 @@ tools/check-targets.sh             # request targets and Host: no client picks t
 tools/check-rules-keys.sh          # rules' cache keys without some parameters, and parent keys
 tools/check-management.sh          # the management port, end to end
 tools/check-https.sh               # HTTPS: certificates, kTLS, parents over TLS
+tools/check-fingerprints.sh        # JA3 and JA4 of TLS clients: log, rules, reload
 tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, mismatches
 tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
@@ -295,6 +296,17 @@ to the edge tier, which passes them up, signed, with its requests;
 `burrow -sign-revalidate` makes them. See
 [docs/revalidate.md](docs/revalidate.md).
 
+## TLS fingerprints
+
+`.tls_fingerprints = .{ .ja3, .ja4 }` names each HTTPS client's TLS
+software by the ClientHello it sends (a port of Traffic Server's
+jax_fingerprint plugin): JA4 stays the same when a client shuffles its
+extensions, as browsers do; JA3, the older one, does not. They go in the
+[access log](#access-log), and to rules files (`burrow.ja3()`,
+`burrow.ja4()`) and plugins (`txn.tlsFingerprint("ja4")`), which can pass
+them to the parent in a header, or refuse a client by one. Off by default.
+See [docs/abuse-shield.md](docs/abuse-shield.md).
+
 ## Compression
 
 `.compress = "conf/www-compress.zon"` in a remap rule compresses its
@@ -409,7 +421,7 @@ rules files, `url_sig`, `cat`, `revalidate` and `compress` files they name), plu
 burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
-`connection_close`, `http2`, `http2_max_concurrent_streams`,
+`connection_close`, `http2`, `tls_fingerprints`, `http2_max_concurrent_streams`,
 `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
 `shutdown_timeout_ms`, `max_object_bytes`, `share_window_bytes`, and
@@ -994,6 +1006,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 | `client` | The client's address and port; IPv4 clients show as `[::ffff:a.b.c.d]`. |
 | `effective` | The address a rules file's `setEffectiveAddress` gave the request, without a port; left out when none did. |
 | `tls` | Whether it came over HTTPS. |
+| `ja3`, `ja4` | The client's [TLS fingerprints](#tls-fingerprints), those `tls_fingerprints` asks for; left out over plain HTTP. |
 | `method`, `host`, `path`, `query` | As the client sent them; `query` is left out without one, or with `.query = false`. |
 | `status` | The status sent; left out if no response was. |
 | `result` | How it was answered, as in the [stats](#stats) `requests`: `mem_hit`, `miss`, `disk_revalidated`, `answered` (by a rules file), `error_response`, ... |

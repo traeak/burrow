@@ -420,7 +420,7 @@ pub const Live = struct {
         }
         if (cfg.cert_file.len == 0) return null;
         var tdiag: tls.Diagnostic = .{};
-        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2 }, &tdiag) catch |err| {
+        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2, .fingerprints = .initMany(cfg.tls_fingerprints) }, &tdiag) catch |err| {
             if (err == error.InvalidCertificate) diag.set("{s}", .{tdiag.message});
             return err;
         };
@@ -444,6 +444,7 @@ const reloadable = [_][]const u8{
     "ktls",
     "connection_close",
     "http2",
+    "tls_fingerprints",
     "http2_max_concurrent_streams",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",

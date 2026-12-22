@@ -72,6 +72,9 @@ pub const Config = struct {
     /// (ALPN), and over plain HTTP to clients that start with its
     /// preface (prior knowledge). Off, every connection is HTTP/1.1.
     http2: bool = false,
+    /// Fingerprints made of each HTTPS client's TLS ClientHello, to log
+    /// and for rules and plugins (docs/abuse-shield.md): `.ja3`, `.ja4`.
+    tls_fingerprints: []const @import("tls_fingerprint.zig").Kind = &.{},
     /// The most streams an HTTP/2 client may have open at once on one
     /// connection (SETTINGS_MAX_CONCURRENT_STREAMS, RFC 9113 §6.5.2);
     /// more are refused, for the client to send again. 0 is taken as 1.
@@ -364,6 +367,19 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
     try std.testing.expectEqual(cast(u64, 1048576), cfg.disk.?.queue_bytes);
     try std.testing.expectEqual(cast(u32, 60), cfg.disk.?.checkpoint_interval_s);
+}
+
+test "tls_fingerprints, in ZON and in JSON; none unless given, and no others" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{};
+    const zon = try parseAs(Config, .zon, a, ".{ .tls_fingerprints = .{ .ja3, .ja4 } }", &d);
+    const json = try parseAs(Config, .json, a, "{ \"tls_fingerprints\": [\"ja3\", \"ja4\"] }", &d);
+    try std.testing.expectEqual(2, zon.tls_fingerprints.len);
+    try std.testing.expectEqualSlices(@TypeOf(zon.tls_fingerprints[0]), zon.tls_fingerprints, json.tls_fingerprints);
+    try std.testing.expectEqual(0, (try parseAs(Config, .zon, a, ".{}", &d)).tls_fingerprints.len);
+    try std.testing.expectError(error.InvalidConfig, parseAs(Config, .zon, a, ".{ .tls_fingerprints = .{.ja4h} }", &d));
 }
 
 test "several disk tiers: .disks, or .disk as one; not both" {

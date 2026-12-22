@@ -1510,6 +1510,10 @@ pub const TxnText = enum(u8) {
     from_url = 42,
     to_url = 43,
     server_url = 44,
+    /// The client's TLS fingerprints (burrow's `tls_fingerprints`); none
+    /// over plain HTTP, or when burrow does not compute them.
+    ja3 = 45,
+    ja4 = 46,
 
     /// Whose URL a URL part comes from.
     pub const Url = enum { from, to, server };

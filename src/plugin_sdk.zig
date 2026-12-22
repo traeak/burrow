@@ -145,6 +145,14 @@ pub const Txn = struct {
         return if (host_api.cache_status(t.raw, &out) == .ok) out.slice() else "";
     }
 
+    /// The client's TLS fingerprint, "ja3" or "ja4"; null if burrow has
+    /// none (plain HTTP, or `tls_fingerprints` without it).
+    pub fn tlsFingerprint(t: Txn, kind: []const u8) ?[]const u8 {
+        if (!host_api.has("tls_fingerprint")) return null;
+        var out: abi.Str = .{};
+        return if (host_api.tls_fingerprint(t.raw, .of(kind), &out) == .ok) out.slice() else null;
+    }
+
     pub fn setCacheKey(t: Txn, key: []const u8) Error!void {
         return check(host_api.set_cache_key(t.raw, .of(key)));
     }

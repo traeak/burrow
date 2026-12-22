@@ -395,6 +395,24 @@ pub fn send_response(resp: burrow.ClientResponse) void {
   else, such as `eql("hit")`, is an error when the rules load. Test a
   prefix with `startsWith("hit")`. It has no `exists()`.
 
+### TLS fingerprints
+
+`burrow.ja3()` and `burrow.ja4()` are the fingerprints of the client's TLS
+ClientHello, in every hook, with `.tls_fingerprints = .{ .ja3, .ja4 }` in
+burrow.zon. Test them as a header's value, or use them in one. Over plain
+HTTP, or when burrow.zon does not ask for them, `exists()` is false, and in
+a value they are empty.
+
+``` zig
+pub fn remap(req: burrow.ClientRequest) void {
+    // Set always, so that a client's own X-Client-JA4 is never believed.
+    req.setHeader("X-Client-JA4", burrow.ja4());
+    if (burrow.ja4().eql("t13d1516h2_8daaf6152771_02713d6af862")) {
+        req.respond(403, "", "text/plain");
+    }
+}
+```
+
 ### Request ids, counts and random numbers
 
 These read what burrow knows about the request and its connections, and

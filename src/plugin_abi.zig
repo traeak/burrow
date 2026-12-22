@@ -132,6 +132,9 @@ pub const Host = extern struct {
     /// not a 200 with a body, `no-transform`, a Content-Encoding, a
     /// forwarded Range, another plugin's transform already chosen.
     transform_body: *const fn (txn: *Handle) callconv(.c) Rc,
+    /// The client's TLS fingerprint of a `kind`, "ja3" or "ja4"; `absent`
+    /// over plain HTTP, or when burrow's config does not ask for it.
+    tls_fingerprint: *const fn (txn: *Handle, kind: Str, out: *Str) callconv(.c) Rc,
 
     /// Whether burrow's `Host` has `field` (a burrow older than the plugin
     /// may not).

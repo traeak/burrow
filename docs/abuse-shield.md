@@ -1,7 +1,7 @@
 # Abuse shield and TLS fingerprints
 
-A plan, not built yet: ports of two Apache Traffic Server plugins (Apache
-License 2.0; NOTICE will credit both).
+Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
+NOTICE). The fingerprints are built (step 1); the shield is a plan.
 
 - **abuse_shield** (plugins/experimental/abuse_shield): limits each client
   address's rate of requests, connections and HTTP/2 errors, and logs,
@@ -19,12 +19,14 @@ License 2.0; NOTICE will credit both).
 | JA4H | of the HTTP request, not the hello | no: patent-pending, under the FoxIO License 1.1, which does not permit monetization. JA4 is BSD 3-Clause. |
 
 - **Computed once a connection**, during the handshake, from the hello's
-  own bytes. OpenSSL's list of a hello's extensions may leave out those it
-  does not know, which would give fingerprints no other tool agrees with:
-  step 1 tests that, with hellos whose published fingerprints are known,
-  before choosing between that call and burrow's own parser.
+  own bytes (src/tls_fingerprint.zig), in about 1.5 µs for both. Not from
+  OpenSSL's list of its extensions, which leaves out those OpenSSL does not
+  know (Chrome's ALPS, for one) and would give fingerprints no other tool
+  agrees with; ATS parses the bytes too. Tested against the JA4 Wireshark
+  gives for Chrome's hello, and end to end against another implementation
+  (tools/fingerprint-client.py).
 - **Off unless asked for**, in burrow.zon:
-  `.tls_fingerprints = .{ "ja3", "ja4" }`. They go in the access log
+  `.tls_fingerprints = .{ .ja3, .ja4 }`. They go in the access log
   (`ja3=`, `ja4=`), and to rules files and plugins, which can put them in
   a header for the parent. A plain HTTP connection has none.
 - ATS's `servernames`, `via_header`, modes and separate log file are left
@@ -100,9 +102,11 @@ Without a shield file, one null check. Measured before it is done (step 5).
 ## Steps
 
 1. **JA3 and JA4**: computed in the handshake, tested against published
-   ones; the config key, the access log, rules files and plugins.
+   ones; the config key, the access log, rules files and plugins. Done:
+   tools/check-fingerprints.sh.
 2. **The tables**: buckets, contests, debt, blocks; unit tests with a
-   given clock.
+   given clock. src/udi.zig, the memory cache's admission filter, is such
+   a table already, split into shards: start from it.
 3. **The shield**: the file (ZON and JSON), the four places above, reload.
 4. **Seeing it**: counts in the stats; on the management port, the blocked
    addresses, and a way to unblock one or clear all.

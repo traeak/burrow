@@ -126,6 +126,16 @@ test "a plugin changes messages, answers in remap, and sets states" {
     t.host.hook = .send_response;
     try testing.expectEqual(.failed, plugin.host_api.transform_body(@ptrCast(&t.host)));
 
+    // The client's TLS fingerprints: those burrow has.
+    const fps: burrow.tls_fingerprint.Fingerprints = .{ .ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1".* };
+    var out: plugin.abi.Str = .{};
+    try testing.expectEqual(.absent, plugin.host_api.tls_fingerprint(@ptrCast(&t.host), .of("ja4"), &out));
+    t.host.fingerprints = &fps;
+    try testing.expectEqual(.ok, plugin.host_api.tls_fingerprint(@ptrCast(&t.host), .of("ja4"), &out));
+    try testing.expectEqualStrings(&fps.ja4.?, out.slice());
+    for ([_][]const u8{ "ja3", "ja4h" }) |none|
+        try testing.expectEqual(.absent, plugin.host_api.tls_fingerprint(@ptrCast(&t.host), .of(none), &out));
+
     // A hook's error fails the request.
     var f: Req = undefined;
     try f.init(arena, &.{.{ .name = "X-Fail", .value = "1" }});

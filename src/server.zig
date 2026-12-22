@@ -354,6 +354,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         .counted = &counted,
         .session_id = h.next_session_id.fetchAdd(1, .monotonic),
         .draining = draining,
+        .fingerprints = if (secured) conn.fingerprints else .{},
     };
 
     const http2 = if (secured) conn.protocol() == .h2 else plain: {

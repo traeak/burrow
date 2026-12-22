@@ -192,6 +192,9 @@ pub const Entry = struct {
     /// The address a rules file's `setEffectiveAddress` gave the request.
     effective: ?Io.net.IpAddress = null,
     tls: bool,
+    /// The client's TLS fingerprints, those `tls_fingerprints` asks for.
+    ja3: ?[]const u8 = null,
+    ja4: ?[]const u8 = null,
     method: []const u8,
     host: []const u8,
     path: []const u8,
@@ -237,6 +240,8 @@ pub fn format(w: *Io.Writer, sink: *const Sink, e: Entry) Io.Writer.Error!void {
         try writeAddress(w, a);
     }
     try w.print(" tls={}", .{e.tls});
+    if (e.ja3) |x| try pair(w, "ja3", x);
+    if (e.ja4) |x| try pair(w, "ja4", x);
     try pair(w, "method", e.method);
     try pair(w, "host", e.host);
     try pair(w, "path", e.path);
@@ -394,6 +399,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .client = try Io.net.IpAddress.parse("10.0.0.7", 51234),
         .effective = try Io.net.IpAddress.parse("2001:db8::9", 0),
         .tls = true,
+        .ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1",
         .method = "GET",
         .host = "www.example.com",
         .path = "/v1/items",
@@ -413,7 +419,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .fields = &.{ .{ .name = "user-agent", .value = "curl/8.9 (x86_64)" }, .{ .name = "Host", .value = "x" } },
     });
     try testing.expectEqualStrings(
-        "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 effective=2001:db8::9 tls=true " ++
+        "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 effective=2001:db8::9 tls=true ja4=t13d1516h2_8daaf6152771_e5627efa2ab1 " ++
             "method=GET host=www.example.com path=/v1/items query=\"id=7\" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 " ++
             "attempts=1 bytes=5123 dscp=10 mark=0x1f00 debug=true parent_ms=12.400 ms=13.104 user_agent=\"curl/8.9 (x86_64)\"\n",
         w.buffered(),

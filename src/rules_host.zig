@@ -9,6 +9,7 @@
 //! message back as burrow sends it.
 
 const std = @import("std");
+const tls_fingerprint = @import("tls_fingerprint.zig");
 const cast = @import("cast").cast;
 const engine = @import("rules");
 const http = @import("http.zig");
@@ -421,6 +422,8 @@ pub const Host = struct {
     server_txn_count: ?u64 = null,
     /// The UUID burrow made when it started.
     process_id: []const u8 = "",
+    /// The client's TLS fingerprints; null for none.
+    fingerprints: ?*const tls_fingerprint.Fingerprints = null,
 
     /// Set by the rules.
     cache_key: ?[]const u8 = null,
@@ -724,6 +727,8 @@ pub const Host = struct {
     /// the URL it sends; `checkBurrow` refuses the rest.
     pub fn txnText(h: *Host, which: plan.TxnText) Error!?[]const u8 {
         if (which == .next_hop_host) return if (h.next_hop) |n| n.host else null;
+        if (which == .ja3) return if (h.fingerprints) |f| f.text(.ja3) else null;
+        if (which == .ja4) return if (h.fingerprints) |f| f.text(.ja4) else null;
         const whole = which == .from_url or which == .to_url or which == .server_url;
         const url: plan.TxnText.Url = if (which.isServerUrl())
             .server

@@ -1914,6 +1914,8 @@ const Lowerer = struct {
             .{ "outboundIp", .{ .ip = .outbound } },
             .{ "nextHopHost", .{ .txn_text = .next_hop_host } },
             .{ "nextHopStrategy", .{ .txn_text = .next_hop_strategy } },
+            .{ "ja3", .{ .txn_text = .ja3 } },
+            .{ "ja4", .{ .txn_text = .ja4 } },
         };
         for (ids) |id| {
             if (self.isDslMember(fn_expr, id[0])) {

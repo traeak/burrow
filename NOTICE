@@ -15,6 +15,10 @@ src/plugins/compress is ported from the compress plugin of Apache Traffic
 Server (https://trafficserver.apache.org), under the Apache License 2.0:
 Copyright The Apache Software Foundation.
 
+src/tls_fingerprint.zig is ported from the jax_fingerprint plugin of
+Apache Traffic Server (https://trafficserver.apache.org), under the Apache
+License 2.0: Copyright The Apache Software Foundation.
+
 src/io_uring.zig is derived from the Zig standard library
 (lib/std/Io/Uring.zig, Zig 0.17.1, https://ziglang.org), under the MIT
 License:

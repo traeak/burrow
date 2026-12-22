@@ -302,6 +302,7 @@ pub const host_api: abi.Host = .{
     .state_set = stateSet,
     .txn_id = txnId,
     .transform_body = transformBody,
+    .tls_fingerprint = tlsFingerprint,
 };
 
 fn hostOf(txn: *abi.Handle) *Host {
@@ -502,6 +503,13 @@ fn clientAddr(txn: *abi.Handle, out: *abi.Str) callconv(.c) abi.Rc {
 
 fn cacheStatus(txn: *abi.Handle, out: *abi.Str) callconv(.c) abi.Rc {
     out.* = .of(hostOf(txn).cache_status);
+    return .ok;
+}
+
+fn tlsFingerprint(txn: *abi.Handle, kind: abi.Str, out: *abi.Str) callconv(.c) abi.Rc {
+    const f = hostOf(txn).fingerprints orelse return .absent;
+    const k = std.meta.stringToEnum(@import("tls_fingerprint.zig").Kind, kind.slice()) orelse return .absent;
+    out.* = .of(f.text(k) orelse return .absent);
     return .ok;
 }
 

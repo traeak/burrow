@@ -97,6 +97,7 @@ pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
+const tls_fingerprint = @import("tls_fingerprint.zig");
 const stats = @import("stats.zig");
 const Live = @import("live.zig").Live;
 const rules_host = @import("rules_host.zig");
@@ -365,6 +366,8 @@ pub const Handler = struct {
         /// being served included.
         session_id: u64 = 0,
         requests: u64 = 0,
+        /// Of its TLS ClientHello (`Config.tls_fingerprints`).
+        fingerprints: tls_fingerprint.Fingerprints = .{},
         /// Shutting down: every response on it closes it.
         draining: *const std.atomic.Value(bool) = &never,
 
@@ -448,6 +451,7 @@ pub const Handler = struct {
             .txn_id = h.next_txn_id.fetchAdd(1, .monotonic),
             .session_id = client.session_id,
             .txn_count = client.requests,
+            .fingerprints = client.fingerprints,
             .client_port = client.address.getPort(),
         };
         // Every request with a response, early refusals (400, 408, 413)
@@ -674,6 +678,8 @@ const Request = struct {
     txn_id: u64,
     session_id: u64,
     txn_count: u64,
+    /// The client's, kept by value: a revalidation outlives the connection.
+    fingerprints: tls_fingerprint.Fingerprints = .{},
     /// `X-Request-Id`: the client's, or one burrow made.
     request_id: []const u8,
     /// For the access log: the last parent asked, its status, the time to
@@ -752,6 +758,8 @@ const Request = struct {
             .client = client.address,
             .effective = if (r.effective_ip) |ip| ip.toAddress() else null,
             .tls = client.secure,
+            .ja3 = client.fingerprints.text(.ja3),
+            .ja4 = client.fingerprints.text(.ja4),
             .method = r.method,
             .host = host,
             .path = r.target[0 .. q orelse r.target.len],
@@ -1128,6 +1136,7 @@ const Request = struct {
                 .txn_id = r.txn_id,
                 .session_id = r.session_id,
                 .txn_count = r.txn_count,
+                .fingerprints = r.fingerprints,
                 .request_id = try a.dupe(u8, r.request_id),
                 .keep_alive = false,
                 .logging = false,
@@ -2281,6 +2290,7 @@ const Request = struct {
             .session_id = r.session_id,
             .txn_count = r.txn_count,
             .process_id = &r.h.process_id,
+            .fingerprints = &r.fingerprints,
         };
         host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
         return host;
