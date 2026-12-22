@@ -1,7 +1,7 @@
 # Abuse shield and TLS fingerprints
 
 Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
-NOTICE). Built, but not measured on hits yet ([Steps](#steps)).
+NOTICE). Built, and measured ([Steps](#steps)).
 
 - **abuse_shield** (plugins/experimental/abuse_shield): limits each client
   address's rate of requests, connections and HTTP/2 errors, and logs,
@@ -128,8 +128,9 @@ table; burrow splits each by address into 64, so that threads seldom meet.
 Counting an event takes about 70 ns, 160 to 190 with 8 threads doing
 nothing else, and 0.9 µs with every slot in debt under a flood of new
 addresses (a new address looks at 64 slots at most; with ATS's 1024, and
-16 shards, it was 13 µs). Without a shield file, one null check. Hits are measured before it
-is done (step 5).
+16 shards, it was 13 µs). Without a shield file, one null check. A hit on
+1 KiB in memory takes at most about 0.3 µs more with a shield, of 4.4
+([benchmarks](benchmarks.md#the-abuse-shield)).
 
 ## Seeing it
 
@@ -176,6 +177,11 @@ before is blocked again; if it should not be, put it in `trusted`.
 
 ## Things to know
 
+- **`reject` is kind, not cheap:** a 429 costs burrow about what a hit in
+  memory does. In the flood measured, `block` with `close` gave hits nearly
+  all of burrow back, and `reject` almost nothing. Reject at a limit good
+  clients may meet, and block at one, several times higher, that they won't:
+  put the `block` rule first, as the first rule that matches wins.
 - **The address is the connection's.** Behind another tier, every client
   has that tier's address: list the tiers in `trusted`, and run the shield
   at the edge. The same for many clients behind one NAT: choose rates with
@@ -204,5 +210,5 @@ before is blocked again; if it should not be, put it in `trusted`.
    Done: src/shield.zig, tools/check-shield.sh.
 4. **Seeing it**: counts in the stats; on the management port, the blocked
    addresses, and a way to unblock one or clear all. Done.
-5. Hits measured on strix with the shield off, on, and
-   under a flood from many addresses.
+5. **Measured**: hits with the shield off, on, and under a flood. Done:
+   tools/bench-shield.sh, [benchmarks](benchmarks.md#the-abuse-shield).

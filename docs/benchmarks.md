@@ -439,6 +439,56 @@ on 1 KiB in memory, when none is for its URL: `tools/bench-revalidate.sh
 - The same case first and last in each round differs by 0.04 µs. Another
   program kept one of the 32 CPUs busy throughout.
 
+## The abuse shield
+
+What the abuse shield ([docs/abuse-shield.md](abuse-shield.md)) adds to a
+hit on 1 KiB in memory, and what it does for hits in a flood:
+`tools/bench-shield.sh --rounds 7`, on 4 CPUs (2 cores) of the machine
+above, burrow at 4ebdf5d, medians. 64 connections, from 64 addresses unless
+it says otherwise.
+
+| Case | req/s | CPU per request | Over no shield | p99 |
+|---|---|---|---|---|
+| no shield | 686k | 4.36 µs | | 0.14 ms |
+| a rule on requests | 686k | 4.44 µs | 0.08 µs | 0.15 ms |
+| the same, all clients at one address | 681k | 4.52 µs | 0.16 µs | 0.14 ms |
+| four rules, on all three rates | 660k | 4.63 µs | 0.26 µs | 0.15 ms |
+| the same, the clients trusted | 644k | 4.55 µs | 0.18 µs | 0.23 ms |
+
+- **At most about 0.3 µs a hit**, 6%, and that is hardly more than the
+  noise: no shield first and last in a round differ by 0.03 µs, but in the
+  middle of one, before the floods, it took 4.58 µs. Counting an event
+  alone takes about 0.07 µs (docs/abuse-shield.md); four rules look an
+  address up in three tables.
+- **One address for all clients**, which has every thread take one lock, is
+  not much worse.
+
+With a flood of 20,000 connections a second beside the hits. The CPU is
+all burrow used, the flood's part included, for each good hit. The shield
+lets the good clients do as they like, and others 20 requests a second.
+
+| Flood | Shield | good hits/s | CPU per good hit | p99 | what the flood got |
+|---|---|---|---|---|---|
+| none | none | 647k | 4.58 µs | 0.30 ms | |
+| 1000 addresses, 10 requests a connection | none | 476k | 6.43 µs | 0.20 ms | 186k answers a second |
+| | block and close | 628k | 4.83 µs | 0.16 ms | nothing: every connection refused |
+| | reject | 485k | 6.23 µs | 0.20 ms | 184k 429s a second |
+| 4 million addresses, 1 request each | none | 600k | 5.18 µs | 0.45 ms | 20k answers a second |
+| | block and close | 582k | 5.11 µs | 0.36 ms | the same |
+
+- **Blocking takes the flood's cost away**, nearly: hits are back within
+  3% of a calm burrow.
+- **Rejecting does not:** a 429 costs burrow about what a hit does. It saves
+  the parents and the disk, not burrow's CPU. Block what is far over a
+  limit.
+- **A flood from more addresses than can be told apart**, each within its
+  limit, gets through, as it must. The full table (50,000 slots) costs
+  hits nothing that shows. With every slot in debt a new address costs more,
+  0.9 µs (docs/abuse-shield.md); that is not measured here.
+- **h2load sets the pace**: burrow used about 3 of its 4 CPUs in every case,
+  so hits a second say less than CPU. Another program kept one of the 32
+  CPUs busy throughout.
+
 ## Table lookups in shared memory
 
 A store's table lives in a memfd (docs/index-size.md, step 6), in 4 KiB
