@@ -299,7 +299,7 @@ to the edge tier, which passes them up, signed, with its requests;
 
 `.compress = "conf/www-compress.zon"` in a remap rule compresses its
 text responses (a port of Traffic Server's compress plugin): each client
-gets gzip, zstd or br, whichever it accepts best, from a stored copy for
+gets zstd, gzip or br, whichever it accepts best, from a stored copy for
 that coding, so a hit costs no compression. The parent is asked for the
 plain body. A Range request gets the plain copy. zstd and br need the
 system's libzstd and libbrotlienc. See [docs/compress.md](docs/compress.md).

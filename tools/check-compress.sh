@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end check of compression (docs/compress.md): a rule with
-# .compress gives each client the coding it accepts best (gzip, zstd, br),
+# .compress gives each client the coding it accepts best (zstd, gzip, br),
 # with Content-Encoding, Vary: Accept-Encoding and a weak ETag, and a body
 # that decodes to the parent's; a client accepting none gets the plain
 # body, from a copy of its own; two clients that put the same choice
@@ -47,7 +47,7 @@ python3 -I "$here/compress-origin.py" $oport 2> "$tmp/origin.log" &
 opid=$!
 
 cat > "$tmp/compress.zon" <<EOF
-.{ .algorithms = .{ "gzip", "zstd", "br" }, .min_bytes = 1000 }
+.{ .min_bytes = 1000 }
 EOF
 cat > "$tmp/all.zon" <<EOF
 .{ .algorithms = .{ "gzip" }, .content_types = .{ "*" }, .min_bytes = 0 }
@@ -115,6 +115,14 @@ if [ "$r" = ok ]; then ok "gzip, zstd and br: each encoded, Vary, weak ETag, the
 # Control: a rule without compress.
 r=$(codings plain.test /text/5000/a-plain)
 if [ "$r" = ok ]; then problem "control: a rule without compress passed"; else ok "control: a rule without compress fails it ($r)"; fi
+
+# --- all three accepted alike: the rule's first, zstd by default ---
+alike() { field "$(head_of "$1" /text/5000/alike -H "Accept-Encoding: gzip, deflate, br, zstd")" content-encoding; }
+r=$(alike c.test)
+if [ "$r" = zstd ]; then ok "a client accepting all three alike gets zstd"; else problem "all three accepted alike: '$r'"; fi
+# Control: a rule that lists gzip alone.
+r=$(alike all.test)
+if [ "$r" = zstd ]; then problem "control: a rule listing gzip alone gave zstd"; else ok "control: a rule listing gzip alone gives $r"; fi
 
 # --- a client accepting none: the plain body, a copy of its own ---
 identity_after_gzip() { # PATH: "ok" or what was wrong

@@ -7,7 +7,7 @@
 //!
 //! Where this differs from the plugin: Accept-Encoding is narrowed to the
 //! one coding a client gets, so a URL has at most four copies (identity,
-//! gzip, zstd, br); `q=0` means not acceptable, and a client's q values
+//! zstd, gzip, br); `q=0` means not acceptable, and a client's q values
 //! come before the rule's order (RFC 9110 §12.5.3); compressed copies are
 //! always stored (no `cache false`); the parent is always asked for
 //! identity; a Range request gets the identity copy; deflate is not
@@ -36,8 +36,8 @@ pub const Coding = enum {
 /// A rule's `compress` file, ZON or JSON.
 pub const File = struct {
     /// The codings offered, the one preferred first where a client likes
-    /// several as much: of gzip, zstd and br.
-    algorithms: []const []const u8 = &.{ "gzip", "zstd", "br" },
+    /// several as much: of zstd, gzip and br.
+    algorithms: []const []const u8 = &.{ "zstd", "gzip", "br" },
     /// Media types compressed (without parameters, case-insensitive):
     /// wildcard patterns (`*` any run, `?` one character); one starting
     /// with `!` excludes. The last that matches decides.
@@ -484,9 +484,9 @@ test "the coding a client gets: its preference, then the rule's order; q=0 is a 
     try testing.expectEqual(Coding.identity, c.choose(&ae("*;q=0")));
     try testing.expectEqual(Coding.identity, c.choose(&ae("deflate, compress")));
     try testing.expectEqual(Coding.identity, c.choose(&ae("gzip;q=x")));
-    // Every coding at the same q: the rule's order (gzip, zstd, br).
-    try testing.expectEqual(Coding.gzip, z.choose(&ae("br, zstd, gzip")));
-    try testing.expectEqual(Coding.zstd, z.choose(&ae("br, zstd")));
+    // Every coding at the same q: the rule's order (zstd, gzip, br).
+    try testing.expectEqual(Coding.zstd, z.choose(&ae("gzip, deflate, br, zstd")));
+    try testing.expectEqual(Coding.gzip, z.choose(&ae("br, gzip")));
     try testing.expectEqual(Coding.br, z.choose(&ae("br")));
     // The client's preference first.
     try testing.expectEqual(Coding.br, z.choose(&ae("gzip;q=0.5, br")));

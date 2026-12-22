@@ -61,7 +61,7 @@ not compressed.
    only. ATS's `cache false` (compress every hit) is left out.
 2. **Normalize Accept-Encoding to one token before the lookup.** The
    client's field becomes the single encoding it will get: of the rule's
-   `algorithms` (default gzip, zstd, br), the one it gives the highest q
+   `algorithms` (default zstd, gzip, br), the one it gives the highest q
    (above 0, RFC 9110 §12.5.3; `*` counts, x-gzip is gzip), ties going
    to the rule's order; `identity` if none. So an object has at
    most four stored copies, not one per spelling of the field. (ATS keeps
@@ -101,7 +101,7 @@ Config, in ZON or JSON (AGENTS.md):
 
 ```zig
 .{
-    .algorithms = .{ "gzip", "zstd", "br" },
+    .algorithms = .{ "zstd", "gzip", "br" },
     .content_types = .{ "text/*", "*javascript*", "application/json", "*+json", "application/xml", "*+xml", "!text/event-stream" },
     .allow = .{ "!/no-compress/*" },
     .min_bytes = 1024,
@@ -125,9 +125,10 @@ rule), deflate.
 ## Things to know
 
 - **A client that likes several codings as much gets the rule's first.**
-  Browsers accept gzip, br and zstd alike, so with the default order they
-  get gzip; zstd and br go to clients that do not take gzip, or give it a
-  lower q. List another first to prefer it.
+  So with the default order, one that takes zstd (as browsers that offer
+  it do, giving it the same q as the others) gets zstd; one that does not
+  gets gzip; br goes to clients that take neither, or give them a lower q.
+  List another first to prefer it.
 - **Each coding's copy is fetched from the parent on its own miss**, as
   ATS's alternates are. Making it from a stored identity copy would save
   those fetches, and is not built.
@@ -158,6 +159,7 @@ Hits on a 4 KiB object in memory (800 a second, 32 connections) while ten
 
 ## Decided
 
-- gzip, zstd and br, preferred in that order (2026-12-22).
+- zstd, gzip and br, preferred in that order (2026-12-22): on the text
+  measured, zstd at its default level made the smallest copies.
 - No compressing on every hit (ATS's `cache false`).
 - NOTICE credits ATS's compress plugin, as it does url_sig.
