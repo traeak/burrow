@@ -30,7 +30,7 @@
 //! Locks: `mutex` (the queue and `pending`), then the store's own.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
 const Field = http.Field;
@@ -1618,7 +1618,7 @@ pub const DiskTier = struct {
     }
 
     fn checkpointLoop(t: *DiskTier) void {
-        const every_ms: i64 = as.i64(t.opts.checkpoint_interval_s) * 1000;
+        const every_ms: i64 = cast(i64, t.opts.checkpoint_interval_s) * 1000;
         if (every_ms == 0) return;
         var waited: i64 = 0;
         while (!t.stopping.load(.acquire)) {
@@ -1693,7 +1693,7 @@ test "pending jobs: a deep queue drained, then steady writes, keep lookups short
             for (0..5) |_| {
                 const t0 = Io.Clock.awake.now(io);
                 for (0..2000) |_| std.mem.doNotOptimizeAway(map.get(rand.int(KeyHash)));
-                best = @min(best, as.u64(t0.durationTo(Io.Clock.awake.now(io)).toNanoseconds()));
+                best = @min(best, cast(u64, t0.durationTo(Io.Clock.awake.now(io)).toNanoseconds()));
             }
             return best;
         }
@@ -1710,7 +1710,7 @@ test "pending jobs: a deep queue drained, then steady writes, keep lookups short
         keys[at] = r.int(KeyHash);
         try m.put(gpa, keys[at], &job);
     }
-    try std.testing.expectEqual(as.usize(few), m.count());
+    try std.testing.expectEqual(cast(usize, few), m.count());
     const later = Lookups.time(&m, r, std.testing.io);
     try std.testing.expect(later <= 4 * first);
 }

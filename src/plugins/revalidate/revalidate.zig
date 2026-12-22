@@ -9,7 +9,7 @@
 //! that passes its rules up in a header.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const config = @import("../../config.zig");
 const http = @import("../../http.zig");
 const cose = @import("../cat/cose.zig");
@@ -614,7 +614,7 @@ test "the same file in ZON and JSON, and what is wrong with others" {
     try testing.expectEqual(UrlType.remap, local.url_type);
     var t: Table = .{};
     const d = (try local.due(a, &t, testing.allocator, testing.io, "http://a/", &.{}, 1000)).?;
-    try testing.expectEqual(as.i64(1), d.time);
+    try testing.expectEqual(cast(i64, 1), d.time);
     try testing.expectEqualStrings("", d.passed);
 }
 
@@ -634,27 +634,27 @@ test "an edge's rules reach its parent, which remembers them" {
     defer edge.deinit();
     var none: Table = .{};
     const d = (try edge.due(a, &none, gpa, io, "http://a.test/x, y", &.{}, 1000)).?;
-    try testing.expectEqual(as.i64(900), d.time);
-    try testing.expectEqual(as.usize(1), std.mem.count(u8, d.passed, ","));
+    try testing.expectEqual(cast(i64, 900), d.time);
+    try testing.expectEqual(cast(usize, 1), std.mem.count(u8, d.passed, ","));
     try testing.expectEqual(null, try edge.due(a, &none, gpa, io, "http://a.test/q", &.{}, 1000));
     try testing.expectEqual(null, try edge.due(a, &none, gpa, io, "http://a.test/x, y", &.{}, 2001));
-    try testing.expectEqual(as.i64(950), edge.newest(&none, &.{}));
+    try testing.expectEqual(cast(i64, 950), edge.newest(&none, &.{}));
 
     const mid = try f.load(true, &.{}, &why);
     defer mid.deinit();
     var t: Table = .{};
     defer t.deinit(gpa);
     const got = try mid.take(a, &t, gpa, io, &.{d.passed}, 1000);
-    try testing.expectEqual(as.usize(2), got.len);
-    try testing.expectEqual(as.u64(2), t.stats(io).learned);
+    try testing.expectEqual(cast(usize, 2), got.len);
+    try testing.expectEqual(cast(u64, 2), t.stats(io).learned);
     // For the request that carried them, whatever its URL is here; passed
     // on as they came.
     const here = (try mid.due(a, &t, gpa, io, "http://mid/other", got, 1000)).?;
-    try testing.expectEqual(as.i64(900), here.time);
+    try testing.expectEqual(cast(i64, 900), here.time);
     try testing.expectEqualStrings(d.passed, here.passed);
     // For others, those that match.
     const other = (try mid.due(a, &t, gpa, io, "http://mid/x", &.{}, 1000)).?;
-    try testing.expectEqual(as.i64(800), other.time);
+    try testing.expectEqual(cast(i64, 800), other.time);
     try testing.expectEqual(null, try mid.due(a, &t, gpa, io, "http://mid/q", &.{}, 1000));
     try testing.expectEqual(null, try mid.due(a, &t, gpa, io, "http://mid/x", &.{}, 2001));
     // Not where others sign, nor where they are not accepted.
@@ -662,20 +662,20 @@ test "an edge's rules reach its parent, which remembers them" {
     const elsewhere = try f.load(true, &.{}, &why);
     defer elsewhere.deinit();
     try testing.expectEqual(null, try elsewhere.due(a, &t, gpa, io, "http://mid/x", &.{}, 1000));
-    try testing.expectEqual(as.usize(0), (try edge.take(a, &t, gpa, io, &.{d.passed}, 1000)).len);
+    try testing.expectEqual(cast(usize, 0), (try edge.take(a, &t, gpa, io, &.{d.passed}, 1000)).len);
     // Sent again, nothing changes, and no signature is checked: not of an
     // older rule either, when a newer of its expression is known.
     _ = try mid.take(a, &t, gpa, io, &.{d.passed}, 1000);
-    try testing.expectEqual(as.u64(2), t.stats(io).learned);
+    try testing.expectEqual(cast(u64, 2), t.stats(io).learned);
     // One that is new is checked once, also if it is there twice.
     const newer = try wireText(a, try f.signed("/x", 960, 2000));
-    try testing.expectEqual(as.usize(2), (try mid.take(a, &t, gpa, io, &.{ newer, newer }, 1000)).len);
-    try testing.expectEqual(as.u64(3), t.checked.load(.monotonic));
+    try testing.expectEqual(cast(usize, 2), (try mid.take(a, &t, gpa, io, &.{ newer, newer }, 1000)).len);
+    try testing.expectEqual(cast(u64, 3), t.checked.load(.monotonic));
     for (0..3) |_| _ = try mid.take(a, &t, gpa, io, &.{ newer, d.passed }, 1000);
-    try testing.expectEqual(as.u64(3), t.checked.load(.monotonic));
-    try testing.expectEqual(as.u64(3), t.stats(io).learned);
-    try testing.expectEqual(as.i64(960), mid.newest(&t, &.{}));
-    try testing.expectEqual(as.u64(0), t.stats(io).refused);
+    try testing.expectEqual(cast(u64, 3), t.checked.load(.monotonic));
+    try testing.expectEqual(cast(u64, 3), t.stats(io).learned);
+    try testing.expectEqual(cast(i64, 960), mid.newest(&t, &.{}));
+    try testing.expectEqual(cast(u64, 0), t.stats(io).refused);
 }
 
 test "a rule no key signed is refused, and those after it" {
@@ -707,21 +707,21 @@ test "a rule no key signed is refused, and those after it" {
     };
     for (bad, 1..) |b, n| {
         const both = try std.mem.concat(a, u8, &.{ b, ", ", good });
-        try testing.expectEqual(as.usize(0), (try mid.take(a, &t, gpa, io, &.{both}, 1000)).len);
-        try testing.expectEqual(as.u64(n), t.stats(io).refused);
-        try testing.expectEqual(as.u64(0), t.stats(io).learned);
+        try testing.expectEqual(cast(usize, 0), (try mid.take(a, &t, gpa, io, &.{both}, 1000)).len);
+        try testing.expectEqual(cast(u64, n), t.stats(io).refused);
+        try testing.expectEqual(cast(u64, 0), t.stats(io).learned);
     }
     // Control: the good one alone. Expired, it is not refused, nor used.
-    try testing.expectEqual(as.usize(1), (try mid.take(a, &t, gpa, io, &.{ "", good }, 1000)).len);
-    try testing.expectEqual(as.usize(0), (try mid.take(a, &t, gpa, io, &.{good}, 2001)).len);
-    try testing.expectEqual(as.u64(bad.len), t.stats(io).refused);
+    try testing.expectEqual(cast(usize, 1), (try mid.take(a, &t, gpa, io, &.{ "", good }, 1000)).len);
+    try testing.expectEqual(cast(usize, 0), (try mid.take(a, &t, gpa, io, &.{good}, 2001)).len);
+    try testing.expectEqual(cast(u64, bad.len), t.stats(io).refused);
     // Nor is its signature checked; and expired ones count as carried.
     const before = t.checked.load(.monotonic);
     const old = try wireText(a, try f.signed("/x", 800, 999));
     var many: [max_passed + 1][]const u8 = @splat(old);
     many[max_passed] = good;
-    try testing.expectEqual(as.usize(0), (try mid.take(a, &t, gpa, io, &many, 1000)).len);
-    try testing.expectEqual(as.usize(1), (try mid.take(a, &t, gpa, io, many[1..], 1000)).len);
+    try testing.expectEqual(cast(usize, 0), (try mid.take(a, &t, gpa, io, &many, 1000)).len);
+    try testing.expectEqual(cast(usize, 1), (try mid.take(a, &t, gpa, io, many[1..], 1000)).len);
     try testing.expectEqual(before, t.checked.load(.monotonic));
 }
 
@@ -736,9 +736,9 @@ test "a full table forgets the oldest, and a request carries a few" {
     const scope: [32]u8 = @splat(1);
     for (0..max_rules + 1) |i| {
         const wire = try std.fmt.allocPrint(a, "/{d} 2000 {d} AAAA", .{ i, 10 + i });
-        try t.learn(gpa, io, &scope, wire, wire[0..std.mem.indexOfScalar(u8, wire, ' ').?], as.i64(10 + i), 2000, 1000);
+        try t.learn(gpa, io, &scope, wire, wire[0..std.mem.indexOfScalar(u8, wire, ' ').?], cast(i64, 10 + i), 2000, 1000);
     }
-    try testing.expectEqual(as.u64(max_rules), t.stats(io).learned);
+    try testing.expectEqual(cast(u64, max_rules), t.stats(io).learned);
     const set = t.set.?;
     try testing.expect(!set.knows(&scope, "/0 2000 10 AAAA"));
     for (1..max_rules + 1) |i|
@@ -746,14 +746,14 @@ test "a full table forgets the oldest, and a request carries a few" {
     try testing.expect(!set.knows(&@splat(2), "/1 2000 11 AAAA"));
     // Expired ones make room.
     try t.learn(gpa, io, &scope, "/n 9000 20 AAAA", "/n", 20, 9000, 2001);
-    try testing.expectEqual(as.u64(1), t.stats(io).learned);
+    try testing.expectEqual(cast(u64, 1), t.stats(io).learned);
 
     var rules: [12]File.RuleText = undefined;
-    for (&rules, 0..) |*r, i| r.* = try f.signed(try std.fmt.allocPrint(a, "/x|{d}", .{i}), as.i64(100 + i), 2000);
+    for (&rules, 0..) |*r, i| r.* = try f.signed(try std.fmt.allocPrint(a, "/x|{d}", .{i}), cast(i64, 100 + i), 2000);
     var why: []const u8 = "";
     const edge = try f.load(false, &rules, &why);
     defer edge.deinit();
     const d = (try edge.due(a, &t, gpa, io, "http://a/x", &.{}, 1000)).?;
-    try testing.expectEqual(as.usize(max_passed - 1), std.mem.count(u8, d.passed, ", "));
+    try testing.expectEqual(cast(usize, max_passed - 1), std.mem.count(u8, d.passed, ", "));
     try testing.expect(std.mem.startsWith(u8, d.passed, "/x%7C11 2000 111 "));
 }

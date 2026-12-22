@@ -4,7 +4,7 @@
 //! can be is limited.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Allocator = std.mem.Allocator;
 
 pub const Value = union(enum) {
@@ -42,7 +42,7 @@ pub const Value = union(enum) {
     }
 
     pub fn ofInt(n: i64) Value {
-        return if (n < 0) .{ .nint = as.u64(-1 - n) } else .{ .uint = as.u64(n) };
+        return if (n < 0) .{ .nint = cast(u64, -1 - n) } else .{ .uint = cast(u64, n) };
     }
 };
 
@@ -66,7 +66,7 @@ const Reader = struct {
 
     fn take(r: *Reader, n: u64) error{InvalidCbor}![]const u8 {
         if (r.bytes.len - r.at < n) return error.InvalidCbor;
-        const out = r.bytes[r.at..][0..as.usize(n)];
+        const out = r.bytes[r.at..][0..cast(usize, n)];
         r.at += out.len;
         return out;
     }
@@ -90,13 +90,13 @@ const Reader = struct {
             4 => {
                 // Each takes a byte at least: no more memory than that.
                 if (r.bytes.len - r.at < n) return error.InvalidCbor;
-                const out = try arena.alloc(Value, as.usize(n));
+                const out = try arena.alloc(Value, cast(usize, n));
                 for (out) |*v| v.* = try r.item(arena, depth + 1);
                 return .{ .array = out };
             },
             5 => {
                 if (max_pairs < n or (r.bytes.len - r.at) / 2 < n) return error.InvalidCbor;
-                const out = try arena.alloc(Value.Pair, as.usize(n));
+                const out = try arena.alloc(Value.Pair, cast(usize, n));
                 const keys = try arena.alloc([]const u8, out.len);
                 for (out, keys, 0..) |*p, *key, i| {
                     const start = r.at;
@@ -149,8 +149,8 @@ const Reader = struct {
                 const n = (try r.take(1))[0];
                 return if (n < 32) error.InvalidCbor else .{ .simple = n };
             },
-            25 => return real(as.f64(@as(f16, @bitCast(std.mem.readInt(u16, (try r.take(2))[0..2], .big)))), 2),
-            26 => return real(as.f64(@as(f32, @bitCast(std.mem.readInt(u32, (try r.take(4))[0..4], .big)))), 4),
+            25 => return real(cast(f64, @as(f16, @bitCast(std.mem.readInt(u16, (try r.take(2))[0..2], .big)))), 2),
+            26 => return real(cast(f64, @as(f32, @bitCast(std.mem.readInt(u32, (try r.take(4))[0..4], .big)))), 4),
             27 => return real(@bitCast(std.mem.readInt(u64, (try r.take(8))[0..8], .big)), 8),
             else => return error.InvalidCbor,
         }
@@ -168,8 +168,8 @@ const Reader = struct {
 
 /// The bytes of the shortest float that is `v`.
 fn floatSize(v: f64) u8 {
-    if (as.f64(@as(f16, @floatCast(v))) == v) return 2;
-    if (as.f64(as.f32(v)) == v) return 4;
+    if (cast(f64, @as(f16, @floatCast(v))) == v) return 2;
+    if (cast(f64, cast(f32, v)) == v) return 4;
     return 8;
 }
 
@@ -208,7 +208,7 @@ pub fn encode(arena: Allocator, out: *std.ArrayList(u8), v: Value) error{OutOfMe
             },
             4 => {
                 try out.append(arena, 0xfa);
-                try out.appendSlice(arena, &std.mem.toBytes(std.mem.nativeToBig(u32, @bitCast(as.f32(f)))));
+                try out.appendSlice(arena, &std.mem.toBytes(std.mem.nativeToBig(u32, @bitCast(cast(f32, f)))));
             },
             else => {
                 try out.append(arena, 0xfb);
@@ -223,8 +223,8 @@ pub fn encode(arena: Allocator, out: *std.ArrayList(u8), v: Value) error{OutOfMe
 }
 
 fn head(arena: Allocator, out: *std.ArrayList(u8), major: u3, n: u64) error{OutOfMemory}!void {
-    const top = as.u8(major) << 5;
-    if (n < 24) return out.append(arena, top | as.u8(n));
+    const top = cast(u8, major) << 5;
+    if (n < 24) return out.append(arena, top | cast(u8, n));
     const size: u8, const info: u8 = if (n < 1 << 8) .{ 1, 24 } else if (n < 1 << 16) .{ 2, 25 } else if (n < 1 << 32) .{ 4, 26 } else .{ 8, 27 };
     try out.append(arena, top | info);
     const all = std.mem.toBytes(std.mem.nativeToBig(u64, n));

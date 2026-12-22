@@ -3,7 +3,7 @@
 //! over byte slices, little endian, no I/O.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const table = @import("table.zig");
 
 /// Everything on disk starts on a block boundary.
@@ -433,7 +433,7 @@ pub const SliceInfo = struct {
     /// Block `index`'s length: a whole block but the last; 0 past the end.
     pub fn blockLen(i: SliceInfo, index: u64) u64 {
         if (i.blocks() <= index) return 0;
-        return @min(as.u64(i.block_bytes), i.length - index * i.block_bytes);
+        return @min(cast(u64, i.block_bytes), i.length - index * i.block_bytes);
     }
 };
 
@@ -487,7 +487,7 @@ pub const Header = struct {
 
     /// Header, key and metadata: what a reader reads first.
     pub fn prefixLen(h: Header) u64 {
-        return header_len + as.u64(h.key_len) + h.meta_len;
+        return header_len + cast(u64, h.key_len) + h.meta_len;
     }
 
     /// The whole record, padded to a block (an update holds no body).
@@ -699,18 +699,18 @@ test "a record checks itself" {
 
 test "set state: the newer slot that checks wins" {
     var b: [block]u8 = @splat(0);
-    try std.testing.expectEqual(as.u64(0), SetState.read(&b).gen);
+    try std.testing.expectEqual(cast(u64, 0), SetState.read(&b).gen);
     var st: SetState = .{};
     for (1..4) |g| {
         const next: SetState = .{ .serial = st.serial + 1, .gen = g, .members = 7 };
         next.encode(b[st.nextSlot()..][0..SetState.slot_len]);
         st = next;
-        try std.testing.expectEqual(as.u64(g), SetState.read(&b).gen);
+        try std.testing.expectEqual(cast(u64, g), SetState.read(&b).gen);
     }
     // A write torn in the newer slot: the older one is the state.
     const newest = SetState.slots[@intCast(st.serial % 2)];
     b[newest + 20] ^= 1;
-    try std.testing.expectEqual(as.u64(2), SetState.read(&b).gen);
+    try std.testing.expectEqual(cast(u64, 2), SetState.read(&b).gen);
     try std.testing.expectEqual(membersDigest(&.{ @splat(1), @splat(2) }), membersDigest(&.{ @splat(2), @splat(1) }));
     try std.testing.expect(membersDigest(&.{@splat(1)}) != membersDigest(&.{ @splat(1), @splat(2) }));
 }

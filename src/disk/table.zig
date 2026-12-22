@@ -27,7 +27,7 @@
 //! Not thread-safe: the store calls it under its lock.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const linux = std.os.linux;
 const format = @import("format.zig");
 const block = format.block;
@@ -100,7 +100,7 @@ pub fn chunkCrc(chunk: *const [buckets_per_block]Bucket) u32 {
 /// table"), so its blocks are of its generation or older ones. One newer
 /// than its header's is of a checkpoint torn over it.
 pub fn blockGen(chunk: *const [buckets_per_block]Bucket) u64 {
-    return as.u64(chunk[2].spare) << 32 | chunk[1].spare;
+    return cast(u64, chunk[2].spare) << 32 | chunk[1].spare;
 }
 
 /// Stamps a block copied for checkpoint `gen`: its generation, then its
@@ -133,10 +133,10 @@ pub fn sizeCode(blocks: u64) ?u8 {
     if (b <= 16) return @intCast(b - 1);
     var e: u6 = 1;
     while (e <= 15) : (e += 1) {
-        const step = as.u64(1) << (e - 1);
+        const step = cast(u64, 1) << (e - 1);
         if (b <= 32 * step) {
             const m = (b + step - 1) / step - 17;
-            return @intCast(as.u64(e) << 4 | m);
+            return @intCast(cast(u64, e) << 4 | m);
         }
     }
     return null;
@@ -687,7 +687,7 @@ fn churn(entries: u64, buckets: u64, laps: u64, hooks: Table.Hooks) !struct { mi
         if (entries <= i and (i + 1) % entries == 0) {
             try testing.expectEqual(usedSlots(&t), t.used);
             // Every record of the last lap is live.
-            missing += 1 - as.f64(t.count(head, head - lap)) / as.f64(entries);
+            missing += 1 - cast(f64, t.count(head, head - lap)) / cast(f64, entries);
             samples += 1;
         }
         if (i % 4 == 0 and 6 * entries <= i) {
@@ -699,7 +699,7 @@ fn churn(entries: u64, buckets: u64, laps: u64, hooks: Table.Hooks) !struct { mi
             }
         }
     }
-    return .{ .missing = missing / samples, .evicted = as.f64(evicted) / as.f64(puts), .aliased = aliased, .probes = probes };
+    return .{ .missing = missing / samples, .evicted = cast(f64, evicted) / cast(f64, puts), .aliased = aliased, .probes = probes };
 }
 
 test "past four laps, a dead entry never passes for live: the sweep" {

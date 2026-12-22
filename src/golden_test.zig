@@ -13,7 +13,7 @@
 //!   (cd $TC && GOFLAGS=-mod=vendor go run -overlay /tmp/overlay.json ./grove/zzgolden) > src/testdata/go_golden.tsv
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const testing = std.testing;
 const http = @import("http.zig");
 const chash = @import("chash.zig");
@@ -68,5 +68,5 @@ test "parent selection matches Go grove's chash" {
         };
         n += 1;
     }
-    try testing.expectEqual(as.usize(3 * 6), n);
+    try testing.expectEqual(cast(usize, 3 * 6), n);
 }

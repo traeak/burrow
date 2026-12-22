@@ -13,7 +13,7 @@
 //! And its TCP congestion control algorithm can be chosen by name.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -33,7 +33,7 @@ pub const Mark = struct {
             m.current = value;
             return;
         };
-        const byte: c_int = as.c_int(value) << 2;
+        const byte: c_int = cast(c_int, value) << 2;
         const v6 = posix.setsockopt(h, posix.IPPROTO.IPV6, linux.IPV6.TCLASS, std.mem.asBytes(&byte));
         const v4 = posix.setsockopt(h, posix.IPPROTO.IP, linux.IP.TOS, std.mem.asBytes(&byte));
         if (v6) |_| {} else |err6| if (v4) |_| {} else |_| {
@@ -96,13 +96,13 @@ test "a mark sets the upper six bits, on IPv6 and mapped IPv4" {
     var m: Mark = .{ .handle = fd };
     m.set(10); // AF11
     try std.testing.expectEqual(@as(u6, 10), m.current);
-    try std.testing.expectEqual(as.c_int(0x28), try readOption(fd, posix.IPPROTO.IPV6, linux.IPV6.TCLASS));
-    try std.testing.expectEqual(as.c_int(0x28), try readOption(fd, posix.IPPROTO.IP, linux.IP.TOS));
+    try std.testing.expectEqual(cast(c_int, 0x28), try readOption(fd, posix.IPPROTO.IPV6, linux.IPV6.TCLASS));
+    try std.testing.expectEqual(cast(c_int, 0x28), try readOption(fd, posix.IPPROTO.IP, linux.IP.TOS));
     m.set(46); // EF
-    try std.testing.expectEqual(as.c_int(0xb8), try readOption(fd, posix.IPPROTO.IPV6, linux.IPV6.TCLASS));
+    try std.testing.expectEqual(cast(c_int, 0xb8), try readOption(fd, posix.IPPROTO.IPV6, linux.IPV6.TCLASS));
     m.set(0);
-    try std.testing.expectEqual(as.c_int(0), try readOption(fd, posix.IPPROTO.IPV6, linux.IPV6.TCLASS));
-    try std.testing.expectEqual(as.c_int(0), try readOption(fd, posix.IPPROTO.IP, linux.IP.TOS));
+    try std.testing.expectEqual(cast(c_int, 0), try readOption(fd, posix.IPPROTO.IPV6, linux.IPV6.TCLASS));
+    try std.testing.expectEqual(cast(c_int, 0), try readOption(fd, posix.IPPROTO.IP, linux.IP.TOS));
 }
 
 test "without a socket only the value changes" {
@@ -123,12 +123,12 @@ test "an SO_MARK is set when the process may, and kept as the value" {
     posix.setsockopt(fd, posix.SOL.SOCKET, linux.SO.MARK, std.mem.asBytes(&probe)) catch return error.SkipZigTest;
     var m: Mark = .{ .handle = fd, .so_mark = probe };
     m.setSoMark(0x1f00);
-    try std.testing.expectEqual(as.u32(0x1f00), m.so_mark);
-    try std.testing.expectEqual(as.c_int(0x1f00), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+    try std.testing.expectEqual(cast(u32, 0x1f00), m.so_mark);
+    try std.testing.expectEqual(cast(c_int, 0x1f00), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
     m.setSoMark(0xffffffff);
-    try std.testing.expectEqual(as.c_int(-1), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+    try std.testing.expectEqual(cast(c_int, -1), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
     m.setSoMark(0);
-    try std.testing.expectEqual(as.c_int(0), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
+    try std.testing.expectEqual(cast(c_int, 0), try readOption(fd, posix.SOL.SOCKET, linux.SO.MARK));
 }
 
 test "a congestion control algorithm is set by name, and one the kernel lacks is refused" {
@@ -153,5 +153,5 @@ test "a congestion control algorithm is set by name, and one the kernel lacks is
 test "without a socket only the SO_MARK value changes" {
     var m: Mark = .{ .handle = null };
     m.setSoMark(7);
-    try std.testing.expectEqual(as.u32(7), m.so_mark);
+    try std.testing.expectEqual(cast(u32, 7), m.so_mark);
 }

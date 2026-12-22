@@ -8,7 +8,7 @@
 //! the change leaves the document as it was.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const Value = std.json.Value;
 const config = @import("config.zig");
@@ -331,7 +331,7 @@ test "rules are put and deleted by name, in place or after the others" {
     const rule = try doc.read(ar, .json, "{\"from\": \"y\"}", &diag);
     const replaced = try putRule(ar, d, "a", rule);
     try std.testing.expectEqualStrings("y", replaced.object.get("rules").?.array.items[0].object.get("from").?.string);
-    try std.testing.expectEqual(as.usize(2), replaced.object.get("rules").?.array.items.len);
+    try std.testing.expectEqual(cast(usize, 2), replaced.object.get("rules").?.array.items.len);
     const added = try putRule(ar, d, "c", rule);
     try std.testing.expectEqualStrings("c", added.object.get("rules").?.array.items[2].object.get("name").?.string);
     // The original is unchanged.

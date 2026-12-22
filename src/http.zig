@@ -2,7 +2,7 @@
 //! order, with duplicates kept.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 
 pub const Field = struct {
     name: []const u8,
@@ -177,14 +177,14 @@ fn civil(year: u32, month0: u32, mday: u32, hms: []const u8) ?i64 {
     const month_days = [12]u32{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     if (mday == 0 or mday > month_days[month0]) return null;
     // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
-    const y: i64 = as.i64(year) - @intFromBool(month0 < 2);
+    const y: i64 = cast(i64, year) - @intFromBool(month0 < 2);
     const era = @divFloor(y, 400);
     const yoe = y - era * 400;
     const mp: i64 = (month0 + 10) % 12;
     const doy = @divFloor(153 * mp + 2, 5) + mday - 1;
     const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     const days = era * 146097 + doe - 719468;
-    return days * 86400 + as.i64(hh) * 3600 + as.i64(mm) * 60 + ss;
+    return days * 86400 + cast(i64, hh) * 3600 + cast(i64, mm) * 60 + ss;
 }
 
 /// The HTTP-date in field `name`, if present and valid.
@@ -201,8 +201,8 @@ pub fn formatDate(buf: *[29]u8, secs: i64) []const u8 {
     const ds = es.getDaySeconds();
     // 1970-01-01 was a Thursday.
     return std.fmt.bufPrint(buf, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
-        day_names[@intCast((day.day + 3) % 7)], as.u32(md.day_index) + 1, month_names[md.month.numeric() - 1],
-        yd.year,                                ds.getHoursIntoDay(),     ds.getMinutesIntoHour(),
+        day_names[@intCast((day.day + 3) % 7)], cast(u32, md.day_index) + 1, month_names[md.month.numeric() - 1],
+        yd.year,                                ds.getHoursIntoDay(),        ds.getMinutesIntoHour(),
         ds.getSecondsIntoMinute(),
     }) catch unreachable;
 }

@@ -7,7 +7,7 @@
 //! its limit for a while; this evicts inline in `add`, under the lock.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const CacheObj = @import("cacheobj.zig").CacheObj;
 
@@ -251,7 +251,7 @@ test "least recently used goes first" {
     try std.testing.expect(c.peek("b") == null);
     const a = c.peek("a").?;
     a.release();
-    try std.testing.expectEqual(as.u64(20), c.size());
+    try std.testing.expectEqual(cast(u64, 20), c.size());
 }
 
 /// Adds `n` objects of `len` bytes, keyed PREFIX0, PREFIX1 and so on.
@@ -389,7 +389,7 @@ test "an object outlives its eviction while held" {
     try c.add("b", o2);
     o2.release();
     try std.testing.expect(c.peek("a") == null);
-    try std.testing.expectEqual(as.usize(10), held.body.len);
+    try std.testing.expectEqual(cast(usize, 10), held.body.len);
     held.release();
 }
 
@@ -407,7 +407,7 @@ test "an object larger than the cache is not kept, and drops the key's older one
     // Nothing else was pushed out for it.
     const other = c.peek("other").?;
     other.release();
-    try std.testing.expectEqual(as.u64(10), c.size());
+    try std.testing.expectEqual(cast(u64, 10), c.size());
 }
 
 test "a full cache's evictions do not slow its misses" {
@@ -436,7 +436,7 @@ test "a full cache's evictions do not slow its misses" {
         }
     };
     _ = try Steps.run(&c, o, &key, &n, live);
-    try std.testing.expectEqual(as.usize(live), c.count());
+    try std.testing.expectEqual(cast(usize, live), c.count());
     // The fastest of a few short runs, first and after the churn, so
     // that a stall of the machine counts for neither.
     var first: u64 = std.math.maxInt(u64);
@@ -444,7 +444,7 @@ test "a full cache's evictions do not slow its misses" {
     _ = try Steps.run(&c, o, &key, &n, 30 * live);
     var later: u64 = std.math.maxInt(u64);
     for (0..5) |_| later = @min(later, try Steps.run(&c, o, &key, &n, 1000));
-    try std.testing.expectEqual(as.usize(live), c.count());
+    try std.testing.expectEqual(cast(usize, live), c.count());
     try std.testing.expect(later <= 4 * first);
 }
 

@@ -11,10 +11,10 @@ pub fn build(b: *std.Build) void {
         .ReleaseFast, .ReleaseSmall => .ReleaseSafe,
     };
 
-    // Number casts (src/as.zig). Whether a cast is checked goes by this
+    // Number casts (src/cast.zig). Whether a cast is checked goes by this
     // module's mode, not its user's, so it has the rules'.
-    const as = b.createModule(.{
-        .root_source_file = b.path("src/as.zig"),
+    const cast = b.createModule(.{
+        .root_source_file = b.path("src/cast.zig"),
         .target = target,
         .optimize = checked,
     });
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/rules/root.zig"),
         .target = target,
         .optimize = checked,
-        .imports = &.{.{ .name = "as", .module = as }},
+        .imports = &.{.{ .name = "cast", .module = cast }},
         // Patterns are matched with the system PCRE2.
         .link_libc = true,
     });
@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "as", .module = as },
+            .{ .name = "cast", .module = cast },
             .{ .name = "rules", .module = rules },
             .{ .name = "burrow_plugin", .module = plugin_sdk },
         },
@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "as", .module = as },
+                .{ .name = "cast", .module = cast },
                 .{ .name = "burrow", .module = mod },
             },
         }),
@@ -75,7 +75,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "as", .module = as },
+                .{ .name = "cast", .module = cast },
                 .{ .name = "burrow", .module = mod },
                 .{ .name = "rules", .module = rules },
             },
@@ -93,7 +93,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "as", .module = as },
+                .{ .name = "cast", .module = cast },
                 .{ .name = "burrow", .module = mod },
             },
             .link_libc = true,
@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "as", .module = as },
+            .{ .name = "cast", .module = cast },
             .{ .name = "burrow", .module = mod },
             .{ .name = "test_plugins", .module = test_plugins.createModule() },
         },
@@ -136,7 +136,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plugin_test, .filters = filters })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = filters })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rules, .filters = filters })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = as, .filters = filters })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cast, .filters = filters })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module, .filters = filters })).step);
 }
 

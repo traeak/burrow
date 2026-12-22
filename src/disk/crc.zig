@@ -17,7 +17,7 @@
 //! x^(E-1) mod P instead of x^E: the product comes out multiplied by x.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const builtin = @import("builtin");
 
 const Std = std.hash.crc.@"CRC-32/ISCSI";
@@ -67,7 +67,7 @@ fn xpow(comptime e: u32) u64 {
     }
     var out: u64 = 0;
     for (0..32) |d| {
-        if (r >> @intCast(d) & 1 != 0) out |= as.u64(1) << @intCast(63 - d);
+        if (r >> @intCast(d) & 1 != 0) out |= cast(u64, 1) << @intCast(63 - d);
     }
     return out;
 }
@@ -126,7 +126,7 @@ fn fold(comptime n: comptime_int, comptime vex: bool, crc: u32, bytes: []const u
     var acc: [ways]V = undefined;
     for (&acc, 0..) |*a, i| a.* = load(bytes, i * n * 8);
     // Start from the state: XOR it into the first 4 bytes.
-    acc[0][0] ^= as.u64(~crc);
+    acc[0][0] ^= cast(u64, ~crc);
 
     const kv: V = @bitCast(@as([n / 2][2]u64, @splat(keys(stride * 8))));
     var off: usize = stride;
@@ -184,5 +184,5 @@ test "updates in pieces as one" {
         }
         try std.testing.expectEqual(want, c.final());
     }
-    try std.testing.expectEqual(as.u32(0xe3069283), Crc.hash("123456789"));
+    try std.testing.expectEqual(cast(u32, 0xe3069283), Crc.hash("123456789"));
 }

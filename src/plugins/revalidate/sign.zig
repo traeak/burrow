@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Io = std.Io;
-const as = @import("as");
+const cast = @import("cast").cast;
 const cli = @import("../../cli.zig");
 const cose = @import("../cat/cose.zig");
 const revalidate = @import("revalidate.zig");
@@ -32,11 +32,11 @@ pub fn signRule(arena: std.mem.Allocator, io: Io, args: []const []const u8) !voi
         } else if (std.mem.eql(u8, a, "-regex")) {
             r.regex = v;
         } else if (std.mem.eql(u8, a, "-for")) {
-            lasts = as.i64(std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}));
+            lasts = cast(i64, std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}));
         } else if (std.mem.eql(u8, a, "-expires")) {
-            r.expires = as.i64(std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v}));
+            r.expires = cast(i64, std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v}));
         } else if (std.mem.eql(u8, a, "-at")) {
-            r.time = as.i64(std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v}));
+            r.time = cast(i64, std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v}));
         } else fatal("unknown argument '{s}'; see burrow -h", .{a});
     }
     if (lasts) |s| r.expires = now + s;

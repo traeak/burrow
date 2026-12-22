@@ -3,7 +3,7 @@
 //! each `cat` file: a reload of the config must not make them good again.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 
 /// What tells a token from every other: its issuer and its `cti`.
@@ -30,7 +30,7 @@ pub const Use = struct { id: Id, expires: i64 };
 /// For `exp`, in seconds and perhaps not whole; never for none.
 pub fn expiry(exp: ?f64) i64 {
     const t = @ceil(exp orelse return std.math.maxInt(i64));
-    return if (t < 1e15) @max(0, as.i64(t)) else std.math.maxInt(i64);
+    return if (t < 1e15) @max(0, cast(i64, t)) else std.math.maxInt(i64);
 }
 
 pub const Table = struct {
@@ -137,12 +137,12 @@ test "expired tokens make room; with none, the one to expire first does" {
     defer t.deinit(testing.allocator);
     // Ten thousand, of which some fifty are good at any time.
     for (0..10_000) |i| {
-        const now = as.i64(i);
+        const now = cast(i64, i);
         try testing.expect(try t.first(testing.allocator, testing.io, .{ .id = numbered(i), .expires = now + 50 }, now));
         if (0 < i) try testing.expect(!try t.first(testing.allocator, testing.io, .{ .id = numbered(i - 1), .expires = now + 49 }, now));
         try testing.expect(t.used.count() <= 64);
     }
-    try testing.expectEqual(as.u64(0), t.forgotten);
+    try testing.expectEqual(cast(u64, 0), t.forgotten);
     // Full of those that never expire, but for one.
     var full: Table = .{ .limit = 4 };
     defer full.deinit(testing.allocator);
@@ -164,7 +164,7 @@ test "one of many at once is first" {
     var all: [16]Io.Future(void) = undefined;
     for (&all) |*f| f.* = try testing.io.concurrent(T.run, .{ &t, &n });
     for (&all) |*f| f.await(testing.io);
-    try testing.expectEqual(as.u32(1), n.load(.monotonic));
+    try testing.expectEqual(cast(u32, 1), n.load(.monotonic));
 }
 
 test id {
@@ -179,7 +179,7 @@ test id {
 
 test expiry {
     try testing.expectEqual(std.math.maxInt(i64), expiry(null));
-    try testing.expectEqual(as.i64(5), expiry(4.5));
-    try testing.expectEqual(as.i64(4), expiry(4));
+    try testing.expectEqual(cast(i64, 5), expiry(4.5));
+    try testing.expectEqual(cast(i64, 4), expiry(4));
     for ([_]f64{ 1e300, std.math.inf(f64), std.math.nan(f64) }) |x| try testing.expectEqual(std.math.maxInt(i64), expiry(x));
 }

@@ -9,7 +9,7 @@
 //! message back as burrow sends it.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const engine = @import("rules");
 const http = @import("http.zig");
 const remap = @import("remap.zig");
@@ -769,7 +769,7 @@ pub const Host = struct {
     pub fn sessionSet(h: *Host, field: plan.SessionField, value: u16) Error!void {
         const w = h.session_word orelse return error.HostFailure;
         var old = @atomicLoad(u64, w, .monotonic);
-        while (@cmpxchgWeak(u64, w, old, (old & ~field.mask()) | (as.u64(value) << field.shift()), .monotonic, .monotonic)) |seen| old = seen;
+        while (@cmpxchgWeak(u64, w, old, (old & ~field.mask()) | (cast(u64, value) << field.shift()), .monotonic, .monotonic)) |seen| old = seen;
     }
 
     pub fn processId(h: *Host) Error![]const u8 {
@@ -958,12 +958,12 @@ test "Url.parse" {
     const u = ClientUrl.parse("http://origin.example:8080/base/a?x=1").?;
     try std.testing.expectEqualStrings("http", u.scheme);
     try std.testing.expectEqualStrings("origin.example", u.host);
-    try std.testing.expectEqual(as.u16(8080), u.port);
+    try std.testing.expectEqual(cast(u16, 8080), u.port);
     try std.testing.expectEqualStrings("base/a", u.path);
     try std.testing.expectEqualStrings("x=1", u.query);
     const v = ClientUrl.parse("https://[::1]/").?;
     try std.testing.expectEqualStrings("[::1]", v.host);
-    try std.testing.expectEqual(as.u16(0), v.port);
+    try std.testing.expectEqual(cast(u16, 0), v.port);
     try std.testing.expectEqualStrings("", v.path);
     const w = ClientUrl.parse("http://h?q").?;
     try std.testing.expectEqualStrings("", w.path);
@@ -1002,15 +1002,15 @@ test "a hook's rules change a message" {
     host.msgs[@backingInt(Target.client_response)] = &resp;
     try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .send_response, &host));
     const out = try resp.fields(arena);
-    try std.testing.expectEqual(as.usize(4), out.len);
+    try std.testing.expectEqual(cast(usize, 4), out.len);
     try std.testing.expectEqualStrings("Via", out[0].name);
     try std.testing.expectEqualStrings("X-Path", out[1].name);
     try std.testing.expectEqualStrings("a/b", out[1].value);
     try std.testing.expectEqualStrings("Via", out[2].name);
     try std.testing.expectEqualStrings("burrow", out[2].value);
     try std.testing.expectEqualStrings("Cache-Control", out[3].name);
-    try std.testing.expectEqual(as.u16(503), resp.status);
-    try std.testing.expectEqual(as.u64(1), (try registry.get(std.testing.io, "rules.seen")).load(.monotonic));
+    try std.testing.expectEqual(cast(u16, 503), resp.status);
+    try std.testing.expectEqual(cast(u64, 1), (try registry.get(std.testing.io, "rules.seen")).load(.monotonic));
 }
 
 test "burrow.file answers with a file read from the rules file's directory, and refuses one it can't read or that is too large" {
@@ -1045,14 +1045,14 @@ test "burrow.file answers with a file read from the rules file's directory, and 
     host.msgs[@backingInt(Target.client_request)] = &req;
     try std.testing.expectEqual(Outcome.done, run(.{ .steps = &.{.{ .file = f }} }, .remap, &host));
     const answer = host.answer.?.respond;
-    try std.testing.expectEqual(as.u16(403), answer.status);
+    try std.testing.expectEqual(cast(u16, 403), answer.status);
     try std.testing.expectEqualStrings(&big, answer.body);
     try std.testing.expectEqualStrings("text/html", answer.content_type);
 
     // One byte over the cap.
     try std.testing.expectError(error.InvalidRules, f.readBodies(a, io, big.len - 1, &diag));
-    try std.testing.expectEqual(as.usize(3), diag.line);
-    try std.testing.expectEqual(as.usize(34), diag.column);
+    try std.testing.expectEqual(cast(usize, 3), diag.line);
+    try std.testing.expectEqual(cast(usize, 34), diag.column);
     try std.testing.expect(std.mem.endsWith(u8, diag.message(), "/rules/errors/403.html is larger than max_object_bytes, 8291 bytes"));
 
     const missing = try File.load(a, path, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    req.respond(403, burrow.file(\"no.html\"), \"text/html\");\n}", io, &registry, &diag);
@@ -1088,7 +1088,7 @@ test "burrow.fileReadable reads a file beside the rules file, and sees it go" {
     var diag: loader.Diagnostic = .{};
     const f = try File.load(a, path, source, io, &registry, &diag);
     defer f.destroy(a);
-    try std.testing.expectEqual(as.usize(2), f.checks.len);
+    try std.testing.expectEqual(cast(usize, 2), f.checks.len);
 
     const HEALTHY = true;
     const GONE = false;
@@ -1201,7 +1201,7 @@ test "burrow.geoDb reads databases beside the rules file, by the client's addres
         errdefer std.debug.print("database: {s}\n", .{bad[0]});
         const bad_source = try std.fmt.allocPrint(arena, "const burrow = @import(\"burrow\");\nconst ok = burrow.geoDb(\"asn.mmdb\");\nconst db = burrow.geoDb(\"{s}\");\npub fn remap(req: burrow.ClientRequest) void {{\n    req.setHeader(\"X\", .{{ ok.country(), db.country() }});\n}}", .{bad[0]});
         try std.testing.expectError(error.InvalidRules, File.load(a, path, bad_source, io, &registry, &diag));
-        try std.testing.expectEqual(as.usize(3), diag.line);
+        try std.testing.expectEqual(cast(usize, 3), diag.line);
         try std.testing.expect(std.mem.endsWith(u8, diag.message(), bad[1]));
     }
 }
@@ -1405,7 +1405,7 @@ test "rules files share a request's states across hooks" {
         host.msgs[@backingInt(Target.client_response)] = &resp;
         try std.testing.expectEqual(Outcome.done, run(set, .remap, &host));
         // The state is never part of a message.
-        try std.testing.expectEqual(as.usize(1), (try req.fields(arena)).len);
+        try std.testing.expectEqual(cast(usize, 1), (try req.fields(arena)).len);
         try std.testing.expectEqual(Outcome.done, run(set, .send_response, &host));
         const out = try resp.fields(arena);
         var tier: ?[]const u8 = null;
@@ -1460,7 +1460,7 @@ test "rules read burrow's ids and counts, and draw numbers" {
     host.msgs[@backingInt(Target.client_response)] = &resp;
     try std.testing.expectEqual(Outcome.done, run(set, .send_response, &host));
     const out = try resp.fields(arena);
-    try std.testing.expectEqual(as.usize(4), out.len);
+    try std.testing.expectEqual(cast(usize, 4), out.len);
     try std.testing.expectEqualStrings("41/9/2", out[0].value);
     try std.testing.expectEqualStrings("8f0e7a52-5d1c-4a8e-9b1a-2c3d4e5f6a7b-41", out[1].value);
     try std.testing.expectEqualStrings("0", out[2].value);

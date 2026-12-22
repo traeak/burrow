@@ -17,7 +17,7 @@
 //! closed once the last request using it has ended.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const linux = std.os.linux;
 const Io = std.Io;
 const http = @import("http.zig");
@@ -303,9 +303,9 @@ fn writeTimestamp(w: *Io.Writer, ms: i64) Io.Writer.Error!void {
     const md = yd.calculateMonthDay();
     const ds = es.getDaySeconds();
     try w.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        yd.year,                    md.month.numeric(),      as.u32(md.day_index) + 1,
-        ds.getHoursIntoDay(),       ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-        as.u64(@max(ms, 0)) % 1000,
+        yd.year,                       md.month.numeric(),      cast(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(),          ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+        cast(u64, @max(ms, 0)) % 1000,
     });
 }
 
@@ -464,12 +464,12 @@ test "request ids" {
 
 test "a process id is a version 4 UUID" {
     const id = uuid4(testing.io);
-    try testing.expectEqual(as.usize(36), id.len);
+    try testing.expectEqual(cast(usize, 36), id.len);
     for (id, 0..) |c, i| switch (i) {
-        8, 13, 18, 23 => try testing.expectEqual(as.u8('-'), c),
+        8, 13, 18, 23 => try testing.expectEqual(cast(u8, '-'), c),
         else => try testing.expect(std.ascii.isHex(c) and !std.ascii.isUpper(c)),
     };
-    try testing.expectEqual(as.u8('4'), id[14]);
+    try testing.expectEqual(cast(u8, '4'), id[14]);
     try testing.expect(std.mem.indexOfScalar(u8, "89ab", id[19]) != null);
     try testing.expect(!std.mem.eql(u8, &id, &uuid4(testing.io)));
 }
@@ -505,5 +505,5 @@ test "long values are cut, so the fixed keys always fit" {
     const line = w.buffered();
     try testing.expect(std.mem.indexOf(u8, line, " status=200 result=miss bytes=0 ms=0.007 ") != null);
     try testing.expect(std.mem.endsWith(u8, line, "...\"\n"));
-    try testing.expectEqual(as.usize(1), std.mem.count(u8, line, "\n"));
+    try testing.expectEqual(cast(usize, 1), std.mem.count(u8, line, "\n"));
 }

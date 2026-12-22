@@ -7,7 +7,7 @@
 //! Format: https://maxmind.github.io/MaxMind-DB/
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const posix = std.posix;
 
 const metadata_marker = "\xab\xcd\xefMaxMind.com";
@@ -69,7 +69,7 @@ pub const Db = struct {
         if (ip_version != 4 and ip_version != 6) return error.InvalidDatabase;
         if (node_count == 0 or std.math.maxInt(u32) < node_count) return error.InvalidDatabase;
         // Two records a node, then 16 zero bytes before the data section.
-        const tree_size = std.math.mul(usize, @intCast(node_count), as.usize(record_bits) / 4) catch return error.InvalidDatabase;
+        const tree_size = std.math.mul(usize, @intCast(node_count), cast(usize, record_bits) / 4) catch return error.InvalidDatabase;
         if (marker < tree_size or marker - tree_size < 16) return error.InvalidDatabase;
         var db: Db = .{
             .tree = bytes[0..tree_size],
@@ -101,18 +101,18 @@ pub const Db = struct {
         switch (db.record_bits) {
             24 => {
                 const b = db.tree[n * 6 ..][0..6];
-                const r = b[as.usize(bit) * 3 ..][0..3];
+                const r = b[cast(usize, bit) * 3 ..][0..3];
                 return std.mem.readInt(u24, r, .big);
             },
             28 => {
                 const b = db.tree[n * 7 ..][0..7];
                 // The middle byte holds the high four bits of each record.
-                if (bit == 0) return as.u32(b[3] >> 4) << 24 | std.mem.readInt(u24, b[0..3], .big);
-                return as.u32(b[3] & 0x0f) << 24 | std.mem.readInt(u24, b[4..7], .big);
+                if (bit == 0) return cast(u32, b[3] >> 4) << 24 | std.mem.readInt(u24, b[0..3], .big);
+                return cast(u32, b[3] & 0x0f) << 24 | std.mem.readInt(u24, b[4..7], .big);
             },
             else => {
                 const b = db.tree[n * 8 ..][0..8];
-                return std.mem.readInt(u32, b[as.usize(bit) * 4 ..][0..4], .big);
+                return std.mem.readInt(u32, b[cast(usize, bit) * 4 ..][0..4], .big);
             },
         }
     }
@@ -204,8 +204,8 @@ fn head(s: []const u8, off: usize) ?Head {
         const high: usize = ctrl & 7;
         const target: usize = switch (n) {
             1 => high << 8 | b[0],
-            2 => (high << 16 | as.usize(std.mem.readInt(u16, b[0..2], .big))) + 2048,
-            3 => (high << 24 | as.usize(std.mem.readInt(u24, b[0..3], .big))) + 526336,
+            2 => (high << 16 | cast(usize, std.mem.readInt(u16, b[0..2], .big))) + 2048,
+            3 => (high << 24 | cast(usize, std.mem.readInt(u24, b[0..3], .big))) + 526336,
             else => std.mem.readInt(u32, b[0..4], .big),
         };
         return .{ .kind = kind, .size = target, .body = p + n };
@@ -213,7 +213,7 @@ fn head(s: []const u8, off: usize) ?Head {
     if (kind == 0) {
         // Extended: the next byte is the kind less 7.
         if (s.len <= p) return null;
-        kind = as.u16(s[p]) + 7;
+        kind = cast(u16, s[p]) + 7;
         p += 1;
     }
     var size: usize = ctrl & 0x1f;
@@ -359,13 +359,13 @@ pub const testing = struct {
     /// A pointer to `target` in the data section, in the shortest form.
     pub fn pointer(out: *std.ArrayList(u8), gpa: Allocator, target: usize) !void {
         if (target < 2048) {
-            try out.appendSlice(gpa, &.{ 1 << 5 | as.u8(target >> 8), @truncate(target) });
+            try out.appendSlice(gpa, &.{ 1 << 5 | cast(u8, target >> 8), @truncate(target) });
         } else if (target < 2048 + (1 << 19)) {
             const v = target - 2048;
-            try out.appendSlice(gpa, &.{ 1 << 5 | 1 << 3 | as.u8(v >> 16), @truncate(v >> 8), @truncate(v) });
+            try out.appendSlice(gpa, &.{ 1 << 5 | 1 << 3 | cast(u8, v >> 16), @truncate(v >> 8), @truncate(v) });
         } else {
             const v = target - 526336;
-            try out.appendSlice(gpa, &.{ 1 << 5 | 2 << 3 | as.u8(v >> 24), @truncate(v >> 16), @truncate(v >> 8), @truncate(v) });
+            try out.appendSlice(gpa, &.{ 1 << 5 | 2 << 3 | cast(u8, v >> 24), @truncate(v >> 16), @truncate(v >> 8), @truncate(v) });
         }
     }
 
@@ -408,7 +408,7 @@ pub const testing = struct {
             for (pair, &v) |r, *x| x.* = switch (r) {
                 .empty => count,
                 .node => |n| n,
-                .entry => |e| count + 16 + as.u32(e),
+                .entry => |e| count + 16 + cast(u32, e),
             };
             switch (record_bits) {
                 24 => for (v) |x| try out.appendSlice(gpa, std.mem.toBytes(std.mem.nativeToBig(u32, x))[1..]),

@@ -5,7 +5,7 @@
 //! The rules file is ZON (`remap.zon`). Plugin settings are not read yet.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const chash = @import("chash.zig");
 const config = @import("config.zig");
 const parent = @import("parent.zig");
@@ -309,7 +309,7 @@ pub const Cidr = struct {
         if (bits >= start + 8) return 0xff;
         if (bits <= start) return 0;
         const keep: u3 = @intCast(bits - start);
-        return ~(as.u8(0xff) >> keep);
+        return ~(cast(u8, 0xff) >> keep);
     }
 };
 
@@ -624,8 +624,8 @@ test "rules" {
     const ar = a.allocator();
     try testing.expectEqualStrings("GET:https://www.example.com/a/b?x=1", try r.cacheKey(ar, "GET", "http://localhost:8080/a/b?x=1"));
     try testing.expect(r.connection_close);
-    try testing.expectEqual(as.u32(2), r.retry_num);
-    try testing.expectEqual(as.usize(1024 + 512), r.ring.?.points.len);
+    try testing.expectEqual(cast(u32, 2), r.retry_num);
+    try testing.expectEqual(cast(usize, 1024 + 512), r.ring.?.points.len);
     try testing.expectEqualSlices(u16, &.{ 500, 502 }, r.retry_codes);
     try testing.expect(r.allowed(try Ip.parse("::1")));
     try testing.expect(rs.statsAllowed(try Ip.parse("127.0.0.1")));
@@ -671,9 +671,9 @@ test "retry_num and retry_codes: the rule's or the top level's, never a to's" {
         \\} }
     , &diag);
     defer rs.deinit(testing.allocator);
-    try testing.expectEqual(as.u32(3), rs.rules[0].retry_num);
+    try testing.expectEqual(cast(u32, 3), rs.rules[0].retry_num);
     try testing.expectEqualSlices(u16, &.{ 502, 503 }, rs.rules[0].retry_codes);
-    try testing.expectEqual(as.u32(1), rs.rules[1].retry_num);
+    try testing.expectEqual(cast(u32, 1), rs.rules[1].retry_num);
     try testing.expectEqualSlices(u16, &.{500}, rs.rules[1].retry_codes);
 }
 
@@ -844,7 +844,7 @@ test "the example rules read the same in ZON and JSON" {
         \\}
     , &diag);
     try testing.expectEqualDeep(zon, json);
-    try testing.expectEqual(as.u32(0x1f00), zon.rules[1].mark);
+    try testing.expectEqual(cast(u32, 0x1f00), zon.rules[1].mark);
     try testing.expectEqual(@as(?bool, true), json.rules[1].share_errors);
 }
 
@@ -858,12 +858,12 @@ test "a misspelt key or value in JSON says where" {
         \\  "rules": [{ "from": "http://a", "range_miss": "sometimes", "to": [{ "url": "http://b" }] }]
         \\}
     , &diag));
-    try testing.expectEqual(as.u32(3), diag.line);
+    try testing.expectEqual(cast(u32, 3), diag.line);
     try testing.expect(std.mem.indexOf(u8, diag.message, "sometimes") != null);
     try testing.expectError(error.InvalidRules, parseAs(testing.allocator, a.allocator(), .json,
         \\{ "rules": [{ "from": "http://a", "query-string": {} }] }
     , &diag));
-    try testing.expectEqual(as.u32(1), diag.line);
+    try testing.expectEqual(cast(u32, 1), diag.line);
     try testing.expect(std.mem.indexOf(u8, diag.message, "query-string") != null);
 }
 
@@ -887,11 +887,11 @@ test "a misspelt key or value says where" {
         \\    .rules = .{.{ .from = "http://a", .range_miss = .sometimes, .to = .{.{ .url = "http://b" }} }},
         \\}
     , &diag));
-    try testing.expectEqual(as.u32(3), diag.line);
+    try testing.expectEqual(cast(u32, 3), diag.line);
     try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(),
         \\.{ .rules = .{.{ .from = "http://a", .query-string = .{} }} }
     , &diag));
-    try testing.expectEqual(as.u32(1), diag.line);
+    try testing.expectEqual(cast(u32, 1), diag.line);
 }
 
 test "proxy_url is parsed when the rules load, and bad ones are refused" {
@@ -903,7 +903,7 @@ test "proxy_url is parsed when the rules load, and bad ones are refused" {
     defer rs.deinit(testing.allocator);
     const p = rs.rules[0].to[0].proxy.?;
     try testing.expectEqualStrings("proxy.example", p.host);
-    try testing.expectEqual(as.u16(3128), p.port);
+    try testing.expectEqual(cast(u16, 3128), p.port);
     try testing.expectEqualStrings("proxy.example:3128", p.name);
     // base64("u@x:p")
     try testing.expectEqualStrings("Basic dUB4OnA=", p.authorization.?);

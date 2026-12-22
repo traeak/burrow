@@ -3,7 +3,7 @@
 //! straight to the inner writer, so a large body is not copied twice.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 
 pub const Counted = struct {
@@ -62,12 +62,12 @@ test "counts small and large writes, and passes them on in order" {
     var buf: [8]u8 = undefined;
     var c: Counted = .init(&inner, &buf);
     try c.writer.writeAll("abc");
-    try std.testing.expectEqual(as.u64(3), c.count());
+    try std.testing.expectEqual(cast(u64, 3), c.count());
     try c.writer.writeAll("0123456789abcdef");
     try c.writer.print("{d}", .{42});
-    try std.testing.expectEqual(as.u64(21), c.count());
+    try std.testing.expectEqual(cast(u64, 21), c.count());
     try c.writer.flush();
-    try std.testing.expectEqual(as.u64(21), c.count());
+    try std.testing.expectEqual(cast(u64, 21), c.count());
     try std.testing.expectEqualStrings("abc0123456789abcdef42", inner.buffered());
 }
 
@@ -97,8 +97,8 @@ test "the buffered head and a large write reach the inner writer in one drain" {
     var c: Counted = .init(&inner.writer, &buf);
     try c.writer.writeAll("head");
     try c.writer.writeAll("a body longer than the buffer");
-    try std.testing.expectEqual(as.usize(1), inner.drains);
+    try std.testing.expectEqual(cast(usize, 1), inner.drains);
     try c.writer.flush();
     try std.testing.expectEqualStrings("heada body longer than the buffer", inner.got.items);
-    try std.testing.expectEqual(as.u64(33), c.count());
+    try std.testing.expectEqual(cast(u64, 33), c.count());
 }

@@ -6,7 +6,7 @@
 //! zig build bench-reads && taskset -c 2 zig-out/bin/bench-reads
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const burrow = @import("burrow");
 const rules = @import("rules");
 const rules_host = burrow.rules_host;
@@ -50,7 +50,7 @@ fn routingRules(a: std.mem.Allocator, n: usize) ![]const u8 {
 fn now() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return as.u64(ts.sec) * std.time.ns_per_s + as.u64(ts.nsec);
+    return cast(u64, ts.sec) * std.time.ns_per_s + cast(u64, ts.nsec);
 }
 
 const Case = struct {
@@ -87,7 +87,7 @@ fn timeCase(gpa: std.mem.Allocator, case: Case, file: ?*rules_host.File) !f64 {
         }
         best = @min(best, now() - start);
     }
-    return as.f64(best) / iterations;
+    return cast(f64, best) / iterations;
 }
 
 /// The request's and the response's fields after one run of `case`, as

@@ -4,7 +4,7 @@
 //! message that names another is refused.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const cbor = @import("cbor.zig");
 const Allocator = std.mem.Allocator;
 
@@ -89,7 +89,7 @@ pub const Key = union(Algorithm) {
         defer ERR_clear_error();
         var at = der.ptr;
         var why: []const u8 = "";
-        return checked(alg, d2i_PUBKEY(null, &at, as.c_long(der.len)) orelse return error.InvalidKey, &why);
+        return checked(alg, d2i_PUBKEY(null, &at, cast(c_long, der.len)) orelse return error.InvalidKey, &why);
     }
 
     /// `key`, if it is one for `alg`; else it is freed.
@@ -167,8 +167,8 @@ pub const Key = union(Algorithm) {
         var bn: ?*BIGNUM = null;
         if (EVP_PKEY_get_bn_param(pkey, name, &bn) != 1) return error.InvalidKey;
         defer BN_free(bn.?);
-        const out = try arena.alloc(u8, @max(least, as.usize(@divFloor(BN_num_bits(bn.?) + 7, 8))));
-        if (BN_bn2binpad(bn.?, out.ptr, as.c_int(out.len)) < 0) return error.InvalidKey;
+        const out = try arena.alloc(u8, @max(least, cast(usize, @divFloor(BN_num_bits(bn.?) + 7, 8))));
+        if (BN_bn2binpad(bn.?, out.ptr, cast(c_int, out.len)) < 0) return error.InvalidKey;
         return out;
     }
 
@@ -264,7 +264,7 @@ fn rawSignature(arena: Allocator, der: []const u8) error{ OutOfMemory, SigningFa
         const digits = std.mem.trimStart(u8, der[at + 2 ..][0..der[at + 1]], "\x00");
         if (half.len < digits.len) return error.SigningFailed;
         @memcpy(half[half.len - digits.len ..], digits);
-        at += 2 + as.usize(der[at + 1]);
+        at += 2 + cast(usize, der[at + 1]);
     }
     return out;
 }
@@ -295,7 +295,7 @@ fn derSignature(buf: *[72]u8, rs: *const [64]u8) []const u8 {
         // A first bit set would make it negative.
         const pad: usize = if (digits[0] < 0x80) 0 else 1;
         buf[at] = 0x02;
-        buf[at + 1] = as.u8(digits.len + pad);
+        buf[at + 1] = cast(u8, digits.len + pad);
         at += 2;
         if (pad == 1) buf[at] = 0;
         at += pad;
@@ -303,7 +303,7 @@ fn derSignature(buf: *[72]u8, rs: *const [64]u8) []const u8 {
         at += digits.len;
     }
     buf[0] = 0x30;
-    buf[1] = as.u8(at - 2);
+    buf[1] = cast(u8, at - 2);
     return buf[0..at];
 }
 

@@ -19,7 +19,7 @@
 //! cut. The file goes once every key in it has its tombstone.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const DiskSet = @import("disk_set.zig").DiskSet;
 
@@ -360,17 +360,17 @@ test "keys changed while the tier opens are noted, and past the bound the tier i
     try testing.expect(s.getOrNote("a") == null);
     try testing.expect(s.getOrNote("a") == null);
     try testing.expect(s.getOrNote("b") == null);
-    try testing.expectEqual(as.usize(2), s.noted.count());
+    try testing.expectEqual(cast(usize, 2), s.noted.count());
     s.max_noted = 2;
     try testing.expect(s.getOrNote("c") == null);
     try testing.expectEqual(DiskSlot.State.overflowed, s.state.load(.acquire));
-    try testing.expectEqual(as.usize(0), s.noted.count());
+    try testing.expectEqual(cast(usize, 0), s.noted.count());
     // Still opening, with something to drop: the set opened must be
     // emptied first.
     try testing.expect(s.opening());
     try testing.expect(s.changedMeanwhile());
     try testing.expect(s.getOrNote("d") == null);
-    try testing.expectEqual(as.usize(0), s.noted.count());
+    try testing.expectEqual(cast(usize, 0), s.noted.count());
 }
 
 /// A file for noted keys in `tmp`, freed by the caller.

@@ -24,7 +24,7 @@
 //! test can assert on it.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const plan = @import("plan.zig");
 const interp = @import("interp.zig");
 
@@ -563,7 +563,7 @@ pub fn sessionGet(self: *MockHost, field: plan.SessionField) Error!u16 {
 
 pub fn sessionSet(self: *MockHost, field: plan.SessionField, value: u16) Error!void {
     try self.tick();
-    self.session_word = (self.session_word & ~field.mask()) | (as.u64(value) << field.shift());
+    self.session_word = (self.session_word & ~field.mask()) | (cast(u64, value) << field.shift());
 }
 
 pub fn stateGet(self: *MockHost, index: u16) Error!?[]const u8 {

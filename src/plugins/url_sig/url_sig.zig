@@ -28,7 +28,7 @@
 //! the URL signed is the client's unless `url_type` says otherwise.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const config = @import("../../config.zig");
 const remap = @import("../../remap.zig");
 const target = @import("../../target.zig");
@@ -158,7 +158,7 @@ pub const UrlSig = struct {
         }
         const k = number(p.k) orelse return .{ .deny = .url_sig_malformed };
         if (u.file.keys.len <= k) return .{ .deny = .url_sig_key };
-        const key = u.file.keys[as.usize(k)];
+        const key = u.file.keys[cast(usize, k)];
         // An unused number: an empty key is one anybody has.
         if (key.len == 0) return .{ .deny = .url_sig_key };
         if (p.p.len == 0) return .{ .deny = .url_sig_malformed };

@@ -3,7 +3,7 @@
 //! request, with its public key in it.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const http = @import("../../http.zig");
 const cose = @import("cose.zig");
 const claims = @import("claims.zig");
@@ -96,12 +96,12 @@ pub fn check(arena: Allocator, r: *const claims.Request, jkt: *const [32]u8, win
     // As it was asked for, or without its tokens.
     if (!sameResource(&for_url, &r.uri) and !sameResource(&for_url, r.sent orelse &r.uri)) return .url;
     const iat: f64 = switch (payload.get("iat") orelse return .malformed) {
-        .integer => |n| as.f64(n),
+        .integer => |n| cast(f64, n),
         .float => |f| f,
         else => return .malformed,
     };
-    const now = as.f64(r.now);
-    if (iat < now - as.f64(window) or now + as.f64(@min(window, ahead)) < iat) return .time;
+    const now = cast(f64, r.now);
+    if (iat < now - cast(f64, window) or now + cast(f64, @min(window, ahead)) < iat) return .time;
     // CTA-5007-B §4.4: required with the DPoP scheme. One that is there
     // is held to all the same.
     if (payload.contains("ath")) {
@@ -236,7 +236,7 @@ fn integer(arena: Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
 /// less than 64 KiB.
 fn tlv(arena: Allocator, tag: u8, content: []const u8) error{OutOfMemory}![]const u8 {
     const n = content.len;
-    const head: []const u8 = if (n < 0x80) &.{ tag, as.u8(n) } else if (n < 0x100) &.{ tag, 0x81, as.u8(n) } else &.{ tag, 0x82, as.u8(n >> 8), as.u8(n & 0xff) };
+    const head: []const u8 = if (n < 0x80) &.{ tag, cast(u8, n) } else if (n < 0x100) &.{ tag, 0x81, cast(u8, n) } else &.{ tag, 0x82, cast(u8, n >> 8), cast(u8, n & 0xff) };
     return std.mem.concat(arena, u8, &.{ head, content });
 }
 

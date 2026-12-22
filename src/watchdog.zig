@@ -15,7 +15,7 @@
 //! and a slow client that keeps reading is not cut off.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const net = Io.net;
 
@@ -131,7 +131,7 @@ pub const Deadline = struct {
     pub fn renew(d: *Deadline) void {
         const s = d.state.load(.acquire);
         if (s != 0 and @as(u3, @truncate(s)) == @backingInt(Phase.write) and d.write_ms != 0)
-            _ = d.state.cmpxchgStrong(s, (as.u64(nowMs(d.io) + d.write_ms) << 3) | @backingInt(Phase.write), .acq_rel, .acquire);
+            _ = d.state.cmpxchgStrong(s, (cast(u64, nowMs(d.io) + d.write_ms) << 3) | @backingInt(Phase.write), .acq_rel, .acquire);
     }
 
     /// Waits without a limit: while the request waits on a parent, which

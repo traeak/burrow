@@ -18,7 +18,7 @@
 //! left no handle open and released none twice.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const plan = @import("plan.zig");
 const interp = @import("interp.zig");
 const regex = @import("regex.zig");
@@ -40,10 +40,10 @@ fn runValidated(host: *MockHost, p: Plan, scratch: []u8) !interp.Result {
 }
 
 fn expectClean(host: *const MockHost) !void {
-    try testing.expectEqual(as.usize(0), host.open_handles.items.len);
-    try testing.expectEqual(as.usize(0), host.bad_releases);
-    try testing.expectEqual(as.usize(0), host.use_after_destroy);
-    try testing.expectEqual(as.usize(0), host.detachedCount());
+    try testing.expectEqual(cast(usize, 0), host.open_handles.items.len);
+    try testing.expectEqual(cast(usize, 0), host.bad_releases);
+    try testing.expectEqual(cast(usize, 0), host.use_after_destroy);
+    try testing.expectEqual(cast(usize, 0), host.detachedCount());
 }
 
 fn expectValues(host: *MockHost, target: plan.Target, name: []const u8, expected: []const []const u8) !void {
@@ -120,7 +120,7 @@ fn backendFor(method: []const u8, path: []const u8, host_name: []const u8) ![]co
 
     var buf: [2][]const u8 = undefined;
     const got = host.values(.client_request, "X-Backend", &buf);
-    try testing.expectEqual(as.usize(1), got.len);
+    try testing.expectEqual(cast(usize, 1), got.len);
     // got points into host, which is freed on return.
     return if (std.mem.eql(u8, got[0], "api")) "api" else "web";
 }
@@ -199,7 +199,7 @@ test "status condition and set_status on a response hook" {
     };
     var scratch: [1]u8 = undefined;
     _ = try runValidated(&host, .{ .hook = .send_response, .ops = &ops, .strings = &.{}, .parts = &.{} }, &scratch);
-    try testing.expectEqual(as.u16(410), host.messages[@backingInt(plan.Target.client_response)].status);
+    try testing.expectEqual(cast(u16, 410), host.messages[@backingInt(plan.Target.client_response)].status);
     try expectClean(&host);
 }
 
@@ -218,10 +218,10 @@ test "set_config passes each setting's value, and a refused setting fails the pl
         const result = try runValidated(&host, .{ .hook = .send_request, .ops = &ops, .strings = &strings, .parts = &.{}, .configs = &configs }, &scratch);
         try testing.expectEqual(interp.Outcome.completed, result.outcome);
         const set = host.configs_set.items;
-        try testing.expectEqual(as.usize(3), set.len);
-        try testing.expectEqual(as.u16(0), set[0].index);
-        try testing.expectEqual(as.i64(-1), set[0].value.int);
-        try testing.expectEqual(as.f32(0.25), set[1].value.float);
+        try testing.expectEqual(cast(usize, 3), set.len);
+        try testing.expectEqual(cast(u16, 0), set[0].index);
+        try testing.expectEqual(cast(i64, -1), set[0].value.int);
+        try testing.expectEqual(cast(f32, 0.25), set[1].value.float);
         try testing.expectEqualStrings("ATS/zig", set[2].value.string);
         // The host may keep a string setting's pointer, so it is the plan's own.
         try testing.expectEqual(strings[0].ptr, set[2].value.string.ptr);
@@ -233,7 +233,7 @@ test "set_config passes each setting's value, and a refused setting fails the pl
         const result = try runValidated(&host, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &.{}, .configs = &configs, .on_error = policy }, &scratch);
         const expected: interp.Outcome = if (policy == .fail_open) .failed_open else .failed_closed;
         try testing.expectEqual(expected, result.outcome);
-        try testing.expectEqual(as.usize(1), host.configs_set.items.len);
+        try testing.expectEqual(cast(usize, 1), host.configs_set.items.len);
         try testing.expectEqual(@as(?usize, 1), host.last_error_op);
         try testing.expectEqual(policy == .fail_closed, host.failed_transaction);
     }
@@ -264,7 +264,7 @@ test "URL setters change the client request URL and report a remap" {
     try testing.expectEqualStrings("origin.example", req.host);
     try testing.expectEqualStrings("a=1", req.query);
     try testing.expectEqualStrings("https", req.scheme);
-    try testing.expectEqual(as.u16(8443), req.port);
+    try testing.expectEqual(cast(u16, 8443), req.port);
     try expectValues(&host, .client_request, "X-Port", &.{"8443"});
     try expectClean(&host);
 }
@@ -369,7 +369,7 @@ test "a response redirect sets Location and status, and a failure at any host ca
     baseline.messages[@backingInt(plan.Target.client_response)].status = 404;
     const ok = try runValidated(&baseline, p, &scratch);
     try testing.expectEqual(interp.Outcome.completed, ok.outcome);
-    try testing.expectEqual(as.u16(302), baseline.messages[@backingInt(plan.Target.client_response)].status);
+    try testing.expectEqual(cast(u16, 302), baseline.messages[@backingInt(plan.Target.client_response)].status);
     try expectValues(&baseline, .client_response, "Location", &.{"/account"});
     try expectClean(&baseline);
 
@@ -574,7 +574,7 @@ fn sweep(policy: plan.ErrorPolicy) !void {
     try expectValues(&baseline, .client_request, "X-Gone", &.{});
     try testing.expectEqual(@as(?u16, 403), baseline.body_status);
     try testing.expectEqualStrings("v", baseline.body.items);
-    try testing.expectEqual(as.usize(1), baseline.now_calls);
+    try testing.expectEqual(cast(usize, 1), baseline.now_calls);
     try expectClean(&baseline);
     baseline.deinit();
     // Sanity check that the sweep covers many distinct calls.
@@ -593,7 +593,7 @@ fn sweep(policy: plan.ErrorPolicy) !void {
             std.debug.print("failing host call {d} of {d}\n", .{ i, total_calls });
             return err;
         };
-        try testing.expectEqual(as.usize(1), host.errors_recorded);
+        try testing.expectEqual(cast(usize, 1), host.errors_recorded);
         try testing.expectEqual(@as(?anyerror, error.HostFailure), host.last_error);
         try testing.expect(host.last_error_op.? < sweep_ops.len);
         try testing.expectEqual(policy == .fail_closed, host.failed_transaction);
@@ -701,12 +701,12 @@ test "a failure at every host call on a response hook releases all handles" {
             if (host.calls <= i) {
                 // No call was failed: the run is complete and the sweep is done.
                 try testing.expectEqual(interp.Outcome.completed, result.outcome);
-                try testing.expectEqual(as.u16(410), host.messages[@backingInt(plan.Target.client_response)].status);
+                try testing.expectEqual(cast(u16, 410), host.messages[@backingInt(plan.Target.client_response)].status);
                 try testing.expectEqualStrings("yes", host.body.items);
                 try testing.expect(5 <= i);
                 break;
             }
-            try testing.expectEqual(as.usize(1), host.errors_recorded);
+            try testing.expectEqual(cast(usize, 1), host.errors_recorded);
             try testing.expectEqual(policy == .fail_closed, host.failed_transaction);
         }
     }
@@ -740,7 +740,7 @@ test "a failure at every host call while editing Set-Cookie fields releases all 
                 try testing.expectEqualStrings("lang=en; SameSite=Lax", got[1]);
                 break;
             }
-            try testing.expectEqual(as.usize(1), host.errors_recorded);
+            try testing.expectEqual(cast(usize, 1), host.errors_recorded);
             try testing.expectEqual(policy == .fail_closed, host.failed_transaction);
         }
     }

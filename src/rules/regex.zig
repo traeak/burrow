@@ -30,7 +30,7 @@
 //! on_error says, rather than reading as "no match", which would skip rules.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 
 /// At most this many capture groups in a pattern, as header_rewrite's
 /// LAST-CAPTURE allows.
@@ -282,7 +282,7 @@ test "PCRE2 constants match the library" {
     // CAPTURECOUNT, ERROR_NOMATCH and UNSET
     const re = try compile("^(a)(x)?(b)", false, &err);
     defer re.deinit();
-    try testing.expectEqual(as.u8(3), re.groups);
+    try testing.expectEqual(cast(u8, 3), re.groups);
     try testing.expectEqual(@as(?Groups, null), try match(re, "zab"));
     const g = (try match(re, "abc")).?;
     try testing.expectEqualStrings("ab", g.get("abc", 0).?);
@@ -294,7 +294,7 @@ test "PCRE2 constants match the library" {
 test "compile reports errors and the group limit" {
     var err: CompileError = .{ .offset = 0 };
     try testing.expectError(error.InvalidPattern, compile("a(b", false, &err));
-    try testing.expectEqual(as.usize(3), err.offset);
+    try testing.expectEqual(cast(usize, 3), err.offset);
     try testing.expect(std.mem.indexOf(u8, err.text(), "parenthesis") != null);
     try testing.expectError(error.TooManyGroups, compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", false, &err));
     const nine = try compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)", false, &err);

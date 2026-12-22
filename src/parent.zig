@@ -17,7 +17,7 @@
 //! stops answering PING.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
 const watchdog = @import("watchdog.zig");
@@ -1013,15 +1013,15 @@ const ns_per_ms = std.time.ns_per_ms;
 /// (In nanoseconds: whole milliseconds could end a wait up to 1 ms early.)
 fn watch(io: Io, progress: *Progress, opts: Options) Limit {
     const start = nowNs(io);
-    const total_end: ?i64 = if (opts.timeout_ms != 0) start + as.i64(opts.timeout_ms) * ns_per_ms else null;
+    const total_end: ?i64 = if (opts.timeout_ms != 0) start + cast(i64, opts.timeout_ms) * ns_per_ms else null;
 
     // Connecting.
-    const connect_end: ?i64 = if (opts.connect_timeout_ms != 0) start + as.i64(opts.connect_timeout_ms) * ns_per_ms else null;
+    const connect_end: ?i64 = if (opts.connect_timeout_ms != 0) start + cast(i64, opts.connect_timeout_ms) * ns_per_ms else null;
     if (waitUntil(io, &progress.connected, connect_end, total_end)) |l| return if (l == .phase) .connect else l;
 
     // The response head.
     const header_end: ?i64 = if (opts.header_timeout_ms != 0)
-        progress.connected_at.load(.acquire) + as.i64(opts.header_timeout_ms) * ns_per_ms
+        progress.connected_at.load(.acquire) + cast(i64, opts.header_timeout_ms) * ns_per_ms
     else
         null;
     if (waitUntil(io, &progress.head, header_end, total_end)) |l| return if (l == .phase) .header else l;
@@ -1769,7 +1769,7 @@ test "parse head keeps any content-encoding" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const h = try parseHead(a.allocator(), "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 3\r\nConnection: close\r\n\r\n");
-    try std.testing.expectEqual(as.u16(200), h.status);
+    try std.testing.expectEqual(cast(u16, 200), h.status);
     try std.testing.expectEqual(@as(?u64, 3), h.content_length);
     try std.testing.expect(!h.keep_alive);
     try std.testing.expectEqualStrings("br", http.get(h.fields, "content-encoding").?);
@@ -1954,7 +1954,7 @@ test "Proxy.parse" {
     try std.testing.expectEqualStrings("10.0.0.1:3128", p.name);
     try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://[::1]:3128"));
     try std.testing.expectEqual(@as(?[]const u8, null), p.authorization);
-    try std.testing.expectEqual(as.u16(80), (try Proxy.parse(a, "http://proxy")).port);
+    try std.testing.expectEqual(cast(u16, 80), (try Proxy.parse(a, "http://proxy")).port);
     try std.testing.expectEqualStrings("Basic dTo=", (try Proxy.parse(a, "http://u@proxy")).authorization.?);
     try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://u:%zz@proxy"));
     try std.testing.expectError(error.ProxyUrlInvalid, Proxy.parse(a, "http://proxy:0"));
@@ -1999,7 +1999,7 @@ test "a response says how many exchanges its connection carried before it" {
     for (0..3) |i| {
         const resp = try request(&pool, arena.allocator(), "GET", uri, &.{}, null, .{});
         try std.testing.expectEqualStrings("ok", resp.body);
-        try std.testing.expectEqual(as.u32(i), resp.conn_uses);
+        try std.testing.expectEqual(cast(u32, i), resp.conn_uses);
     }
 }
 

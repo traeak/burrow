@@ -29,7 +29,7 @@
 //! loses none.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const linux = std.os.linux;
 
 /// The socket sinks' counts, across reloads (in `stats.Counters`).
@@ -348,16 +348,16 @@ pub const Remote = struct {
 fn nowMs() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return as.i64(ts.sec) * 1000 + @divTrunc(as.i64(ts.nsec), std.time.ns_per_ms);
+    return cast(i64, ts.sec) * 1000 + @divTrunc(cast(i64, ts.nsec), std.time.ns_per_ms);
 }
 
 fn sleepMs(ms: u32) void {
-    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(as.u64(ms % 1000) * std.time.ns_per_ms) };
+    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(cast(u64, ms % 1000) * std.time.ns_per_ms) };
     _ = linux.nanosleep(&ts, null);
 }
 
 fn futexWait(word: *const std.atomic.Value(u32), expected: u32, ms: u32) void {
-    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(as.u64(ms % 1000) * std.time.ns_per_ms) };
+    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(cast(u64, ms % 1000) * std.time.ns_per_ms) };
     _ = linux.futex(&word.raw, .{ .cmd = .WAIT, .private = true }, expected, .{ .timeout = &ts }, null, 0);
 }
 

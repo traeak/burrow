@@ -4,7 +4,7 @@
 //! zero key (ATS `ATSHash64Sip24`).
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 
 const SipHash = std.crypto.auth.siphash.SipHash64(2, 4);
 
@@ -40,7 +40,7 @@ pub const Ring = struct {
         defer map.deinit(gpa);
         var buf: [512]u8 = undefined;
         for (nodes, 0..) |n, ni| {
-            const count = round(as.f64(replicas) * n.weight);
+            const count = round(cast(f64, replicas) * n.weight);
             var i: i64 = 0;
             while (i < count) : (i += 1) {
                 const text = try std.fmt.bufPrint(&buf, "{d}-{s}", .{ i, n.proxy_host orelse n.name });
@@ -97,7 +97,7 @@ pub const Ring = struct {
 /// Go grove's `round`: half away from zero.
 fn round(f: f64) i64 {
     if (@abs(f) < 0.5) return 0;
-    return @intFromFloat(f + std.math.copysign(as.f64(0.5), f));
+    return @intFromFloat(f + std.math.copysign(cast(f64, 0.5), f));
 }
 
 test "siphash matches the reference vector" {
@@ -108,7 +108,7 @@ test "siphash matches the reference vector" {
     for (&msg, 0..) |*b, i| b.* = @intCast(i);
     var out: [8]u8 = undefined;
     SipHash.create(&out, &msg, &key);
-    try std.testing.expectEqual(as.u64(0xa129ca6149be45e5), std.mem.readInt(u64, &out, .little));
+    try std.testing.expectEqual(cast(u64, 0xa129ca6149be45e5), std.mem.readInt(u64, &out, .little));
 }
 
 test "each retry goes to another parent" {
@@ -129,7 +129,7 @@ test "lookups are consistent and land on a node" {
     const nodes = [_]Ring.Node{ .{ .name = "foo" }, .{ .name = "bar" }, .{ .name = "baz" } };
     var r = try Ring.init(gpa, &nodes, 10);
     defer r.deinit(gpa);
-    try std.testing.expectEqual(as.usize(30), r.points.len);
+    try std.testing.expectEqual(cast(usize, 30), r.points.len);
     const a = r.parent("lookupasdf", 0).?;
     try std.testing.expectEqual(a, r.parent("lookupasdf", 0).?);
     try std.testing.expect(a < nodes.len);

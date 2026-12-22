@@ -2,8 +2,8 @@
 //! out, bounded in bytes) as one list, and split in two by object size
 //! with a share of the memory for each, under assumed popularity.
 //!
-//! zig build-exe -O ReleaseFast -lc --dep as -Mroot=tools/cache-sim.zig \
-//!     -Mas=src/as.zig --name cache-sim
+//! zig build-exe -O ReleaseFast -lc --dep cast -Mroot=tools/cache-sim.zig \
+//!     -Mcast=src/cast.zig --name cache-sim
 //! ./cache-sim SIZES [SEEDS] > results.tsv
 //!
 //! SIZES has bytes transferred, one transfer a line, in the order they
@@ -25,7 +25,7 @@
 //! disk read or a fetch; the disk is not simulated.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const gpa = std.heap.c_allocator;
 
 /// Below this an object is small.
@@ -58,7 +58,7 @@ const Zipf = struct {
         defer gpa.free(work);
         var sum: f64 = 0;
         for (p, 1..) |*x, i| {
-            x.* = std.math.pow(f64, as.f64(i), -alpha);
+            x.* = std.math.pow(f64, cast(f64, i), -alpha);
             sum += x.*;
         }
         // Ranks under their fair share from the front, the others from the
@@ -66,19 +66,19 @@ const Zipf = struct {
         var lo: usize = 0;
         var hi: usize = n;
         for (p, 0..) |*x, i| {
-            x.* *= as.f64(n) / sum;
+            x.* *= cast(f64, n) / sum;
             if (x.* < 1) {
-                work[lo] = as.u32(i);
+                work[lo] = cast(u32, i);
                 lo += 1;
             } else {
                 hi -= 1;
-                work[hi] = as.u32(i);
+                work[hi] = cast(u32, i);
             }
         }
         while (0 < lo and hi < n) {
             const s = work[lo - 1];
             const l = work[hi];
-            keep[s] = as.f32(p[s]);
+            keep[s] = cast(f32, p[s]);
             other[s] = l;
             p[l] -= 1 - p[s];
             if (p[l] < 1) {
@@ -97,7 +97,7 @@ const Zipf = struct {
     }
 
     fn draw(z: Zipf, r: std.Random) u32 {
-        const i = r.uintLessThan(u32, as.u32(z.keep.len));
+        const i = r.uintLessThan(u32, cast(u32, z.keep.len));
         return if (r.float(f32) < z.keep[i]) i else z.other[i];
     }
 };
@@ -110,7 +110,7 @@ const Deal = struct {
 
     fn next(d: *Deal) u32 {
         d.at = @mod(d.at + 0.6180339887498949, 1);
-        return d.sorted[@min(as.usize(d.at * as.f64(d.sorted.len)), d.sorted.len - 1)];
+        return d.sorted[@min(cast(usize, d.at * cast(f64, d.sorted.len)), d.sorted.len - 1)];
     }
 };
 
@@ -138,7 +138,7 @@ const Scenario = struct {
     /// requests are for small ones.
     fn counts(s: Scenario, p_small: f64) [2]u32 {
         const w = p_small * s.small_weight;
-        const small = as.u32(@round(as.f64(s.objects) * w / (w + 1 - p_small)));
+        const small = cast(u32, @round(cast(f64, s.objects) * w / (w + 1 - p_small)));
         return .{ @max(1, small), @max(1, s.objects - small) };
     }
 };
@@ -158,7 +158,7 @@ const Input = struct {
     }
 
     fn smallShare(in: Input) f64 {
-        return as.f64(in.small.len) / as.f64(in.all.len);
+        return cast(f64, in.small.len) / cast(f64, in.all.len);
     }
 };
 
@@ -176,7 +176,7 @@ fn zipfTrace(in: Input, s: Scenario, seed: u64) !Trace {
     for (&now, &deals, n) |*c, *d, count| {
         c.* = try gpa.alloc(u32, count);
         for (c.*) |*id| {
-            id.* = as.u32(sizes.items.len);
+            id.* = cast(u32, sizes.items.len);
             try sizes.append(gpa, d.next());
         }
     }
@@ -187,7 +187,7 @@ fn zipfTrace(in: Input, s: Scenario, seed: u64) !Trace {
     for (ids) |*id| {
         if (r.float(f64) < s.churn) {
             const k: usize = if (r.float(f64) < p) 0 else 1;
-            now[k][r.uintLessThan(usize, now[k].len)] = as.u32(sizes.items.len);
+            now[k][r.uintLessThan(usize, now[k].len)] = cast(u32, sizes.items.len);
             try sizes.append(gpa, deals[k].next());
         }
         const k: usize = if (r.float(f64) < p) 0 else 1;
@@ -218,7 +218,7 @@ fn orderTrace(in: Input, s: Scenario, seed: u64) !Trace {
         if (split_at <= size) n += 1;
         const e = try last.getOrPut(gpa, size);
         if (!e.found_existing or (split_at <= size and s.gap < n - e.value_ptr.at)) {
-            e.value_ptr.id = as.u32(sizes.items.len);
+            e.value_ptr.id = cast(u32, sizes.items.len);
             try sizes.append(gpa, size);
         }
         e.value_ptr.at = n;
@@ -242,7 +242,7 @@ const Result = struct {
     hit_bytes: [2]u64 = @splat(0),
 
     fn ratio(a: u64, b: u64) f64 {
-        return if (b == 0) 0 else as.f64(a) / as.f64(b);
+        return if (b == 0) 0 else cast(f64, a) / cast(f64, b);
     }
     fn reqHit(r: Result) f64 {
         return ratio(r.hits[0] + r.hits[1], r.reqs[0] + r.reqs[1]);
@@ -293,7 +293,7 @@ fn simulate(t: Trace, memory: u64, p: Policy) !Result {
     defer gpa.free(missed);
     @memset(missed, 0);
 
-    const small_max = if (p.small_share) |s| as.u64(s * as.f64(memory)) else 0;
+    const small_max = if (p.small_share) |s| cast(u64, s * cast(f64, memory)) else 0;
     var lists = [2]List{ .{ .max = small_max }, .{ .max = memory - small_max } };
     var misses: u32 = 0;
     var res: Result = .{};
@@ -413,7 +413,7 @@ pub fn main(init: std.process.Init) !void {
         const first = if (s.order) t.sizes.len else s.objects;
         for (t.sizes[0..first]) |x| catalogue += x;
         var j: Jobs = .{ .t = t, .memory = undefined };
-        for (&j.memory, shares, order_gb) |*m, share, g| m.* = as.u64(if (s.order) g * gb else share * as.f64(catalogue));
+        for (&j.memory, shares, order_gb) |*m, share, g| m.* = cast(u64, if (s.order) g * gb else share * cast(f64, catalogue));
         var threads: [8]std.Thread = undefined;
         for (&threads) |*th| th.* = try std.Thread.spawn(.{}, Jobs.run, .{&j});
         for (threads) |th| th.join();
@@ -421,8 +421,8 @@ pub fn main(init: std.process.Init) !void {
             try out.print("{s}\t{d}\t{d:.1}\t{d:.3}\t{s}\t{d:.4}\t{d:.4}\t{d:.4}\t{d:.4}\t{d:.4}\t{d:.4}\n", .{
                 s.name,
                 seed,
-                as.f64(catalogue) / gb,
-                as.f64(j.memory[i / policies.len]) / gb,
+                cast(f64, catalogue) / gb,
+                cast(f64, j.memory[i / policies.len]) / gb,
                 policies[i % policies.len][0],
                 r.reqHit(),
                 r.byteHit(),
@@ -441,7 +441,7 @@ const testing = std.testing;
 /// Two kinds of sizes, made up: 2 in 3 of about 10 KB, 1 in 3 of about 500 KB.
 fn testInput() !Input {
     const all = try gpa.alloc(u32, 30_000);
-    for (all, 0..) |*x, i| x.* = if (i % 3 < 2) as.u32(5_000 + i % 10_007) else as.u32(400_000 + i * 7 % 200_003);
+    for (all, 0..) |*x, i| x.* = if (i % 3 < 2) cast(u32, 5_000 + i % 10_007) else cast(u32, 400_000 + i * 7 % 200_003);
     return .init(all);
 }
 
@@ -459,8 +459,8 @@ test "a trace has the file's mix of small and large, in requests and bytes" {
     const t = try zipfTrace(in, test_scenario, 1);
     const r = try simulate(t, 1, .{});
     var bytes: [2]f64 = @splat(0);
-    for (in.small) |x| bytes[0] += as.f64(x);
-    for (in.large) |x| bytes[1] += as.f64(x);
+    for (in.small) |x| bytes[0] += cast(f64, x);
+    for (in.large) |x| bytes[1] += cast(f64, x);
     try testing.expectApproxEqAbs(in.smallShare(), Result.ratio(r.reqs[0], r.reqs[0] + r.reqs[1]), 0.002);
     try testing.expectApproxEqAbs(bytes[0] / (bytes[0] + bytes[1]), Result.ratio(r.bytes[0], r.bytes[0] + r.bytes[1]), 0.003);
 }
@@ -526,7 +526,7 @@ fn che(t: Trace, s: Scenario, p_small: f64, memory: f64) f64 {
     for (counts, alphas, [2]f64{ p_small, 1 - p_small }) |n, alpha, share| {
         var sum: f64 = 0;
         for (p[base..][0..n], 1..) |*x, i| {
-            x.* = std.math.pow(f64, as.f64(i), -alpha);
+            x.* = std.math.pow(f64, cast(f64, i), -alpha);
             sum += x.*;
         }
         for (p[base..][0..n]) |*x| x.* *= share / sum;
@@ -537,7 +537,7 @@ fn che(t: Trace, s: Scenario, p_small: f64, memory: f64) f64 {
     for (0..100) |_| {
         const mid = (lo + hi) / 2;
         var held: f64 = 0;
-        for (p, t.sizes) |x, size| held += as.f64(size) * (1 - @exp(-x * mid));
+        for (p, t.sizes) |x, size| held += cast(f64, size) * (1 - @exp(-x * mid));
         if (held < memory) lo = mid else hi = mid;
     }
     var hit: f64 = 0;
@@ -550,7 +550,7 @@ test "one list's hits are what Che's approximation gives" {
     const t = try zipfTrace(in, test_scenario, 5);
     for ([_]u64{ 20_000_000, 60_000_000, 200_000_000 }) |memory| {
         const got = (try simulate(t, memory, .{})).reqHit();
-        try testing.expectApproxEqAbs(che(t, test_scenario, in.smallShare(), as.f64(memory)), got, 0.01);
+        try testing.expectApproxEqAbs(che(t, test_scenario, in.smallShare(), cast(f64, memory)), got, 0.01);
     }
 }
 

@@ -3,7 +3,7 @@
 //! is not trusted to be sensible (§4.10): what matching costs is limited.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const cbor = @import("cbor.zig");
 const dpop = @import("dpop.zig");
 const ere = @import("ere.zig");
@@ -164,8 +164,8 @@ fn one(arena: Allocator, claim: Claim, v: cbor.Value, r: *const Request, regexes
         },
         // No leeway (§4.6.3, §4.6.4). RFC 8392 §3.1.4: not accepted "on
         // or after" it.
-        .exp => if (try date(v) <= as.f64(r.now)) return error.Unacceptable,
-        .nbf => if (as.f64(r.now) < try date(v)) return error.Unacceptable,
+        .exp => if (try date(v) <= cast(f64, r.now)) return error.Unacceptable,
+        .nbf => if (cast(f64, r.now) < try date(v)) return error.Unacceptable,
         .iat => _ = try date(v),
         .cti => if (v != .bytes) return error.Invalid,
         // §4.6.8: MUST reject versions not supported.
@@ -197,8 +197,8 @@ fn one(arena: Allocator, claim: Claim, v: cbor.Value, r: *const Request, regexes
 /// RFC 8392 §2, NumericDate: seconds since 1970, whole or not.
 fn date(v: cbor.Value) error{Invalid}!f64 {
     return switch (v) {
-        .uint => |n| as.f64(n),
-        .nint => |n| -1 - as.f64(n),
+        .uint => |n| cast(f64, n),
+        .nint => |n| -1 - cast(f64, n),
         .float => |f| f,
         else => error.Invalid,
     };
@@ -277,13 +277,13 @@ fn network(v: cbor.Value, r: *const Request) Verdict!void {
             var prefix: [16]u8 = @splat(0);
             @memcpy(prefix[0..bytes.bytes.len], bytes.bytes);
             // RFC 9164 §4: no bit set past the prefix.
-            if (!std.mem.eql(u8, &prefix, &masked(prefix, as.u8(bits.uint)))) return error.Invalid;
+            if (!std.mem.eql(u8, &prefix, &masked(prefix, cast(u8, bits.uint)))) return error.Invalid;
             const address = r.ip.bytes;
             const is_v4 = std.mem.eql(u8, address[0..12], &[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
             if (is_v4 != v4) continue;
             var ours: [16]u8 = @splat(0);
             if (v4) @memcpy(ours[0..4], address[12..]) else ours = address;
-            if (std.mem.eql(u8, &prefix, &masked(ours, as.u8(bits.uint)))) found = true;
+            if (std.mem.eql(u8, &prefix, &masked(ours, cast(u8, bits.uint)))) found = true;
         },
         else => return error.Invalid,
     };
@@ -294,7 +294,7 @@ fn masked(bytes: [16]u8, bits: u8) [16]u8 {
     var out = bytes;
     for (&out, 0..) |*b, i| {
         const start = i * 8;
-        if (bits <= start) b.* = 0 else if (bits < start + 8) b.* &= ~(as.u8(0xff) >> @intCast(bits - start));
+        if (bits <= start) b.* = 0 else if (bits < start + 8) b.* &= ~(cast(u8, 0xff) >> @intCast(bits - start));
     }
     return out;
 }
@@ -391,7 +391,7 @@ fn matchRegex(arena: Allocator, v: cbor.Value, text: []const u8, regexes: *usize
     const groups = (regex.match(re, text) catch return false) orelse return false;
     for (v.array[1..], 1..) |want, i| {
         if (want == .null) continue;
-        const got = groups.get(text, as.u8(i)) orelse return false;
+        const got = groups.get(text, cast(u8, i)) orelse return false;
         if (!std.mem.eql(u8, got, want.text)) return false;
     }
     return true;
@@ -610,7 +610,7 @@ test "who, when and how: iss, aud, exp, nbf, iat, cti, catv, catm" {
     try c.expect(.invalid, .iat, .null);
     try c.expect(.yes, .cti, .{ .bytes = "id" });
     try c.expect(.invalid, .cti, str("id"));
-    for (0..3) |n| try c.expect(.yes, .catreplay, int(as.i64(n)));
+    for (0..3) |n| try c.expect(.yes, .catreplay, int(cast(i64, n)));
     for ([_]V{ int(3), int(-1), str("1"), .null }) |bad| try c.expect(.invalid, .catreplay, bad);
     try c.expect(.yes, .sub, str("someone"));
     try c.expect(.invalid, .sub, .{ .bytes = "someone" });
@@ -870,9 +870,9 @@ test "a set of claims: all must hold, others are ignored and named" {
     try testing.expectEqualSlices(i64, &.{ 282, -70000 }, got.accept.ignored);
     try testing.expect(!got.accept.once);
     for ([_]bool{ false, true, false }, 0..) |once, n| {
-        const one_use = try c.run(&.{ exp, pair(int(308), int(as.i64(n))) });
+        const one_use = try c.run(&.{ exp, pair(int(308), int(cast(i64, n))) });
         try testing.expectEqual(once, one_use.accept.once);
-        try testing.expectEqual(as.f64(c.now + 1), one_use.accept.exp.?);
+        try testing.expectEqual(cast(f64, c.now + 1), one_use.accept.exp.?);
         try testing.expectEqualSlices(i64, if (n == 2) &.{308} else &.{}, one_use.accept.ignored);
     }
     // None is required.

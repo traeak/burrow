@@ -82,7 +82,7 @@
 //! fieldDestroy, as with TSHandleMLocRelease.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const plan_mod = @import("plan.zig");
 const regex = @import("regex.zig");
 const cookie = @import("cookie.zig");
@@ -139,7 +139,7 @@ pub fn prefixText(addr: ConnAddr, p: plan_mod.AddrPrefix, buf: *[max_addr_text]u
         } else if (i * 8 < bits) {
             // 1 to 7 bits of this byte stay.
             const keep: u3 = @intCast(bits - i * 8);
-            bytes[i] = addr.bytes[i] & ~(as.u8(0xff) >> keep);
+            bytes[i] = addr.bytes[i] & ~(cast(u8, 0xff) >> keep);
         }
     }
     var w: std.Io.Writer = .fixed(buf);
@@ -287,7 +287,7 @@ const ReadCache = struct {
     buf: [buf_len]u8 = undefined,
 
     fn headerKey(target: Target, name: plan_mod.StrId) u32 {
-        return as.u32(@backingInt(target)) << 16 | name;
+        return cast(u32, @backingInt(target)) << 16 | name;
     }
 
     fn urlKey(part: plan_mod.UrlPart) u32 {
@@ -910,7 +910,7 @@ fn Context(comptime Host: type) type {
             var end = if (c.slot == 0) 0 else store.ends[c.slot - 1];
             var group: u8 = 0;
             while (group <= plan_mod.max_groups) : (group += 1) {
-                if (c.groups & (as.u16(1) << @intCast(group)) == 0) {
+                if (c.groups & (cast(u16, 1) << @intCast(group)) == 0) {
                     continue;
                 }
                 // A group that took no part in the match captures "".
@@ -954,7 +954,7 @@ fn Context(comptime Host: type) type {
         /// as soon as they are read, before the next host call can invalidate
         /// them.
         fn buildValue(self: *Self, value: Value) Error![]const u8 {
-            const end = as.usize(value.start) + value.len;
+            const end = cast(usize, value.start) + value.len;
             if (self.plan.parts.len < end) {
                 return error.InvalidPlan;
             }
@@ -992,7 +992,7 @@ fn Context(comptime Host: type) type {
                     .capture => |c| {
                         const store = self.store orelse return error.InvalidPlan;
                         if (plan_mod.max_capture_slots <= c.slot or plan_mod.max_groups < c.group or
-                            store.masks[c.slot] & (as.u16(1) << @intCast(c.group)) == 0)
+                            store.masks[c.slot] & (cast(u16, 1) << @intCast(c.group)) == 0)
                         {
                             return error.InvalidPlan;
                         }

@@ -5,7 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const cli = @import("../../cli.zig");
 const remap = @import("../../remap.zig");
-const as = @import("as");
+const cast = @import("cast").cast;
 const cat = @import("cat.zig");
 const cbor = cat.cbor;
 const cose = cat.cose;
@@ -38,7 +38,7 @@ pub fn signCat(arena: std.mem.Allocator, io: Io, args: []const []const u8) !void
         } else if (std.mem.eql(u8, a, "-aud")) {
             try b.audience.append(arena, .{ .text = v });
         } else if (std.mem.eql(u8, a, "-for")) {
-            b.expires = now + as.i64(std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}));
+            b.expires = now + cast(i64, std.fmt.parseInt(u32, v, 10) catch fatal("bad number of seconds '{s}'", .{v}));
         } else if (std.mem.eql(u8, a, "-expires")) {
             b.expires = std.fmt.parseInt(u32, v, 10) catch fatal("bad time '{s}': seconds since 1970", .{v});
         } else if (std.mem.eql(u8, a, "-not-before")) {
@@ -202,7 +202,7 @@ fn network(arena: std.mem.Allocator, text: []const u8) !?Value {
     var bytes = try arena.dupe(u8, all);
     for (bytes, 0..) |*x, i| {
         const start = i * 8;
-        if (bits <= start) x.* = 0 else if (bits < start + 8) x.* &= ~(as.u8(0xff) >> @intCast(bits - start));
+        if (bits <= start) x.* = 0 else if (bits < start + 8) x.* &= ~(cast(u8, 0xff) >> @intCast(bits - start));
     }
     while (bytes.len != 0 and bytes[bytes.len - 1] == 0) bytes.len -= 1;
     const parts = try arena.dupe(Value, &.{ .{ .uint = bits }, .{ .bytes = bytes } });

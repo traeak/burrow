@@ -19,7 +19,7 @@
 //! offers no ALPN at all gets HTTP/1.1.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const io_uring = @import("io_uring.zig");
 const Io = std.Io;
 
@@ -319,7 +319,7 @@ pub const Certs = struct {
         const p = choose(served, in[0..inlen]) orelse return SSL_TLSEXT_ERR_ALERT_FATAL;
         const name = p.id();
         out.* = name.ptr;
-        outlen.* = as.u8(name.len);
+        outlen.* = cast(u8, name.len);
         return SSL_TLSEXT_ERR_OK;
     }
 
@@ -457,12 +457,12 @@ pub const Conn = struct {
             var list: [32]u8 = undefined;
             var n: usize = 0;
             for (offer) |p| {
-                list[n] = as.u8(p.id().len);
+                list[n] = cast(u8, p.id().len);
                 @memcpy(list[n + 1 ..][0..p.id().len], p.id());
                 n += 1 + p.id().len;
             }
             // 0 on success, unlike most of OpenSSL.
-            if (SSL_set_alpn_protos(c.ssl, &list, as.c_uint(n)) != 0) return error.OutOfMemory;
+            if (SSL_set_alpn_protos(c.ssl, &list, cast(c_uint, n)) != 0) return error.OutOfMemory;
         }
         ERR_clear_error();
     }
@@ -758,10 +758,10 @@ pub const Conn = struct {
     /// What `in` holds, at most `len` bytes of it.
     fn bioTake(c: *Conn, buf: [*]u8, len: c_int) c_int {
         const avail = c.in.buffered();
-        const k = @min(avail.len, as.usize(len));
+        const k = @min(avail.len, cast(usize, len));
         @memcpy(buf[0..k], avail[0..k]);
         c.in.toss(k);
-        return as.c_int(k);
+        return cast(c_int, k);
     }
 
     fn bioWrite(b: *BIO, buf: [*]const u8, len: c_int) callconv(.c) c_int {
@@ -769,20 +769,20 @@ pub const Conn = struct {
         BIO_clear_flags(b, BIO_FLAGS_READ | BIO_FLAGS_WRITE | BIO_FLAGS_IO_SPECIAL | BIO_FLAGS_SHOULD_RETRY);
         if (len <= 0) return 0;
         if (c.ctrl_type) |record_type| {
-            c.sendRecord(record_type, buf[0..as.usize(len)]) catch return -1;
+            c.sendRecord(record_type, buf[0..cast(usize, len)]) catch return -1;
             c.ctrl_type = null;
             return len;
         }
         // Several records in one send: that saves more than copying them
         // costs, while they are in the CPU's cache.
         if (c.batching) {
-            c.out.writeAll(buf[0..as.usize(len)]) catch return -1;
+            c.out.writeAll(buf[0..cast(usize, len)]) catch return -1;
             return len;
         }
         // One: straight to the socket, past `out`'s buffer, as copying it
         // there first would be for nothing.
         c.out.flush() catch return -1;
-        var rest: []const u8 = buf[0..as.usize(len)];
+        var rest: []const u8 = buf[0..cast(usize, len)];
         while (0 < rest.len) {
             const n = c.out.vtable.drain(c.out, &.{rest}, 1) catch return -1;
             rest = rest[n..];
@@ -807,7 +807,7 @@ pub const Conn = struct {
             BIO_CTRL_GET_KTLS_SEND => @intFromBool(c.ktls_tx),
             BIO_CTRL_GET_KTLS_RECV => 0,
             BIO_CTRL_SET_KTLS_TX_SEND_CTRL_MSG => blk: {
-                c.ctrl_type = as.u8(larg);
+                c.ctrl_type = cast(u8, larg);
                 break :blk 0;
             },
             BIO_CTRL_CLEAR_KTLS_TX_CTRL_MSG => blk: {
@@ -893,7 +893,7 @@ test "certificates load; a key that does not match is refused" {
     defer t.tmp.cleanup();
     var diag: Diagnostic = .{};
     const c = try Certs.load(std.testing.allocator, t.default, &.{ t.named, t.named }, .{}, &diag);
-    try std.testing.expectEqual(as.usize(1), c.named.len);
+    try std.testing.expectEqual(cast(usize, 1), c.named.len);
     c.deinit();
     try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, .{ .cert_file = t.default.cert_file, .key_file = t.named.key_file }, &.{}, .{}, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message, "key values mismatch") != null);
@@ -983,14 +983,14 @@ fn testCarries(ktls: bool) !void {
     _ = try client.reader.streamRemaining(&got.writer);
     try std.testing.expect(client.eof()); // close_notify came
     try std.testing.expectStringStartsWith(got.written(), "you said hello\n");
-    try std.testing.expectEqual(as.usize("you said hello\n".len + 10_000 + test_body.len), got.written().len);
+    try std.testing.expectEqual(cast(usize, "you said hello\n".len + 10_000 + test_body.len), got.written().len);
     try std.testing.expectEqualSlices(u8, &test_body, got.written()[got.written().len - test_body.len ..]);
     try server.await(io);
     // With the kernel's TLS module loaded, it took the sending over.
     const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
     try std.testing.expectEqual(ktls and have_module, ktls_used);
     // The connection's BIO went with it.
-    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(cast(usize, 0), bios_live.load(.monotonic));
 }
 
 fn testSharedRead(c: *Conn) ![]const u8 {
@@ -1089,7 +1089,7 @@ fn testShared(ktls: bool) !void {
     try server.await(io);
     const have_module = if (std.Io.Dir.cwd().access(io, "/sys/module/tls", .{})) true else |_| false;
     try std.testing.expectEqual(ktls and have_module, ktls_used);
-    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(cast(usize, 0), bios_live.load(.monotonic));
 }
 
 /// A socket's writer that counts its sends.
@@ -1233,7 +1233,7 @@ test "the certificate for the name asked for, else the default" {
     try std.testing.expect(try testServedFor(certs, "localhost"));
     // Another name gets the default, which does not name it.
     try std.testing.expect(!try testServedFor(certs, "other.test"));
-    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(cast(usize, 0), bios_live.load(.monotonic));
 }
 
 test "ALPN: the first protocol of ours the client offers" {
@@ -1287,7 +1287,7 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     try c.initClient(&client, name, &.{}, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
     // OpenSSL's one inverted return: 0 is success.
-    if (offer) |o| try std.testing.expectEqual(as.c_int(0), SSL_set_alpn_protos(c.ssl, o.ptr, as.c_uint(o.len)));
+    if (offer) |o| try std.testing.expectEqual(cast(c_int, 0), SSL_set_alpn_protos(c.ssl, o.ptr, cast(c_uint, o.len)));
     var why: []const u8 = "";
     const connected = if (c.connect(&why)) true else |_| false;
     var told: ?[]const u8 = null;
@@ -1356,5 +1356,5 @@ test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {
         try std.testing.expectEqual(case[3], r.protocol);
         try std.testing.expectEqualStrings(case[3].id(), told.?);
     }
-    try std.testing.expectEqual(as.usize(0), bios_live.load(.monotonic));
+    try std.testing.expectEqual(cast(usize, 0), bios_live.load(.monotonic));
 }

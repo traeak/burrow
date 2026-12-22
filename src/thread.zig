@@ -1,7 +1,7 @@
 //! Request coalescing and per-rule throttling (Go grove `thread`).
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const CacheObj = @import("cacheobj.zig").CacheObj;
 
@@ -215,7 +215,7 @@ test "a lone getter fetches" {
     };
     var ctx: Ctx = .{};
     try std.testing.expect(g.get("k", &ctx, Ctx.fetch, Ctx.canUse) == null);
-    try std.testing.expectEqual(as.u32(1), ctx.calls);
+    try std.testing.expectEqual(cast(u32, 1), ctx.calls);
 }
 
 test "an author that lets its flight go early frees its waiters" {
@@ -267,20 +267,20 @@ test "an author that lets its flight go early frees its waiters" {
         if (joined) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
-    try std.testing.expectEqual(as.u32(1), g.waitingNow());
+    try std.testing.expectEqual(cast(u32, 1), g.waitingNow());
     a.go.set(io);
     try a.released.wait(io);
     // The waiter, let go with no result, fetches for itself.
     fw.await(io);
     try std.testing.expect(w.fetched.isSet());
-    try std.testing.expectEqual(as.u32(0), g.waitingNow());
+    try std.testing.expectEqual(cast(u32, 0), g.waitingNow());
     // The flight is gone: a newcomer fetches for itself, at once.
     var b: Ctx = .{ .g = &g, .author = false };
     _ = g.get("k", &b, Ctx.fetch, Ctx.canUse);
     try std.testing.expect(b.fetched.isSet());
     a.proceed.set(io);
     fa.await(io);
-    try std.testing.expectEqual(as.usize(0), g.flights.count());
+    try std.testing.expectEqual(cast(usize, 0), g.flights.count());
 }
 
 fn testObj() !*CacheObj {
@@ -327,11 +327,11 @@ test "a published flight gives its object to waiters and newcomers until ended" 
     const got_b = g.get("k", &b, Ctx.other, Ctx.canUse).?;
     got_b.release();
     try std.testing.expectEqual(got_a, got_b);
-    try std.testing.expectEqual(as.u32(0), b.calls);
+    try std.testing.expectEqual(cast(u32, 0), b.calls);
     a.hold.?.end();
     // Ended: a newcomer fetches.
     var c: Ctx = .{};
     try std.testing.expect(g.get("k", &c, Ctx.other, Ctx.canUse) == null);
-    try std.testing.expectEqual(as.u32(1), c.calls);
-    try std.testing.expectEqual(as.usize(0), g.flights.count());
+    try std.testing.expectEqual(cast(u32, 1), c.calls);
+    try std.testing.expectEqual(cast(usize, 0), g.flights.count());
 }

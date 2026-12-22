@@ -15,7 +15,7 @@
 //  limitations under the License.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const plan = @import("plan.zig");
 const interp = @import("interp.zig");
 const loader = @import("loader.zig");
@@ -99,12 +99,12 @@ test "the doc example loads" {
     defer rules.deinit();
 
     try testing.expectEqual(plan.ErrorPolicy.fail_closed, rules.on_error);
-    try testing.expectEqual(as.usize(2), rules.plugins.len);
+    try testing.expectEqual(cast(usize, 2), rules.plugins.len);
     try testing.expectEqualStrings("cachekey", rules.plugins[0].name);
     try testing.expectEqualStrings("cachekey.so", rules.plugins[0].path);
-    try testing.expectEqual(as.usize(2), rules.plugins[0].args.len);
+    try testing.expectEqual(cast(usize, 2), rules.plugins[0].args.len);
     try testing.expectEqualStrings("--remove-all-params=true", rules.plugins[0].args[1]);
-    try testing.expectEqual(as.usize(13), rules.plugins[1].line);
+    try testing.expectEqual(cast(usize, 13), rules.plugins[1].line);
     try testing.expect(rules.planFor(.remap) != null);
     try testing.expect(rules.planFor(.send_response) != null);
     try testing.expect(rules.planFor(.read_request) == null);
@@ -188,7 +188,7 @@ test "on_error, setStatus, escapes and empty tuples" {
     );
     defer rules.deinit();
     try testing.expectEqual(plan.ErrorPolicy.fail_closed, rules.on_error);
-    try testing.expectEqual(as.usize(0), rules.plugins[0].args.len);
+    try testing.expectEqual(cast(usize, 0), rules.plugins[0].args.len);
 
     var host = MockHost.init(testing.allocator);
     defer host.deinit();
@@ -197,7 +197,7 @@ test "on_error, setStatus, escapes and empty tuples" {
     const p = rules.planFor(.read_response).?;
     try testing.expectEqual(plan.ErrorPolicy.fail_closed, p.on_error);
     _ = interp.run(MockHost, &host, p, &scratch);
-    try testing.expectEqual(as.u16(410), host.messages[@backingInt(Target.server_response)].status);
+    try testing.expectEqual(cast(u16, 410), host.messages[@backingInt(Target.server_response)].status);
     try expectHeader(&host, .server_response, "X-Esc", &.{"tab\there A"});
     try expectHeader(&host, .server_response, "X-Empty", &.{""});
 }
@@ -409,7 +409,7 @@ test "boolean conditions agree with a reference evaluator" {
             var host = MockHost.init(a);
             defer host.deinit();
             for (0..3) |i| {
-                if (bits & (as.usize(1) << @intCast(i)) != 0) {
+                if (bits & (cast(usize, 1) << @intCast(i)) != 0) {
                     try host.addField(.client_request, "ABC"[i..][0..1], "1");
                 }
             }
@@ -688,16 +688,16 @@ test "setConfig takes a literal of the setting's type, in any hook" {
     var rules = try loadOk(source);
     defer rules.deinit();
     const c = rules.configs;
-    try testing.expectEqual(as.usize(7), c.len);
+    try testing.expectEqual(cast(usize, 7), c.len);
     try testing.expectEqual(plan.findSetting("proxy.config.http.cache.http").?, c[0].setting);
-    try testing.expectEqual(as.i64(0), c[0].value.int);
-    try testing.expectEqual(as.i64(-1), c[1].value.int);
-    try testing.expectEqual(as.i64(30), c[2].value.int);
-    try testing.expectEqual(as.f32(0.5), c[4].value.float);
-    try testing.expectEqual(as.f32(1), c[5].value.float);
-    try testing.expectEqual(as.i64(1), c[6].value.int);
-    try testing.expectEqual(as.usize(12), rules.config_decls[3].line);
-    try testing.expectEqual(as.usize(5), rules.config_decls[3].column);
+    try testing.expectEqual(cast(i64, 0), c[0].value.int);
+    try testing.expectEqual(cast(i64, -1), c[1].value.int);
+    try testing.expectEqual(cast(i64, 30), c[2].value.int);
+    try testing.expectEqual(cast(f32, 0.5), c[4].value.float);
+    try testing.expectEqual(cast(f32, 1), c[5].value.float);
+    try testing.expectEqual(cast(i64, 1), c[6].value.int);
+    try testing.expectEqual(cast(usize, 12), rules.config_decls[3].line);
+    try testing.expectEqual(cast(usize, 5), rules.config_decls[3].column);
     try testing.expectEqualStrings("proxy.config.http.response_server_str", rules.config_decls[3].name);
 
     var host = MockHost.init(testing.allocator);
@@ -707,9 +707,9 @@ test "setConfig takes a literal of the setting's type, in any hook" {
     var scratch: [1]u8 = undefined;
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
     const set = host.configs_set.items;
-    try testing.expectEqual(as.usize(7), set.len);
+    try testing.expectEqual(cast(usize, 7), set.len);
     try testing.expectEqualStrings("edge", set[3].value.string);
-    try testing.expectEqual(as.u8(0), set[3].value.string.ptr[set[3].value.string.len]);
+    try testing.expectEqual(cast(u8, 0), set[3].value.string.ptr[set[3].value.string.len]);
 }
 
 test "setConfig rejects unknown settings and values of the wrong type" {
@@ -759,16 +759,16 @@ test "setConfig loads a setting the table doesn't have, typed by its literal" {
     var rules = try loadOk(source);
     defer rules.deinit();
     const c = rules.configs;
-    try testing.expectEqual(as.usize(5), c.len);
+    try testing.expectEqual(cast(usize, 5), c.len);
     for (c) |set| {
         try testing.expectEqual(@as(?u16, null), set.setting);
     }
-    try testing.expectEqual(as.i64(-3), c[0].value.int);
-    try testing.expectEqual(as.f32(0.25), c[1].value.float);
+    try testing.expectEqual(cast(i64, -3), c[0].value.int);
+    try testing.expectEqual(cast(f32, 0.25), c[1].value.float);
     try testing.expectEqualStrings("x", rules.planFor(.remap).?.strings[c[2].value.string]);
-    try testing.expectEqual(as.i64(1), c[3].value.int);
+    try testing.expectEqual(cast(i64, 1), c[3].value.int);
     try testing.expectEqualStrings("proxy.config.diags.debug.enabled", rules.config_decls[4].name);
-    try testing.expectEqual(as.usize(7), rules.config_decls[4].line);
+    try testing.expectEqual(cast(usize, 7), rules.config_decls[4].line);
 }
 
 test "URL accessors and setters" {
@@ -863,12 +863,12 @@ test "redirect in remap and in the response hooks" {
     try testing.expectEqual(@as(?u16, 308), host.redirect_status);
     try testing.expectEqualStrings("https://www.example.com/a/b", host.redirect_location.items);
     var buf: [2][]const u8 = undefined;
-    try testing.expectEqual(as.usize(0), host.values(.client_request, "X-Not-Redirected", &buf).len);
+    try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-Not-Redirected", &buf).len);
 
     host.messages[@backingInt(Target.client_response)].status = 404;
     var scratch: [64]u8 = undefined;
     _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
-    try testing.expectEqual(as.u16(303), host.messages[@backingInt(Target.client_response)].status);
+    try testing.expectEqual(cast(u16, 303), host.messages[@backingInt(Target.client_response)].status);
     try testing.expectEqualStrings("https://www.example.com/missing", host.values(.client_response, "Location", &buf)[0]);
 }
 
@@ -900,14 +900,14 @@ test "a response redirect built from the request refuses targets naming another 
         var buf: [2][]const u8 = undefined;
         const location = host.values(.client_response, "Location", &buf);
         if (c[1]) |expected| {
-            try testing.expectEqual(as.u16(302), host.messages[@backingInt(Target.client_response)].status);
+            try testing.expectEqual(cast(u16, 302), host.messages[@backingInt(Target.client_response)].status);
             try testing.expectEqualStrings(expected, location[0]);
         } else {
             // Refused before anything changed: no Location, and the status
             // is still the origin's.
             try testing.expectEqual(@as(?anyerror, error.InvalidUrlValue), host.last_error);
-            try testing.expectEqual(as.u16(404), host.messages[@backingInt(Target.client_response)].status);
-            try testing.expectEqual(as.usize(0), location.len);
+            try testing.expectEqual(cast(u16, 404), host.messages[@backingInt(Target.client_response)].status);
+            try testing.expectEqual(cast(usize, 0), location.len);
         }
     }
 }
@@ -959,7 +959,7 @@ test "patterns: conditions, captures that outlive URL changes, nesting" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(6), rules.regexes.len);
+    try testing.expectEqual(cast(usize, 6), rules.regexes.len);
 
     var buf: [2][]const u8 = undefined;
     {
@@ -977,7 +977,7 @@ test "patterns: conditions, captures that outlive URL changes, nesting" {
         try testing.expectEqualStrings("1", host.values(.client_request, "X-Bot", &buf)[0]);
         // A group that took no part in the match is "".
         try testing.expectEqualStrings("example.com:items:www:", host.values(.client_request, "X-Nested", &buf)[0]);
-        try testing.expectEqual(as.usize(0), host.values(.client_request, "X-Other", &buf).len);
+        try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-Other", &buf).len);
     }
     {
         var host = MockHost.init(testing.allocator);
@@ -988,7 +988,7 @@ test "patterns: conditions, captures that outlive URL changes, nesting" {
         try host.addField(.client_request, "User-Agent", "bot");
         _ = runRemap(&rules, &host);
         try testing.expectEqualStrings("v3/a", req.path);
-        try testing.expectEqual(as.usize(0), host.values(.client_request, "X-Bot", &buf).len);
+        try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-Bot", &buf).len);
         try testing.expectEqualStrings("e", host.values(.client_request, "X-Other", &buf)[0]);
     }
 }
@@ -1019,7 +1019,7 @@ test "patterns fail the op on backtracking limits and header-breaking captures" 
         const result = runRemap(&rules, &host);
         try testing.expectEqual(interp.Outcome.failed_closed, result.outcome);
         try testing.expectEqual(@as(?anyerror, error.RegexMatchFailed), host.last_error);
-        try testing.expectEqual(as.usize(0), host.values(.client_request, "X-After", &buf).len);
+        try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-After", &buf).len);
     }
     {
         // "." matches a NUL (whether it matches a CR depends on how PCRE2 was
@@ -1031,7 +1031,7 @@ test "patterns fail the op on backtracking limits and header-breaking captures" 
         const result = runRemap(&rules, &host);
         try testing.expectEqual(interp.Outcome.failed_closed, result.outcome);
         try testing.expectEqual(@as(?anyerror, error.InvalidHeaderValue), host.last_error);
-        try testing.expectEqual(as.usize(0), host.values(.client_request, "X-Copy", &buf).len);
+        try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-Copy", &buf).len);
     }
 }
 
@@ -1128,9 +1128,9 @@ test "clientIp: ranges, text tests and values" {
         host.client_addr = c.addr;
         const result = runRemap(&rules, &host);
         try testing.expectEqual(interp.Outcome.completed, result.outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.internal)), host.values(.client_request, "X-Internal", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.private)), host.values(.client_request, "X-Private", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.ten)), host.values(.client_request, "X-Ten", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.internal)), host.values(.client_request, "X-Internal", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.private)), host.values(.client_request, "X-Private", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.ten)), host.values(.client_request, "X-Ten", &buf).len);
         try testing.expectEqualStrings(c.client, host.values(.client_request, "X-Client", &buf)[0]);
     }
 
@@ -1180,8 +1180,8 @@ test "prefix: the client address cut to a prefix, as text in tests and values" {
         const net = host.values(.client_request, "X-Net", &buf);
         try testing.expectEqualStrings(c.net, if (net.len == 0) "" else net[0]);
         try testing.expectEqualStrings(c.wide, host.values(.client_request, "X-Wide", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.is_lan)), host.values(.client_request, "X-Lan", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.is_doc)), host.values(.client_request, "X-Doc", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_lan)), host.values(.client_request, "X-Lan", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_doc)), host.values(.client_request, "X-Doc", &buf).len);
     }
 }
 
@@ -1245,7 +1245,7 @@ test "setPluginCntl chooses where clientIp takes the address from" {
         try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
         try testing.expectEqualStrings("192.0.2.7", host.values(.client_request, "X-Peer", &buf)[0]);
         try testing.expectEqualStrings(c.client, host.values(.client_request, "X-Client", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.is_ten)), host.values(.client_request, "X-Ten", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_ten)), host.values(.client_request, "X-Ten", &buf).len);
         // The source holds for the rest of the transaction.
         var scratch: [64]u8 = undefined;
         _ = interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch);
@@ -1422,13 +1422,13 @@ test "localIp, serverIp and outboundIp: ranges and values, and nothing when the 
         host.outbound_addr = c.outbound;
         try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
         try testing.expectEqualStrings(c.local_header, host.values(.client_request, "X-Local", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.local_ten)), host.values(.client_request, "X-Local-Ten", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.local_ten)), host.values(.client_request, "X-Local-Ten", &buf).len);
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
         try testing.expectEqualStrings(c.addrs_header, host.values(.server_request, "X-Addrs", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.doc_origin)), host.values(.server_request, "X-Doc-Origin", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.doc_origin)), host.values(.server_request, "X-Doc-Origin", &buf).len);
         // A cache hit never picks an origin, so send_response has none.
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.doc_origin)), host.values(.client_response, "X-From-Origin", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.doc_origin)), host.values(.client_response, "X-From-Origin", &buf).len);
     }
 }
 
@@ -1464,7 +1464,7 @@ test "tcpInfo reads the client connection's TCP_INFO, missing where there is non
         }
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
         try testing.expectEqualStrings(c.text, host.values(.client_response, "X-Tcp", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.slow)), host.values(.client_response, "X-Slow", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.slow)), host.values(.client_response, "X-Slow", &buf).len);
     }
 }
 
@@ -1582,15 +1582,15 @@ test "clientPort, localPort, nextHopPort, isInternal and httpCntl" {
         host.http_cntl_on[@backingInt(plan.HttpCntl.logging)] = c.logging;
         try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
         try testing.expectEqualStrings(c.ports, host.values(.client_request, "X-Ports", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.high_port)), host.values(.client_request, "X-High-Port", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.tls_port)), host.values(.client_request, "X-Tls-Port", &buf).len);
-        try testing.expectEqual(as.usize(c.internal), host.values(.client_request, "X-Internal", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.logged)), host.values(.client_request, "X-Logged", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.high_port)), host.values(.client_request, "X-High-Port", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.tls_port)), host.values(.client_request, "X-Tls-Port", &buf).len);
+        try testing.expectEqual(cast(usize, c.internal), host.values(.client_request, "X-Internal", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.logged)), host.values(.client_request, "X-Logged", &buf).len);
         // httpCntl reads the control as setHttpCntl just left it.
-        try testing.expectEqual(as.usize(1), host.values(.client_request, "X-Quiet", &buf).len);
+        try testing.expectEqual(cast(usize, 1), host.values(.client_request, "X-Quiet", &buf).len);
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
         try testing.expectEqualStrings(c.hop, host.values(.server_request, "X-Hop", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.alt_port)), host.values(.server_request, "X-Alt-Port", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.alt_port)), host.values(.server_request, "X-Alt-Port", &buf).len);
     }
 }
 
@@ -1644,15 +1644,15 @@ test "protocolStack, nextHopStrategy, fromUrl and toUrl" {
         host.txn_texts[@backingInt(plan.TxnText.to_path)] = "v2/";
         host.txn_texts[@backingInt(plan.TxnText.to_query)] = "";
         try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.tls)), host.values(.client_request, "X-Tls", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.tls)), host.values(.client_request, "X-Tls", &buf).len);
         try testing.expectEqualStrings(c.stack orelse "", host.values(.client_request, "X-Stack", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.api_rule)), host.values(.client_request, "X-Api-Rule", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.api_rule)), host.values(.client_request, "X-Api-Rule", &buf).len);
         try testing.expectEqualStrings("https://origin.example:8443/v2/?", host.values(.client_request, "X-To", &buf)[0]);
         const strategy = host.values(.client_request, "X-Strategy", &buf);
         if (c.strategy) |name| {
             try testing.expectEqualStrings(name, strategy[0]);
         } else {
-            try testing.expectEqual(as.usize(0), strategy.len);
+            try testing.expectEqual(cast(usize, 0), strategy.len);
         }
     }
 }
@@ -1699,11 +1699,11 @@ test "clientCert and localCert read the client connection's certificates" {
         }
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
         const api = host.values(.client_response, "X-Api-Client", &buf);
-        try testing.expectEqual(as.usize(@intFromBool(c.api_client)), api.len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.api_client)), api.len);
         if (c.api_client) {
             try testing.expectEqualStrings("CN = client from CN = ca", api[0]);
         }
-        try testing.expectEqual(as.usize(@intFromBool(c.san_dns == null)), host.values(.client_response, "X-No-Client-Cert", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.san_dns == null)), host.values(.client_response, "X-No-Client-Cert", &buf).len);
         try testing.expectEqualStrings("CN = proxy.example", host.values(.client_response, "X-Served-As", &buf)[0]);
     }
 
@@ -1715,7 +1715,7 @@ test "clientCert and localCert read the client connection's certificates" {
     hostile.txn_texts[@backingInt(plan.TxnText.client_cert_subject)] = "CN = a\r\nX-Admin: 1";
     _ = interp.run(MockHost, &hostile, rules.planFor(.send_response).?, &scratch);
     try testing.expectEqual(@as(?anyerror, error.InvalidHeaderValue), hostile.last_error);
-    try testing.expectEqual(as.usize(0), hostile.values(.client_response, "X-Admin", &buf).len);
+    try testing.expectEqual(cast(usize, 0), hostile.values(.client_response, "X-Admin", &buf).len);
 }
 
 test "serverUrl reads the request to the origin, which a cache hit has none of" {
@@ -1759,8 +1759,8 @@ test "serverUrl reads the request to the origin, which a cache hit has none of" 
             try testing.expectEqualStrings("http://origin.example:8080/v2/items?id=7", host.values(.server_request, "X-Server-Url", &buf)[0]);
         }
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.sent)), host.values(.client_response, "X-V2", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(!c.sent)), host.values(.client_response, "X-From-Cache", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.sent)), host.values(.client_response, "X-V2", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(!c.sent)), host.values(.client_response, "X-From-Cache", &buf).len);
     }
 }
 
@@ -1782,9 +1782,9 @@ test "fileReadable tests each file it names, kept once per path" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(2), rules.checks.len);
+    try testing.expectEqual(cast(usize, 2), rules.checks.len);
     try testing.expectEqualStrings("healthy", rules.checks[0].path);
-    try testing.expectEqual(as.usize(4), rules.checks[0].line);
+    try testing.expectEqual(cast(usize, 4), rules.checks[0].line);
     try testing.expectEqualStrings("/etc/trafficserver/drain", rules.checks[1].path);
     var buf: [2][]const u8 = undefined;
     var scratch: [256]u8 = undefined;
@@ -1803,9 +1803,9 @@ test "fileReadable tests each file it names, kept once per path" {
         host.files_readable[0] = c.healthy;
         host.files_readable[1] = c.drain;
         try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.down)), host.values(.client_request, "X-Down", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.down)), host.values(.client_request, "X-Down", &buf).len);
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.close)), host.values(.client_response, "Connection", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.close)), host.values(.client_response, "Connection", &buf).len);
     }
 }
 
@@ -1853,7 +1853,7 @@ test "fromUrl, toUrl and serverUrl read the whole URL with .url" {
     var none = MockHost.init(testing.allocator);
     defer none.deinit();
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &none, rules.planFor(.send_request).?, &scratch).outcome);
-    try testing.expectEqual(as.usize(0), none.values(.server_request, "X-Sent", &buf).len);
+    try testing.expectEqual(cast(usize, 0), none.values(.server_request, "X-Sent", &buf).len);
 }
 
 test "the connection, next hop and remap URL reads are checked when the rules load" {
@@ -1955,10 +1955,10 @@ test "oneOf: the value equals one of the strings, read once" {
         }
         const result = runRemap(&rules, &host);
         try testing.expectEqual(interp.Outcome.completed, result.outcome);
-        try testing.expectEqual(as.usize(@intFromBool(c.is_paid)), host.values(.client_request, "X-Paid", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.is_gold)), host.values(.client_request, "X-Gold", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.writes)), host.values(.client_request, "X-Writes", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.path_hit)), host.values(.client_request, "X-Path", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_paid)), host.values(.client_request, "X-Paid", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_gold)), host.values(.client_request, "X-Gold", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.writes)), host.values(.client_request, "X-Writes", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.path_hit)), host.values(.client_request, "X-Path", &buf).len);
     }
 }
 
@@ -1981,7 +1981,7 @@ test "oneOf looks a header up once for the whole set" {
     _ = runRemap(&rules, &host);
     try expectHeader(&host, .client_request, "X-Hit", &.{"1"});
     // One lookup for the test and one for setHeader's own.
-    try testing.expectEqual(as.usize(2), host.field_finds);
+    try testing.expectEqual(cast(usize, 2), host.field_finds);
 }
 
 test "oneOf and cacheStatus().oneOf are checked when the rules load" {
@@ -2032,7 +2032,7 @@ test "decoded(): conditions and values see the value percent-decoded once" {
     try host.addField(.client_request, "X-Name", "%41dm%69n%2525");
     try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
     try testing.expectEqualStrings("1", host.values(.client_request, "X-Private", &buf)[0]);
-    try testing.expectEqual(as.usize(0), host.values(.client_request, "X-Raw-Private", &buf).len);
+    try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-Raw-Private", &buf).len);
     try testing.expectEqualStrings("1", host.values(.client_request, "X-Admin", &buf)[0]);
     // The group comes from the decoded text.
     try testing.expectEqualStrings("a/b", host.values(.client_request, "X-Id", &buf)[0]);
@@ -2093,9 +2093,9 @@ test "cookies: read across Cookie fields, set, add and remove" {
     try testing.expectEqualStrings("[]", host.values(.client_request, "X-Missing", &buf)[0]);
     // One field, every tracking cookie gone, beta kept as it was.
     const cookies = host.values(.client_request, "Cookie", &buf);
-    try testing.expectEqual(as.usize(1), cookies.len);
+    try testing.expectEqual(cast(usize, 1), cookies.len);
     try testing.expectEqualStrings("session=abc; lang=x-fr; beta=1; seen=1", cookies[0]);
-    try testing.expectEqual(as.usize(0), host.bad_releases);
+    try testing.expectEqual(cast(usize, 0), host.bad_releases);
 
     // With no Cookie field, setCookie and addCookie create one.
     var bare = MockHost.init(testing.allocator);
@@ -2129,7 +2129,7 @@ test "removing the last cookie removes the Cookie field" {
     try host.addField(.server_request, "Cookie", " a=2 ");
     var scratch: [256]u8 = undefined;
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_request).?, &scratch).outcome);
-    try testing.expectEqual(as.usize(0), host.values(.server_request, "Cookie", &buf).len);
+    try testing.expectEqual(cast(usize, 0), host.values(.server_request, "Cookie", &buf).len);
 }
 
 test "cookies are checked when the rules load" {
@@ -2237,7 +2237,7 @@ test "query parameters: read, decoded, set, removed and kept" {
     try expectHeader(&host, .client_request, "X-Next", &.{"/account/pw"});
     try testing.expectEqualStrings("v2.origin.example", req.host);
     try testing.expectEqualStrings("v=2&next=%2Faccount%2Fpw&lang=fr&v=1", req.query);
-    try testing.expectEqual(as.usize(0), host.bad_releases);
+    try testing.expectEqual(cast(usize, 0), host.bad_releases);
 
     // A value a client could use to add parameters of its own fails the op.
     var inject = MockHost.init(testing.allocator);
@@ -2540,7 +2540,7 @@ test "respond answers in remap, and setBody replaces a generated body" {
         try testing.expectEqualStrings(c[2], host.body.items);
         try testing.expectEqualStrings(c[3], host.content_type.items);
         // Core answers the client, so no rule after respond runs.
-        try testing.expectEqual(as.usize(0), host.values(.client_request, "X-Not-Answered", &buf).len);
+        try testing.expectEqual(cast(usize, 0), host.values(.client_request, "X-Not-Answered", &buf).len);
     }
 
     var host = MockHost.init(testing.allocator);
@@ -2599,10 +2599,10 @@ test "burrow.file is a body whose contents the loader's caller gives, each path 
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(2), rules.files.len);
+    try testing.expectEqual(cast(usize, 2), rules.files.len);
     try testing.expectEqualStrings("errors/403.json", rules.files[0].path);
-    try testing.expectEqual(as.usize(5), rules.files[0].line);
-    try testing.expectEqual(as.usize(38), rules.files[0].column);
+    try testing.expectEqual(cast(usize, 5), rules.files[0].line);
+    try testing.expectEqual(cast(usize, 38), rules.files[0].column);
     try testing.expectEqualStrings("big.html", rules.files[1].path);
 
     // Larger than runRemap's scratch buffer: a body from a file is used
@@ -2760,15 +2760,15 @@ test "burrow.now() tests the current UTC time, read once per run" {
         const result = runRemap(&rules, &host);
         try testing.expectEqual(interp.Outcome.completed, result.outcome);
         // Every test in the run sees the same instant.
-        try testing.expectEqual(as.usize(1), host.now_calls);
+        try testing.expectEqual(cast(usize, 1), host.now_calls);
         const hours = host.values(.client_request, "X-Hours", &buf);
         if (c[1]) |want| {
             try expectHeader(&host, .client_request, "X-Hours", &.{want});
         } else {
-            try testing.expectEqual(as.usize(0), hours.len);
+            try testing.expectEqual(cast(usize, 0), hours.len);
         }
-        try testing.expectEqual(as.usize(@intFromBool(c[2])), host.values(.client_request, "X-Holiday", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c[3])), host.values(.client_request, "X-Day", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c[2])), host.values(.client_request, "X-Holiday", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c[3])), host.values(.client_request, "X-Day", &buf).len);
     }
 
     var host = MockHost.init(testing.allocator);
@@ -2813,13 +2813,13 @@ test "burrow.now() parts and epoch() in values and tests, from the run's one ins
         host.now_seconds = c.seconds;
         try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
         // Values and tests all read the one instant.
-        try testing.expectEqual(as.usize(1), host.now_calls);
+        try testing.expectEqual(cast(usize, 1), host.now_calls);
         try expectHeader(&host, .client_request, "X-Now", &.{c.now});
         try expectHeader(&host, .client_request, "X-Epoch", &.{c.epoch});
         try expectHeader(&host, .client_request, "X-Date", &.{c.date});
         var buf: [2][]const u8 = undefined;
-        try testing.expectEqual(as.usize(@intFromBool(c.is_after)), host.values(.client_request, "X-After", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.is_in_window)), host.values(.client_request, "X-Window", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_after)), host.values(.client_request, "X-After", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.is_in_window)), host.values(.client_request, "X-Window", &buf).len);
     }
 }
 
@@ -2920,9 +2920,9 @@ test "counters are declared once and incremented in any hook" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(2), rules.counters.len);
+    try testing.expectEqual(cast(usize, 2), rules.counters.len);
     try testing.expectEqualStrings("rules.denied", rules.counters[0].name);
-    try testing.expectEqual(as.usize(2), rules.counters[0].line);
+    try testing.expectEqual(cast(usize, 2), rules.counters[0].line);
 
     var host = MockHost.init(testing.allocator);
     defer host.deinit();
@@ -2979,7 +2979,7 @@ test "states are set, cleared, tested and used in values" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(2), rules.states.len);
+    try testing.expectEqual(cast(usize, 2), rules.states.len);
     try testing.expectEqualStrings("tier", rules.states[0].name);
 
     var host = MockHost.init(testing.allocator);
@@ -3142,10 +3142,10 @@ test "geoDb reads the client's entry, missing where the database has none" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(2), rules.geo_dbs.len);
+    try testing.expectEqual(cast(usize, 2), rules.geo_dbs.len);
     try testing.expectEqualStrings("GeoLite2-Country.mmdb", rules.geo_dbs[0].path);
     try testing.expectEqualStrings("/var/db/GeoLite2-ASN.mmdb", rules.geo_dbs[1].path);
-    try testing.expectEqual(as.usize(3), rules.geo_dbs[1].line);
+    try testing.expectEqual(cast(usize, 3), rules.geo_dbs[1].line);
     var buf: [2][]const u8 = undefined;
     var scratch: [256]u8 = undefined;
 
@@ -3165,8 +3165,8 @@ test "geoDb reads the client's entry, missing where the database has none" {
         host.geo_asn[1] = c.asn;
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
         try testing.expectEqualStrings(c.geo, host.values(.client_response, "X-Geo", &buf)[0]);
-        try testing.expectEqual(as.usize(@intFromBool(c.unplaced)), host.values(.client_response, "X-Unplaced", &buf).len);
-        try testing.expectEqual(as.usize(@intFromBool(c.near)), host.values(.client_response, "X-Near", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.unplaced)), host.values(.client_response, "X-Unplaced", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c.near)), host.values(.client_response, "X-Near", &buf).len);
     }
 }
 
@@ -3207,7 +3207,7 @@ test "isAnon and isTor test the database they are read from, false where it has 
         try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.send_response).?, &scratch).outcome);
         const is = host.values(.client_response, "X-Is", &buf);
         if (c[2]) |want| try testing.expectEqualStrings(want, is[0]) else try testing.expectEqual(0, is.len);
-        try testing.expectEqual(as.usize(@intFromBool(c[3])), host.values(.client_response, "X-Not-Tor", &buf).len);
+        try testing.expectEqual(cast(usize, @intFromBool(c[3])), host.values(.client_response, "X-Not-Tor", &buf).len);
     }
 }
 
@@ -3283,9 +3283,9 @@ test "setNextHopStrategy names each strategy once and null clears it" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(2), rules.strategies.len);
+    try testing.expectEqual(cast(usize, 2), rules.strategies.len);
     try testing.expectEqualStrings("video", rules.strategies[0].name);
-    try testing.expectEqual(as.usize(5), rules.strategies[0].line);
+    try testing.expectEqual(cast(usize, 5), rules.strategies[0].line);
     try testing.expectEqualStrings("web", rules.strategies[1].name);
 
     const cases = [_]struct { []const u8, ?u16 }{
@@ -3366,7 +3366,7 @@ test "setCacheKey builds the key from the request, with its query sorted" {
             return err;
         };
         // Core keeps the first key, so the later call changes nothing.
-        try testing.expectEqual(as.usize(2), host.cache_key_calls);
+        try testing.expectEqual(cast(usize, 2), host.cache_key_calls);
     }
 }
 
@@ -3517,7 +3517,7 @@ test "a pattern filter that reaches a bound fails the op, as a matches() test do
     host.messages[@backingInt(Target.client_request)].query = long;
     var scratch: [16384]u8 = undefined;
     try testing.expect(interp.run(MockHost, &host, rules.planFor(.remap).?, &scratch).outcome != .completed);
-    try testing.expectEqual(as.usize(0), host.cache_key_calls);
+    try testing.expectEqual(cast(usize, 0), host.cache_key_calls);
     // Control: a short one is filtered.
     host.messages[@backingInt(Target.client_request)].query = "xa=1&b=2";
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.remap).?, &scratch).outcome);
@@ -3598,7 +3598,7 @@ test "setCookieAttribute edits a response's Set-Cookie fields" {
     try host.addField(.server_response, "Set-Cookie", "lang=en; Secure");
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &host, rules.planFor(.read_response).?, &scratch).outcome);
     const got = host.values(.server_response, "Set-Cookie", &buf);
-    try testing.expectEqual(as.usize(3), got.len);
+    try testing.expectEqual(cast(usize, 3), got.len);
     try testing.expectEqualStrings("sid=1; Max-Age=60; SameSite=Lax; Secure", got[0]);
     try testing.expectEqualStrings("tracking=2; Path=/; Secure", got[1]);
     try testing.expectEqualStrings("lang=en; Secure", got[2]);
@@ -4061,7 +4061,7 @@ test "setCongestionControl sets the client connection's algorithm in remap and s
     defer host.deinit();
     host.messages[@backingInt(Target.client_request)].path = "video/a.mp4";
     try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
-    try testing.expectEqual(as.usize(2), host.congestion_controls.items.len);
+    try testing.expectEqual(cast(usize, 2), host.congestion_controls.items.len);
     try testing.expectEqualStrings("cubic", host.congestion_controls.items[0]);
     try testing.expectEqualStrings("bbr", host.congestion_controls.items[1]);
 
@@ -4070,7 +4070,7 @@ test "setCongestionControl sets the client connection's algorithm in remap and s
     resp_host.messages[@backingInt(Target.client_response)].status = 503;
     var scratch: [64]u8 = undefined;
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &resp_host, rules.planFor(.send_response).?, &scratch).outcome);
-    try testing.expectEqual(as.usize(1), resp_host.congestion_controls.items.len);
+    try testing.expectEqual(cast(usize, 1), resp_host.congestion_controls.items.len);
     try testing.expectEqualStrings("new_reno-2", resp_host.congestion_controls.items[0]);
 }
 
@@ -4147,20 +4147,20 @@ test "setDebug turns on the transaction's debug flag in any hook" {
     var plain = MockHost.init(testing.allocator);
     defer plain.deinit();
     try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &plain).outcome);
-    try testing.expectEqual(as.usize(0), plain.debug_calls);
+    try testing.expectEqual(cast(usize, 0), plain.debug_calls);
 
     var asked = MockHost.init(testing.allocator);
     defer asked.deinit();
     try asked.addField(.client_request, "X-Debug", "1");
     try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &asked).outcome);
-    try testing.expectEqual(as.usize(1), asked.debug_calls);
+    try testing.expectEqual(cast(usize, 1), asked.debug_calls);
 
     var later = MockHost.init(testing.allocator);
     defer later.deinit();
     var scratch: [64]u8 = undefined;
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &later, rules.planFor(.send_request).?, &scratch).outcome);
     try testing.expectEqual(interp.Outcome.completed, interp.run(MockHost, &later, rules.planFor(.read_response).?, &scratch).outcome);
-    try testing.expectEqual(as.usize(2), later.debug_calls);
+    try testing.expectEqual(cast(usize, 2), later.debug_calls);
 }
 
 test "setDebug is checked when the rules load" {
@@ -4329,8 +4329,8 @@ test "a run reads each header and URL part from core once while nothing changes 
     // One find each for X-Tenant and X-Missing, and one for each of the
     // three setHeaders to look for a field to replace.
     const reads_once = 5;
-    try testing.expectEqual(as.usize(reads_once), host.field_finds);
-    try testing.expectEqual(as.usize(1), host.path_reads);
+    try testing.expectEqual(cast(usize, reads_once), host.field_finds);
+    try testing.expectEqual(cast(usize, 1), host.path_reads);
 }
 
 test "a value read before a change is read again after it" {
@@ -4475,5 +4475,5 @@ test "only reads that repeat before a change go through the read cache" {
     ;
     var rules = try loadOk(source);
     defer rules.deinit();
-    try testing.expectEqual(as.usize(0), rules.planFor(.remap).?.cache_flags.len);
+    try testing.expectEqual(cast(usize, 0), rules.planFor(.remap).?.cache_flags.len);
 }

@@ -2,7 +2,7 @@
 //! twice, as "a" and "b".
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const burrow = @import("burrow");
 const paths = @import("test_plugins");
 
@@ -103,7 +103,7 @@ test "a plugin changes messages, answers in remap, and sets states" {
     var d: Req = undefined;
     try d.init(arena, &.{.{ .name = "X-Deny", .value = "1" }});
     try testing.expectEqual(rules_host.Outcome.done, rules_host.run(set, .remap, &d.host));
-    try testing.expectEqual(as.u16(403), d.host.answer.?.respond.status);
+    try testing.expectEqual(cast(u16, 403), d.host.answer.?.respond.status);
     try testing.expectEqualStrings("denied by stamp\n", d.host.answer.?.respond.body);
 
     // read_response: it chooses to change the body of a response that
@@ -194,7 +194,7 @@ test "the host refuses what a hook cannot do" {
     try testing.expectEqualStrings("/b/c?q", try r.url.target(arena));
     try testing.expectEqual(.ok, api.url_get(txn, .port, &out));
     try testing.expectEqualStrings("80", out.slice());
-    try testing.expectEqual(as.u64(7), api.txn_id(txn));
+    try testing.expectEqual(cast(u64, 7), api.txn_id(txn));
 }
 
 test "plugins that cannot load are refused, with why" {
@@ -265,10 +265,10 @@ test "a reload runs the rebuilt plugin; the old copy unloads when its last reque
 
     const old = try loadLive(a, &counters, dir.path, remap_zon);
     // One library, an instance per listing: global first, then the rule's.
-    try testing.expectEqual(as.usize(1), old.plugins.libs.items.len);
-    try testing.expectEqual(as.usize(2), old.plugins.instances.items.len);
+    try testing.expectEqual(cast(usize, 1), old.plugins.libs.items.len);
+    try testing.expectEqual(cast(usize, 2), old.plugins.instances.items.len);
     const got = try stamps(arena, old, 0);
-    try testing.expectEqual(as.usize(2), got.len);
+    try testing.expectEqual(cast(usize, 2), got.len);
     try testing.expectEqualStrings("a/global", got[0]);
     try testing.expectEqualStrings("a/own", got[1]);
     try testing.expectEqualStrings("a/global", (try stamps(arena, old, 1))[0]);
@@ -431,7 +431,7 @@ test "a rules file calls a plugin with burrow.plugin, in remap" {
     , .{dir.path});
     const l = try loadLive(a, &counters, dir.path, remap);
     defer l.release();
-    try testing.expectEqual(as.usize(1), l.plugins.instances.items.len);
+    try testing.expectEqual(cast(usize, 1), l.plugins.instances.items.len);
     const set = l.rule_sets[0];
     // Only remap: the plugin's other hooks run where remap.zon lists it.
     try testing.expect(set.has(.remap) and !set.has(.send_response));
@@ -451,7 +451,7 @@ test "a rules file calls a plugin with burrow.plugin, in remap" {
     // Its answer ends the hook: nothing after the call runs.
     var denied: Req = undefined;
     try runAt(arena, set, &denied, "call", &.{.{ .name = "X-Deny", .value = "1" }});
-    try testing.expectEqual(as.u16(403), denied.host.answer.?.respond.status);
+    try testing.expectEqual(cast(u16, 403), denied.host.answer.?.respond.status);
     try testing.expect(try denied.header(&denied.req, "X-After") == null);
     // Its failure fails the op: under .fail_closed, the request.
     var failed: Req = undefined;

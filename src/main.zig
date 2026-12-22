@@ -320,7 +320,8 @@ pub fn main(init: std.process.Init) !void {
     burrow.handler.test_no_run_freshen = init.environ_map.get("BURROW_TEST_NO_RUN_FRESHEN") != null;
     burrow.handler.test_stale_unchecked = init.environ_map.get("BURROW_TEST_STALE_UNCHECKED") != null;
     burrow.handler.test_no_range_slice = init.environ_map.get("BURROW_TEST_NO_RANGE_SLICE") != null;
-    burrow.handler.test_failed_run_drops = init.environ_map.get("BURROW_TEST_FAILED_RUN_DROPS") != null;    var passed = burrow.listen.Passed.fromEnv(init.environ_map, &why_passed) catch fatal("{s}", .{why_passed});
+    burrow.handler.test_failed_run_drops = init.environ_map.get("BURROW_TEST_FAILED_RUN_DROPS") != null;
+    var passed = burrow.listen.Passed.fromEnv(init.environ_map, &why_passed) catch fatal("{s}", .{why_passed});
     const addr: Io.net.IpAddress = .{ .ip6 = .unspecified(cfg.port) };
     const http_l = burrow.listen.listenOrTake(&passed, addr, listen_backlog) catch |err| fatal("listening on port {d}: {s}", .{ cfg.port, @errorName(err) });
     const listener = http_l.server;

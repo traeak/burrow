@@ -15,7 +15,7 @@
 //! shards, each with its own lock and pointer.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 
 pub const Options = struct {
@@ -112,7 +112,7 @@ pub const Table = struct {
 
         // The contest, for the slot under the pointer.
         const i = s.pointer;
-        s.pointer = (s.pointer + 1) % as.u32(s.slots.len);
+        s.pointer = (s.pointer + 1) % cast(u32, s.slots.len);
         const slot = &s.slots[i];
         if (slot.used and !t.idle(slot.*, now) and slot.score >= 1) {
             slot.score -= 1;
@@ -158,7 +158,7 @@ pub const Table = struct {
 };
 
 fn nowS(io: Io) u32 {
-    return @truncate(as.u64(Io.Clock.awake.now(io).toSeconds()));
+    return @truncate(cast(u64, Io.Clock.awake.now(io).toSeconds()));
 }
 
 test "a key is admitted on its second miss; one-off keys wear each other out" {
@@ -166,16 +166,16 @@ test "a key is admitted on its second miss; one-off keys wear each other out" {
     var t = (try Table.init(gpa, std.testing.io, .{ .slots = shard_count * 2, .threshold = 2, .window_s = 0 })).?;
     defer t.deinit(gpa);
     // All in shard 0 (top four bits zero), which has two slots.
-    try std.testing.expectEqual(as.u32(1), t.event(1, 0));
-    try std.testing.expectEqual(as.u32(2), t.event(1, 0));
-    try std.testing.expectEqual(as.u32(1), t.event(2, 0)); // the empty slot
+    try std.testing.expectEqual(cast(u32, 1), t.event(1, 0));
+    try std.testing.expectEqual(cast(u32, 2), t.event(1, 0));
+    try std.testing.expectEqual(cast(u32, 1), t.event(2, 0)); // the empty slot
     // Full: a newcomer is refused, but weakens the slot it contested.
-    try std.testing.expectEqual(as.u32(0), t.event(3, 0)); // slot 0 (key 1): 2 -> 1
-    try std.testing.expectEqual(as.u32(0), t.event(3, 0)); // slot 1 (key 2): 1 -> 0
-    try std.testing.expectEqual(as.u32(0), t.event(3, 0)); // slot 0 (key 1): 1 -> 0
-    try std.testing.expectEqual(as.u32(1), t.event(3, 0)); // slot 1: key 2 evicted
-    try std.testing.expectEqual(as.u32(1), t.event(1, 0)); // key 1 kept its slot
-    try std.testing.expectEqual(as.u32(2), t.event(3, 0));
+    try std.testing.expectEqual(cast(u32, 0), t.event(3, 0)); // slot 0 (key 1): 2 -> 1
+    try std.testing.expectEqual(cast(u32, 0), t.event(3, 0)); // slot 1 (key 2): 1 -> 0
+    try std.testing.expectEqual(cast(u32, 0), t.event(3, 0)); // slot 0 (key 1): 1 -> 0
+    try std.testing.expectEqual(cast(u32, 1), t.event(3, 0)); // slot 1: key 2 evicted
+    try std.testing.expectEqual(cast(u32, 1), t.event(1, 0)); // key 1 kept its slot
+    try std.testing.expectEqual(cast(u32, 2), t.event(3, 0));
 }
 
 test "an idle entry is vacated when the pointer visits it, and loses its score" {
@@ -184,11 +184,11 @@ test "an idle entry is vacated when the pointer visits it, and loses its score" 
     defer t.deinit(gpa);
     // Shard 0 has one slot.
     for (0..5) |_| _ = t.event(1, 100);
-    try std.testing.expectEqual(as.u32(0), t.event(2, 105)); // busy: refused
-    try std.testing.expectEqual(as.u32(1), t.event(2, 120)); // idle: taken
-    try std.testing.expectEqual(as.u32(0), t.event(1, 121));
+    try std.testing.expectEqual(cast(u32, 0), t.event(2, 105)); // busy: refused
+    try std.testing.expectEqual(cast(u32, 1), t.event(2, 120)); // idle: taken
+    try std.testing.expectEqual(cast(u32, 0), t.event(1, 121));
     for (0..3) |_| _ = t.event(2, 121);
-    try std.testing.expectEqual(as.u32(1), t.event(2, 140)); // seen again after idling: starts over
+    try std.testing.expectEqual(cast(u32, 1), t.event(2, 140)); // seen again after idling: starts over
 }
 
 test "stats count admissions and refusals" {
@@ -198,10 +198,10 @@ test "stats count admissions and refusals" {
     try std.testing.expect(!t.admit("a"));
     try std.testing.expect(t.admit("a"));
     const st = t.stats();
-    try std.testing.expectEqual(as.u64(shard_count), st.slots);
-    try std.testing.expectEqual(as.u64(1), st.used);
-    try std.testing.expectEqual(as.u64(1), st.admitted);
-    try std.testing.expectEqual(as.u64(1), st.refused);
+    try std.testing.expectEqual(cast(u64, shard_count), st.slots);
+    try std.testing.expectEqual(cast(u64, 1), st.used);
+    try std.testing.expectEqual(cast(u64, 1), st.admitted);
+    try std.testing.expectEqual(cast(u64, 1), st.refused);
 }
 
 test "no slots: no table" {

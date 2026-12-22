@@ -3,7 +3,7 @@
 //! parents with retries.
 
 const std = @import("std");
-const as = @import("as");
+const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
 const exchange = @import("exchange.zig");
@@ -1367,7 +1367,6 @@ const Request = struct {
     /// Bodies up to this size are read whole before anything is sent.
     const fill_min_bytes = 256 * 1024;
 
-
     /// A body a plugin makes (`Got.transform`), on this request's task:
     /// kept whole, and stored as a parent's would be, up to `cap` bytes;
     /// past that, passed on to this client as it is made, and not stored.
@@ -1705,7 +1704,7 @@ const Request = struct {
         fn finishBlock(j: *FillJob, s: *DiskSet.Slicer) void {
             var buf: [64 * 1024]u8 = undefined;
             while (0 < s.blockLeft()) {
-                const n = j.body.read(buf[0..as.usize(@min(buf.len, s.blockLeft()))]) catch return;
+                const n = j.body.read(buf[0..cast(usize, @min(buf.len, s.blockLeft()))]) catch return;
                 if (n == 0) return;
                 s.feed(buf[0..n]);
             }
@@ -2797,7 +2796,7 @@ const Request = struct {
             const hi = @min(start, sub.end);
             if (client_err == null and lo < hi and !bw.isEliding()) {
                 r.armWrite();
-                passOn(bw.writer(), piece[as.usize(lo - from)..as.usize(hi - from)]) catch |err| {
+                passOn(bw.writer(), piece[cast(usize, lo - from)..cast(usize, hi - from)]) catch |err| {
                     client_err = err;
                 };
             }
@@ -2911,7 +2910,7 @@ const Request = struct {
         const body = sr.got.stream.?;
         r.deadline.disarm();
         while (0 < sr.skip) {
-            const n = body.read(sr.buf[0..as.usize(@min(sr.buf.len, sr.skip))]) catch |err| return r.runFailed(err);
+            const n = body.read(sr.buf[0..cast(usize, @min(sr.buf.len, sr.skip))]) catch |err| return r.runFailed(err);
             if (n == 0) return r.runFailed(error.ParentFailed);
             sr.skip -= n;
         }
@@ -2920,14 +2919,14 @@ const Request = struct {
         var client_err: ?anyerror = null;
         while (at < len) {
             r.deadline.disarm();
-            const n = body.read(sr.buf[0..as.usize(@min(sr.buf.len, len - at))]) catch |err| return r.runFailed(err);
+            const n = body.read(sr.buf[0..cast(usize, @min(sr.buf.len, len - at))]) catch |err| return r.runFailed(err);
             if (n == 0) return r.runFailed(error.ParentFailed);
             sr.writer.feed(sr.buf[0..n]);
             const lo = @max(at, sub.start);
             const hi = @min(at + n, sub.end);
             if (client_err == null and lo < hi and !bw.isEliding()) {
                 r.armWrite();
-                passOn(bw.writer(), sr.buf[as.usize(lo - at)..as.usize(hi - at)]) catch |err| {
+                passOn(bw.writer(), sr.buf[cast(usize, lo - at)..cast(usize, hi - at)]) catch |err| {
                     client_err = err;
                 };
             }
@@ -3130,7 +3129,7 @@ const Request = struct {
             };
             cur.release();
         }
-        const slicer = set.beginSlice(io, key, cr.total, as.u32(bb)) orelse return null;
+        const slicer = set.beginSlice(io, key, cr.total, cast(u32, bb)) orelse return null;
         // The control of step 4's check: the old representation's id kept,
         // so its blocks pass for the new one's.
         if (test_keep_slice_id) if (prev) |p| {
