@@ -1129,6 +1129,15 @@ one:
   "access_log": { "sent": 0, "dropped": 0, "connects": 0 },
   "waiting": 0,
   "cat_replay": { "used": 0, "refused": 0, "forgotten": 0 },
+  "shield": {
+    "matched": 12, "refused": 40, "blocked": 1, "block_failed": 0,
+    "closed": 1, "rejected": 11, "logged": 2, "log_dropped": 0,
+    "blocked_now": 1,
+    "rules": [ { "name": "requests", "matched": 12 } ],
+    "requests": { "slots": 50000, "used": 310, "events": 9000,
+                  "untracked": 0, "no_candidate": 0, "evicted": 0 },
+    "connections": null, "h2_errors": null
+  },
   "caches": [
     { "name": "", "bytes": 148, "objects": 1,
       "admission": { "slots": 1024, "used": 2, "threshold": 2,
@@ -1158,7 +1167,8 @@ one:
 }
 ```
 
-Everything but `waiting` counts since start; for rates, read twice and divide the
+Everything but `waiting` and what is there now (a cache's `bytes` and
+`objects`, the shield's `blocked_now` and `used`) counts since start; for rates, read twice and divide the
 differences by the difference in `uptime_s`. The stats endpoint's own
 requests are not counted.
 
@@ -1197,6 +1207,8 @@ requests are not counted.
 - **`revalidate`**: hits validated because of a revalidation rule (`forced`),
   rules other tiers passed up (`learned`), and requests with one that was
   not good (`refused`) ([docs/revalidate.md](docs/revalidate.md)).
+- **`shield`**: the abuse shield's; null without one
+  ([docs/abuse-shield.md](docs/abuse-shield.md#seeing-it)).
 - **`caches`**: per memory cache (`name` is `""` for the default one,
   else the disk tier's name); `small` is the small objects' part of
   its `bytes` and `objects`, with its limit (`max_bytes`), null when it

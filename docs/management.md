@@ -30,6 +30,11 @@ the default fails to start, saying the port is in use.
 | `PUT /remap/rules/NAME` | replace it in place, or add it after the others |
 | `DELETE /remap/rules/NAME` | remove it |
 | `POST /reload` | read the files again, as `SIGHUP` does |
+| `GET /shield/blocks` | the addresses the [abuse shield](abuse-shield.md#seeing-it) blocks now; `?limit=N` of them, 1000 unless given |
+| `DELETE /shield/blocks/ADDRESS` | unblock one |
+| `DELETE /shield/blocks` | unblock all |
+
+The last two change no file, only what burrow remembers.
 
 `GET /config` and `GET /remap` return what `PUT` takes, so a whole
 file can be read, edited and put back. In a merge patch, a key set to

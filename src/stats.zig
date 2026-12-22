@@ -117,7 +117,7 @@ pub const Counters = struct {
     /// The access log's socket sinks (`access_log.path` a socket).
     access_log: log_socket.Counters = .{},
     /// The abuse shield's.
-    shield: @import("shield.zig").Counters = .{},
+    shield: @import("shield.zig").Counters,
     /// Per parent, by rule (name and `from`), URL and proxy, kept across
     /// config reloads so they count since start. Never freed before `deinit`: a parent
     /// dropped by a reload costs its counters until exit.
@@ -126,12 +126,13 @@ pub const Counters = struct {
     mutex: Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, io: Io) Counters {
-        return .{ .started = .now(io, .awake), .parent_arena = .init(gpa), .rules = .init(gpa) };
+        return .{ .started = .now(io, .awake), .parent_arena = .init(gpa), .rules = .init(gpa), .shield = .init(gpa) };
     }
 
     pub fn deinit(c: *Counters) void {
         c.parent_arena.deinit();
         c.rules.deinit();
+        c.shield.deinit();
     }
 
     /// The counters for each rule's parents, in the rules' order, in

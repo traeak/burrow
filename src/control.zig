@@ -73,6 +73,31 @@ pub const Control = struct {
         return c.install(arena, .{ .cfg_path = c.cfg_path }, null);
     }
 
+    /// What `unblock` did.
+    pub const Unblocked = union(enum) {
+        /// How many addresses were blocked.
+        ok: usize,
+        no_shield,
+        bad_address,
+    };
+
+    /// Unblocks `address`, or every one, and forgets what the abuse
+    /// shield counted of it. Not during a reload, whose new shield may
+    /// have copied the old one's blocks already.
+    pub fn unblock(c: *Control, address: ?[]const u8) Unblocked {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const l = c.handler.acquire();
+        defer l.release();
+        const s = if (l.shield) |*x| x else return .no_shield;
+        const n = if (address) |a| @intFromBool(s.unblock(s.parseKey(a) orelse return .bad_address)) else s.clear();
+        if (address) |a|
+            std.debug.print("burrow: management: shield: {s} {s}\n", .{ a, if (n == 0) "was not blocked; its counts are cleared" else "unblocked" })
+        else
+            std.debug.print("burrow: management: shield: cleared: {d} addresses unblocked\n", .{n});
+        return .{ .ok = n };
+    }
+
     /// The file `target` is, now: for the remap rules, the one the config
     /// file names (what a change is loaded with), or if it can't be read,
     /// the one in effect.

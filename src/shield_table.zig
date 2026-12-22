@@ -294,6 +294,27 @@ pub const Table = struct {
         return 0;
     }
 
+    /// Forgets what is known of `key`: it starts afresh.
+    pub fn forget(t: *Table, key: Key) void {
+        const hash = hashOf(t.seed, key);
+        const s = t.shardOf(hash);
+        s.mutex.lockUncancelable(t.io);
+        defer s.mutex.unlock(t.io);
+        t.drop(s, t.find(s, hash, key) orelse return);
+    }
+
+    /// Forgets every address; what was counted in all stays.
+    pub fn clear(t: *Table) void {
+        for (t.shards) |*s| {
+            s.mutex.lockUncancelable(t.io);
+            defer s.mutex.unlock(t.io);
+            @memset(s.slots, .{});
+            @memset(s.heads, none);
+            s.used = 0;
+            s.pointer = 0;
+        }
+    }
+
     pub const Stats = struct { slots: u64, used: u64, events: u64, untracked: u64, no_candidate: u64, evicted: u64 };
 
     pub fn stats(t: *Table) Stats {
@@ -552,6 +573,17 @@ pub const Blocks = struct {
             _ = b.len.fetchSub(s.map.count(), .monotonic);
             s.map.clearRetainingCapacity();
             s.first_end = std.math.maxInt(i64);
+        }
+        return n;
+    }
+
+    /// How many are blocked now.
+    pub fn count(b: *Blocks, now: i64) usize {
+        var n: usize = 0;
+        for (b.shards) |*s| {
+            s.mutex.lockUncancelable(b.io);
+            defer s.mutex.unlock(b.io);
+            for (s.map.values()) |until| n += @intFromBool(now < until);
         }
         return n;
     }
@@ -888,4 +920,23 @@ test "running out of memory leaks nothing" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Make.all, .{});
+}
+
+test "an address forgotten starts afresh, and the others don't; or all do" {
+    const t: *Table = try .init(testing.allocator, testing.io, 100, &.{.{ .rule = 0, .name = "r", .rate = 1, .burst = 1 }});
+    defer t.release();
+    for (1..4) |n| for (0..3) |_| {
+        _ = t.count(v4(cast(u32, n)), 1, 0);
+    };
+    t.forget(v4(1));
+    t.forget(v4(9)); // never seen
+    try testing.expectEqual(0, t.over(v4(1), 0));
+    try testing.expectEqual(1, t.over(v4(2), 0));
+    try testing.expectEqual(2, t.stats().used);
+    t.clear();
+    try testing.expectEqual(0, t.over(v4(2), 0));
+    try testing.expectEqual(0, t.stats().used);
+    try testing.expectEqual(9, t.stats().events);
+    try testing.expectEqual(0, t.count(v4(2), 1, 0).over);
+    try testing.expectEqual(1, t.stats().used);
 }

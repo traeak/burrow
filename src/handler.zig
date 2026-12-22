@@ -375,8 +375,14 @@ pub const Handler = struct {
         socket: ?Io.net.Stream = null,
 
         /// Ends the connection now, both ways: what waits on it fails.
+        /// Closed after, it is reset: a client in the middle of sending,
+        /// its window full, may never hear of a plain close, and would
+        /// wait until it gives up.
         pub fn cut(c: *const Client, io: Io) void {
-            if (c.socket) |s| s.shutdown(io, .both) catch {};
+            const s = c.socket orelse return;
+            const reset: extern struct { on: c_int, seconds: c_int } = .{ .on = 1, .seconds = 0 };
+            std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&reset)) catch {};
+            s.shutdown(io, .both) catch {};
         }
 
         pub const never: std.atomic.Value(bool) = .init(false);
@@ -3556,6 +3562,8 @@ const Stats = struct {
     cat_replay: cat.replay.Table.Stats,
     /// Revalidation rules.
     revalidate: revalidate.Table.Stats,
+    /// Null without an abuse shield.
+    shield: ?shield.Shield.Report,
     caches: []const CacheStats,
 
     const CacheStats = struct {
@@ -3601,6 +3609,7 @@ const Stats = struct {
             .waiting = h.getter.waitingNow(),
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),
+            .shield = if (g.shield) |*s| try s.report(arena) else null,
             .caches = caches,
         };
     }

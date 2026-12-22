@@ -20,6 +20,10 @@
 //!   PUT    /remap/rules/NAME    replace it, or add it after the others
 //!   DELETE /remap/rules/NAME    remove it
 //!   POST   /reload              read the files again (as SIGHUP)
+//!   GET    /shield/blocks       the addresses the abuse shield blocks
+//!                               (?limit=N, 1000 unless given)
+//!   DELETE /shield/blocks       unblock them all
+//!   DELETE /shield/blocks/ADDR  unblock one
 //!
 //! A change is checked as burrow would load it, written to the file in
 //! its own format (ZON or JSON; comments are not kept, the old file is
@@ -199,6 +203,22 @@ pub const Management = struct {
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
+        const blocks_path = "/shield/blocks";
+        if (std.mem.eql(u8, path, blocks_path)) switch (method) {
+            .GET, .HEAD => {
+                const max = limitOf(target[path.len..]) orelse return errorAnswer(arena, .bad_request, "limit: a number expected");
+                const l = c.handler.acquire();
+                defer l.release();
+                const s = if (l.shield) |*x| x else return errorAnswer(arena, .not_found, no_shield);
+                return jsonAnswer(arena, try s.blockedNow(arena, max));
+            },
+            .DELETE => return unblockAnswer(arena, c.unblock(null)),
+            else => return notAllowed(arena, "GET, HEAD, DELETE"),
+        };
+        if (std.mem.startsWith(u8, path, blocks_path ++ "/")) {
+            if (method != .DELETE) return notAllowed(arena, "DELETE");
+            return unblockAnswer(arena, c.unblock(try percentDecode(arena, path[blocks_path.len + 1 ..])));
+        }
         const target_file: ?Control.Target = if (std.mem.eql(u8, path, "/config"))
             .config
         else if (std.mem.eql(u8, path, "/remap"))
@@ -254,7 +274,8 @@ pub const Management = struct {
         \\    "GET /config", "GET /config/effective", "PUT /config", "PATCH /config",
         \\    "GET /remap", "PUT /remap", "PATCH /remap",
         \\    "GET /remap/rules/NAME", "PUT /remap/rules/NAME", "DELETE /remap/rules/NAME",
-        \\    "POST /reload"
+        \\    "POST /reload",
+        \\    "GET /shield/blocks", "DELETE /shield/blocks", "DELETE /shield/blocks/ADDRESS"
         \\  ]
         \\}
         \\
@@ -314,6 +335,40 @@ test isLocalHost {
     try std.testing.expect(!isLocalHost("evil.example.com:9900"));
     try std.testing.expect(!isLocalHost("127.0.0.1.evil.example.com"));
     try std.testing.expect(!isLocalHost(""));
+}
+
+const no_shield = "no abuse shield is configured (abuse_shield)";
+
+fn unblockAnswer(arena: std.mem.Allocator, u: Control.Unblocked) !Management.Answer {
+    return switch (u) {
+        .ok => |n| jsonAnswer(arena, .{ .unblocked = n }),
+        .no_shield => errorAnswer(arena, .not_found, no_shield),
+        .bad_address => errorAnswer(arena, .bad_request, "not an address, or a range the shield counts as one"),
+    };
+}
+
+fn jsonAnswer(arena: std.mem.Allocator, value: anytype) !Management.Answer {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(value, .{ .whitespace = .indent_2 }, &out.writer);
+    try out.writer.writeByte('\n');
+    return .{ .body = out.written() };
+}
+
+/// The `limit` of a query ("?limit=10", or none).
+fn limitOf(query: []const u8) ?usize {
+    if (query.len == 0) return 1000;
+    var it = std.mem.splitScalar(u8, query[1..], '&');
+    while (it.next()) |p| {
+        if (std.mem.startsWith(u8, p, "limit=")) return std.fmt.parseInt(usize, p["limit=".len..], 10) catch null;
+    }
+    return 1000;
+}
+
+test limitOf {
+    try std.testing.expectEqual(1000, limitOf(""));
+    try std.testing.expectEqual(1000, limitOf("?x=1"));
+    try std.testing.expectEqual(5, limitOf("?x=1&limit=5"));
+    try std.testing.expectEqual(null, limitOf("?limit=-1"));
 }
 
 fn percentDecode(arena: std.mem.Allocator, s: []const u8) ![]const u8 {

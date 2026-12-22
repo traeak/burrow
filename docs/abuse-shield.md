@@ -1,8 +1,7 @@
 # Abuse shield and TLS fingerprints
 
 Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
-NOTICE). Built, but for its counts in the stats, the management port's part
-and measurements ([Steps](#steps)).
+NOTICE). Built, but not measured on hits yet ([Steps](#steps)).
 
 - **abuse_shield** (plugins/experimental/abuse_shield): limits each client
   address's rate of requests, connections and HTTP/2 errors, and logs,
@@ -77,7 +76,7 @@ Each rule has a `name` of its own, `actions`, and at least one of:
 |---|---|
 | `log` | a line on stderr: `burrow: shield: client=192.0.2.1 actions=log,reject rule=requests` |
 | `reject` | requests get a 429 with Retry-After, the seconds until one would be served. Not with `close`, nor in a rule with fingerprints, which are looked at before there is a request. |
-| `close` | the connection ends, without an answer; at accept or in the TLS handshake, before it began. Such requests are not in the access log. |
+| `close` | the connection is reset, without an answer; at accept or in the TLS handshake, before it began. Such requests are not in the access log, but in the shield's counts. |
 | `block` | connections from the address are refused at accept for `block_s`. Those it has go on, so mostly with `close`. |
 
 A rule is over its rate until the debt is paid, and what is refused counts
@@ -121,7 +120,8 @@ since an address never seen has full buckets too. Blocks have a table of
 their own, and none is put out before its time. A reload that changes the
 rules makes new tables, which take over the balances by rule name; one that
 changes `ipv6_prefix` keeps the IPv4 addresses only. A restart, or a
-reload without `abuse_shield`, forgets everything. A file has at most 64 rules.
+reload without `abuse_shield`, forgets everything (but the stats' counts,
+other than the tables'). A file has at most 64 rules.
 
 **Cost on a hit.** Every request looks its address up. ATS has one lock a
 table; burrow splits each by address into 64, so that threads seldom meet.
@@ -130,6 +130,49 @@ nothing else, and 0.9 µs with every slot in debt under a flood of new
 addresses (a new address looks at 64 slots at most; with ATS's 1024, and
 16 shards, it was 13 µs). Without a shield file, one null check. Hits are measured before it
 is done (step 5).
+
+## Seeing it
+
+The stats have a `shield` object, null without a shield:
+
+| | |
+|---|---|
+| `matched` | events a rule matched; `rules` has it for each |
+| `refused` | connections refused because their address is blocked |
+| `blocked`, `block_failed` | blocks made, a block made longer included, and those there was no room for |
+| `closed`, `rejected` | connections closed (or refused by a rule, at accept or in the handshake), and requests answered 429 |
+| `logged`, `log_dropped` | lines written, and left out as more than 100 a second |
+| `blocked_now` | addresses blocked at this moment |
+| `requests`, `connections`, `h2_errors` | the table of each rate, null if no rule limits it: its `slots`, those `used`, the `events` counted, those `untracked` because their address got no slot (`no_candidate` of them with every slot looked at in debt), and addresses `evicted` for others |
+
+To try a rule before it refuses anyone, give it `.log` alone and watch its
+`matched`. Many `untracked` or `evicted`: more `slots` would help.
+
+On the [management port](management.md):
+
+```sh
+curl -s localhost:9900/shield/blocks
+curl -s -X DELETE localhost:9900/shield/blocks/192.0.2.1
+curl -s -X DELETE localhost:9900/shield/blocks # all
+```
+
+```json
+{
+  "total": 2,
+  "blocked": [
+    { "address": "192.0.2.1", "for_s": 281 },
+    { "address": "2001:db8::/64", "for_s": 12 }
+  ]
+}
+```
+
+The last to end come first, 1000 unless `?limit=N` asks for another number.
+An IPv6 address is unblocked by the range listed or by any address in it.
+Unblocking also forgets what was counted of the address (as ATS's
+`abuse_shield.clear` does for all): still in debt, it would be blocked
+again by its next request. So `DELETE` also helps one that is not blocked but
+gets 429s; `unblocked` in the answer is then 0. An address that goes on as
+before is blocked again; if it should not be, put it in `trusted`.
 
 ## Things to know
 
@@ -160,6 +203,6 @@ is done (step 5).
 3. **The shield**: the file (ZON and JSON), the four places above, reload.
    Done: src/shield.zig, tools/check-shield.sh.
 4. **Seeing it**: counts in the stats; on the management port, the blocked
-   addresses, and a way to unblock one or clear all.
+   addresses, and a way to unblock one or clear all. Done.
 5. Hits measured on strix with the shield off, on, and
    under a flood from many addresses.

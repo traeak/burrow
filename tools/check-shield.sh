@@ -3,7 +3,8 @@
 # a rate answered 429 with Retry-After, or their connection closed; an
 # address blocked, for its time; too many connections; HTTP/2 errors, while
 # a flood runs, but not those burrow makes; clients refused by fingerprint;
-# trusted addresses; reloads, which keep what is counted. Clients come from
+# trusted addresses; reloads, which keep what is counted; the counts in the
+# stats, and the blocked addresses listed and unblocked. Clients come from
 # several loopback addresses. Each section has its control.
 #
 # usage: tools/check-shield.sh   (after zig build; needs python3 with hpack,
@@ -18,6 +19,7 @@ tmp=$(mktemp -d)
 port=18990
 sport=18991
 oport=18992
+mport=18994
 problems=0
 bpid=
 opid=
@@ -76,7 +78,7 @@ cat > "$tmp/remap.zon" <<EOF
 EOF
 config() { # SHIELD-FILE, or nothing
     cat > "$tmp/burrow.zon" <<EOF
-.{ .port = $port, .https_port = $sport, .management_port = 0, .http2 = true, .remap_rules_file = "$tmp/remap.zon",
+.{ .port = $port, .https_port = $sport, .management_port = $mport, .http2 = true, .remap_rules_file = "$tmp/remap.zon",
    .cert_file = "$tmp/cert.pem", .key_file = "$tmp/key.pem", .access_log = .{ .path = "$tmp/access.log" }, .abuse_shield = "$1", $extra }
 EOF
 }
@@ -179,6 +181,40 @@ config ""
 reload
 is "$(one 127.0.0.5 1)" 200 "control: reloaded without a shield, served"
 
+# --- the management port: what is blocked, and undone ---
+
+m() { curl -s -m 5 -X "$1" "http://127.0.0.1:$mport$2"; }
+json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {'d': d}))" "$1" 2>&1 || true; }
+is "$(m GET /shield/blocks | json 'd["error"][:16]')" "no abuse shield " "without a shield, there is no list"
+is "$(m GET /stats | json 'd["shield"]')" None "nor counts"
+cat > "$tmp/long.zon" <<'EOF'
+.{ .block_s = 100, .trusted = .{"127.0.0.99"}, .rules = .{
+    .{ .name = "requests", .max_req_rate = 1, .req_burst = 3, .actions = .{.block} },
+    .{ .name = "other", .max_conn_rate = 1000, .actions = .{.log} },
+} }
+EOF
+restart "$tmp/long.zon"
+is "$(m GET /shield/blocks | json 'd')" "{'total': 0, 'blocked': []}" "none is blocked at first"
+# Not closed, each asks on, into a debt that lasts longer than this check.
+for a in 2 3 4; do codes 127.0.0.$a 60 > /dev/null; done
+is "$(m GET /shield/blocks | json 'd["total"], sorted(b["address"] for b in d["blocked"]), all(80 < b["for_s"] <= 100 for b in d["blocked"])')" \
+    "(3, ['127.0.0.2', '127.0.0.3', '127.0.0.4'], True)" "the blocked addresses are listed, with the time left"
+is "$(m GET '/shield/blocks?limit=1' | json 'd["total"], len(d["blocked"])')" "(3, 1)" "or some of them"
+is "$(one 127.0.0.2 1)" 000 "control: blocked until unblocked"
+is "$(m GET /stats | json '[d["shield"][k] for k in ("closed", "refused", "rejected", "blocked_now")], 150 < d["shield"]["blocked"] == d["shield"]["matched"] <= 171')" \
+    "([0, 1, 0, 3], True)" "the stats count it"
+is "$(m GET /stats | json 'd["shield"]["rules"][1], d["shield"]["rules"][0]["matched"] == d["shield"]["matched"], d["shield"]["requests"]["events"], d["shield"]["h2_errors"]')" \
+    "({'name': 'other', 'matched': 0}, True, 180, None)" "by rule, and by rate"
+is "$(m DELETE /shield/blocks/127.0.0.2 | json 'd')" "{'unblocked': 1}" "one is unblocked"
+is "$(codes 127.0.0.2 2)" "200 200 " "and served, its debt forgotten"
+is "$(one 127.0.0.3 1)" 000 "control: another stays blocked"
+is "$(m DELETE /shield/blocks/127.0.0.2 | json 'd')" "{'unblocked': 0}" "again: it was not blocked"
+is "$(m DELETE /shield/blocks/nonsense | json 'd["error"][:14]')" "not an address" "nonsense is refused"
+is "$(m POST /shield/blocks | json 'd["error"]')" "method not allowed here" "and a POST, which any web page could send"
+is "$(m DELETE /shield/blocks | json 'd')" "{'unblocked': 2}" "all are unblocked"
+is "$(one 127.0.0.3 1)$(one 127.0.0.4 1)" 200200 "and served"
+is "$(m GET /stats | json 'd["shield"]["blocked_now"], 150 < d["shield"]["blocked"]')" "(0, True)" "none is blocked now; the counts stay"
+
 # --- connections ---
 
 cat > "$tmp/conn.zon" <<'EOF'
@@ -205,6 +241,10 @@ flooded 127.0.0.2 reset 60 "a flood of resets"
 flooded 127.0.0.3 bad 60 "malformed requests"
 flooded 127.0.0.4 many 160 "streams past the limit"
 flooded 127.0.0.5 big 40 "header lists too large"
+# Cut off with its window full, a client must hear of it.
+hung=0
+for a in $(seq 101 130); do timeout 5 python3 "$here/shield-h2.py" $port 127.0.0.$a s.test big 40 > /dev/null 2>&1 || hung=$((hung + 1)); done
+is $hung 0 "thirty clients cut off while they send all hear of it"
 is "$(h2 127.0.0.6 reset 10)" "open 0 " "control: ten resets are within the burst"
 is "$(h2 127.0.0.7 cut 40)" "open 40 " "a parent that fails is not the client's fault: 40 streams reset, still served"
 is "$(one 127.0.0.7 1)" 200 "nor is that address blocked"

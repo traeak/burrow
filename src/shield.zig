@@ -17,6 +17,7 @@ const Io = std.Io;
 const config = @import("config.zig");
 const remap = @import("remap.zig");
 const access_log = @import("access_log.zig");
+const stats = @import("stats.zig");
 const watchdog = @import("watchdog.zig");
 const fingerprint = @import("tls_fingerprint.zig");
 const table = @import("shield_table.zig");
@@ -94,8 +95,18 @@ pub const Counters = struct {
     /// Lines left out because there were too many (`Gate.per_second`).
     log_dropped: Count = .init(0),
     gate: Gate = .{},
+    /// `matched`, for each rule by name.
+    rules: stats.RuleCounters,
 
     const Count = std.atomic.Value(u64);
+
+    pub fn init(gpa: std.mem.Allocator) Counters {
+        return .{ .rules = .init(gpa) };
+    }
+
+    pub fn deinit(c: *Counters) void {
+        c.rules.deinit();
+    }
 
     fn add(c: *Count) void {
         _ = c.fetchAdd(1, .monotonic);
@@ -140,6 +151,7 @@ const Rule = struct {
     actions: std.EnumSet(Action),
     ja3: Set,
     ja4: Set,
+    matched: *Counters.Count,
 
     const Set = std.StringHashMapUnmanaged(void);
 };
@@ -222,6 +234,7 @@ pub const Shield = struct {
                 .actions = .initMany(r.actions),
                 .ja3 = try prints(arena, .ja3, r, why),
                 .ja4 = try prints(arena, .ja4, r, why),
+                .matched = undefined,
             };
             if (r.addresses.len != 0) s.addressed |= table.ruleBit(i);
             if (r.ja3.len != 0) s.wanted.insert(.ja3);
@@ -248,6 +261,7 @@ pub const Shield = struct {
                 if (printed) return fail(arena, why, "rule {s}: reject answers requests, and fingerprints are looked at before any: use close (or burrow.ja4() in a rules file)", .{r.name});
             }
         }
+        for (rules) |*r| r.matched = try counters.rules.get(io, r.name);
         s.rules = rules;
 
         s.blocks = try .init(gpa, io, s.slots);
@@ -286,6 +300,92 @@ pub const Shield = struct {
             const lost = s.blocks.takeOver(old.blocks, v4_only, now);
             if (lost != 0) std.debug.print("burrow: shield: {d} blocked addresses let go: fewer slots than there were\n", .{lost});
         }
+    }
+
+    /// For the stats.
+    pub const Report = struct {
+        matched: u64,
+        refused: u64,
+        blocked: u64,
+        block_failed: u64,
+        closed: u64,
+        rejected: u64,
+        logged: u64,
+        log_dropped: u64,
+        /// Addresses blocked at this moment.
+        blocked_now: u64,
+        rules: []const RuleReport,
+        /// Null for a rate no rule limits.
+        requests: ?Table.Stats,
+        connections: ?Table.Stats,
+        h2_errors: ?Table.Stats,
+
+        pub const RuleReport = struct { name: []const u8, matched: u64 };
+    };
+
+    /// The names in it are the shield's.
+    pub fn report(s: *const Shield, arena: std.mem.Allocator) !Report {
+        var r: Report = undefined;
+        inline for (.{ "matched", "refused", "blocked", "block_failed", "closed", "rejected", "logged", "log_dropped" }) |name|
+            @field(r, name) = @field(s.counters, name).load(.monotonic);
+        r.blocked_now = s.blocks.count(watchdog.nowMs(s.io));
+        const rules = try arena.alloc(Report.RuleReport, s.rules.len);
+        for (s.rules, rules) |*from, *to| to.* = .{ .name = from.name, .matched = from.matched.load(.monotonic) };
+        r.rules = rules;
+        inline for (.{ Kind.request, Kind.connection, Kind.h2_error }, .{ "requests", "connections", "h2_errors" }) |kind, name|
+            @field(r, name) = if (s.tables[@backingInt(kind)]) |t| t.stats() else null;
+        return r;
+    }
+
+    pub const Blocked = struct {
+        /// Or the range counted as one ("2001:db8::/64").
+        address: []const u8,
+        /// Seconds left.
+        for_s: u64,
+    };
+
+    pub const BlockedList = struct { total: usize, blocked: []const Blocked };
+
+    /// The addresses blocked, the last to end first: `max` at most.
+    pub fn blockedNow(s: *const Shield, arena: std.mem.Allocator, max: usize) !BlockedList {
+        const now = watchdog.nowMs(s.io);
+        const all = try s.blocks.list(arena, now);
+        const out = try arena.alloc(Blocked, @min(max, all.len));
+        for (all[0..out.len], out) |e, *o| o.* = .{
+            .address = try s.keyText(arena, e.key),
+            .for_s = std.math.divCeil(u64, cast(u64, e.until - now), 1000) catch unreachable,
+        };
+        return .{ .total = all.len, .blocked = out };
+    }
+
+    fn keyText(s: *const Shield, arena: std.mem.Allocator, key: table.Key) ![]const u8 {
+        var w: Io.Writer.Allocating = .init(arena);
+        access_log.writeAddress(&w.writer, (remap.Ip{ .bytes = key }).toAddress()) catch return error.OutOfMemory;
+        if (!table.isV4(key) and s.v6_bits < 128) w.writer.print("/{d}", .{s.v6_bits}) catch return error.OutOfMemory;
+        return w.written();
+    }
+
+    /// The address `text` is, as `blockedNow` writes it or any one in
+    /// its range; null if it is none, or another range.
+    pub fn parseKey(s: *const Shield, text: []const u8) ?table.Key {
+        if (std.mem.indexOfScalar(u8, text, '/') == null) return s.keyOf(remap.Ip.parse(text) catch return null);
+        const range = remap.Cidr.parse(text) catch return null;
+        if (range.bits != @as(u8, if (table.isV4(range.ip.bytes)) 128 else s.v6_bits)) return null;
+        return s.keyOf(range.ip);
+    }
+
+    /// Unblocks `key` and forgets what was counted of it: still over its
+    /// rate, it would be blocked again at once. Whether it was blocked.
+    pub fn unblock(s: *Shield, key: table.Key) bool {
+        for (s.tables) |t| if (t) |x| x.forget(key);
+        return s.blocks.unblock(key, watchdog.nowMs(s.io));
+    }
+
+    /// The same for every address (abuse_shield.clear in ATS); returns how
+    /// many were blocked.
+    pub fn clear(s: *Shield) usize {
+        for (s.tables) |t| if (t) |x| x.clear();
+        return s.blocks.clear(watchdog.nowMs(s.io));
     }
 
     /// A connection accepted from `ip`: refused if it is blocked, or too
@@ -362,6 +462,7 @@ pub const Shield = struct {
         const key = s.keyOf(ip);
         const c = s.counters;
         Counters.add(&c.matched);
+        Counters.add(r.matched);
         if (r.actions.contains(.block))
             Counters.add(if (s.blocks.block(key, now + s.block_ms, now)) &c.blocked else &c.block_failed);
         if (r.actions.contains(.log)) switch (c.gate.ask(s.io, key, s.log_interval_ms, now)) {
@@ -498,12 +599,13 @@ const testing = std.testing;
 
 const TestShield = struct {
     arena: std.heap.ArenaAllocator,
-    counters: Counters = .{},
+    counters: Counters,
     s: Shield = undefined,
 
     fn init(t: *TestShield, format: config.Format, text: []const u8) !void {
-        t.* = .{ .arena = .init(testing.allocator) };
+        t.* = .{ .arena = .init(testing.allocator), .counters = .init(testing.allocator) };
         errdefer t.arena.deinit();
+        errdefer t.counters.deinit();
         var why: []const u8 = "";
         t.s = Shield.parse(testing.allocator, t.arena.allocator(), testing.io, format, text, &t.counters, &why) catch |err| {
             std.debug.print("{s}\n", .{why});
@@ -513,6 +615,7 @@ const TestShield = struct {
 
     fn deinit(t: *TestShield) void {
         t.s.deinit();
+        t.counters.deinit();
         t.arena.deinit();
     }
 };
@@ -587,7 +690,8 @@ test "shield files refused, with why" {
     for (cases) |c| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
-        var counters: Counters = .{};
+        var counters: Counters = .init(testing.allocator);
+        defer counters.deinit();
         var why: []const u8 = "";
         try testing.expectError(error.InvalidShield, Shield.parse(testing.allocator, arena.allocator(), testing.io, .zon, c[0], &counters, &why));
         try testing.expectEqualStrings(c[1], why);
@@ -596,7 +700,8 @@ test "shield files refused, with why" {
     for ([_]config.Format{ .zon, .json }, [_][]const u8{ ".{\n .rate = 1 }", "{\n \"rate\": 1 }" }) |format, text| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
-        var counters: Counters = .{};
+        var counters: Counters = .init(testing.allocator);
+        defer counters.deinit();
         var why: []const u8 = "";
         try testing.expectError(error.InvalidShield, Shield.parse(testing.allocator, arena.allocator(), testing.io, format, text, &counters, &why));
         try testing.expectStringStartsWith(why, "2:");
@@ -756,4 +861,52 @@ test "what a log line says" {
     w = .fixed(&buf);
     try t.s.writeLine(&w, &t.s.rules[0], addr("2001:db8::1"), .{ .kind = .ja3, .text = "abc" });
     try testing.expectEqualStrings("burrow: shield: client=2001:db8::1 counted_as=/64 actions=log,close ja3=abc rule=too many", w.buffered());
+}
+
+test "blocked addresses: listed, undone by any address of their range, with what was counted" {
+    var t: TestShield = undefined;
+    try t.init(.zon, ".{ .rules = .{ .{ .name = \"r\", .max_req_rate = 1, .actions = .{.block} }, .{ .name = \"c\", .max_conn_rate = 1000, .actions = .{.log} } } }");
+    defer t.deinit();
+    const s = &t.s;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ips = [_]remap.Ip{ addr("192.0.2.1"), addr("192.0.2.2"), addr("2001:db8::1") };
+    for (ips) |ip| for (0..3) |_| {
+        _ = s.request(ip);
+    };
+    const list = try s.blockedNow(a, 10);
+    try testing.expectEqual(3, list.total);
+    try testing.expectEqual(3, list.blocked.len);
+    for (list.blocked) |b| {
+        try testing.expect(299 <= b.for_s and b.for_s <= 300);
+        // What it says is what undoes it.
+        try testing.expect(s.blocks.blocked(s.parseKey(b.address).?, watchdog.nowMs(s.io)));
+    }
+    try testing.expectEqualStrings("2001:db8::/64", try s.keyText(a, s.keyOf(ips[2])));
+    const cut = try s.blockedNow(a, 1);
+    try testing.expectEqual(3, cut.total);
+    try testing.expectEqual(1, cut.blocked.len);
+
+    const r = try s.report(a);
+    try testing.expectEqual(3, r.blocked_now);
+    try testing.expectEqual(6, r.rules[0].matched);
+    try testing.expectEqual(0, r.rules[1].matched);
+    try testing.expectEqual(9, r.requests.?.events);
+    try testing.expect(r.connections != null and r.h2_errors == null);
+
+    for ([_][]const u8{ "", "x", "192.0.2.0/24", "2001:db8::/56", "2001:db8::/64/64" }) |bad| try testing.expectEqual(null, s.parseKey(bad));
+    try testing.expect(std.meta.eql(s.parseKey("192.0.2.1"), s.parseKey("192.0.2.1/32")));
+    try testing.expect(s.unblock(s.parseKey("2001:db8::ffff").?));
+    try testing.expect(s.unblock(s.parseKey("192.0.2.1").?));
+    try testing.expect(!s.unblock(s.parseKey("192.0.2.1").?));
+    // Not blocked again by what it had asked for before.
+    for ([_]remap.Ip{ ips[0], ips[2] }) |ip| {
+        try testing.expectEqual(Verdict.serve, s.connection(ip));
+        try testing.expectEqual(Verdict.serve, s.request(ip));
+        try testing.expectEqual(Verdict.serve, s.connection(ip));
+    }
+    try testing.expectEqual(Verdict.close, s.connection(ips[1])); // control
+    try testing.expectEqual(1, s.clear());
+    try testing.expectEqual(Verdict.serve, s.connection(ips[1]));
 }
