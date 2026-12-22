@@ -10,17 +10,17 @@ everything shares one box, so they are not capacities.
 
 - AMD Ryzen AI Max+ 395 (16 cores, 32 threads), 128 GB, Void Linux 7.3;
   everything over loopback, the stores on tmpfs.
-- burrow 2e8a3e5 with `tools/bench-rules` as in this commit, ReleaseFast.
+- burrow a8f9e28, ReleaseFast.
   ATS 11.0.0 (master 22df42960 with the zig_dsl plugin, 130de8dbf), a
   Release build, with header_rewrite and zig_dsl.
 - 4 CPUs (2 physical cores) for the proxy, 4 others for h2load (8 for
   hit-1m), 2 for the origin.
 - `tools/bench.sh --ats <prefix> --rounds 7`: each figure is the median of
-  7 rounds, the proxies taking turns going first.
+  7 rounds, the proxies taking turns going first, started with the GPU idle.
 
 ## Results
 
-![burrow's CPU per request as a share of ATS's, by scenario: 0.42× for hit-1k, 0.61× hit-64k, 0.88× hit-1m, 0.53× hit-many-16k, 1.06× miss-1k, 1.04× disk-256k, 0.39× heavy-1k, 0.43× heavyz-1k](benchmarks-cpu.svg)
+![burrow's CPU per request as a share of ATS's, by scenario: 0.45× for hit-1k, 0.61× hit-64k, 0.92× hit-1m, 0.56× hit-many-16k, 1.06× miss-1k, 1.03× disk-256k, 0.39× heavy-1k, 0.43× heavyz-1k](benchmarks-cpu.svg)
 
 `tools/bench-chart.py` draws the chart from a run's `results.tsv`.
 
@@ -29,29 +29,26 @@ request time.
 
 | Scenario | req/s ATS | req/s burrow | CPU ATS | CPU burrow | p99 ATS | p99 burrow | RSS ATS | RSS burrow |
 |---|---|---|---|---|---|---|---|---|
-| hit-1k | 527k | 1067k | 6.6 µs | 2.8 µs | 0.27 ms | 0.10 ms | 62 MB | 14 MB |
-| hit-64k | 268k | 382k | 11.3 µs | 6.9 µs | 0.41 ms | 0.24 ms | 63 MB | 15 MB |
-| hit-1m | 28.0k | 30.3k | 119 µs | 105 µs | 1.32 ms | 1.17 ms | 65 MB | 17 MB |
-| hit-many-16k | 390k | 706k | 8.6 µs | 4.6 µs | 0.39 ms | 0.14 ms | 104 MB | 60 MB |
-| miss-1k | 25.0k | 40.5k | 11.0 µs | 11.7 µs | 0.12 ms | 0.98 ms | 104 MB | 61 MB |
-| disk-256k | 55.3k | 57.5k | 57 µs | 59 µs | 10.6 ms | 1.19 ms | 72 MB | 33 MB |
-| heavy-1k | 204k | 488k | 18.5 µs | 7.2 µs | 0.69 ms | 0.20 ms | 62 MB | 17 MB |
-| heavyz-1k | 229k | 498k | 16.4 µs | 7.1 µs | 0.51 ms | 0.20 ms | 64 MB | 18 MB |
+| hit-1k | 504k | 1001k | 6.9 µs | 3.1 µs | 0.28 ms | 0.11 ms | 61 MB | 15 MB |
+| hit-64k | 260k | 370k | 11.9 µs | 7.3 µs | 0.43 ms | 0.24 ms | 62 MB | 16 MB |
+| hit-1m | 27.2k | 28.5k | 124 µs | 114 µs | 1.36 ms | 1.34 ms | 64 MB | 18 MB |
+| hit-many-16k | 388k | 662k | 8.7 µs | 4.9 µs | 0.37 ms | 0.15 ms | 102 MB | 61 MB |
+| miss-1k | 24.6k | 40.7k | 11.0 µs | 11.7 µs | 0.11 ms | 0.98 ms | 102 MB | 62 MB |
+| disk-256k | 52.5k | 55.8k | 59 µs | 61 µs | 10.7 ms | 1.24 ms | 71 MB | 34 MB |
+| heavy-1k | 195k | 467k | 19.3 µs | 7.5 µs | 0.70 ms | 0.21 ms | 61 MB | 18 MB |
+| heavyz-1k | 218k | 472k | 17.2 µs | 7.4 µs | 0.53 ms | 0.21 ms | 63 MB | 19 MB |
 
-- **Hits:** burrow serves 1.08 to 2.0 times the requests per second, at
-  0.42 to 0.88 times the CPU per request, with a lower p99 and a quarter
-  to three fifths of the memory.
-- **miss-1k:** burrow serves 1.6 times the requests per second at about
+- **Hits:** burrow serves 1.05 to 2.0 times the requests per second, at
+  0.45 to 0.92 times the CPU per request, with a lower p99 (level on
+  hit-1m) and a quarter to three fifths of the memory.
+- **miss-1k:** burrow serves 1.65 times the requests per second at about
   the same CPU per request (6% more). Its p99 is higher, 0.98 ms against
-  0.12 ms; ATS's max is 91 ms against burrow's 1.9 ms (87-98 ms in every
+  0.11 ms; ATS's max is 88 ms against burrow's 1.9 ms (85-91 ms in every
   round).
-- **disk-256k:** burrow uses about 4% more CPU per request (its rounds
-  55.6-62.9 µs, ATS's 54.6-58.7 µs), serves 4% more requests per second,
+- **disk-256k:** burrow uses about 3% more CPU per request (its rounds
+  59.2-63.0 µs, ATS's 57.3-61.8 µs), serves 6% more requests per second,
   and its p99 is a ninth of ATS's.
-- One round was flagged for other programs' CPU: burrow's hit-1m in round
-  4 (`other-cpu` 2.47), whose CPU per request was still within that
-  scenario's range. Every other round's `other-cpu` was at most 0.11
-  (see below).
+- Other programs used at most 0.1 of a CPU in any round (`other-cpu`).
 
 ## Over TLS
 
@@ -60,51 +57,50 @@ request time.
 connection, as HTTP/1.1's one request). Both proxies serve the same
 self-signed RSA certificate, and both negotiated TLS 1.3 with
 TLS_AES_256_GCM_SHA384. The machine above has no kTLS (the `tls` module
-is not loaded), so OpenSSL encrypts everything for both. burrow is
-cafede4, which sends each TLS record straight to the socket and fits an
-HTTP/2 DATA frame and its header in one record; ATS is the build above.
+is not loaded), so OpenSSL encrypts everything for both. Both are
+the builds above; burrow gathers TLS records four to a send and sends
+them without the ring (since 3f44a0a).
 `--rounds 7`, medians; every response was a 2xx and none failed.
 
 | Scenario | h1s req/s ATS | h1s req/s burrow | h1s CPU ATS | h1s CPU burrow | h2s req/s ATS | h2s req/s burrow | h2s CPU ATS | h2s CPU burrow |
 |---|---|---|---|---|---|---|---|---|
-| hit-1k | 370k | 715k | 9.8 µs | 4.7 µs | 291k | 558k | 12.8 µs | 6.2 µs |
-| hit-64k | 128k | 156k | 26.0 µs | 20.9 µs | 92.0k | 113k | 37.2 µs | 28.9 µs |
-| hit-1m | 10.8k | 10.9k | 287 µs | 290 µs | 8.1k | 9.1k | 397 µs | 356 µs |
-| hit-many-16k | 250k | 328k | 13.7 µs | 9.8 µs | 184k | 288k | 19.3 µs | 11.5 µs |
-| miss-1k | 22.8k | 39.3k | 13.3 µs | 13.3 µs | 20.7k | 40.4k | 16.0 µs | 14.3 µs |
-| disk-256k | 31.4k | 32.5k | 94.7 µs | 103 µs | 22.6k | 27.7k | 143 µs | 123 µs |
-| heavy-1k | 175k | 411k | 21.7 µs | 8.8 µs | 143k | 325k | 26.9 µs | 11.3 µs |
-| heavyz-1k | 192k | 409k | 19.6 µs | 8.8 µs | 154k | 325k | 24.9 µs | 11.3 µs |
+| hit-1k | 358k | 684k | 10.1 µs | 4.9 µs | 274k | 517k | 13.6 µs | 6.8 µs |
+| hit-64k | 123k | 174k | 27.2 µs | 19.0 µs | 88.6k | 121k | 39.0 µs | 27.2 µs |
+| hit-1m | 10.3k | 14.0k | 301 µs | 228 µs | 7.5k | 9.3k | 427 µs | 339 µs |
+| hit-many-16k | 240k | 391k | 14.3 µs | 9.1 µs | 175k | 329k | 20.5 µs | 11.0 µs |
+| miss-1k | 22.3k | 40.2k | 13.3 µs | 13.7 µs | 20.7k | 39.9k | 16.3 µs | 14.7 µs |
+| disk-256k | 30.7k | 36.0k | 99.1 µs | 94.9 µs | 21.7k | 27.2k | 147 µs | 124 µs |
+| heavy-1k | 168k | 385k | 22.6 µs | 9.3 µs | 135k | 300k | 28.6 µs | 12.3 µs |
+| heavyz-1k | 183k | 385k | 20.7 µs | 9.4 µs | 145k | 302k | 26.5 µs | 12.3 µs |
 
 burrow's CPU per request as a share of ATS's, in the clear and over TLS:
 
 | Scenario | h1 | h1s | h2s |
 |---|---|---|---|
-| hit-1k | 0.42× | 0.48× | 0.48× |
-| hit-64k | 0.61× | 0.80× | 0.78× |
-| hit-1m | 0.88× | 1.01× | 0.90× |
-| hit-many-16k | 0.53× | 0.72× | 0.60× |
-| miss-1k | 1.06× | 1.00× | 0.89× |
-| disk-256k | 1.04× | 1.09× | 0.86× |
-| heavy-1k | 0.39× | 0.41× | 0.42× |
-| heavyz-1k | 0.43× | 0.45× | 0.45× |
+| hit-1k | 0.45× | 0.49× | 0.50× |
+| hit-64k | 0.61× | 0.70× | 0.70× |
+| hit-1m | 0.92× | 0.76× | 0.79× |
+| hit-many-16k | 0.56× | 0.64× | 0.54× |
+| miss-1k | 1.06× | 1.03× | 0.90× |
+| disk-256k | 1.03× | 0.96× | 0.84× |
+| heavy-1k | 0.39× | 0.41× | 0.43× |
+| heavyz-1k | 0.43× | 0.45× | 0.46× |
 
 - **Small objects and rules:** burrow keeps most of its lead: 0.41 to
-  0.48 times ATS's CPU per request on hit-1k and heavy-1k, serving 1.9 to
+  0.50 times ATS's CPU per request on hit-1k and heavy-1k, serving 1.9 to
   2.3 times the requests.
-- **Large objects:** the lead narrows as encrypting the body becomes
-  most of the work. Over HTTP/1.1 hit-1m costs burrow 1.01 times what it
-  costs ATS and disk-256k 1.09 times; over HTTP/2 burrow uses 0.90 and
-  0.86 times, serving 1.13 and 1.23 times the requests. With
-  `.ktls = true` burrow would hand that work to the kernel
-  ([HTTPS](../README.md#https)); not measured here.
-- **p99** is lower for burrow in every scenario but miss-1k (1.01
-  against 0.18 ms over HTTP/1.1, 0.98 against 0.30 ms over HTTP/2).
-- **Other programs:** a GPU job ran on the machine during both runs.
-  It took CPU in round 1 over HTTP/1.1 in 13 of 16 rows (`other-cpu`
-  0.16 to 0.95), and over HTTP/2 in four of burrow's rows in rounds 3 and
-  7 (0.44 to 2.05). Medians over the rounds it left alone differ from
-  these by under 1%.
+- **Large objects:** the lead narrows as encrypting the body becomes most
+  of the work. On hit-64k and hit-1m burrow uses 0.70 to 0.79 times ATS's
+  CPU, on disk-256k 0.96 times over HTTP/1.1 and 0.84 over HTTP/2.
+- **What batching the records did:** cafede4, from before it, run beside
+  this one for 3 rounds, used 1.00 and 0.91 times ATS's CPU on hit-1m,
+  over HTTP/1.1 and HTTP/2, and 1.08 and 0.88 times on disk-256k.
+- **p99** is lower for burrow but in two cases: miss-1k (0.99 against
+  0.19 ms over HTTP/1.1, 1.00 against 0.43 ms over HTTP/2), and hit-1m
+  over HTTP/2, 5.7 against 4.4 ms, where cafede4 had 3.9: the likely
+  price of the batches, as a connection now sends more before the others
+  get their turn.
+- Other programs used at most 0.18 of a CPU in any round.
 
 ## Rules: heavy-1k
 
@@ -123,13 +119,13 @@ What the rules cost is the scenario's CPU per request less hit-1k's:
 
 | Proxy | hit-1k | with the rules | The rules |
 |---|---|---|---|
-| ATS, header_rewrite (heavy-1k) | 6.6 µs | 18.5 µs | 11.9 µs |
-| ATS, zig_dsl (heavyz-1k) | 6.6 µs | 16.4 µs | 9.8 µs |
-| burrow (heavy-1k) | 2.8 µs | 7.2 µs | 4.4 µs |
+| ATS, header_rewrite (heavy-1k) | 6.9 µs | 19.3 µs | 12.4 µs |
+| ATS, zig_dsl (heavyz-1k) | 6.9 µs | 17.2 µs | 10.3 µs |
+| burrow (heavy-1k) | 3.1 µs | 7.5 µs | 4.4 µs |
 
-The same rules cost burrow 2.7 times less than header_rewrite and 2.2
+The same rules cost burrow 2.8 times less than header_rewrite and 2.3
 times less than zig_dsl. zig_dsl runs them as burrow does, from the same
-kind of plan, and costs ATS 2.1 µs less than header_rewrite, yet still 2.2
+kind of plan, and costs ATS 2.1 µs less than header_rewrite, yet still 2.3
 times burrow: in ATS most of the rules' cost is its plugin API and header
 calls, not the engine. With `oneOf`, each set membership reads its header
 once rather than once per string; that took 0.6 µs off burrow's rules
@@ -220,6 +216,18 @@ Keep `--work` on tmpfs (the default is under `$TMPDIR` or `/tmp`). With it
 on an NVMe disk, ATS's disk-256k served 6.1k requests a second rather than
 49k, at a p50 of 5.2 ms, and `other-cpu` read 1 to 3.5 CPUs in every round
 of every scenario, for both proxies.
+
+On the Ryzen AI Max+ 395 above, two things to allow for:
+
+- **hit-1m** moves by a tenth either way between rounds. A 3-round run of
+  an older burrow (cafede4) once came out 11% below a 7-round one of
+  a8f9e28, 101 against 114 µs. Taking turns for 10 rounds each, the two
+  were level: 111 µs (101-121) and 110 µs (102-116). Take turns, and more
+  than 3 rounds, before believing a difference of 10% here.
+- **A language model server on the GPU**, with a CPU of its own, raised the
+  CPU per request of both proxies by 6-44%, which `other-cpu` cannot
+  correct for. Their ratios moved less, but moved: miss-1k in the clear
+  from 1.06× to 1.27×. Wait for `gpu_busy_percent` to be 0.
 
 The rest of this section was measured on an AMD Ryzen 7 5700X (8 cores,
 16 threads), where earlier results were taken.
@@ -397,9 +405,9 @@ the machine above, burrow at ccbc047, medians.
   between requests); they are mostly waiting for a CPU.
 - The same case first and last in each round differs by 0.04 µs. Another
   program kept one of the 32 CPUs busy throughout.
-- **Compare within this table only.** hit-1k above, the same request,
-  was 2.8 µs. The machine was slower this time, not burrow: that day the
-  burrow of that table (2e8a3e5) took 3.6-4.3 µs for it, and ccbc047
+- **Compare within this table only.** hit-1k, the same request, took
+  2.8 µs on 17 December (2e8a3e5). The machine was slower this time, not
+  burrow: that day 2e8a3e5 took 3.6-4.3 µs for it, and ccbc047
   3.4-4.1 µs, in turns, six rounds each.
 
 ## Revalidation rules
