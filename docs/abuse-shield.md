@@ -1,7 +1,8 @@
 # Abuse shield and TLS fingerprints
 
 Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
-NOTICE). The fingerprints are built (step 1); the shield is a plan.
+NOTICE). The fingerprints (step 1) and the shield's tables (step 2) are built; the
+rest of the shield is a plan.
 
 - **abuse_shield** (plugins/experimental/abuse_shield): limits each client
   address's rate of requests, connections and HTTP/2 errors, and logs,
@@ -67,18 +68,34 @@ Where each is decided:
 | a blocked address; connection rate | at accept, before TLS |
 | fingerprints | on the ClientHello, before burrow answers it |
 | request rate | when a request's head is read, before the cache |
-| HTTP/2 errors | as each is sent or received (ATS counts at the stream's or connection's end), so a flood of resets ends while it runs |
+| HTTP/2 errors | as each is received, or sent for a fault of the client's (ATS counts at the stream's or connection's end), so a flood of resets ends while it runs |
+
+Of the errors burrow sends, only those for a client's fault count.
+ATS counts all but NO_ERROR; but burrow also resets streams for reasons of
+its own (REFUSED_STREAM while shutting down, INTERNAL_ERROR when a parent
+fails, CANCEL on its own timeout), and a restart or a failing parent must
+not get good clients blocked.
+
+A rule with `.ja3` or `.ja4` has them computed, whatever
+`.tls_fingerprints` says.
 
 **Memory is bounded.** Each of the three counts has a table of `slots`
 addresses. When it is full, a new address contests an old one's slot:
 losing weakens the holder, so the busiest stay (the "Udi" table; the ATS
 docs cite US patent 7,533,414 and note that it has expired). An address in
-debt is never put out. Blocks have a table of their own, and none is put
-out before its time.
+debt is never put out; one whose buckets are all full gives way at once,
+since an address never seen has full buckets too. Blocks have a table of
+their own, and none is put out before its time. A reload that changes the
+rules makes new tables, which take over the balances by rule name; one that
+changes `ipv6_prefix` starts them empty. A file has at most 64 rules.
 
 **Cost on a hit.** Every request looks its address up. ATS has one lock a
-table; burrow would split each by address, so that threads seldom meet.
-Without a shield file, one null check. Measured before it is done (step 5).
+table; burrow splits each by address into 64, so that threads seldom meet.
+Counting an event takes about 70 ns, 160 to 190 with 8 threads doing
+nothing else, and 0.9 µs with every slot in debt under a flood of new
+addresses (a new address looks at 64 slots at most; with ATS's 1024, and
+16 shards, it was 13 µs). Without a shield file, one null check. Hits are measured before it
+is done (step 5).
 
 ## Things to know
 
@@ -105,8 +122,7 @@ Without a shield file, one null check. Measured before it is done (step 5).
    ones; the config key, the access log, rules files and plugins. Done:
    tools/check-fingerprints.sh.
 2. **The tables**: buckets, contests, debt, blocks; unit tests with a
-   given clock. src/udi.zig, the memory cache's admission filter, is such
-   a table already, split into shards: start from it.
+   given clock. Done: src/shield_table.zig.
 3. **The shield**: the file (ZON and JSON), the four places above, reload.
 4. **Seeing it**: counts in the stats; on the management port, the blocked
    addresses, and a way to unblock one or clear all.
