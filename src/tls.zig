@@ -69,6 +69,10 @@ extern fn SSL_get_version(ssl: *const SSL) [*:0]const u8;
 const AlpnSelect = fn (ssl: *SSL, out: *[*]const u8, outlen: *u8, in: [*]const u8, inlen: c_uint, arg: ?*anyopaque) callconv(.c) c_int;
 extern fn SSL_CTX_set_alpn_select_cb(ctx: *SSL_CTX, cb: *const AlpnSelect, arg: ?*anyopaque) void;
 const MsgCallback = fn (write_p: c_int, version: c_int, content_type: c_int, buf: ?*const anyopaque, len: usize, ssl: *SSL, arg: ?*anyopaque) callconv(.c) void;
+const HelloCallback = fn (ssl: *SSL, alert: *c_int, arg: ?*anyopaque) callconv(.c) c_int;
+extern fn SSL_CTX_set_client_hello_cb(ctx: *SSL_CTX, cb: ?*const HelloCallback, arg: ?*anyopaque) void;
+extern fn SSL_set_ex_data(ssl: *SSL, idx: c_int, data: ?*anyopaque) c_int;
+extern fn SSL_get_ex_data(ssl: *const SSL, idx: c_int) ?*anyopaque;
 extern fn SSL_set_msg_callback(ssl: *SSL, cb: ?*const MsgCallback) void;
 extern fn SSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
 extern fn SSL_set_alpn_protos(ssl: *SSL, protos: [*]const u8, len: c_uint) c_int;
@@ -100,6 +104,9 @@ extern fn BIO_clear_flags(b: *BIO, flags: c_int) void;
 const SSL_CTRL_SET_MSG_CALLBACK_ARG = 16;
 const SSL3_RT_HANDSHAKE = 22;
 const SSL3_MT_CLIENT_HELLO = 1;
+const SSL_CLIENT_HELLO_SUCCESS = 1;
+const SSL_CLIENT_HELLO_ERROR = 0;
+const SSL_AD_HANDSHAKE_FAILURE = 40;
 const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB = 53;
 const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG = 54;
 const SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
@@ -296,6 +303,7 @@ pub const Certs = struct {
         // On every context: the servername callback may switch to
         // another before ALPN is chosen.
         SSL_CTX_set_alpn_select_cb(ctx, alpnSelect, @constCast(c));
+        SSL_CTX_set_client_hello_cb(ctx, Conn.onHello, null);
         // The chain, so intermediates are sent too.
         if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
             diag.setSsl("certificate '{s}'", .{p.cert_file});
@@ -424,6 +432,9 @@ pub const Conn = struct {
     /// handshake has read it.
     fingerprints: fingerprint.Fingerprints = .{},
     wanted: fingerprint.Wanted = .empty,
+    /// Asked once they are known, before the ClientHello is answered: the
+    /// handshake may be refused.
+    judge: ?Judge = null,
     /// Plaintext, for HTTP.
     reader: Io.Reader,
     writer: Io.Writer,
@@ -436,6 +447,25 @@ pub const Conn = struct {
     reading: bool = false,
     /// `SSL_read` wants more ciphertext than `in` holds (shared only).
     want_more: bool = false,
+
+    pub const Judge = struct {
+        context: *anyopaque,
+        refuses: *const fn (context: *anyopaque, fps: *const fingerprint.Fingerprints) bool,
+    };
+
+    /// OpenSSL's ClientHello callback, called when `onMessage` has seen it
+    /// and before anything is chosen from it. Refused: a
+    /// handshake_failure alert (RFC 8446 §6.2).
+    fn onHello(ssl: *SSL, alert: *c_int, arg: ?*anyopaque) callconv(.c) c_int {
+        _ = arg;
+        const c: *Conn = @ptrCast(@alignCast(SSL_get_ex_data(ssl, 0) orelse return SSL_CLIENT_HELLO_SUCCESS));
+        const j = c.judge orelse return SSL_CLIENT_HELLO_SUCCESS;
+        // Once: not for a second one, after a HelloRetryRequest.
+        c.judge = null;
+        if (!j.refuses(j.context, &c.fingerprints)) return SSL_CLIENT_HELLO_SUCCESS;
+        alert.* = SSL_AD_HANDSHAKE_FAILURE;
+        return SSL_CLIENT_HELLO_ERROR;
+    }
 
     /// Starts a connection with `certs`' default certificate. `rbuf` and
     /// `wbuf` buffer the plaintext.
@@ -561,6 +591,7 @@ pub const Conn = struct {
             _ = SSL_ctrl(c.ssl, SSL_CTRL_SET_MSG_CALLBACK_ARG, 0, c);
             SSL_set_msg_callback(c.ssl, onMessage);
         }
+        if (c.judge != null and SSL_set_ex_data(c.ssl, 0, c) != 1) c.judge = null;
         if (SSL_accept(c.ssl) != 1) {
             ERR_clear_error();
             c.failed = true;
@@ -1282,6 +1313,23 @@ test "ALPN: the first protocol of ours the client offers" {
 
 const AlpnResult = struct { ok: bool = false, protocol: Protocol = .h2, fingerprints: fingerprint.Fingerprints = .{} };
 
+/// Refuses every ClientHello, or none; keeps the fingerprints it was asked
+/// about.
+const TestJudge = struct {
+    refuse: bool,
+    asked: u32 = 0,
+    seen: fingerprint.Fingerprints = .{},
+
+    fn refuses(context: *anyopaque, fps: *const fingerprint.Fingerprints) bool {
+        const j: *TestJudge = @ptrCast(@alignCast(context));
+        j.asked += 1;
+        j.seen = fps.*;
+        return j.refuse;
+    }
+};
+/// The server's in `testAlpnServe`.
+var test_judge: ?*TestJudge = null;
+
 fn testAlpnServe(io: Io, listener: *Io.net.Server, certs: *const Certs, result: *AlpnResult) !void {
     const s = try listener.accept(io);
     defer s.close(io);
@@ -1292,6 +1340,7 @@ fn testAlpnServe(io: Io, listener: *Io.net.Server, certs: *const Certs, result: 
     var c: Conn = undefined;
     try c.init(certs, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
+    if (test_judge) |j| c.judge = .{ .context = j, .refuses = TestJudge.refuses };
     c.handshake() catch return;
     result.* = .{ .ok = true, .protocol = c.protocol(), .fingerprints = c.fingerprints };
 }
@@ -1361,6 +1410,28 @@ test "fingerprints in the handshake: those asked for, of the hello as sent" {
     const r, const told = try testAlpn(plain, ca, "localhost", "\x08http/1.1");
     defer if (told) |x| std.testing.allocator.free(x);
     try std.testing.expect(r.ok and r.fingerprints.ja3 == null and r.fingerprints.ja4 == null);
+}
+
+test "a ClientHello may be refused, by its fingerprints" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .fingerprints = .full }, &diag);
+    defer certs.deinit();
+    defer test_judge = null;
+    // The default certificate, and a named one.
+    for ([_][]const u8{ t.default.cert_file, t.named.cert_file }, [_][]const u8{ "localhost", "named.test" }) |ca, name| for ([_]bool{ true, false }) |refuse| {
+        var j: TestJudge = .{ .refuse = refuse };
+        test_judge = &j;
+        const r, const told = try testAlpn(certs, ca, name, null);
+        defer if (told) |x| std.testing.allocator.free(x);
+        try std.testing.expectEqual(!refuse, r.ok);
+        try std.testing.expectEqual(1, j.asked);
+        try std.testing.expectStringStartsWith(j.seen.text(.ja4).?, "t13d");
+        try std.testing.expect(j.seen.ja3 != null);
+    };
 }
 
 test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {

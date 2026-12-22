@@ -98,6 +98,7 @@ const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
 const tls_fingerprint = @import("tls_fingerprint.zig");
+const shield = @import("shield.zig");
 const stats = @import("stats.zig");
 const Live = @import("live.zig").Live;
 const rules_host = @import("rules_host.zig");
@@ -370,6 +371,13 @@ pub const Handler = struct {
         fingerprints: tls_fingerprint.Fingerprints = .{},
         /// Shutting down: every response on it closes it.
         draining: *const std.atomic.Value(bool) = &never,
+        /// Its socket, for `cut`.
+        socket: ?Io.net.Stream = null,
+
+        /// Ends the connection now, both ways: what waits on it fails.
+        pub fn cut(c: *const Client, io: Io) void {
+            if (c.socket) |s| s.shutdown(io, .both) catch {};
+        }
 
         pub const never: std.atomic.Value(bool) = .init(false);
     };
@@ -384,11 +392,33 @@ pub const Handler = struct {
     /// Makes `new` current, taking over the caller's reference to it.
     /// Requests already running keep the old one until they end.
     pub fn swap(h: *Handler, new: *Live) void {
+        // Reloads come one at a time: the current one stays so meanwhile.
+        if (new.shield) |*s| if (h.live.shield) |*old| s.takeOver(old);
         h.live_mutex.lockUncancelable(h.io);
         const old = h.live;
         h.live = new;
         h.live_mutex.unlock(h.io);
         old.release();
+    }
+
+    /// Whether the abuse shield refuses a connection from `address`, just
+    /// accepted.
+    pub fn refuses(h: *Handler, address: Io.net.IpAddress) bool {
+        const g = h.acquire();
+        defer g.release();
+        return if (g.shield) |*s| s.connection(.fromAddress(address)) == .close else false;
+    }
+
+    /// An HTTP/2 error that is the fault of the client `c` (`h2.Conn`):
+    /// returns whether its connection was ended for it.
+    pub fn h2Fault(context: *anyopaque, c: *const Client) bool {
+        const h: *Handler = @ptrCast(@alignCast(context));
+        const g = h.acquire();
+        defer g.release();
+        const s = if (g.shield) |*x| x else return false;
+        if (s.h2Error(c.ip) != .close) return false;
+        c.cut(h.io);
+        return true;
     }
 
     /// The stats report (what the stats endpoint answers), as JSON.
@@ -471,7 +501,15 @@ pub const Handler = struct {
                 .header_keys = if (g.access_log) |*s| s.header_keys else &.{},
             }, client, arrived_ms, start, bytes, failure);
         }
-        return serveRest(&ctx, h, g, arena, ex, scheme, client_ip, mark, deadline, &failure) catch |err| {
+        // Every request counts, whatever comes of it.
+        const verdict: shield.Verdict = if (g.shield) |*s| s.request(client_ip) else .serve;
+        if (verdict == .close) {
+            // The shield's log says so: no line for each here.
+            ctx.logging = false;
+            client.cut(h.io);
+            return false;
+        }
+        return serveRest(&ctx, h, g, arena, ex, scheme, client_ip, mark, deadline, verdict, &failure) catch |err| {
             failure = err;
             return err;
         };
@@ -479,7 +517,7 @@ pub const Handler = struct {
 
     /// The rest of `serve`, with the request made: its result is what
     /// the access log records as the failure, if any.
-    fn serveRest(r: *Request, h: *Handler, g: *Live, arena: std.mem.Allocator, ex: *Exchange, scheme: []const u8, client_ip: remap.Ip, mark: *dscp.Mark, deadline: *Deadline, failure: *?anyerror) !bool {
+    fn serveRest(r: *Request, h: *Handler, g: *Live, arena: std.mem.Allocator, ex: *Exchange, scheme: []const u8, client_ip: remap.Ip, mark: *dscp.Mark, deadline: *Deadline, verdict: shield.Verdict, failure: *?anyerror) !bool {
         // Copy the request fields: the head's bytes are invalidated once a
         // response starts.
         var fields: std.ArrayList(Field) = .empty;
@@ -548,6 +586,19 @@ pub const Handler = struct {
             null;
         mark.set(if (marked_rule) |rule| rule.dscp else 0);
         mark.setSoMark(if (marked_rule) |rule| rule.mark else 0);
+
+        // Over the shield's limit: RFC 6585 §4, with a Retry-After in
+        // seconds (RFC 9110 §10.2.3). A body still to come is not read, so
+        // HTTP/1.1 can't go on with the connection.
+        if (verdict == .reject) {
+            if (ex.hasBody()) r.keep_alive = false;
+            deadline.arm(.write, g.client_timeouts.write_ms);
+            try r.sendOwn(429, &.{
+                .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                .{ .name = "Retry-After", .value = try std.fmt.allocPrint(arena, "{d}", .{verdict.reject}) },
+            }, "Too Many Requests");
+            return r.keepAlive();
+        }
 
         // The request body, forwarded to the parent: read in chunks, each
         // within the body timeout.

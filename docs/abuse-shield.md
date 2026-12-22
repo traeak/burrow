@@ -1,8 +1,8 @@
 # Abuse shield and TLS fingerprints
 
 Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
-NOTICE). The fingerprints (step 1) and the shield's tables (step 2) are built; the
-rest of the shield is a plan.
+NOTICE). Built, but for its counts in the stats, the management port's part
+and measurements ([Steps](#steps)).
 
 - **abuse_shield** (plugins/experimental/abuse_shield): limits each client
   address's rate of requests, connections and HTTP/2 errors, and logs,
@@ -29,7 +29,8 @@ rest of the shield is a plan.
 - **Off unless asked for**, in burrow.zon:
   `.tls_fingerprints = .{ .ja3, .ja4 }`. They go in the access log
   (`ja3=`, `ja4=`), and to rules files and plugins, which can put them in
-  a header for the parent. A plain HTTP connection has none.
+  a header for the parent. Those a shield rule needs are computed too, and
+  seen in the same places. A plain HTTP connection has none.
 - ATS's `servernames`, `via_header`, modes and separate log file are left
   out: a rules file does the first three, the access log the last.
 
@@ -44,15 +45,44 @@ and blocks are kept.
     .slots = 50000,
     .block_s = 300,
     .log_interval_s = 10,
-    .trusted = .{ "10.0.0.0/8" },
+    .trusted = .{ "10.0.0.0/8", "2001:db8::1" },
     .rules = .{
-        .{ .name = "requests", .max_req_rate = 100, .req_burst = 2.0, .actions = .{ "log", "block", "close" } },
-        .{ .name = "connections", .max_conn_rate = 20, .actions = .{ "log", "close" } },
-        .{ .name = "h2-errors", .max_h2_error_rate = 10, .actions = .{ "log", "block", "close" } },
-        .{ .name = "bad-tls", .ja4 = .{ "t13d1516h2_8daaf6152771_02713d6af862" }, .actions = .{ "log", "close" } },
+        .{ .name = "requests", .max_req_rate = 100, .req_burst = 2, .actions = .{ .log, .reject } },
+        .{ .name = "connections", .max_conn_rate = 20, .actions = .{ .log, .close } },
+        .{ .name = "h2-errors", .max_h2_error_rate = 10, .actions = .{ .log, .block, .close } },
+        .{ .name = "bad-tls", .ja4 = .{"t13d1516h2_8daaf6152771_02713d6af862"}, .actions = .{ .log, .close } },
+        .{ .name = "partner", .max_req_rate = 1000, .addresses = .{"192.0.2.0/24"}, .actions = .{.reject} },
     },
 }
 ```
+
+| key | default | |
+|---|---|---|
+| `slots` | 50000 | addresses counted for each kind of rate, and blocked, at most (to 1000000) |
+| `block_s` | 300 | how long `block` lasts |
+| `log_interval_s` | 10 | `log` writes a line an address no more often; and 100 a second in all |
+| `ipv6_prefix` | 64 | how much of an IPv6 address tells clients apart |
+| `trusted` | none | addresses and ranges never counted nor refused |
+
+Each rule has a `name` of its own, `actions`, and at least one of:
+
+| key | |
+|---|---|
+| `max_req_rate`, `max_conn_rate`, `max_h2_error_rate` | requests, connections and HTTP/2 errors a second |
+| `req_burst`, `conn_burst`, `h2_error_burst` | how many seconds' worth may come at once: 1 unless given, never less |
+| `ja3`, `ja4` | TLS fingerprints: a client with any of them |
+| `addresses` | the addresses and ranges it is for, instead of all. Other rules on the same rate then leave those alone: "partner" above has 1000 requests a second, not 100. |
+
+| action | |
+|---|---|
+| `log` | a line on stderr: `burrow: shield: client=192.0.2.1 actions=log,reject rule=requests` |
+| `reject` | requests get a 429 with Retry-After, the seconds until one would be served. Not with `close`, nor in a rule with fingerprints, which are looked at before there is a request. |
+| `close` | the connection ends, without an answer; at accept or in the TLS handshake, before it began. Such requests are not in the access log. |
+| `block` | connections from the address are refused at accept for `block_s`. Those it has go on, so mostly with `close`. |
+
+A rule is over its rate until the debt is paid, and what is refused counts
+too: a client that keeps asking stays refused; one that waits as told is
+served.
 
 Kept from ATS: rules in order, the first that matches wins; within a rule
 the rates are ANDed, the fingerprints ORed, the two ANDed; a token bucket
@@ -74,7 +104,10 @@ Of the errors burrow sends, only those for a client's fault count.
 ATS counts all but NO_ERROR; but burrow also resets streams for reasons of
 its own (REFUSED_STREAM while shutting down, INTERNAL_ERROR when a parent
 fails, CANCEL on its own timeout), and a restart or a failing parent must
-not get good clients blocked.
+not get good clients blocked. A stream opened past the limit burrow gave, and
+a header list too large (431), count too: they never become requests, and
+would else be free. A stream opened as another ends is not past the limit,
+even if burrow is not done with the one before and refuses it.
 
 A rule with `.ja3` or `.ja4` has them computed, whatever
 `.tls_fingerprints` says.
@@ -87,7 +120,8 @@ debt is never put out; one whose buckets are all full gives way at once,
 since an address never seen has full buckets too. Blocks have a table of
 their own, and none is put out before its time. A reload that changes the
 rules makes new tables, which take over the balances by rule name; one that
-changes `ipv6_prefix` starts them empty. A file has at most 64 rules.
+changes `ipv6_prefix` keeps the IPv4 addresses only. A restart, or a
+reload without `abuse_shield`, forgets everything. A file has at most 64 rules.
 
 **Cost on a hit.** Every request looks its address up. ATS has one lock a
 table; burrow splits each by address into 64, so that threads seldom meet.
@@ -124,8 +158,8 @@ is done (step 5).
 2. **The tables**: buckets, contests, debt, blocks; unit tests with a
    given clock. Done: src/shield_table.zig.
 3. **The shield**: the file (ZON and JSON), the four places above, reload.
+   Done: src/shield.zig, tools/check-shield.sh.
 4. **Seeing it**: counts in the stats; on the management port, the blocked
    addresses, and a way to unblock one or clear all.
-5. **tools/check-shield.sh**, each section with its control, on both
-   backends; then hits measured on strix with the shield off, on, and
+5. Hits measured on strix with the shield off, on, and
    under a flood from many addresses.

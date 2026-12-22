@@ -127,6 +127,8 @@ const none = std.math.maxInt(u32);
 /// The addresses whose events of one kind (requests, connections, HTTP/2
 /// errors) are counted.
 pub const Table = struct {
+    /// A reload that leaves the limits alone shares it.
+    refs: std.atomic.Value(u32) = .init(1),
     gpa: std.mem.Allocator,
     io: Io,
     seed: u64,
@@ -156,8 +158,6 @@ pub const Table = struct {
         score: u32 = 0,
         /// The next slot of its chain.
         next: u32 = none,
-        /// When it was last logged; null for never.
-        logged: ?i64 = null,
     };
 
     const Shard = struct {
@@ -199,10 +199,19 @@ pub const Table = struct {
             s.slots = try gpa.alloc(Slot, per);
             @memset(s.slots, .{});
             s.buckets = try gpa.alloc(Bucket, cast(usize, per) * limits.len);
-            s.heads = try gpa.alloc(u32, try std.math.ceilPowerOfTwo(u32, per));
+            s.heads = try gpa.alloc(u32, std.math.ceilPowerOfTwoAssert(u32, per));
             @memset(s.heads, none);
         }
         return t;
+    }
+
+    pub fn retain(t: *Table) *Table {
+        _ = t.refs.fetchAdd(1, .monotonic);
+        return t;
+    }
+
+    pub fn release(t: *Table) void {
+        if (t.refs.fetchSub(1, .acq_rel) == 1) t.deinit();
     }
 
     pub fn deinit(t: *Table) void {
@@ -285,19 +294,6 @@ pub const Table = struct {
         return 0;
     }
 
-    /// Whether `key` is to be logged now: not within `interval_ms` of the
-    /// last time this said so. An address without a slot is not.
-    pub fn claimLog(t: *Table, key: Key, interval_ms: i64, now: i64) bool {
-        const hash = hashOf(t.seed, key);
-        const s = t.shardOf(hash);
-        s.mutex.lockUncancelable(t.io);
-        defer s.mutex.unlock(t.io);
-        const slot = &s.slots[t.find(s, hash, key) orelse return false];
-        if (slot.logged) |at| if (now - at < interval_ms) return false;
-        slot.logged = now;
-        return true;
-    }
-
     pub const Stats = struct { slots: u64, used: u64, events: u64, untracked: u64, no_candidate: u64, evicted: u64 };
 
     pub fn stats(t: *Table) Stats {
@@ -314,13 +310,15 @@ pub const Table = struct {
     /// Takes over what `from` knows, before anything is counted here: the
     /// balances of rules of the same name, those in debt first if not all
     /// fit; and its counts. `from` may still be in use, by requests that
-    /// started before the reload: what they count after is lost.
-    pub fn takeOver(t: *Table, from: *Table, now: i64) void {
+    /// started before the reload: what they count after is lost. With
+    /// `v4_only`, IPv6 addresses are left out: they were cut to another
+    /// prefix.
+    pub fn takeOver(t: *Table, from: *Table, v4_only: bool, now: i64) void {
         for ([_]bool{ true, false }) |in_debt| for (from.shards) |*fs| {
             fs.mutex.lockUncancelable(from.io);
             defer fs.mutex.unlock(from.io);
             for (fs.slots, 0..) |old, fi| {
-                if (!old.used) continue;
+                if (!old.used or (v4_only and !isV4(old.key))) continue;
                 const theirs = from.bucketsOf(fs, cast(u32, fi));
                 if ((from.overAt(fs, cast(u32, fi), now) != 0) != in_debt) continue;
                 const hash = hashOf(t.seed, old.key);
@@ -333,7 +331,6 @@ pub const Table = struct {
                 t.put(s, i, hash, old.key, now);
                 s.pointer = if (i + 1 == s.slots.len) 0 else i + 1;
                 s.slots[i].score = old.score;
-                s.slots[i].logged = old.logged;
                 for (t.limits, t.bucketsOf(s, i)) |l, *b| for (from.limits, theirs) |fl, fb| {
                     if (!std.mem.eql(u8, l.name, fl.name)) continue;
                     b.balance = @min(Bucket.cap(l), fb.balanceAt(fl, now));
@@ -439,6 +436,7 @@ fn randomSeed(io: Io) u64 {
 /// The addresses blocked, each until a time. When full, no more are
 /// blocked: none is let go before its time.
 pub const Blocks = struct {
+    refs: std.atomic.Value(u32) = .init(1),
     gpa: std.mem.Allocator,
     io: Io,
     seed: u64,
@@ -482,6 +480,15 @@ pub const Blocks = struct {
             try s.map.ensureTotalCapacityContext(gpa, s.max, .{ .seed = b.seed });
         }
         return b;
+    }
+
+    pub fn retain(b: *Blocks) *Blocks {
+        _ = b.refs.fetchAdd(1, .monotonic);
+        return b;
+    }
+
+    pub fn release(b: *Blocks) void {
+        if (b.refs.fetchSub(1, .acq_rel) == 1) b.deinit();
     }
 
     pub fn deinit(b: *Blocks) void {
@@ -573,13 +580,14 @@ pub const Blocks = struct {
     }
 
     /// Blocks what `from` has blocked, as far as there is room; returns how
-    /// many there was none for.
-    pub fn takeOver(b: *Blocks, from: *Blocks, now: i64) usize {
+    /// many there was none for. `v4_only`: as `Table.takeOver`.
+    pub fn takeOver(b: *Blocks, from: *Blocks, v4_only: bool, now: i64) usize {
         var lost: usize = 0;
         for (from.shards) |*s| {
             s.mutex.lockUncancelable(from.io);
             defer s.mutex.unlock(from.io);
             for (s.map.keys(), s.map.values()) |key, until| {
+                if (v4_only and !isV4(key)) continue;
                 if (now < until and !b.block(key, until, now)) lost += 1;
             }
         }
@@ -766,18 +774,6 @@ test "many more addresses than slots: never more than the slots, all found" {
     try testing.expect(used <= 100);
 }
 
-test "logged once an interval, an address" {
-    const t = try tableOf(16, &one(1, 1));
-    defer t.deinit();
-    try testing.expect(!t.claimLog(v4(1), 10_000, 0));
-    _ = t.count(v4(1), 1, 0);
-    _ = t.count(v4(2), 1, 0);
-    try testing.expect(t.claimLog(v4(1), 10_000, 0));
-    try testing.expect(!t.claimLog(v4(1), 10_000, 9_999));
-    try testing.expect(t.claimLog(v4(2), 10_000, 9_999));
-    try testing.expect(t.claimLog(v4(1), 10_000, 10_000));
-}
-
 test "a reload: the same limits keep the table; others take over by name" {
     const old = try tableOf(64, &.{
         .{ .rule = 0, .name = "a", .rate = 1, .burst = 10 },
@@ -786,7 +782,6 @@ test "a reload: the same limits keep the table; others take over by name" {
     defer old.deinit();
     for (0..15) |_| _ = old.count(v4(1), 3, 0);
     for (0..4) |_| _ = old.count(v4(2), 3, 0);
-    try testing.expect(old.claimLog(v4(1), 1000, 0));
     try testing.expect(old.isFor(64, old.limits));
     try testing.expect(!old.isFor(65, old.limits));
     try testing.expect(!old.isFor(64, old.limits[0..1]));
@@ -797,14 +792,13 @@ test "a reload: the same limits keep the table; others take over by name" {
         .{ .rule = 1, .name = "c", .rate = 1, .burst = 1 },
     });
     defer new.deinit();
-    new.takeOver(old, 1000);
+    new.takeOver(old, false, 1000);
     // Five in debt, a second of it paid.
     try testing.expectEqual(ruleBit(0), new.over(v4(1), 1000));
     try testing.expectEqual(5000, new.waitMs(v4(1), 0, 1000));
     // Six of ten left is now five of five.
     for (0..5) |_| try testing.expectEqual(0, new.count(v4(2), ruleBit(0), 1000).over);
     try testing.expectEqual(ruleBit(0), new.count(v4(2), ruleBit(0), 1000).over);
-    try testing.expect(!new.claimLog(v4(1), 10_000, 1000));
     try testing.expectEqual(old.stats().events + 6, new.stats().events);
 }
 
@@ -819,7 +813,7 @@ test "taking over into fewer slots: those in debt come first" {
     for (0..5) |_| _ = old.count(debtor, 1, 0);
     const new = try tableOf(1, &one(1, 2));
     defer new.deinit();
-    new.takeOver(old, 0);
+    new.takeOver(old, false, 0);
     try testing.expectEqual(1, new.stats().used);
     try testing.expectEqual(1, new.over(debtor, 0));
 }
@@ -878,10 +872,10 @@ test "full: no more are blocked, and none let go before its time" {
     const larger: *Blocks = try .init(testing.allocator, testing.io, 64);
     defer larger.deinit();
     try testing.expect(larger.block(v4(3), 600, 100));
-    try testing.expectEqual(0, larger.takeOver(b, 100));
+    try testing.expectEqual(0, larger.takeOver(b, false, 100));
     try testing.expect(larger.blocked(v4(2), 499) and larger.blocked(v4(3), 499));
     // And into a full one: told how many are lost.
-    try testing.expectEqual(1, b.takeOver(larger, 100));
+    try testing.expectEqual(1, b.takeOver(larger, false, 100));
 }
 
 test "running out of memory leaks nothing" {

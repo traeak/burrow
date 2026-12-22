@@ -29,6 +29,7 @@ pub const signals = @import("signals.zig");
 pub const tls = @import("tls.zig");
 pub const tls_fingerprint = @import("tls_fingerprint.zig");
 pub const shield_table = @import("shield_table.zig");
+pub const shield = @import("shield.zig");
 pub const rules_host = @import("rules_host.zig");
 pub const mmdb = @import("mmdb.zig");
 pub const plugin = @import("plugin.zig");

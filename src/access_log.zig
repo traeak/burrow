@@ -164,7 +164,7 @@ fn headerKey(arena: std.mem.Allocator, name: []const u8) error{ InvalidHeaderNam
 }
 
 /// `a` without its port (and an IPv6 one without brackets).
-fn writeAddress(w: *Io.Writer, a: Io.net.IpAddress) Io.Writer.Error!void {
+pub fn writeAddress(w: *Io.Writer, a: Io.net.IpAddress) Io.Writer.Error!void {
     switch (a) {
         .ip4 => |v4| try w.print("{d}.{d}.{d}.{d}", .{ v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3] }),
         .ip6 => |v6| {

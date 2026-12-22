@@ -8,6 +8,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const Handler = @import("handler.zig").Handler;
+const Live = @import("live.zig").Live;
 const Exchange = @import("exchange.zig").Exchange;
 const Counted = @import("counted.zig").Counted;
 const dscp = @import("dscp.zig");
@@ -247,6 +248,12 @@ pub const Server = struct {
                 stream.close(io);
                 return;
             }
+            // The abuse shield: before a task, a buffer or TLS is spent
+            // on it.
+            if (s.handler.refuses(stream.socket.address)) {
+                stream.close(io);
+                continue;
+            }
             _ = s.active.fetchAdd(1, .acq_rel);
             const gen = s.gen.?;
             _ = gen.active.fetchAdd(1, .acq_rel);
@@ -331,6 +338,11 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         conn.init(certs, &raw_in.interface, &raw_out.interface, read_buffer, tls_buffers[tls_buffer_len + tls_out_len ..]) catch return;
         conn.sock = &raw_out;
         secured = true;
+        var judge: HelloJudge = .{ .g = g, .ip = client_ip };
+        if (g.shield) |*sh| if (sh.printed != 0) {
+            conn.judge = .{ .context = &judge, .refuses = HelloJudge.refuses };
+        };
+        defer conn.judge = null;
         conn.handshake() catch {
             clean = false;
             return;
@@ -355,6 +367,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         .session_id = h.next_session_id.fetchAdd(1, .monotonic),
         .draining = draining,
         .fingerprints = if (secured) conn.fingerprints else .{},
+        .socket = stream,
     };
 
     const http2 = if (secured) conn.protocol() == .h2 else plain: {
@@ -378,6 +391,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
             .timeouts = t,
             .first_by = first_head_by,
             .max_concurrent_streams = max_streams,
+            .fault = .{ .context = h, .call = Handler.h2Fault },
         }) catch return;
         defer c.deinit();
         c.run();
@@ -430,6 +444,17 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         if (!keep_alive) return;
     }
 }
+
+/// Puts a ClientHello to the abuse shield (`tls.Conn.judge`).
+const HelloJudge = struct {
+    g: *Live,
+    ip: remap.Ip,
+
+    fn refuses(context: *anyopaque, fps: *const tls.fingerprint.Fingerprints) bool {
+        const j: *HelloJudge = @ptrCast(@alignCast(context));
+        return j.g.shield.?.hello(j.ip, fps) == .close;
+    }
+};
 
 fn serveErased(context: *anyopaque, arena: std.mem.Allocator, ex: *Exchange, client: *const Handler.Client, deadline: *Deadline) anyerror!bool {
     const h: *Handler = @ptrCast(@alignCast(context));

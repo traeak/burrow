@@ -86,6 +86,10 @@ pub const Config = struct {
     /// Send `Connection: close` with every response (to drain a cache).
     connection_close: bool = false,
 
+    /// Limits on each client address (docs/abuse-shield.md): the shield's
+    /// file, ZON or JSON. Empty for none.
+    abuse_shield: []const u8 = "",
+
     /// One logfmt line per request (see README.md); burrow's own messages
     /// go to stderr.
     access_log: access_log.Options = .{},
@@ -380,6 +384,16 @@ test "tls_fingerprints, in ZON and in JSON; none unless given, and no others" {
     try std.testing.expectEqualSlices(@TypeOf(zon.tls_fingerprints[0]), zon.tls_fingerprints, json.tls_fingerprints);
     try std.testing.expectEqual(0, (try parseAs(Config, .zon, a, ".{}", &d)).tls_fingerprints.len);
     try std.testing.expectError(error.InvalidConfig, parseAs(Config, .zon, a, ".{ .tls_fingerprints = .{.ja4h} }", &d));
+}
+
+test "abuse_shield, in ZON and in JSON; none unless given" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{};
+    try std.testing.expectEqualStrings("s.zon", (try parseAs(Config, .zon, a, ".{ .abuse_shield = \"s.zon\" }", &d)).abuse_shield);
+    try std.testing.expectEqualStrings("s.json", (try parseAs(Config, .json, a, "{ \"abuse_shield\": \"s.json\" }", &d)).abuse_shield);
+    try std.testing.expectEqualStrings("", (try parseAs(Config, .zon, a, ".{}", &d)).abuse_shield);
 }
 
 test "several disk tiers: .disks, or .disk as one; not both" {

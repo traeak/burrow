@@ -1,0 +1,233 @@
+#!/bin/sh
+# End-to-end check of the abuse shield (docs/abuse-shield.md): requests over
+# a rate answered 429 with Retry-After, or their connection closed; an
+# address blocked, for its time; too many connections; HTTP/2 errors, while
+# a flood runs, but not those burrow makes; clients refused by fingerprint;
+# trusted addresses; reloads, which keep what is counted. Clients come from
+# several loopback addresses. Each section has its control.
+#
+# usage: tools/check-shield.sh   (after zig build; needs python3 with hpack,
+# curl and openssl. BURROW=path picks another binary; BURROW_IO the
+# backend.)
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+burrow=$here/../zig-out/bin/burrow
+[ -z "$(printenv BURROW || true)" ] || burrow=$(printenv BURROW)
+tmp=$(mktemp -d)
+port=18990
+sport=18991
+oport=18992
+problems=0
+bpid=
+opid=
+cleanup() {
+    [ -z "$bpid" ] || kill "$bpid" 2>/dev/null || true
+    [ -z "$opid" ] || kill "$opid" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+ok() { echo "ok: $*"; }
+problem() {
+    echo "PROBLEM: $*"
+    problems=$((problems + 1))
+}
+is() { # GOT WANT WHAT
+    if [ "$1" = "$2" ]; then ok "$3"; else problem "$3: '$1', want '$2'"; fi
+}
+
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -days 2 -subj "/CN=s.test" \
+    -addext "subjectAltName=DNS:s.test" 2>/dev/null
+
+cat > "$tmp/origin.py" <<'PY'
+import http.server, sys, time
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/slow": time.sleep(3)
+        self.send_response(200)
+        self.send_header("Cache-Control", "no-store")
+        # Larger than burrow fetches whole before it answers.
+        self.send_header("Content-Length", "60000000" if self.path == "/cut" else "2")
+        self.end_headers()
+        self.wfile.write(b"ok" * 100000 if self.path == "/cut" else b"ok")
+        if self.path == "/cut": self.close_connection = True
+class S(http.server.ThreadingHTTPServer):
+    request_queue_size = 512
+S(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+python3 -I "$tmp/origin.py" $oport 2> "$tmp/origin.log" &
+opid=$!
+
+cat > "$tmp/remap.zon" <<EOF
+.{
+    .parent_selection = .consistent_hash,
+    .retry_num = 0,
+    .timeout_ms = 10000,
+    .retry_codes = .{},
+    .rules = .{
+        .{ .name = "p", .from = "http://s.test:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "s", .from = "https://s.test:$sport", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+    },
+}
+EOF
+config() { # SHIELD-FILE, or nothing
+    cat > "$tmp/burrow.zon" <<EOF
+.{ .port = $port, .https_port = $sport, .management_port = 0, .http2 = true, .remap_rules_file = "$tmp/remap.zon",
+   .cert_file = "$tmp/cert.pem", .key_file = "$tmp/key.pem", .access_log = .{ .path = "$tmp/access.log" }, .abuse_shield = "$1", $extra }
+EOF
+}
+extra=
+start() {
+    : > "$tmp/log"
+    "$burrow" -cfg "$tmp/burrow.zon" 2>> "$tmp/log" &
+    bpid=$!
+    i=0
+    until curl -s -o /dev/null --interface 127.0.0.99 "http://127.0.0.1:$port/"; do
+        i=$((i + 1))
+        if [ 50 -lt $i ]; then cat "$tmp/log"; echo "burrow did not start"; exit 1; fi
+        sleep 0.1
+    done
+}
+stop() {
+    kill "$bpid"
+    wait "$bpid" 2>/dev/null || true
+    bpid=
+}
+restart() { # SHIELD-FILE
+    [ -z "$bpid" ] || stop
+    config "$1"
+    start
+}
+reload() {
+    n=$(grep -c "reload" "$tmp/log" || true)
+    kill -HUP "$bpid"
+    i=0
+    while [ "$(grep -c "reload" "$tmp/log" || true)" = "$n" ] && [ $i -lt 50 ]; do i=$((i + 1)); sleep 0.1; done
+}
+# codes ADDRESS N [CURL ARGS]: the statuses of N requests on one connection.
+codes() {
+    from=$1 n=$2
+    shift 2
+    urls=
+    while [ 0 -lt "$n" ]; do urls="$urls -o /dev/null http://s.test:$port/ok"; n=$((n - 1)); done
+    # shellcheck disable=SC2086
+    curl -s -m 10 --interface "$from" --resolve "s.test:$port:127.0.0.1" -w '%{http_code} ' "$@" $urls || true
+}
+one() { codes "$@" | tr -d ' '; }
+h2() { python3 "$here/shield-h2.py" $port "$1" s.test "$2" "$3" 2>&1 | tr '\n' ' '; }
+
+# --- requests over a rate, rejected ---
+
+cat > "$tmp/reject.zon" <<'EOF'
+.{ .rules = .{ .{ .name = "requests", .max_req_rate = 1, .req_burst = 3, .actions = .{ .log, .reject } } } }
+EOF
+restart "$tmp/reject.zon"
+is "$(codes 127.0.0.2 5)" "200 200 200 429 429 " "three at once are served, then 429"
+is "$(codes 127.0.0.2 1 -D "$tmp/head")" "429 " "on a new connection too"
+case "$(tr -d '\r' < "$tmp/head" | grep -i '^retry-after')" in "Retry-After: "[34]) ok "Retry-After: the time until one would be served" ;; *) problem "Retry-After: $(cat "$tmp/head")" ;; esac
+is "$(one 127.0.0.3 1)" 200 "control: another address is served"
+is "$(codes 127.0.0.4 5 --http2-prior-knowledge)" "200 200 200 429 429 " "over HTTP/2 the same"
+sleep 4.2
+is "$(one 127.0.0.2 1)" 200 "served again after that time"
+is "$(grep -c "shield: client=127.0.0.2 actions=log,reject rule=requests" "$tmp/log")" 1 "logged once"
+restart ""
+is "$(codes 127.0.0.2 5)" "200 200 200 200 200 " "control: without a shield, all are served"
+
+# --- closed, and blocked for a time ---
+
+cat > "$tmp/block.json" <<'EOF'
+{ "block_s": 3, "trusted": ["127.0.0.99", "127.0.0.64/26"], "rules": [
+    { "name": "requests", "max_req_rate": 1, "req_burst": 3, "actions": ["block", "close"] } ] }
+EOF
+restart "$tmp/block.json"
+is "$(codes 127.0.0.2 4 --retry 0)" "200 200 200 000 " "the fourth: closed, with no answer"
+is "$(one 127.0.0.2 1)" 000 "then blocked"
+out=$(curl -s -m 5 --interface 127.0.0.2 --cacert "$tmp/cert.pem" --resolve "s.test:$sport:127.0.0.1" -w '%{http_code}' "https://s.test:$sport/ok" || true)
+is "$out" 000 "over HTTPS too"
+is "$(one 127.0.0.3 1)" 200 "control: another address is not"
+is "$(h2 127.0.0.8 leaving 60 | cut -d' ' -f1)$(one 127.0.0.8 1)" closed000 "requests after the client's own GOAWAY count as any"
+is "$(codes 127.0.0.65 6)" "200 200 200 200 200 200 " "nor a trusted one, whatever it asks"
+sleep 3.2
+is "$(one 127.0.0.2 1)" 200 "served again after block_s"
+
+# --- reloads ---
+
+restart "$tmp/block.json"
+codes 127.0.0.2 4 > /dev/null
+cat > "$tmp/more.zon" <<'EOF'
+.{ .block_s = 30, .slots = 1000, .trusted = .{"127.0.0.99"}, .rules = .{
+    .{ .name = "other", .max_conn_rate = 100, .actions = .{.log} },
+    .{ .name = "requests", .max_req_rate = 1, .req_burst = 3, .actions = .{ .block, .close } },
+} }
+EOF
+codes 127.0.0.5 2 > /dev/null
+config "$tmp/more.zon"
+reload
+is "$(one 127.0.0.2 1)" 000 "a reload with other rules keeps the block"
+is "$(codes 127.0.0.5 1)$(one 127.0.0.5 1)" "200 000" "and what was counted"
+is "$(codes 127.0.0.6 3)" "200 200 200 " "control: one not seen before starts afresh"
+echo ".{ .rule = .{} }" > "$tmp/wrong.zon"
+config "$tmp/wrong.zon"
+reload
+if grep -q "abuse_shield '$tmp/wrong.zon': 1:" "$tmp/log"; then ok "a wrong file is refused, with where"; else problem "a wrong file: $(tail -2 "$tmp/log")"; fi
+is "$(one 127.0.0.5 1)" 000 "and the shield that runs stays"
+config ""
+reload
+is "$(one 127.0.0.5 1)" 200 "control: reloaded without a shield, served"
+
+# --- connections ---
+
+cat > "$tmp/conn.zon" <<'EOF'
+.{ .trusted = .{"127.0.0.99"}, .rules = .{ .{ .name = "connections", .max_conn_rate = 1, .conn_burst = 3, .actions = .{.close} } } }
+EOF
+restart "$tmp/conn.zon"
+r=
+for _ in 1 2 3 4 5 6 7 8; do r=$r$(one 127.0.0.2 1); done
+case "$r" in 200200200*000*) ok "past three at once, connections are refused" ;; *) problem "eight connections at once: $r" ;; esac
+is "$(codes 127.0.0.3 6)" "200 200 200 200 200 200 " "control: one connection may ask as often as it likes"
+
+# --- HTTP/2 errors ---
+
+cat > "$tmp/h2.zon" <<'EOF'
+.{ .trusted = .{"127.0.0.99"}, .rules = .{ .{ .name = "h2", .max_h2_error_rate = 5, .h2_error_burst = 4, .actions = .{ .block, .close } } } }
+EOF
+flooded() { # ADDRESS WHAT N WHAT-IT-IS
+    r=$(h2 "$1" "$2" "$3")
+    case "$r" in closed*) ok "$4: the connection is closed" ;; *) problem "$4: '$r'" ;; esac
+    is "$(one "$1" 1)" 000 "$4: and the address blocked"
+}
+restart "$tmp/h2.zon"
+flooded 127.0.0.2 reset 60 "a flood of resets"
+flooded 127.0.0.3 bad 60 "malformed requests"
+flooded 127.0.0.4 many 160 "streams past the limit"
+flooded 127.0.0.5 big 40 "header lists too large"
+is "$(h2 127.0.0.6 reset 10)" "open 0 " "control: ten resets are within the burst"
+is "$(h2 127.0.0.7 cut 40)" "open 40 " "a parent that fails is not the client's fault: 40 streams reset, still served"
+is "$(one 127.0.0.7 1)" 200 "nor is that address blocked"
+extra='.http2_max_concurrent_streams = 8'
+restart "$tmp/h2.zon"
+is "$(h2 127.0.0.9 full 2000 | cut -d' ' -f1)$(one 127.0.0.9 1)" open200 "as many streams as allowed, each replaced as it ends: no fault"
+extra=
+restart ""
+is "$(h2 127.0.0.2 reset 60 | cut -d' ' -f1)" open "control: without a shield the flood goes on"
+
+# --- fingerprints ---
+
+client() { python3 -I "$here/fingerprint-client.py" "$tmp/cert.pem" $sport s.test /ok "$@" 2>&1; }
+ja4=$(client | sed -n 1p | cut -d' ' -f2)
+case "$ja4" in t13d*_*_*) ;; *) problem "no fingerprint: '$ja4'" ;; esac
+cat > "$tmp/ja4.zon" <<EOF
+.{ .rules = .{ .{ .name = "tls", .ja4 = .{"$ja4"}, .actions = .{ .log, .close } } } }
+EOF
+config "$tmp/ja4.zon"
+reload
+case "$(client | tail -1)" in *HANDSHAKE_FAILURE* | *handshake\ failure*) ok "refused by JA4, in the handshake" ;; *) problem "by JA4: $(client | tail -1)" ;; esac
+is "$(client tls1.2 | tail -1)" ok "control: another client from the same address is served"
+is "$(client split | tail -1 | grep -ci 'handshake.failure')" 1 "refused with its hello in several records"
+if grep -q "shield: client=127.0.0.1 actions=log,close ja4=$ja4 rule=tls" "$tmp/log"; then ok "logged with the fingerprint"; else problem "not logged: $(tail -2 "$tmp/log")"; fi
+
+if [ "$problems" -eq 0 ]; then echo "check-shield: all passed"; else echo "check-shield: $problems problem(s)"; exit 1; fi

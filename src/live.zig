@@ -24,6 +24,7 @@ const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
 const compress = @import("plugins/compress/compress.zig");
 const access_log = @import("access_log.zig");
+const shield = @import("shield.zig");
 
 pub const Live = struct {
     gpa: std.mem.Allocator,
@@ -73,6 +74,9 @@ pub const Live = struct {
     /// every reload, which takes up a rotated file, and closed when the
     /// last request using this version ends.
     access_log: ?access_log.Sink,
+    /// Limits on each client address; null for none. `Handler.swap` has a
+    /// new one take over what the old one remembers.
+    shield: ?shield.Shield,
 
     pub const Error = error{ InvalidConfig, InvalidRules, InvalidPlugin, UnknownCache, InvalidCertificate };
 
@@ -215,7 +219,23 @@ pub const Live = struct {
         errdefer plugins.unload(gpa);
         const rule_sets = try loadRuleSets(gpa, arena, io, &rules, &counters.rules, &files, &plugins, cfg.max_object_bytes, diag);
 
-        const certs = try loadCerts(gpa, arena, &cfg, rules.rules, diag);
+        var limits: ?shield.Shield = null;
+        if (cfg.abuse_shield.len != 0) {
+            var shield_why: []const u8 = "";
+            limits = shield.Shield.load(gpa, arena, io, cfg.abuse_shield, &counters.shield, &shield_why) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidShield => {
+                    diag.set("abuse_shield '{s}': {s}", .{ cfg.abuse_shield, shield_why });
+                    return error.InvalidConfig;
+                },
+            };
+        }
+        errdefer if (limits) |*s| s.deinit();
+
+        // What the shield's rules need is computed too.
+        var fingerprints: tls.fingerprint.Wanted = .initMany(cfg.tls_fingerprints);
+        if (limits) |s| fingerprints.setUnion(s.wanted);
+        const certs = try loadCerts(gpa, arena, &cfg, rules.rules, fingerprints, diag);
         errdefer if (certs) |c| c.deinit();
 
         var why: []const u8 = "";
@@ -264,6 +284,7 @@ pub const Live = struct {
             .share_window_bytes = cfg.share_window_bytes,
             .certs = certs,
             .access_log = log_sink,
+            .shield = limits,
             .client_timeouts = .{
                 .idle_ms = cfg.client_idle_timeout_ms,
                 .header_ms = cfg.client_header_timeout_ms,
@@ -283,6 +304,7 @@ pub const Live = struct {
         if (l.refs.fetchSub(1, .acq_rel) != 1) return;
         if (l.certs) |c| c.deinit();
         if (l.access_log) |*s| s.close();
+        if (l.shield) |*s| s.deinit();
         for (l.rule_files) |f| f.destroy(l.gpa);
         l.plugins.unload(l.gpa);
         freeUrlSigs(l.url_sigs);
@@ -404,7 +426,7 @@ pub const Live = struct {
     /// The default certificate and each rule's own, if HTTPS is
     /// configured (both `cert_file` and `key_file`); a rule's own need
     /// both files too.
-    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: *const config.Config, rules: []const remap.Rule, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
+    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: *const config.Config, rules: []const remap.Rule, fingerprints: tls.fingerprint.Wanted, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
         if ((cfg.cert_file.len == 0) != (cfg.key_file.len == 0)) {
             diag.set("config: cert_file and key_file go together; HTTPS needs both", .{});
             return error.InvalidConfig;
@@ -420,7 +442,7 @@ pub const Live = struct {
         }
         if (cfg.cert_file.len == 0) return null;
         var tdiag: tls.Diagnostic = .{};
-        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2, .fingerprints = .initMany(cfg.tls_fingerprints) }, &tdiag) catch |err| {
+        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2, .fingerprints = fingerprints }, &tdiag) catch |err| {
             if (err == error.InvalidCertificate) diag.set("{s}", .{tdiag.message});
             return err;
         };
@@ -445,6 +467,7 @@ const reloadable = [_][]const u8{
     "connection_close",
     "http2",
     "tls_fingerprints",
+    "abuse_shield",
     "http2_max_concurrent_streams",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",
