@@ -662,3 +662,99 @@ drive now and then (399 to 712 reads a second in all between
 checkpoints, the probe's 200 disk hits a second among them). The
 control's p99s of about 1 ms for hits in memory are likely its doing. No sync here was as long as
 the 22 s above.
+
+
+## Hits while filling
+
+`tools/bench-hit-fill.py`: how much a fill being written to the stores
+slows the hits served from them. Each arm formats the devices as one set,
+preloads the hit objects, drops the devices' page cache, then times hits
+of four kinds while a fill runs. Each hit is due at a set time and timed
+from it. The kinds, per second:
+- 200 in memory (4 KiB);
+- 200 disk hits from the page cache (32 KiB);
+- 200 disk hits read from the drive (32 KiB, each asked once);
+- 25 such hits of 1 MiB.
+
+The hit objects go through a 4 MiB memory cache and are written through
+from it as whole records, as small objects are with the defaults; nearly
+every hit is a disk hit.
+
+The arms:
+- none, the control;
+- nostore: the same fill's traffic answered with `Cache-Control:
+  no-store`, burrow's and the origin's work without the writes;
+- whole: the fill stored, each object streamed whole to one store;
+- slice: the fill stored in 4 MiB blocks spread over the stores.
+
+After the timed hits, h2load reads the page-cache hits closed loop, 16
+connections, for hits a second.
+
+Burrow writes through the page cache, and a machine with memory to spare
+holds a short fill there and never writes it in the run. The bench
+therefore starts the devices' writeback every second
+(`sync_file_range`), as the kernel does once a sustained fill reaches its
+dirty limits. The fill is four clients reading 256 MiB objects steadily,
+419 MB/s in all, measured over the timed window; the devices took about
+435 MB/s.
+
+The same machine as above, burrow 34909f9, ReleaseFast. The devices are
+three 8 GiB loop devices (direct I/O) on files on its one NVMe drive.
+`tools/bench-hit-fill.py --burrow BIN --devices "/dev/loop0 /dev/loop1
+/dev/loop2" --rounds 3` (15 s of timed hits, 8 s closed loop); medians of
+3 rounds, arms interleaved. In ms, p50 / p99:
+
+| arm | memory | page cache | drive 32 KiB | drive 1 MiB | closed loop hits/s | its p99 | burrow CPU s / 10k |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| none | 0.18 / 0.61 | 0.21 / 0.39 | 0.44 / 1.45 | 1.62 / 3.77 | 190,676 | 0.15 | 0.18 |
+| nostore | 0.18 / 0.63 | 0.21 / 0.56 | 0.40 / 1.10 | 1.44 / 4.04 | 184,490 | 0.17 | 0.19 |
+| whole | 0.17 / 0.69 | 0.20 / 0.77 | 0.40 / 3.89 | 1.50 / 5.91 | 154,596 | 0.41 | 0.23 |
+| slice | 0.17 / 0.71 | 0.20 / 0.67 | 0.40 / 3.50 | 1.54 / 5.73 | 146,335 | 0.45 | 0.25 |
+
+The rounds agreed: drive 32 KiB p99 was 3.6–4.2 ms with the fill stored
+(whole or slice), against 0.6–1.5 ms with none and 1.0–1.4 ms with
+nostore. The 1 MiB kind has 375 hits a round, so its p99 is the fourth
+slowest; take it as rough.
+
+What the fill costs hits:
+- **Typical hits: nothing.** Every kind's p50 is the same in all four
+  arms, and memory hits are unchanged at p99 too.
+- **Hits read from the drive, at the tail: the writes.** The p99 of hits
+  read from the drive was about 3 times the control's with the fill
+  stored. The no-store fill, the same traffic through burrow without the
+  writes, changed nothing. So the cost is the drive shared with the
+  writes, not burrow's work for the fill.
+- **Throughput: CPU.** The closed-loop hits are page-cache hits and do
+  not wait on the drive. burrow used about 3.5 of its 4 CPUs in every
+  arm (hits a second times CPU a hit). Storing the fill takes some of
+  them: the hits fell 3% with the no-store traffic and 19–23% with the
+  fill stored, their p99 0.15 to 0.41–0.45 ms. The CPU a hit includes
+  the fill's.
+
+Starting the writeback every 0.1 s, not 1 s, made the drive reads' tail
+slightly worse, not better (2 rounds, none, whole and slice): drive
+32 KiB p99 5.3 and 6.0 ms against 1.35, 1 MiB 8.6 and 9.8 against 3.7.
+So the cost is not the bench's writeback coming in pulses.
+
+A slice fill spreads its writes over the three devices, but here they
+are files on one drive, so this says nothing about separate drives.
+
+Every arm, the control too, had one stall of 50–65 ms in which every
+drive read waited, every 17.16 s of the machine's time (the gaps between
+them are exact multiples of that). It is the machine's drive path, not
+burrow, and it is all of the p99.9 and max of the drive kinds, so they
+are not in the table.
+
+What the fill did to itself:
+- **Steady, none lost.** No stream waited for room
+  (`stream_waits`, `.stream_wait_ms`) and none was cut.
+- **Bursty, some lost.** Read with curl `--limit-rate` (as
+  `tools/bench-slice.sh` does), the same fill came in bursts, with
+  hundreds of waits a round. In three of four such runs one or two
+  streams were cut short, which the slicing measurements, without this
+  writeback, never saw.
+- **Unpaced, one lost.** A preload of 32 KiB and 1 MiB objects stored as
+  streams, unpaced at several GB/s, lost one of 34,000, after 360 waits.
+
+With this writeback, 50 ms is not always enough room for a burst. The
+bench paces its preload.
