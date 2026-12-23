@@ -110,6 +110,9 @@ pub const Live = struct {
         /// The caches with a disk tier, which a rule that slices needs
         /// (docs/slicing.md); null: not checked.
         disk_caches: ?[]const []const u8 = null,
+        /// Only to see whether it loads (`burrow -check`): the access log
+        /// is checked but not opened, which would create it.
+        check_only: bool = false,
     };
 
     /// `load`, from `sources`.
@@ -239,7 +242,9 @@ pub const Live = struct {
         errdefer if (certs) |c| c.deinit();
 
         var why: []const u8 = "";
-        var log_sink = access_log.Sink.open(arena, cfg.access_log, .{ .gpa = gpa, .counters = &counters.access_log }, &why) catch |err| switch (err) {
+        const log_env: access_log.Sink.Sockets = .{ .gpa = gpa, .counters = &counters.access_log };
+        const log_or = if (sources.check_only) access_log.Sink.check(arena, cfg.access_log, &why) else access_log.Sink.open(arena, cfg.access_log, log_env, &why);
+        var log_sink = log_or catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.set("config '{s}': {s}", .{ cfg_path, why });

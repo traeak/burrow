@@ -36,7 +36,9 @@ zig build                          # zig-out/bin/burrow
 zig build -Doptimize=ReleaseFast
 zig build test                     # unit tests
 ./zig-out/bin/burrow -cfg conf/burrow.zon
+./zig-out/bin/burrow -check -cfg conf/burrow.zon   # only says whether it would start
 ./zig-out/bin/burrow -format-disk /var/cache/burrow/store 100G
+tools/check-config.sh              # burrow -check, against what a start says
 tools/check-disk.sh                # the disk tier, end to end
 tools/check-cache.sh               # stale-while-revalidate and Vary, end to end
 tools/check-compress.sh            # compression: codings, copies, ranges, revalidation
@@ -423,6 +425,31 @@ closes mid-body, malformed responses, DATA past the window, one stream at
 a time), and nghttpd. `tools/bench-h2-parent.sh` measures HTTP/1.1
 against HTTP/2 between two burrows (docs/benchmarks.md).
 
+## Checking a config
+
+`burrow -check -cfg FILE` reads the config and all it names, as a start
+does, and exits: with 0 and a line that says so if it is good, or with 1
+and the message a start would end with. It stops at the first thing wrong.
+
+- **Checked:** burrow.zon, the remap rules, rules files, the files of
+  `url_sig`, `cat`, `revalidate`, `compress` and `abuse_shield`,
+  certificates and keys, `parent_ca_file`, plugins (which are loaded, and
+  so run their set-up), the stores' labels and state files, and whether the
+  access log can be written.
+- **Not checked:** whether the ports are free, what the stores hold, and
+  whether parents answer.
+- **It writes nothing** and takes no port, so it can run beside a burrow
+  that serves.
+- **As burrow's user, in its directory.** What can be read depends on the
+  user, and relative paths on the directory. With conf/systemd's units:
+
+```sh
+cd /etc/burrow && runuser -u burrow -- burrow -check -cfg burrow.zon
+```
+
+With stores on block devices, add `-G burrow -G disk` to `runuser` for
+the group the unit gives burrow.
+
 ## Reload and shutdown
 
 `SIGHUP` reads burrow.zon and the remap rules again. If either fails to
@@ -535,7 +562,8 @@ not start, and the log says `AccessDenied`.
 
 `systemctl reload` returns before the new burrow has taken over, and
 succeeds even if it then cannot start (the old one goes on). The log says
-which: `handed over to PID`, or why not. After a crash systemd starts
+which: `handed over to PID`, or why not.
+[`burrow -check`](#checking-a-config) says so beforehand. After a crash systemd starts
 burrow again, for as long as it takes, and new connections wait; only
 requests in progress are lost.
 

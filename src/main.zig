@@ -8,6 +8,7 @@ const burrow = @import("burrow");
 
 const usage =
     \\usage: burrow -cfg FILE
+    \\       burrow -check -cfg FILE
     \\       burrow -format-disk PATH [SIZE] [-avg-object BYTES] [-cache NAME]
     \\                          [-set SET_ID] [-force]
     \\       burrow -sign-url KEY_FILE [-key N] [-for SECONDS | -expires TIME]
@@ -27,6 +28,12 @@ const usage =
     \\made with -format-disk (or several: .disk.paths, formatted with -set).
     \\.disks lists several disk tiers, each behind the cache its .name gives
     \\(remap's cache_name): say, NVMe for one cache and a RAM disk for another.
+    \\
+    \\-check reads FILE and all it names as a start would (the rules,
+    \\certificates, plugins and stores' labels), says what is wrong, and
+    \\exits: 0 if burrow would start. It writes nothing and takes no port, so
+    \\it can run beside a burrow that serves. Run it as the user burrow runs
+    \\as, in the same directory: what may be read depends on both.
     \\
     \\-format-disk makes a store of SIZE bytes (K, M, G or T suffixes) at
     \\PATH: a file (created if missing) or a block device (the whole device
@@ -151,6 +158,8 @@ pub fn main(init: std.process.Init) !void {
     if (1 < args.len and std.mem.eql(u8, args[1], "-sign-revalidate")) return burrow.revalidate.commands.signRule(arena, io, args[2..]);
 
     var cfg_path: ?[]const u8 = null;
+    // Everything up to the ports as a start does it, but nothing written.
+    var check_only = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -158,6 +167,8 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i == args.len) fatal("-cfg needs a file", .{});
             cfg_path = args[i];
+        } else if (std.mem.eql(u8, a, "-check") or std.mem.eql(u8, a, "--check")) {
+            check_only = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             std.debug.print("{s}", .{usage});
             return;
@@ -220,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
         const slot = try arena.create(burrow.disk_slot.DiskSlot);
         slot.* = .init(gpa, io);
         // Tests (tools/check-handover.sh): the keys noted in memory alone.
-        if (init.environ_map.get("BURROW_TEST_NO_NOTED_FILE") == null) loadNoted(io, arena, dc, where, slot);
+        if (!check_only and init.environ_map.get("BURROW_TEST_NO_NOTED_FILE") == null) loadNoted(io, arena, dc, where, slot);
         try disk_slots.append(arena, slot);
         for (caches.items) |*c| {
             if (std.mem.eql(u8, c.name, name)) {
@@ -234,6 +245,7 @@ pub fn main(init: std.process.Init) !void {
             try disk_mems.append(arena, m);
             try caches.append(arena, .{ .name = name, .mem = m, .disk = slot });
         }
+        if (check_only) continue;
         // Its own arena: the set keeps what it allocates there, and the
         // open runs beside `main`.
         const da = try arena.create(std.heap.ArenaAllocator);
@@ -253,10 +265,15 @@ pub fn main(init: std.process.Init) !void {
 
     // The rules and the settings a reload can change.
     var ldiag: burrow.live.Live.Diagnostic = .{};
-    const live = burrow.live.Live.loadFrom(gpa, io, .{ .cfg_path = cfg_path.?, .disk_caches = disk_caches.items }, cache_names, &counters, &ldiag) catch |err| switch (err) {
+    const live = burrow.live.Live.loadFrom(gpa, io, .{ .cfg_path = cfg_path.?, .disk_caches = disk_caches.items, .check_only = check_only }, cache_names, &counters, &ldiag) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => fatal("{s}", .{ldiag.message}),
     };
+
+    const https_port = if (live.certs != null) cfg.https_port else 0;
+    if (cfg.port != 0 and cfg.port == https_port) fatal("config: port and https_port are both {d}", .{cfg.port});
+    if (cfg.management_port != 0 and (cfg.management_port == cfg.port or cfg.management_port == https_port))
+        fatal("config: management_port is {d}, as is {s}", .{ cfg.management_port, if (cfg.management_port == cfg.port) "port" else "https_port" });
 
     // An admission filter for each memory cache.
     const admit_opts: burrow.udi.Options = .{
@@ -282,6 +299,13 @@ pub fn main(init: std.process.Init) !void {
     const ca_file: ?[]const u8 = if (cfg.parent_ca_file.len != 0) cfg.parent_ca_file else null;
     var parent_tls = burrow.tls.Client.init(ca_file, &tdiag) catch fatal("TLS for parents: {s}", .{tdiag.message});
     defer parent_tls.deinit();
+
+    if (check_only) {
+        defer live.release();
+        return burrow.cli.output(io, try std.fmt.allocPrint(arena, "burrow: config '{s}' is good: {d} remap rule(s), {d} rules file(s), {d} disk tier(s), HTTPS {s}\n", .{
+            cfg_path.?, live.rules.rules.len, live.rule_files.len, disk_cfgs.len, if (https_port != 0) "on" else "off",
+        }));
+    }
     var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls };
     defer pool.deinit();
 
@@ -478,7 +502,8 @@ pub fn main(init: std.process.Init) !void {
         if (handed) {
             // To systemd, the successor is the main process now (sd_notify(3)
             // MAINPID=). Sent while this one is the main process, the only
-            // one `NotifyAccess=main` hears. Not yet tried under systemd.
+            // one `NotifyAccess=main` hears. (A burrow taking over
+            // again is not: conf/systemd has `NotifyAccess=all`.)
             var mb: [64]u8 = undefined;
             burrow.sd_notify.notify(init.environ_map, std.fmt.bufPrint(&mb, "MAINPID={d}\nSTATUS=handed over to {d}", .{ successor.pid, successor.pid }) catch unreachable);
             std.debug.print("burrow: handed over to {d}: draining\n", .{successor.pid});

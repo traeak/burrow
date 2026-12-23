@@ -75,48 +75,94 @@ pub const Sink = struct {
         counters: *socket.Counters,
     };
 
+    /// What `options` ask for, nothing opened yet.
+    const Asked = struct {
+        header_keys: []const []const u8,
+        response_keys: []const []const u8,
+        to: union(enum) { fd: linux.fd_t, socket: socket.Target, file: [:0]const u8 },
+
+        /// Null for no access log.
+        fn of(arena: std.mem.Allocator, options: Options, why: *[]const u8) OpenError!?Asked {
+            if (options.path.len == 0) return null;
+            if (options.sample == 0) {
+                why.* = "access_log sample: 1 (every request) or more";
+                return error.InvalidSample;
+            }
+            const keys = try headerKeys(arena, .request, options.headers, &.{}, why);
+            const resp_keys = try headerKeys(arena, .response, options.response_headers, keys, why);
+            var asked: Asked = .{ .header_keys = keys, .response_keys = resp_keys, .to = undefined };
+            var target_why: []const u8 = "";
+            if (std.mem.eql(u8, options.path, "stdout")) {
+                asked.to = .{ .fd = 1 };
+            } else if (std.mem.eql(u8, options.path, "stderr")) {
+                asked.to = .{ .fd = 2 };
+            } else if (socket.parseTarget(options.path, &target_why) catch {
+                why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, target_why }) catch "access_log: a bad socket";
+                return error.OpenFailed;
+            }) |target| {
+                if (options.buffer_bytes < max_line_len) {
+                    why.* = std.fmt.allocPrint(arena, "access_log buffer_bytes: at least {d}, a line's most", .{max_line_len}) catch "access_log: buffer_bytes is too small";
+                    return error.OpenFailed;
+                }
+                asked.to = .{ .socket = target };
+            } else asked.to = .{ .file = try arena.dupeSentinel(u8, options.path, 0) };
+            return asked;
+        }
+    };
+
     /// Null for no access log. `arena` holds the header keys, and must
     /// outlive the sink. A socket target needs `sockets`. A socket no one
     /// listens on yet is no error: the sink connects when it can.
     pub fn open(arena: std.mem.Allocator, options: Options, sockets: ?Sockets, why: *[]const u8) OpenError!?Sink {
-        if (options.path.len == 0) return null;
-        if (options.sample == 0) {
-            why.* = "access_log sample: 1 (every request) or more";
-            return error.InvalidSample;
-        }
-        const keys = try headerKeys(arena, .request, options.headers, &.{}, why);
-        const resp_keys = try headerKeys(arena, .response, options.response_headers, keys, why);
-        if (std.mem.eql(u8, options.path, "stdout")) return .{ .fd = 1, .owned = false, .options = options, .header_keys = keys, .response_keys = resp_keys };
-        if (std.mem.eql(u8, options.path, "stderr")) return .{ .fd = 2, .owned = false, .options = options, .header_keys = keys, .response_keys = resp_keys };
-        var target_why: []const u8 = "";
-        if (socket.parseTarget(options.path, &target_why) catch {
-            why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, target_why }) catch "access_log: a bad socket";
-            return error.OpenFailed;
-        }) |target| {
-            const env = sockets orelse {
-                why.* = "access_log: a socket is not possible here";
-                return error.OpenFailed;
-            };
-            if (options.buffer_bytes < max_line_len) {
-                why.* = std.fmt.allocPrint(arena, "access_log buffer_bytes: at least {d}, a line's most", .{max_line_len}) catch "access_log: buffer_bytes is too small";
-                return error.OpenFailed;
-            }
-            const r = socket.Remote.start(env.gpa, target, options.buffer_bytes, env.counters) catch |err| {
-                why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, @errorName(err) }) catch "access_log: cannot start the socket's thread";
-                return error.OpenFailed;
-            };
-            return .{ .fd = -1, .owned = false, .remote = r, .options = options, .header_keys = keys, .response_keys = resp_keys };
-        }
-        const path_z = try arena.dupeSentinel(u8, options.path, 0);
-        const rc = linux.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            else => |e| {
-                why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, @tagName(e) }) catch "access_log: cannot open the file";
-                return error.OpenFailed;
+        const asked = try Asked.of(arena, options, why) orelse return null;
+        var sink: Sink = .{ .fd = -1, .owned = false, .options = options, .header_keys = asked.header_keys, .response_keys = asked.response_keys };
+        switch (asked.to) {
+            .fd => |fd| sink.fd = fd,
+            .socket => |target| {
+                const env = sockets orelse {
+                    why.* = "access_log: a socket is not possible here";
+                    return error.OpenFailed;
+                };
+                sink.remote = socket.Remote.start(env.gpa, target, options.buffer_bytes, env.counters) catch |err| {
+                    why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, @errorName(err) }) catch "access_log: cannot start the socket's thread";
+                    return error.OpenFailed;
+                };
+            },
+            .file => |path| {
+                const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
+                if (linux.errno(rc) != .SUCCESS) return cannotOpen(arena, path, linux.errno(rc), why);
+                sink.fd = cast(linux.fd_t, rc);
+                sink.owned = true;
             },
         }
-        return .{ .fd = cast(linux.fd_t, rc), .owned = true, .options = options, .header_keys = keys, .response_keys = resp_keys };
+        return sink;
+    }
+
+    /// Whether `open` would do, creating and connecting nothing: null, no
+    /// sink, if so. A file not there yet needs a directory it can be
+    /// created in.
+    pub fn check(arena: std.mem.Allocator, options: Options, why: *[]const u8) OpenError!?Sink {
+        const asked = try Asked.of(arena, options, why) orelse return null;
+        const path = switch (asked.to) {
+            .file => |p| p,
+            .fd, .socket => return null,
+        };
+        const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => _ = linux.close(cast(linux.fd_t, rc)),
+            .NOENT => {
+                const dir = try arena.dupeSentinel(u8, std.fs.path.dirname(path) orelse ".", 0);
+                const e = linux.errno(linux.access(dir, linux.W_OK | linux.X_OK));
+                if (e != .SUCCESS) return cannotOpen(arena, path, e, why);
+            },
+            else => |e| return cannotOpen(arena, path, e, why),
+        }
+        return null;
+    }
+
+    fn cannotOpen(arena: std.mem.Allocator, path: []const u8, e: linux.E, why: *[]const u8) OpenError {
+        why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ path, @tagName(e) }) catch "access_log: cannot open the file";
+        return error.OpenFailed;
     }
 
     /// Whether a request is logged: always when it went wrong (no
@@ -445,6 +491,25 @@ fn testSink(arena: std.mem.Allocator, options: Options) !Sink {
     var opts = options;
     if (opts.path.len == 0) opts.path = "stdout";
     return (try Sink.open(arena, opts, null, &why)).?;
+}
+
+test "check: says what open would, and creates no file" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var why: []const u8 = "";
+    const path = try std.fmt.allocPrint(a.allocator(), ".zig-cache/tmp/{s}/access.log", .{tmp.sub_path});
+    try testing.expectEqual(null, try Sink.check(a.allocator(), .{ .path = path }, &why));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "access.log", .{}));
+    // Control: open creates it. Then it can be opened again.
+    var sink = (try Sink.open(a.allocator(), .{ .path = path }, null, &why)).?;
+    sink.close();
+    _ = try tmp.dir.statFile(testing.io, "access.log", .{});
+    try testing.expectEqual(null, try Sink.check(a.allocator(), .{ .path = path }, &why));
+    const in_none = try std.fmt.allocPrint(a.allocator(), "{s}.d/access.log", .{path});
+    try testing.expectError(error.OpenFailed, Sink.check(a.allocator(), .{ .path = in_none }, &why));
+    try testing.expectError(error.InvalidSample, Sink.check(a.allocator(), .{ .path = path, .sample = 0 }, &why));
 }
 
 test "a line has its fields in order, and leaves out the absent ones" {
