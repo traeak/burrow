@@ -33,6 +33,9 @@ const handover = @import("handover.zig");
 /// drops what a streamed response supersedes after the stream began as
 /// well, canceling it.
 pub var test_drop_after_stream: bool = false;
+/// Tests (the control of tools/check-cache.sh's uncacheable URLs): requests
+/// wait for another's fetch though its last response could not be shared.
+pub var test_always_collapse: bool = false;
 /// Tests (tools/check-disk.sh): a negative control, a hit in fragments is
 /// answered without reading the first one it needs (`Request.readFirst`).
 pub var test_no_first_read: bool = false;
@@ -1433,10 +1436,18 @@ const Request = struct {
         const body = got.stream orelse return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
         errdefer got.finish(io);
         const fields = try storedFields(r.arena, got.fields);
-        const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.responseCacheControl(r.arena, fields));
+        const cc = try rfc.responseCacheControl(r.arena, fields);
+        const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, cc);
         // Collapsed requests can use only what may be stored, a parent's
         // failure, or an error the rule shares (`Fetch.canUse`).
-        if (!storable and !noParent(got.status) and !try r.sharesError(got.status, fields)) if (lease) |l| l.release();
+        if (storable) {
+            r.h.getter.unshared.forget(key);
+        } else if (!noParent(got.status) and !try r.sharesError(got.status, fields)) {
+            if (lease) |l| l.release();
+            // Nor is the next one waited for, if it was the response's own
+            // doing: a wait for nothing.
+            if (rfc.neverStored(got.status, fields, cc) and !test_always_collapse) r.h.getter.unshared.note(io, key);
+        }
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.maxObject());
         if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
         // A sliced rule's response longer than one block, whatever its

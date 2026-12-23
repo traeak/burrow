@@ -14,6 +14,11 @@
 #    keep their part while large ones pass through; in one list
 #    (control) they are pushed out. A share out of range is refused, and
 #    so is a small part too small for the largest small object.
+#  - collapsed requests (RFC 9111 §4): a burst for a URL whose response
+#    may not be stored waits for the first response, once; the next bursts
+#    go to the parent at once (control: they wait each time). Once the
+#    response may be stored, a burst makes one fetch again; and so it
+#    does after a 404 not to be stored, for what was asked for early.
 #
 # usage: tools/check-cache.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -49,6 +54,9 @@ cd "$tmp"
 # fetches), after `delay` seconds. GET /vary/NAME: at once,
 # "NAME:VALUE:N", with `Vary: FIELD`, FIELD the request's X-By or else
 # Foo, and VALUE the request's FIELD. POST /vary/NAME: a 200, not stored.
+# GET /nostore/NAME: as /swr/, not to be stored; GET /turns/NAME: the first
+# not to be stored, the next kept for a second; GET /early/NAME: the same,
+# the first a 404.
 # GET /size/NAME/BYTES: BYTES bytes, kept for an hour. GET /count/NAME:
 # how many fetches of NAME there were.
 cat > origin.py <<'PY'
@@ -77,6 +85,13 @@ class H(http.server.BaseHTTPRequestHandler):
             v = self.headers.get(by, "-")
             return self.out([("Cache-Control", "max-age=3600"), ("Vary", by)], b"%s:%s:%d" % (p[1].encode(), v.encode(), n))
         time.sleep(delay)
+        if p[0] == "nostore" or (p[0] == "turns" and n == 1):
+            return self.out([("Cache-Control", "no-store")], b"%s:%d" % (p[1].encode(), n))
+        if p[0] == "early" and n == 1:
+            self.send_response(404); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if p[0] in ("turns", "early"):
+            return self.out([("Cache-Control", "max-age=1")], b"%s:%d" % (p[1].encode(), n))
         self.out([("Cache-Control", "max-age=4, stale-while-revalidate=60")], b"%s:%d" % (p[1].encode(), n))
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -182,6 +197,30 @@ expect "swr: and validated once" "$(count a)" 3
 expect "swr, rules on the parent's request: a miss" "$(fast "$(get r.test /swr/b)")" "b:1 slow"
 sleep 5
 expect "swr, rules on the parent's request: stale is validated first" "$(fast "$(get r.test /swr/b)")" "b:2 slow"
+
+# --- a URL whose response may not be stored ---
+burst() { # PATH: eight at once; how many took over one of the parent's 1 s
+  rm -f b8.*
+  pids=
+  for i in $(seq 8); do
+    { get c.test "$1"; echo; } > b8.$i &
+    pids="$pids $!"
+  done
+  wait $pids
+  cat b8.* | awk '1.5 < $2 { n++ } END { print n + 0 }'
+}
+expect "uncacheable: the first burst waits for one response" "$(burst /nostore/n)" 7
+expect "uncacheable: the next goes to the parent at once" "$(burst /nostore/n)" 0
+expect "uncacheable: and the next" "$(burst /nostore/n)" 0
+expect "uncacheable: a fetch for each request" "$(count n)" 24
+get c.test /turns/t > /dev/null
+get c.test /turns/t > /dev/null
+sleep 2
+burst /turns/t > /dev/null
+expect "uncacheable, then not: a burst makes one fetch" "$(count t)" 3
+get c.test /early/e > /dev/null
+burst /early/e > /dev/null
+expect "a 404 not to be stored, then there: a burst makes one fetch" "$(count e)" 2
 
 # A shutdown while a validation waits on the parent: burrow still ends,
 # at once.

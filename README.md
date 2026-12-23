@@ -717,6 +717,11 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 - **Collapsed requests (§4):** concurrent misses for a URL make one parent
   request, but its response is shared only if it may be stored (so a
   `private` or authenticated response is never handed to another client).
+  A URL whose response said it may not be stored (`no-store`, `private`;
+  not an error, which may pass, as a 404 for a live segment not yet there)
+  is remembered for a minute after the last such response: requests for
+  it go to the parent at once, each its own, rather than wait for one
+  another first. The first response that may be stored ends that.
   A rule can share errors too: [Held requests](#held-requests).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
   straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
@@ -834,7 +839,7 @@ chunked body, a response that may not be stored) it is passed to the
 client as it arrives. Requests collapsed onto its fetch are let go at
 the response head (or when it grows past the limit) and each fetches
 for itself; so are those collapsed onto a response that may not be
-stored (`private`, say).
+stored (`private`, say), and for a minute no others wait for that URL.
 
 If the parent fails partway through a body being sent, every client
 being sent it has its connection closed with the response short (RFC

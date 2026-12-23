@@ -447,6 +447,15 @@ pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, c
         resp_cc.has("s-maxage") or heuristicallyCacheable(code);
 }
 
+/// Whether no request at all could have had this response stored: it says so
+/// itself (`no-store`, `private`, no lifetime for a status that needs one),
+/// and not for what one client sent (`Authorization`, its own `no-store`, a
+/// range). Not for an error, which may pass: a 404 for what is about to be
+/// there, asked for early, must not have all who come for it then sent on.
+pub fn neverStored(code: u16, resp: []const Field, resp_cc: CacheControl) bool {
+    return code < 400 and understood(code) and !canStore("GET", &.{}, null, code, resp, resp_cc);
+}
+
 /// Whether an error response that may not be stored may still answer the
 /// requests already waiting for it, where a rule asks for that
 /// (`share_errors`). §4 lets collapsed requests use only a response that
@@ -1047,6 +1056,29 @@ fn date(arena: std.mem.Allocator, secs: i64) ![]const u8 {
 /// A 200 received at `t0` for a request sent at `t0`.
 fn storedAt(arena: std.mem.Allocator, fields: []const Field) !Stored {
     return .{ .code = 200, .fields = fields, .cc = try responseCacheControl(arena, fields), .request_time = t0, .response_time = t0 };
+}
+
+test "a response no request could have stored" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const Case = struct { code: u16, cc: ?[]const u8, never: bool };
+    for ([_]Case{
+        .{ .code = 200, .cc = "no-store", .never = true },
+        .{ .code = 200, .cc = "private", .never = true },
+        // No lifetime, and a status with none by itself.
+        .{ .code = 302, .cc = null, .never = true },
+        .{ .code = 302, .cc = "max-age=1", .never = false },
+        .{ .code = 200, .cc = null, .never = false },
+        .{ .code = 200, .cc = "no-cache", .never = false },
+        // What passes, or was one request's own.
+        .{ .code = 404, .cc = "no-store", .never = false },
+        .{ .code = 503, .cc = "no-store", .never = false },
+        .{ .code = 206, .cc = "no-store", .never = false },
+    }) |c| {
+        const f: []const Field = if (c.cc) |v| try ar.dupe(Field, &.{.{ .name = "Cache-Control", .value = v }}) else &.{};
+        try testing.expectEqual(c.never, neverStored(c.code, f, try responseCacheControl(ar, f)));
+    }
 }
 
 test "RFC 9213: CDN-Cache-Control, a Dictionary, in place of Cache-Control and Expires" {

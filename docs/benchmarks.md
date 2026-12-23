@@ -44,7 +44,9 @@ request time.
 - **miss-1k:** burrow serves 1.65 times the requests per second at about
   the same CPU per request (6% more). Its p99 is higher, 0.98 ms against
   0.11 ms; ATS's max is 88 ms against burrow's 1.9 ms (85-91 ms in every
-  round).
+  round). These are 16 connections asking for one URL that may not be
+  stored, from an origin in Python that is the limit: [below](#misses) is
+  what a miss itself costs.
 - **disk-256k:** burrow uses about 3% more CPU per request (its rounds
   59.2-63.0 µs, ATS's 57.3-61.8 µs), serves 6% more requests per second,
   and its p99 is a ninth of ATS's.
@@ -156,6 +158,47 @@ compare. The mixes are made-up sizes, log-uniform; "small" is under
   another 8 rounds, 128 KiB served small objects of a mix sooner still
   (p99 0.93 ms against 1.33) and large ones later (5.24 against 4.76), and
   over HTTP/1.1 cost 1 to 2% more CPU than 256 KiB on mixes and hit-1m.
+
+## Misses
+
+What a miss costs beyond its parent's time, with an origin that is not the
+limit (a Go one, over 300k requests a second), 1 KiB `no-store`
+responses, HTTP/1.1 in the clear. A single connection's miss takes about
+25 µs more through burrow than from the origin.
+
+Two things made misses wait on each other, both mended after 04b2a06.
+Requests for one URL waited for the first one's response, and when that
+could not be shared, each only then sent its own; now a URL is known not
+to be shareable for a minute (README, "Collapsed requests"). And every
+fetch that ended woke all the requests waiting, for whatever URL. On a
+Ryzen 7 5700X, burrow on 2 cores, builds in turn, medians of 3 rounds of
+2 s, each connection with URLs of its own but for "one URL":
+
+| Case | req/s before | req/s now | CPU before | CPU now | p50 before | p50 now | p99 before | p99 now |
+|---|---|---|---|---|---|---|---|---|
+| one URL, origin takes 20 ms, 16 connections | 416 | 776 | | | 40.7 ms | 20.5 ms | 41.2 ms | 21.2 ms |
+| one URL, origin takes 20 ms, 512 connections | 12.2k | 24.6k | 59 µs | 40 µs | 43.3 ms | 20.6 ms | 55.6 ms | 22.8 ms |
+| many URLs, origin takes 20 ms, 512 connections | 24.5k | 24.7k | 45 µs | 46 µs | 20.7 ms | 20.6 ms | 23.4 ms | 23.1 ms |
+| many URLs, while 400 requests wait for one other | 33.7k | 86.0k | 107 µs | 32 µs | 0.39 ms | 0.15 ms | 1.56 ms | 1.08 ms |
+
+The last is a hold: a crowd waiting for one object must not slow the rest.
+
+Against ATS, `tools/bench.sh` with that origin on the machine of the
+tables above, 16 connections, 3 rounds, medians. "Many URLs" is one list
+of 100,000 that every connection starts at the top of. Other programs were
+using that machine's GPU and up to 5 CPUs, so small differences mean
+nothing.
+
+| Case | req/s ATS | req/s burrow | p50 ATS | p50 burrow | p99 ATS | p99 burrow | max ATS | max burrow |
+|---|---|---|---|---|---|---|---|---|
+| one URL | 47.5k | 173k | 0.02 ms | 0.08 ms | 0.04 ms | 0.27 ms | 91 ms | 3.2 ms |
+| many URLs | 155k | 171k | 0.09 ms | 0.08 ms | 0.28 ms | 0.28 ms | 60 ms | 3.6 ms |
+| one URL, origin takes 20 ms | 225 | 773 | 75.7 ms | 20.7 ms | 91.1 ms | 21.1 ms | 102 ms | 21.9 ms |
+| many URLs, origin takes 20 ms | 669 | 758 | 20.9 ms | 20.6 ms | 76.5 ms | 21.8 ms | 92 ms | 41.2 ms |
+
+- **ATS's low p50 and p99 for one URL** are of the requests it serves
+  quickly: it answers a quarter as many, and some take up to 91 ms.
+  Requests for many URLs take the two about the same time.
 
 ## Rules: heavy-1k
 

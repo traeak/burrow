@@ -313,6 +313,7 @@ pub fn main(init: std.process.Init) !void {
     var why_passed: []const u8 = "";
     // Tests (the control of tools/check-disk.sh's streamed revalidation).
     burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
+    burrow.handler.test_always_collapse = init.environ_map.get("BURROW_TEST_ALWAYS_COLLAPSE") != null;
     burrow.handler.test_no_first_read = init.environ_map.get("BURROW_TEST_NO_FIRST_READ") != null;
     burrow.handler.test_slice_small = init.environ_map.get("BURROW_TEST_SLICE_SMALL") != null;
     burrow.handler.test_freshen_unsliced = init.environ_map.get("BURROW_TEST_FRESHEN_UNSLICED") != null;

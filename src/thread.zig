@@ -12,15 +12,18 @@ pub const Getter = struct {
     gpa: std.mem.Allocator,
     io: Io,
     mutex: Io.Mutex = .init,
-    cond: Io.Condition = .init,
     flights: std.StringHashMapUnmanaged(*Flight) = .empty,
     /// Requests waiting for another's fetch.
     waiting: u32 = 0,
+    unshared: Unshared = .{},
 
     const Flight = struct {
         key: []u8,
         result: ?*CacheObj = null,
         done: bool = false,
+        /// Its own waiters': one for all keys would wake every waiter
+        /// there is at the end of each fetch.
+        cond: Io.Condition = .init,
         /// Waiters still to collect the result, plus the author's own hold.
         holders: u32 = 1,
     };
@@ -61,7 +64,7 @@ pub const Getter = struct {
             // The waiters, and the author, so they all read a windowed
             // body from its start.
             if (obj.fill) |fl| fl.pin(f.holders);
-            g.cond.broadcast(g.io);
+            f.cond.broadcast(g.io);
             return .{ .g = g, .flight = f };
         }
     };
@@ -102,7 +105,9 @@ pub const Getter = struct {
 
     /// Returns an object with a reference for the caller (or null if the
     /// fetch failed). `fetch` returns a new reference or null; `canUse`
-    /// says whether another requester's object will do.
+    /// says whether another requester's object will do. A key whose
+    /// response could not be shared (`unshared`) is fetched at once, with
+    /// no flight: waiting for one would only put this fetch after it.
     pub fn get(
         g: *Getter,
         key: []const u8,
@@ -111,12 +116,13 @@ pub const Getter = struct {
         comptime canUse: fn (@TypeOf(ctx), *CacheObj) bool,
     ) ?*CacheObj {
         var alone: Lease = .{ .g = g, .flight = null };
+        if (g.unshared.has(g.io, key)) return fetch(ctx, &alone);
         g.mutex.lockUncancelable(g.io);
         if (g.flights.get(key)) |f| {
             // A waiter.
             f.holders += 1;
             g.waiting += 1;
-            while (!f.done) g.cond.waitUncancelable(g.io, &g.mutex);
+            while (!f.done) f.cond.waitUncancelable(g.io, &g.mutex);
             g.waiting -= 1;
             const shared = if (f.result) |r| r.retain() else null;
             f.holders -= 1;
@@ -170,7 +176,7 @@ pub const Getter = struct {
         f.result = if (result) |o| o.retain() else null;
         f.done = true;
         f.holders -= 1;
-        g.cond.broadcast(g.io);
+        f.cond.broadcast(g.io);
         if (f.holders == 0) g.destroy(f);
     }
 
@@ -179,6 +185,61 @@ pub const Getter = struct {
         if (f.result) |r| r.release();
         g.gpa.free(f.key);
         g.gpa.destroy(f);
+    }
+};
+
+/// Keys whose last response could not be shared with other requests, for a
+/// while: a fixed table with no locks. Two keys of one slot push each other
+/// out, and a pushed-out key is only waited for again, once.
+pub const Unshared = struct {
+    /// The upper 40 bits a key's hash, the lower 24 when it was noted, in
+    /// seconds of the awake clock (which wrap after 194 days). 0: empty.
+    slots: [slot_count]std.atomic.Value(u64) = @splat(.init(0)),
+
+    const slot_count = 8192;
+    const seconds_mask: u64 = (1 << 24) - 1;
+    /// A key asked for all along is noted again by each response.
+    const kept_s = 60;
+
+    pub fn note(u: *Unshared, io: Io, key: []const u8) void {
+        u.noteAt(key, seconds(io));
+    }
+
+    pub fn has(u: *Unshared, io: Io, key: []const u8) bool {
+        const h = hash(key);
+        const v = u.slot(h).load(.monotonic);
+        // The clock is read only for a key that is there.
+        return v != 0 and (v ^ h) & ~seconds_mask == 0 and recent(v, seconds(io));
+    }
+
+    /// Its response can be shared after all.
+    pub fn forget(u: *Unshared, key: []const u8) void {
+        const h = hash(key);
+        const s = u.slot(h);
+        const v = s.load(.monotonic);
+        if (v == 0 or (v ^ h) & ~seconds_mask != 0) return;
+        _ = s.cmpxchgStrong(v, 0, .monotonic, .monotonic);
+    }
+
+    fn noteAt(u: *Unshared, key: []const u8, now: u64) void {
+        const h = hash(key);
+        u.slot(h).store((h & ~seconds_mask) | (now & seconds_mask), .monotonic);
+    }
+
+    fn recent(v: u64, now: u64) bool {
+        return (now -% v) & seconds_mask < kept_s;
+    }
+
+    fn slot(u: *Unshared, h: u64) *std.atomic.Value(u64) {
+        return &u.slots[cast(usize, h % slot_count)];
+    }
+
+    fn hash(key: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, key);
+    }
+
+    fn seconds(io: Io) u64 {
+        return cast(u64, Io.Clock.awake.now(io).toSeconds());
     }
 };
 
@@ -216,6 +277,65 @@ test "a lone getter fetches" {
     var ctx: Ctx = .{};
     try std.testing.expect(g.get("k", &ctx, Ctx.fetch, Ctx.canUse) == null);
     try std.testing.expectEqual(cast(u32, 1), ctx.calls);
+}
+
+test "a key whose response could not be shared is not waited for, for a while" {
+    const io = std.testing.io;
+    var u: Unshared = .{};
+    try std.testing.expect(!u.has(io, "k"));
+    u.note(io, "k");
+    try std.testing.expect(u.has(io, "k"));
+    try std.testing.expect(!u.has(io, "other"));
+    u.forget("other");
+    try std.testing.expect(u.has(io, "k"));
+    u.forget("k");
+    try std.testing.expect(!u.has(io, "k"));
+    // For a minute, across the clock's wrap too.
+    const wrap: u64 = 1 << 24;
+    for ([_]u64{ 1000, wrap - 5 }) |at| {
+        u.noteAt("k", at);
+        const v = u.slot(Unshared.hash("k")).load(.monotonic);
+        try std.testing.expect(Unshared.recent(v, at) and Unshared.recent(v, at + 59));
+        try std.testing.expect(!Unshared.recent(v, at + 60));
+    }
+
+    // Fetched while another's fetch of it is under way, with no flight;
+    // once forgotten, it is waited for as before.
+    var g: Getter = .init(std.testing.allocator, io);
+    defer g.deinit();
+    const Ctx = struct {
+        g: *Getter,
+        hold: bool,
+        started: Io.Event = .unset,
+        proceed: Io.Event = .unset,
+        fn fetch(c: *@This(), _: *Getter.Lease) ?*CacheObj {
+            c.started.set(c.g.io);
+            if (c.hold) c.proceed.wait(c.g.io) catch {};
+            return null;
+        }
+        fn canUse(_: *@This(), _: *CacheObj) bool {
+            return true;
+        }
+        fn run(c: *@This()) void {
+            _ = c.g.get("k", c, fetch, canUse);
+        }
+    };
+    for ([_]bool{ true, false }) |noted| {
+        if (noted) g.unshared.note(io, "k") else g.unshared.forget("k");
+        var a: Ctx = .{ .g = &g, .hold = true };
+        var fa = try io.concurrent(Ctx.run, .{&a});
+        try a.started.wait(io);
+        var b: Ctx = .{ .g = &g, .hold = false };
+        var fb = try io.concurrent(Ctx.run, .{&b});
+        if (noted) {
+            fb.await(io);
+            try std.testing.expect(b.started.isSet());
+        } else while (g.waitingNow() == 0) try io.sleep(.fromMilliseconds(1), .awake);
+        try std.testing.expect(noted == b.started.isSet());
+        a.proceed.set(io);
+        fa.await(io);
+        if (!noted) fb.await(io);
+    }
 }
 
 test "an author that lets its flight go early frees its waiters" {
