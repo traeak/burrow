@@ -58,8 +58,9 @@ request time.
 `--client h2s` over HTTP/2 over TLS (one stream at a time on each
 connection, as HTTP/1.1's one request). Both proxies serve the same
 self-signed RSA certificate, and both negotiated TLS 1.3 with
-TLS_AES_256_GCM_SHA384. The machine above has no kTLS (the `tls` module
-is not loaded), so OpenSSL encrypts everything for both. Both are
+TLS_AES_256_GCM_SHA384. The machine above had no kTLS (the `tls` module
+was not loaded), so OpenSSL encrypts everything for both; with it, both
+are slower ([below](#kernel-tls)). Both are
 the builds above; burrow sends without the ring (since 3f44a0a), over
 HTTP/1.1 four TLS records at a time. Over HTTP/2 that build still sent
 each 16 KiB DATA frame alone: large objects have got faster since
@@ -158,6 +159,53 @@ compare. The mixes are made-up sizes, log-uniform; "small" is under
   another 8 rounds, 128 KiB served small objects of a mix sooner still
   (p99 0.93 ms against 1.33) and large ones later (5.24 against 4.76), and
   over HTTP/1.1 cost 1 to 2% more CPU than 256 KiB on mixes and hit-1m.
+
+## Kernel TLS
+
+With kTLS (burrow's `.ktls = true`, ATS's `proxy.config.ssl.ktls.enabled`)
+the kernel encrypts responses, not OpenSSL. **It is slower for both
+proxies**, but for burrow's 1 KiB hits, where it makes no difference; so
+burrow leaves it off.
+
+`tools/bench.sh` at 9d11c6f, hits in memory, TLS 1.3 with
+TLS_AES_256_GCM_SHA384, off and on taking turns, medians. That the kernel
+took the connections was read from `/proc/net/tls_stat`: for ATS both
+ways, for burrow only sending (it leaves decrypting to OpenSSL). No
+request failed.
+
+Against ATS 11.0.0 on the Ryzen AI Max+ 395 (Linux 7.3), 6 rounds:
+
+| Scenario | client | req/s ATS off | on | req/s burrow off | on | CPU ATS off | on | CPU burrow off | on |
+|---|---|---|---|---|---|---|---|---|---|
+| hit-1k | h1s | 308k | 278k | 596k | 615k | 11.8 µs | 13.1 µs | 5.6 µs | 5.5 µs |
+| hit-64k | h1s | 110k | 88.3k | 152k | 124k | 30.2 µs | 38.0 µs | 21.9 µs | 26.1 µs |
+| hit-1m | h1s | 8.97k | 7.40k | 12.2k | 8.61k | 346 µs | 435 µs | 264 µs | 390 µs |
+| hit-1k | h2s | 224k | 214k | 460k | 428k | 16.6 µs | 17.5 µs | 7.4 µs | 7.6 µs |
+| hit-64k | h2s | 76.0k | 64.6k | 127k | 97.9k | 45.2 µs | 53.9 µs | 26.4 µs | 33.2 µs |
+| hit-1m | h2s | 6.41k | 5.30k | 9.90k | 7.34k | 502 µs | 626 µs | 330 µs | 441 µs |
+
+Other programs used that machine's GPU and some of its CPUs for part of
+this run, so differences of a few percent mean nothing; on hit-64k and
+hit-1m kTLS took more CPU in every round. burrow alone, 8 rounds, on that
+machine when it was quiet, and on a Ryzen 5 3600 (burrow on 2 CPUs):
+
+| Scenario | client | CPU off, 395 | on | | CPU off, 3600 | on | |
+|---|---|---|---|---|---|---|---|
+| hit-1k | h1s | 4.9 µs | 4.9 µs | 0% | 14.3 µs | 14.4 µs | +1% |
+| hit-64k | h1s | 19.4 µs | 23.8 µs | +23% | 61.1 µs | 74.5 µs | +22% |
+| hit-1m | h1s | 237 µs | 350 µs | +48% | 806 µs | 1069 µs | +33% |
+| hit-1k | h2s | 6.8 µs | 6.9 µs | +1% | 16.8 µs | 16.6 µs | -1% |
+| hit-64k | h2s | 24.6 µs | 30.5 µs | +24% | 74.4 µs | 89.5 µs | +20% |
+| hit-1m | h2s | 298 µs | 382 µs | +28% | 909 µs | 1103 µs | +21% |
+
+- **Why** was not found: the kernel could not be profiled there. kTLS
+  saves no encryption, only moves it. It is not a slow cipher (the 395's
+  kernel has AES-GCM with AVX-512), nor io_uring, which burrow's sends go
+  through with kTLS and not without: on `BURROW_IO=threaded`, hit-64k and
+  hit-1m took 22 to 67% more CPU with it.
+- **Where it could win** was not measured: a network card that encrypts,
+  which Linux uses through kTLS; and files sent with no copy through the
+  program, which neither proxy does over TLS.
 
 ## Misses
 
@@ -417,8 +465,8 @@ at 1000 was these `no-store` requests waiting for each other, since
 mended: [below](#in-the-clear-again-after-two-more-changes).) With 1 MiB
 bodies HTTP/2 answers about 11% fewer requests, the child spending about 11% more CPU and the parent more
 than for HTTP/1.1; its p99 is about HTTP/1.1's (14 ms against 17 in the
-clear, 19 against 14 over TLS). The machine has no kTLS (the tls module
-is not loaded), so OpenSSL encrypts every TLS record here.
+clear, 19 against 14 over TLS). The machine had no kTLS (the tls module
+was not loaded), so OpenSSL encrypts every TLS record here.
 
 What brought HTTP/2 there, `h2` on this machine, the builds taking turns
 in each of 3 rounds (a run apart from the table above), medians:

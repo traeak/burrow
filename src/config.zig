@@ -66,7 +66,8 @@ pub const Config = struct {
     key_file: []const u8 = "",
     /// HTTPS responses encrypted by the kernel (kTLS) where it can: Linux's
     /// `tls` module loaded and a cipher it has. Otherwise OpenSSL does it,
-    /// which took less CPU for large responses where it was measured.
+    /// which took less CPU for large responses where it was measured
+    /// (docs/benchmarks.md, "Kernel TLS").
     ktls: bool = false,
     /// Serve HTTP/2 (RFC 9113): over HTTPS to clients that ask for it
     /// (ALPN), and over plain HTTP to clients that start with its

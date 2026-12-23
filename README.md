@@ -244,10 +244,13 @@ otherwise OpenSSL still does. OpenSSL makes the handshake; after it, a
 response's head and body go to the socket in one write, as for plain
 HTTP, and the kernel makes the records. Requests are still decrypted by
 OpenSSL. It is off because it took more CPU where it was measured (a
-Ryzen AI Max+ 395, Linux 7.3, AES-256-GCM, HTTP/1.1 on io_uring): 56%
-more for a 1 MiB response and 16% more for a 64 KiB one, and the same for
-1 KiB. Over HTTP/2 that was 7% and 15%. Another CPU may differ, so
-measure before turning it on. A reload applies it to new connections.
+Ryzen AI Max+ 395, Linux 7.3, AES-256-GCM, HTTP/1.1 on io_uring): 48%
+more for a 1 MiB response and 23% more for a 64 KiB one, and the same for
+1 KiB. Over HTTP/2 that was 28% and 24%. A Ryzen 5 3600 was much the
+same, and ATS takes more CPU with it too
+([docs/benchmarks.md](docs/benchmarks.md#kernel-tls)). A network card that
+encrypts may differ, so measure there before turning it on. A reload
+applies it to new connections.
 `/proc/net/tls_stat`'s `TlsTxSw` counts the connections the kernel took.
 
 A rule can have its own certificate, chosen by the name the client asks
