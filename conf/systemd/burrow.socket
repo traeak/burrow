@@ -1,0 +1,17 @@
+# burrow's ports, held by systemd so that they stay open across any restart
+# of burrow.service, a crash included: connections wait in the backlog.
+# The ports must be those of burrow.zon (.port, .https_port); burrow says so
+# in its log of one that is not. See README.md, "Under systemd".
+[Unit]
+Description=burrow's ports
+
+[Socket]
+# IPv6 and IPv4.
+ListenStream=80
+# ListenStream=443
+BindIPv6Only=both
+# The kernel's net.core.somaxconn caps it.
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

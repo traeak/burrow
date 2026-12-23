@@ -1,0 +1,3 @@
+# For /usr/lib/sysusers.d/burrow.conf, then `systemd-sysusers`: the user
+# burrow.service runs as.
+u burrow - "burrow caching proxy" /var/lib/burrow

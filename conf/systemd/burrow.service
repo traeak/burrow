@@ -1,0 +1,66 @@
+# burrow, a caching reverse proxy. See README.md, "Under systemd".
+#
+#   systemctl reload burrow       a new burrow (a new binary, a new config)
+#                                 takes over in place; no request fails. If
+#                                 it cannot start, the old one goes on: see
+#                                 the log
+#   systemctl kill -s HUP --kill-whom=main burrow
+#                                 the config, rules and certificates again,
+#                                 in the same process
+#   systemctl stop burrow.socket burrow.service
+#                                 both: the socket alone would start burrow
+#                                 at the next connection
+[Unit]
+Description=burrow caching reverse proxy
+Documentation=https://github.com/traeak/burrow
+Requires=burrow.socket
+After=burrow.socket network-online.target
+Wants=network-online.target
+# Tried again however often it fails (RestartSec and on, below): giving up
+# would close the ports too.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+# A burrow that handed over is no longer the main process, but takes over
+# again if its successor dies, and says so.
+NotifyAccess=all
+User=burrow
+Group=burrow
+# Relative paths in the config are from here.
+WorkingDirectory=/etc/burrow
+ExecStart=/usr/local/bin/burrow -cfg /etc/burrow/burrow.zon
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=on-failure
+# 100 ms after a crash, then longer, up to 10 s (systemd 254 and later;
+# earlier ones say they do not know the last two, and always wait 100 ms).
+RestartSec=100ms
+RestartSteps=6
+RestartMaxDelaySec=10s
+# More than burrow.zon's .shutdown_timeout_ms (60 s): requests in progress
+# finish.
+TimeoutStopSec=75s
+# A connection takes a descriptor, and so does each to a parent.
+LimitNOFILE=1048576
+
+# /var/cache/burrow for the stores, /var/lib/burrow for .state files and
+# /var/log/burrow for the access log. For a store on a block device, add
+# the group that may open it: SupplementaryGroups=disk
+CacheDirectory=burrow
+StateDirectory=burrow
+LogsDirectory=burrow
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+# A rule's .mark needs this:
+# AmbientCapabilities=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target
+Also=burrow.socket

@@ -109,10 +109,12 @@ restarts; 6 is for crashes.
   "By hand" is `kill -USR2 PID`; there is no `-take-over` option.
 - **Under systemd:** `Type=notify` (burrow sends `READY=1` as it
   serves), `ExecReload=/bin/kill -USR2 $MAINPID` for a planned restart
-  (SIGHUP stays the config reload), `burrow.socket` for the ports. The
-  MAINPID hand-over is checked against a stand-in for systemd's notify
-  socket (tools/check-handover.sh), not yet against systemd itself: no
-  host here runs it.
+  (SIGHUP stays the config reload), `burrow.socket` for the ports
+  (conf/systemd). `NotifyAccess=all`: a burrow that takes over again from
+  a successor that died is not the main process when it says so. Checked
+  against a stand-in for systemd's notify socket
+  (tools/check-handover.sh), and against systemd 257 in a virtual machine
+  (tools/vm-systemd.sh).
 
 ### Step 2: serve before the disk is open
 
@@ -597,8 +599,8 @@ From the plan, and where each stands:
   request failed; control: a stop and start, which fails some. **In
   part:** the hand-over by SIGUSR2 and the control are in
   check-handover.sh, a kill -9 under passed sockets in
-  check-socket-activation.sh. **Not checked:** systemd itself (no host
-  here runs it; a stand-in checks the protocol).
+  check-socket-activation.sh; under systemd itself, both, in
+  tools/vm-systemd.sh (a virtual machine, not part of check-all.sh).
 - A take-over: every body the origin's, no disk hit turned into an origin
   fetch. **In part:** bodies from the stores are checked while both
   burrows have them; from the freeze on the old burrow's finds miss (step

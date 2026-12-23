@@ -51,6 +51,7 @@ tools/check-h2-parent.sh           # HTTP/2 to parents: ALPN, prior knowledge, m
 tools/check-h2-origins.sh          # HTTP/2 to a misbehaving parent, and to nghttpd
 zig build plugins && tools/check-plugins.sh   # plugins, end to end
 tools/check-rules-conn.sh          # rules' reads of connections and the remap rule
+tools/vm-systemd.sh                # conf/systemd's units, in a virtual machine (qemu)
 ```
 
 The checks run burrow as it would run (io_uring); `BURROW_IO=threaded`
@@ -497,9 +498,44 @@ one (the management port's must be bound to loopback). Then the port
 stays open across any restart, a crash included: connections wait in
 the backlog. For systemd, burrow sends `READY=1` as it serves (`Type=notify`), and
 at a `SIGUSR2` the old burrow names the new one as the main process
-(`MAINPID=`), so `ExecReload=/bin/kill -USR2 $MAINPID` should restart
-it in place. That is checked against a stand-in for systemd's notify
-socket only, not yet under systemd itself.
+(`MAINPID=`), so `ExecReload=/bin/kill -USR2 $MAINPID` restarts it in
+place.
+
+### Under systemd
+
+`conf/systemd` has the units: `burrow.socket` holds the ports, and
+`burrow.service` runs `/usr/local/bin/burrow` with
+`/etc/burrow/burrow.zon` as the user `burrow`. As root:
+
+```sh
+install -D -m 644 conf/systemd/burrow.sysusers /etc/sysusers.d/burrow.conf
+systemd-sysusers                       # the user
+install -m 644 conf/systemd/burrow.service conf/systemd/burrow.socket /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now burrow.service  # and burrow.socket with it
+```
+
+The ports in `burrow.socket` (80, as it comes) must be those of
+`burrow.zon`. Stores go in `/var/cache/burrow`, made as that user
+(`runuser -u burrow -- burrow -format-disk /var/cache/burrow/store 100G`),
+`.state` files in `/var/lib/burrow` and logs in `/var/log/burrow`: the
+rest of the system is read-only to burrow.
+
+| | |
+|---|---|
+| `systemctl reload burrow` | A new burrow takes over in place (`SIGUSR2`, above): for a new binary, or a config key that needs a restart. No request fails. |
+| `systemctl kill -s HUP --kill-whom=main burrow` | The config, rules and certificates are read again by the same burrow. |
+| `systemctl restart burrow` | Requests in progress finish, then burrow starts again. New connections wait meanwhile, up to `shutdown_timeout_ms`: prefer `reload`. |
+| `systemctl stop burrow.socket burrow.service` | Both: with the socket alone, the next connection starts burrow. |
+
+`systemctl reload` returns before the new burrow has taken over, and
+succeeds even if it then cannot start (the old one goes on). The log says
+which: `handed over to PID`, or why not. After a crash systemd starts
+burrow again, for as long as it takes, and new connections wait; only
+requests in progress are lost.
+
+`tools/vm-systemd.sh` checks all this under systemd 257, in a virtual
+machine (Debian 13).
 
 Each port is burrow's alone. A second burrow started on a port another
 process listens on (`port`, `https_port` or `management_port`) exits
