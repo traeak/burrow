@@ -3524,6 +3524,31 @@ test "a pattern filter that reaches a bound fails the op, as a matches() test do
     try testing.expectEqualStrings("/k?b=2", host.cache_key.items);
 }
 
+test "a pattern filter tests at most max_matched_params parameters" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setCacheKey(.{ "/k?", req.query().withoutMatching("^x") });
+        \\    req.setCacheKey(.{ "/k?", req.query().onlyMatching("^y") });
+        \\    req.setCacheKey(.{ "/k?", req.query().without("x") });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const most = plan.query.max_matched_params;
+    const pairs: [most + 1][2]u8 = @splat("x&".*);
+    const dropped = std.mem.asBytes(&pairs);
+    // Past it the first filter fails the hook. At it all three run, the one
+    // by name with no such limit.
+    for ([_]struct { usize, usize }{ .{ most, 3 }, .{ most + 1, 0 } }) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].query = dropped[0 .. 2 * c[0]];
+        _ = runRemap(&rules, &host);
+        try testing.expectEqual(c[1], host.cache_key_calls);
+    }
+}
+
 test "setParentKey builds a key from the request; the first stays" {
     const source =
         \\const burrow = @import("burrow");

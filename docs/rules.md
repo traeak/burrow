@@ -818,6 +818,9 @@ req.setCacheKey(.{ "http://www.example.com/", req.path(), "?", req.query().only(
 - **Kept parameters** keep their bytes and, after `query()`, their order;
   after `sortedQuery()` they are ordered as it orders them. With none left
   the value is empty.
+- **At most 256 parameters** are tested against a pattern, each match
+  having a cost a client could multiply. A query with more fails the
+  operation, as one of more than 256 does with `sortedQuery()`.
 - **Values only.** These don't change the query the parent is asked for
   (`rmQueryParam` and `keepQueryParams` do), and can't be tested.
 - **burrow only**: Traffic Server's language has no such methods; its

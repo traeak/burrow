@@ -1127,8 +1127,14 @@ fn Context(comptime Host: type) type {
         /// Picks parameters by a pattern on their decoded names.
         const PatternPicker = struct {
             re: plan_mod.Regex,
+            /// Parameters whose names it may still match.
+            left: usize = query.max_matched_params,
 
-            pub fn picks(p: PatternPicker, raw: []const u8) error{MatchFailed}!bool {
+            pub fn picks(p: *PatternPicker, raw: []const u8) error{ MatchFailed, TooManyParams }!bool {
+                if (p.left == 0) {
+                    return error.TooManyParams;
+                }
+                p.left -= 1;
                 var buf: [regex.max_subject_len]u8 = undefined;
                 const name = query.decodeName(&buf, raw) orelse return error.MatchFailed;
                 return (try regex.match(p.re, name)) != null;
@@ -1154,7 +1160,8 @@ fn Context(comptime Host: type) type {
                     if (self.plan.regexes.len <= re) {
                         return error.InvalidPlan;
                     }
-                    break :blk query.filtered(dst, q, f.keep, f.sort, PatternPicker{ .re = self.plan.regexes[re] }) catch |err| return switch (err) {
+                    var picker: PatternPicker = .{ .re = self.plan.regexes[re] };
+                    break :blk query.filtered(dst, q, f.keep, f.sort, &picker) catch |err| return switch (err) {
                         error.NoSpaceLeft => error.ScratchOverflow,
                         error.TooManyParams => error.InvalidQueryValue,
                         error.MatchFailed => error.RegexMatchFailed,

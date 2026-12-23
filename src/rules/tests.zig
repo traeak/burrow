@@ -21,6 +21,7 @@
 test {
     _ = @import("cookie.zig");
     _ = @import("file_check.zig");
+    _ = @import("fuzz_test.zig");
     _ = @import("query.zig");
     _ = @import("plan.zig");
     _ = @import("interp.zig");

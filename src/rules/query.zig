@@ -215,6 +215,10 @@ pub fn sorted(dst: []u8, query: []const u8) error{ NoSpaceLeft, TooManyParams }!
     return w.buffered();
 }
 
+/// The most parameters a pattern filter tests. Each takes a match with its
+/// own backtracking limit, so a client's query could otherwise multiply it.
+pub const max_matched_params = max_sorted_params;
+
 /// Writes query's parameters into dst, those picker picks kept (keep) or
 /// dropped (!keep), ordered as sorted orders them when sort, and returns
 /// them: a cache key's query, without changing the request's. picker has
