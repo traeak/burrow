@@ -1,9 +1,9 @@
 # burrow, a caching reverse proxy. See README.md, "Under systemd".
 #
 #   systemctl reload burrow       a new burrow (a new binary, a new config)
-#                                 takes over in place; no request fails. If
-#                                 it cannot start, the old one goes on: see
-#                                 the log
+#                                 takes over in place; no request fails.
+#                                 With a config burrow refuses, this fails
+#                                 and the old one goes on: see the log
 #   systemctl kill -s HUP --kill-whom=main burrow
 #                                 the config, rules and certificates again,
 #                                 in the same process
@@ -30,6 +30,9 @@ Group=burrow
 # Relative paths in the config are from here.
 WorkingDirectory=/etc/burrow
 ExecStart=/usr/local/bin/burrow -cfg /etc/burrow/burrow.zon
+# Would the new one start? If not, the reload fails here, and the old one is
+# not asked to hand over.
+ExecReload=/usr/local/bin/burrow -check -cfg /etc/burrow/burrow.zon
 ExecReload=/bin/kill -USR2 $MAINPID
 Restart=on-failure
 # 100 ms after a crash, then longer, up to 10 s (systemd 254 and later;

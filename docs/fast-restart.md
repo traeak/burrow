@@ -108,7 +108,8 @@ restarts; 6 is for crashes.
   listening sockets, the channel, and the stores (step 4).
   "By hand" is `kill -USR2 PID`; there is no `-take-over` option.
 - **Under systemd:** `Type=notify` (burrow sends `READY=1` as it
-  serves), `ExecReload=/bin/kill -USR2 $MAINPID` for a planned restart
+  serves), `ExecReload=/bin/kill -USR2 $MAINPID` for a planned restart,
+  after one that runs `burrow -check` and fails the reload if it does
   (SIGHUP stays the config reload), `burrow.socket` for the ports
   (conf/systemd). `NotifyAccess=all`: a burrow that takes over again from
   a successor that died is not the main process when it says so. Checked

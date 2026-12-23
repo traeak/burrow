@@ -24,8 +24,10 @@
 #  3. restart: no new connection fails; and kill -9: only what it was
 #     answering, at most a request for each client. Control: without
 #     burrow.socket, connections are refused at both.
-#  4. a reload to a config or a binary that cannot start: the old burrow
-#     goes on, and no request fails.
+#  4. a reload to a config or a binary that cannot start: the reload fails,
+#     the log says why, the old burrow goes on, and no request fails.
+#     Control: without the unit's -check the reload is said to succeed (and
+#     the old burrow goes on all the same).
 #  5. a successor that dies while the old burrow drains: the old one takes
 #     over again, and systemd follows. Control: with NotifyAccess=main it
 #     does not, and starts another.
@@ -253,16 +255,29 @@ await 10 tier_open
 
 # --- 4. a reload that cannot be ---
 a=$(main)
-for how in config binary; do
+for how in config binary unchecked; do
   load "bad-$how"
-  if [ $how = config ]; then echo ".{ .port = 80, .no_such_key = 1 }" > /etc/burrow/burrow.zon
+  if [ $how != binary ]; then echo ".{ .port = 80, .no_such_key = 1 }" > /etc/burrow/burrow.zon
   else mv /usr/local/bin/burrow $T/kept; printf '#!/bin/false\n' > /usr/local/bin/burrow; chmod 755 /usr/local/bin/burrow; fi
-  systemctl reload burrow.service
+  if [ $how = unchecked ]; then
+    printf '[Service]\nExecReload=\nExecReload=/bin/kill -USR2 $MAINPID\n' > /etc/systemd/system/burrow.service.d/reload.conf
+    systemctl daemon-reload
+  fi
+  since=$(date +%s)
+  systemctl reload burrow.service 2> /dev/null
+  said=$?
   sleep 2
   unload "bad-$how"
+  if [ $how = unchecked ]; then expect "control: without -check, a reload to a bad config is said to succeed" "$said" 0
+  else expect "reload, bad $how: systemctl says it failed" "$([ "$said" != 0 ] && echo failed)" failed; fi
+  if [ $how = config ]; then
+    expect "reload, bad config: the log says why" "$(journalctl -u burrow.service --since "@$since" --no-pager -o cat | grep -c "unexpected field 'no_such_key'")" 1
+  fi
   expect "reload, bad $how: the old burrow goes on, no request failed ($answered)" "$(main) $(prop ActiveState) $kept $fresh $tls" "$a active 0 0 0"
-  if [ $how = config ]; then cp $T/good.zon /etc/burrow/burrow.zon; else mv $T/kept /usr/local/bin/burrow; fi
+  if [ $how != binary ]; then cp $T/good.zon /etc/burrow/burrow.zon; else mv $T/kept /usr/local/bin/burrow; fi
 done
+rm /etc/systemd/system/burrow.service.d/reload.conf
+systemctl daemon-reload
 systemctl reload burrow.service
 await 10 new_main "$a"
 expect "and once mended, it hands over" "$([ "$(main)" != "$a" ] && echo yes)" yes

@@ -560,12 +560,15 @@ not start, and the log says `AccessDenied`.
 | `systemctl restart burrow` | Requests in progress finish, then burrow starts again. New connections wait meanwhile, up to `shutdown_timeout_ms`: prefer `reload`. |
 | `systemctl stop burrow.socket burrow.service` | Both: with the socket alone, the next connection starts burrow. |
 
-`systemctl reload` returns before the new burrow has taken over, and
-succeeds even if it then cannot start (the old one goes on). The log says
-which: `handed over to PID`, or why not.
-[`burrow -check`](#checking-a-config) says so beforehand. After a crash systemd starts
-burrow again, for as long as it takes, and new connections wait; only
-requests in progress are lost.
+`systemctl reload` runs [`burrow -check`](#checking-a-config) first: with a
+config burrow refuses, or a binary that does not run, it fails, the log
+(`journalctl -u burrow`) says why, and the old burrow goes on. Past the
+check it returns before the new burrow has taken over. Should that one
+still not start, say because a new port is taken, the old one goes on too,
+and only the log says so: `handed over to PID`, or why not.
+
+After a crash systemd starts burrow again, for as long as it takes, and new
+connections wait; only requests in progress are lost.
 
 `tools/vm-systemd.sh` checks all this under systemd 257, in a virtual
 machine (Debian 13): over HTTP and HTTPS, with the store a file and a
