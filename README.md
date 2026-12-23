@@ -515,11 +515,16 @@ systemctl daemon-reload
 systemctl enable --now burrow.service  # and burrow.socket with it
 ```
 
-The ports in `burrow.socket` (80, as it comes) must be those of
-`burrow.zon`. Stores go in `/var/cache/burrow`, made as that user
+The ports in `burrow.socket` (80, as it comes; 443 is there, commented
+out) must be those of `burrow.zon`, whose key files the group `burrow`
+must be able to read. Stores go in `/var/cache/burrow`, made as that user
 (`runuser -u burrow -- burrow -format-disk /var/cache/burrow/store 100G`),
 `.state` files in `/var/lib/burrow` and logs in `/var/log/burrow`: the
-rest of the system is read-only to burrow.
+rest of the system is read-only to burrow. For a store on a block device,
+format it as root, name it by a path that stays
+(`/dev/disk/by-id/...`), set `.state`, and uncomment
+`SupplementaryGroups=disk` in `burrow.service`: without it burrow does
+not start, and the log says `AccessDenied`.
 
 | | |
 |---|---|
@@ -535,7 +540,8 @@ burrow again, for as long as it takes, and new connections wait; only
 requests in progress are lost.
 
 `tools/vm-systemd.sh` checks all this under systemd 257, in a virtual
-machine (Debian 13).
+machine (Debian 13): over HTTP and HTTPS, with the store a file and a
+block device.
 
 Each port is burrow's alone. A second burrow started on a port another
 process listens on (`port`, `https_port` or `management_port`) exits

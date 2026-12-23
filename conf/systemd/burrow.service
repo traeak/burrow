@@ -44,8 +44,9 @@ TimeoutStopSec=75s
 LimitNOFILE=1048576
 
 # /var/cache/burrow for the stores, /var/lib/burrow for .state files and
-# /var/log/burrow for the access log. For a store on a block device, add
-# the group that may open it: SupplementaryGroups=disk
+# /var/log/burrow for the access log. For a store on a block device, the
+# group that may open it:
+# SupplementaryGroups=disk
 CacheDirectory=burrow
 StateDirectory=burrow
 LogsDirectory=burrow

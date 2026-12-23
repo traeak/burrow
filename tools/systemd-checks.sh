@@ -4,13 +4,21 @@
 # away (tools/vm-systemd.sh runs it in a virtual machine, and reboots it
 # between the two parts).
 #
-#   systemd-checks.sh DIR uring|threaded   everything but the reboot; DIR
-#                                          has burrow, conf/ and tools/
-#   systemd-checks.sh DIR rebooted         after a reboot
+#   systemd-checks.sh DIR uring|threaded [DEVICE]
+#                                 everything but the reboot; DIR has burrow,
+#                                 conf/ and tools/. The store is a file, or
+#                                 DEVICE, formatted over
+#   systemd-checks.sh DIR rebooted
+#                                 after a reboot
+#
+# Throughout, over HTTP and HTTPS both (a port each in burrow.socket).
 #
 #  1. start: `systemctl start` returns once burrow serves, and fails for a
-#     config it refuses; a connection to the socket starts burrow.
-#  2. SIGHUP: the config again, in the same process; reload (SIGUSR2): no request fails, systemd's main process is the new
+#     config it refuses or a key it may not read; a connection to either
+#     socket starts burrow. On a device: the store opens. Control: without
+#     the disk group burrow does not start.
+#  2. SIGHUP: the config again, in the same process, and a renewed
+#     certificate; reload (SIGUSR2): no request fails, systemd's main process is the new
 #     burrow, running a binary replaced meanwhile, and a crash of it later
 #     is noticed and restarted.
 #  3. restart: no new connection fails; and kill -9: only what it was
@@ -24,7 +32,7 @@
 #  6. stop: a response in progress is sent whole.
 #  7. after a reboot: burrow is up, and serves what it had on disk.
 set -u
-dir=$1 what=$2
+dir=$1 what=$2 device=${3:-}
 T=/var/tmp/burrow-checks
 mkdir -p $T
 problems=0
@@ -38,9 +46,11 @@ expect() { if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$
 prop() { systemctl show -p "$1" --value "${2:-burrow.service}"; }
 main() { prop MainPID; }
 status() { curl -s -m 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1$1"; }
-origin_count() { curl -s http://127.0.0.1:18001/count; }
+tls_status() { curl -sk -m 10 -o /dev/null -w '%{http_code}' "https://127.0.0.1$1"; }
+subject() { echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject | sed 's/.*= *//'; }
+origin_count() { curl -s -m 5 http://127.0.0.1:18001/count; }
 disk() { # FIELD of the disk tier
-  curl -s http://127.0.0.1/_stats | python3 -I -c '
+  curl -s -m 5 http://127.0.0.1/_stats | python3 -I -c '
 import json, sys
 print(json.load(sys.stdin)["caches"][0]["disk"][sys.argv[1]])' "$1" 2>/dev/null
 }
@@ -53,23 +63,29 @@ gone() { ! kill -0 "$1" 2>/dev/null; }
 new_main() { local m; m=$(main); [ "$m" != "$1" ] && [ "$m" != 0 ] && [ "$(prop ActiveState)" = active ]; }
 tier_open() { [ -n "$(disk objects)" ]; }
 clients=4
-in_progress() { if [ "$fresh" -le $clients ]; then echo "at most $clients"; else echo "$fresh"; fi; }
-load() { # NAME: requests on kept-alive connections, and one on each connection, until unload
+# After a kill -9: whether no more than each client's one request failed.
+in_progress() { if [ "$fresh" -le $clients ] && [ "$tls" -le $clients ]; then echo "at most $clients"; else echo "$fresh, $tls"; fi; }
+load() { # NAME: requests on kept-alive connections, one on each connection, and those over HTTPS, until unload
   rm -f $T/stop
   python3 -u "$dir/tools/restart-load.py" 80 4096 500 0.9 4 $T/stop > "$T/$1.kept" 2>&1 &
   load_pids=$!
   python3 -u "$dir/tools/restart-load.py" 80 4096 500 0.9 $clients $T/stop fresh > "$T/$1.fresh" 2>&1 &
   load_pids="$load_pids $!"
+  python3 -u "$dir/tools/restart-load.py" 443 4096 500 0.9 $clients $T/stop tls > "$T/$1.tls" 2>&1 &
+  load_pids="$load_pids $!"
   sleep 2
 }
-unload() { # NAME: sets kept, fresh (failures) and answered
+unload() { # NAME: sets kept, fresh and tls (failures), and answered
   sleep 2
   touch $T/stop
   wait $load_pids
   kept=$(awk '{ s += $3 } END { print s + 0 }' "$T/$1.kept")
   fresh=$(awk '{ s += $3 } END { print s + 0 }' "$T/$1.fresh")
+  tls=$(awk '{ s += $3 } END { print s + 0 }' "$T/$1.tls")
   answered=$(cat "$T/$1.kept" "$T/$1.fresh" | awk '{ s += $2 } END { print s + 0 }')
-  [ 1000 -lt "$answered" ] || problem "$1: only $answered requests answered: no load"
+  tls_answered=$(awk '{ s += $2 } END { print s + 0 }' "$T/$1.tls")
+  [ 1000 -lt "$answered" ] && [ 200 -lt "$tls_answered" ] || problem "$1: only $answered and $tls_answered requests answered: no load"
+  answered="$answered answered, $tls_answered over HTTPS"
 }
 slow() { # a 30 MB response, taken over about 6 s
   curl -s -m 60 --limit-rate 5M -o $T/slow -w '%{http_code} %{size_download}' http://127.0.0.1/obj/30000000/slow > $T/slow.out &
@@ -84,6 +100,7 @@ if [ "$what" = rebooted ]; then
   for i in $(seq 50); do status /obj/4096/r$i; echo; done | sort | uniq -c > $T/after
   expect "after a reboot: 50 objects answered" "$(awk '{ print $1, $2 }' $T/after)" "50 200"
   expect "after a reboot: all from disk, none from the origin" "$(($(origin_count) - before))" 0
+  expect "after a reboot: over HTTPS too" "$(tls_status /obj/4096/r1)" 200
   exit $((0 < problems))
 fi
 
@@ -94,18 +111,32 @@ install -m 644 "$dir/conf/systemd/burrow.sysusers" /etc/sysusers.d/burrow.conf 2
   install -D -m 644 "$dir/conf/systemd/burrow.sysusers" /etc/sysusers.d/burrow.conf
 systemd-sysusers
 install -m 644 "$dir"/conf/systemd/burrow.{service,socket} /etc/systemd/system/
+# As the comments in the units say, for HTTPS and for a device.
+sed -i 's/^# ListenStream=443/ListenStream=443/' /etc/systemd/system/burrow.socket
+rm -rf /etc/systemd/system/burrow.service.d /etc/systemd/system/burrow-nosocket.service.d
 mkdir -p /etc/burrow /etc/systemd/system/burrow.service.d
 printf '[Service]\nEnvironment=BURROW_IO=%s\n' "$what" > /etc/systemd/system/burrow.service.d/io.conf
-cat > /etc/burrow/burrow.zon <<'ZON'
-.{ .port = 80, .https_port = 0, .management_port = 0, .stats_path = "/_stats",
+store=${device:-/var/cache/burrow/store}
+group=/etc/systemd/system/burrow.service.d/group.conf
+[ -z "$device" ] || printf '[Service]\nSupplementaryGroups=disk\n' > $group
+cert() { # NAME: a certificate for it; the key for burrow's group only
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/burrow/key.pem -out /etc/burrow/cert.pem -days 2 -subj "/CN=$1" 2> /dev/null
+  chown root:burrow /etc/burrow/key.pem
+  chmod 640 /etc/burrow/key.pem
+}
+cert first.test
+cat > /etc/burrow/burrow.zon <<ZON
+.{ .port = 80, .https_port = 443, .management_port = 0, .stats_path = "/_stats",
+   .cert_file = "cert.pem", .key_file = "key.pem",
    .remap_rules_file = "remap.zon", .cache_size_bytes = 67108864,
-   .disk = .{ .path = "/var/cache/burrow/store", .state = "/var/lib/burrow/store.state", .checkpoint_interval_s = 1 } }
+   .disk = .{ .path = "$store", .state = "/var/lib/burrow/store.state", .checkpoint_interval_s = 1 } }
 ZON
 cp /etc/burrow/burrow.zon $T/good.zon
 cat > /etc/burrow/remap.zon <<'ZON'
 .{ .parent_selection = .round_robin, .retry_num = 0, .retry_codes = .{}, .timeout_ms = 10000,
    .stats = .{ .allow = .{"127.0.0.1/32"} },
-   .rules = .{ .{ .name = "o", .from = "http://127.0.0.1", .to = .{.{ .url = "http://127.0.0.1:18001" }} } } }
+   .rules = .{ .{ .name = "o", .from = "http://127.0.0.1", .to = .{.{ .url = "http://127.0.0.1:18001" }} },
+               .{ .name = "tls", .from = "https://127.0.0.1", .to = .{.{ .url = "http://127.0.0.1:18001" }} } } }
 ZON
 cat > /etc/systemd/system/check-origin.service <<UNIT
 [Service]
@@ -118,6 +149,7 @@ sed -e '/^Requires=burrow.socket/d' -e 's/^After=burrow.socket /After=/' -e '/^A
   /etc/systemd/system/burrow.service > /etc/systemd/system/burrow-nosocket.service
 mkdir -p /etc/systemd/system/burrow-nosocket.service.d
 printf '[Service]\nEnvironment=BURROW_IO=%s\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n' "$what" > /etc/systemd/system/burrow-nosocket.service.d/io.conf
+[ -z "$device" ] || cp $group /etc/systemd/system/burrow-nosocket.service.d/
 systemctl daemon-reload
 expect "systemd-analyze verify has nothing to say of the units" \
   "$(systemd-analyze verify /etc/systemd/system/burrow.service /etc/systemd/system/burrow.socket 2>&1 | grep -i burrow)" ""
@@ -125,7 +157,8 @@ systemctl enable -q --now check-origin.service
 await 10 origin_count > /dev/null
 install -d -o burrow -g burrow /var/cache/burrow
 rm -f /var/cache/burrow/* /var/lib/burrow/*
-runuser -u burrow -- /usr/local/bin/burrow -format-disk /var/cache/burrow/store 512M -avg-object 16K > /dev/null 2>&1
+if [ -n "$device" ]; then /usr/local/bin/burrow -format-disk "$store" -avg-object 16K -force > /dev/null 2>&1
+else runuser -u burrow -- /usr/local/bin/burrow -format-disk "$store" 512M -avg-object 16K > /dev/null 2>&1; fi || problem "the store was not formatted"
 
 # --- 1. start ---
 echo ".{ .port = 80, .no_such_key = 1 }" > /etc/burrow/burrow.zon
@@ -133,21 +166,45 @@ timeout 5 systemctl start burrow.service 2> /dev/null
 expect "start: fails, and says so, for a config burrow refuses" "$? $([ "$(prop ActiveState)" = active ] && echo up || echo "not up")" "1 not up"
 systemctl stop burrow.service burrow.socket
 cp $T/good.zon /etc/burrow/burrow.zon
+chmod 600 /etc/burrow/key.pem
+timeout 5 systemctl start burrow.service 2> /dev/null
+expect "start: fails for a key burrow may not read" "$?" 1
+systemctl stop burrow.service burrow.socket
+chmod 640 /etc/burrow/key.pem
+if [ -n "$device" ]; then
+  rm $group
+  systemctl daemon-reload
+  timeout 5 systemctl start burrow.service 2> /dev/null
+  expect "control: without the disk group, burrow does not start" "$? $(journalctl _SYSTEMD_INVOCATION_ID="$(prop InvocationID)" --no-pager -o cat | grep -c "$device' (AccessDenied)")" "1 1"
+  systemctl stop burrow.service burrow.socket
+  printf '[Service]\nSupplementaryGroups=disk\n' > $group
+  systemctl daemon-reload
+fi
 systemctl reset-failed
 systemctl start burrow.service
 expect "start: serving once systemctl returns" "$(status /obj/100/s)" 200
 expect "start: runs as burrow" "$(ps -o user= -p "$(main)")" burrow
 systemctl stop burrow.service 2> /dev/null
 expect "start: by a connection to the socket" "$(status /obj/100/s)" 200
+systemctl stop burrow.service 2> /dev/null
+expect "start: by one to the HTTPS socket" "$(tls_status /obj/100/s)" 200
+expect "start: with both ports from systemd" "$(journalctl _SYSTEMD_INVOCATION_ID="$(prop InvocationID)" --no-pager -o cat | grep -cE 'port (80|443): the listening socket passed in')" 2
+expect "the store opens" "$(await 10 tier_open && echo open)" open
 
 # --- 2. reload ---
 await 10 tier_open
 a=$(main)
 sed -i 's/"o", .from/"renamed", .from/' /etc/burrow/remap.zon
 systemctl kill -s HUP --kill-whom=main burrow
-renamed() { curl -s http://127.0.0.1/_stats | grep -q '"renamed"'; }
+renamed() { curl -s -m 5 http://127.0.0.1/_stats | grep -q '"renamed"'; }
 await 5 renamed
 expect "SIGHUP: the rules read again, in the same process" "$(renamed && echo yes) $(main)" "yes $a"
+was=$(subject)
+cert second.test
+systemctl kill -s HUP --kill-whom=main burrow
+second() { [ "$(subject)" = second.test ]; }
+await 5 second
+expect "SIGHUP: a renewed certificate" "$was $(subject) $(main)" "first.test second.test $a"
 cp /usr/local/bin/burrow $T/new && mv $T/new /usr/local/bin/burrow.new && mv /usr/local/bin/burrow.new /usr/local/bin/burrow
 inode=$(stat -c %i /usr/local/bin/burrow)
 restarts=$(prop NRestarts)
@@ -163,7 +220,7 @@ await 10 new_main "$b" || problem "reload: nor at the second"
 c=$(main)
 await 20 gone "$b"
 unload reload
-expect "reload, twice: no request failed ($answered answered)" "$kept $fresh" "0 0"
+expect "reload, twice: no request failed ($answered)" "$kept $fresh $tls" "0 0 0"
 expect "reload: systemd's main process is the new burrow" "$(cat /proc/"$c"/comm) $(prop ActiveState)" "burrow active"
 expect "reload: it runs the new binary" "$(stat -L -c %i /proc/"$c"/exe)" "$inode"
 expect "reload: not counted as a restart" "$(prop NRestarts)" "$restarts"
@@ -172,24 +229,24 @@ load crash
 kill -9 "$c"
 await 10 new_main "$c" || problem "a crash after a reload was not noticed"
 unload crash
-expect "kill -9 after a reload: restarted; only requests in progress failed ($fresh; $answered answered)" "$(prop ActiveState), $(in_progress)" "active, at most $clients"
+expect "kill -9 after a reload: restarted; only requests in progress failed ($fresh, $tls; $answered)" "$(prop ActiveState), $(in_progress)" "active, at most $clients"
 expect "kill -9: counted as a restart" "$(prop NRestarts)" "$((restarts + 1))"
 
 # --- 3. restart ---
 load restart
 systemctl restart burrow.service
 unload restart
-expect "restart: no new connection failed ($answered answered)" "$fresh" 0
+expect "restart: no new connection failed ($answered)" "$fresh $tls" "0 0"
 systemctl stop burrow.service burrow.socket 2> /dev/null
 systemctl start burrow-nosocket.service
 load control
 systemctl restart burrow-nosocket.service
 unload control
-expect "control: without burrow.socket, new connections fail across a restart ($fresh)" "$([ 0 -lt "$fresh" ] && echo yes || echo no)" yes
+expect "control: without burrow.socket, new connections fail across a restart ($fresh, $tls)" "$([ 0 -lt "$fresh" ] && [ 0 -lt "$tls" ] && echo yes || echo no)" yes
 load control
 kill -9 "$(prop MainPID burrow-nosocket.service)"
 unload control
-expect "control: and at a kill -9, more than those in progress ($fresh)" "$([ $clients -lt "$fresh" ] && echo yes || echo no)" yes
+expect "control: and at a kill -9, more than those in progress ($fresh, $tls)" "$([ $clients -lt "$fresh" ] && [ $clients -lt "$tls" ] && echo yes || echo no)" yes
 systemctl stop burrow-nosocket.service
 systemctl start burrow.service
 await 10 tier_open
@@ -203,7 +260,7 @@ for how in config binary; do
   systemctl reload burrow.service
   sleep 2
   unload "bad-$how"
-  expect "reload, bad $how: the old burrow goes on, no request failed ($answered answered)" "$(main) $(prop ActiveState) $kept $fresh" "$a active 0 0"
+  expect "reload, bad $how: the old burrow goes on, no request failed ($answered)" "$(main) $(prop ActiveState) $kept $fresh $tls" "$a active 0 0 0"
   if [ $how = config ]; then cp $T/good.zon /etc/burrow/burrow.zon; else mv $T/kept /usr/local/bin/burrow; fi
 done
 systemctl reload burrow.service
@@ -225,7 +282,7 @@ sleep 1
 unload died
 wait "$slow_pid"
 expect "the successor killed: the old burrow is the main process again" "$(main) $(prop ActiveState)" "$a active"
-expect "the successor killed: only requests in progress failed ($fresh; $answered answered)" "$(in_progress)" "at most $clients"
+expect "the successor killed: only requests in progress failed ($fresh, $tls; $answered)" "$(in_progress)" "at most $clients"
 expect "the successor killed: the old one's response is whole" "$(cat $T/slow.out)" "200 30000000"
 expect "the successor killed: not restarted" "$(prop NRestarts)" "$restarts"
 printf '[Service]\nNotifyAccess=main\n' > /etc/systemd/system/burrow.service.d/access.conf
@@ -252,7 +309,7 @@ systemctl stop burrow.socket burrow.service
 wait "$slow_pid"
 expect "stop: the response in progress is sent whole" "$(cat $T/slow.out)" "200 30000000"
 expect "stop: a clean end" "$(prop Result) $(prop ActiveState)" "success inactive"
-expect "stop: the port is closed" "$(status /obj/100/s)" 000
+expect "stop: the ports are closed" "$(status /obj/100/s) $(tls_status /obj/100/s)" "000 000"
 systemctl enable -q burrow.service
 systemctl start burrow.service
 await 10 tier_open
@@ -260,4 +317,4 @@ expect "enabled: the service and the socket" "$(systemctl is-enabled burrow.serv
 journalctl -u burrow.service --no-pager | grep -iE 'panic|reached unreachable|Segmentation' && problem "a crash in the log"
 
 echo
-if [ $problems = 0 ]; then echo "systemd-checks, $what: all passed"; else echo "systemd-checks, $what: $problems problem(s)"; exit 1; fi
+if [ $problems = 0 ]; then echo "systemd-checks, $what, store $store: all passed"; else echo "systemd-checks, $what, store $store: $problems problem(s)"; exit 1; fi

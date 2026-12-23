@@ -14,6 +14,7 @@ its /_stats; a restart starts them again from 0).
 
 With MODE "fresh", each request is on a new connection (none is sent
 again): what a closed port, or a connection accepted by no one, fails.
+With "tls", the same over HTTPS, whatever the certificate.
 
 usage: restart-load.py PORT SIZE KEYS ZIPF_S THREADS STOP [MODE]
 """
@@ -22,13 +23,23 @@ import http.client
 import json
 import os
 import random
+import ssl
 import sys
 import threading
 import time
 
 port, size, keys, s, threads, stop = (int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]),
                                       float(sys.argv[4]), int(sys.argv[5]), sys.argv[6])
-fresh = 7 < len(sys.argv) and sys.argv[7] == "fresh"
+mode = sys.argv[7] if 7 < len(sys.argv) else ""
+fresh = mode in ("fresh", "tls")
+tls = ssl._create_unverified_context() if mode == "tls" else None
+
+
+def connect(timeout):
+    if tls:
+        return http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=tls)
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
 
 # The Zipf CDF over 1..keys.
 weights = [1.0 / (k ** s) for k in range(1, keys + 1)]
@@ -70,7 +81,7 @@ def worker(seed):
         again = False
         try:
             if conn is None:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn = connect(10)
                 used = 0
             try:
                 r = get(conn, path)
@@ -80,7 +91,7 @@ def worker(seed):
                 # A kept-alive connection the server closed: once more,
                 # on a new one.
                 conn.close()
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn = connect(10)
                 used = 0
                 again = True
                 r = get(conn, path)
@@ -106,7 +117,7 @@ def worker(seed):
 
 def stats():
     try:
-        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        c = connect(2)
         c.request("GET", "/_stats")
         s = json.loads(c.getresponse().read())
         c.close()
