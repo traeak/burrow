@@ -9,6 +9,9 @@
 #    consistent hashing, requests for different paths that share a key go
 #    to one parent. Control: hashed by path, they spread. The same under
 #    rendezvous hashing.
+#  - A header in a cache key, encoded (`.encoded()`): one with a space
+#    works, two that would be alike decoded stay apart. Control: not
+#    encoded, the space makes the key no key, and the client gets a 500.
 #
 # usage: tools/check-rules-keys.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -76,6 +79,9 @@ pub fn remap(req: burrow.ClientRequest) void {
     if (req.path().startsWith("q/")) {
         req.setCacheKey(.{ "http://k.test/", req.path(), "?", req.sortedQuery().withoutMatching("^utm_") });
     }
+    if (req.path().startsWith("e/")) {
+        req.setCacheKey(.{ "http://k.test/", req.path(), "/client=", req.header("X-Client").encoded() });
+    }
     if (req.path().matches("^v/([^/]+)/")) |m| {
         req.setParentKey(.{ "v/", m.group(1) });
     }
@@ -87,6 +93,9 @@ const burrow = @import("burrow");
 pub fn remap(req: burrow.ClientRequest) void {
     if (req.path().startsWith("q/")) {
         req.setCacheKey(.{ "http://c.test/", req.path(), "?", req.sortedQuery() });
+    }
+    if (req.path().startsWith("e/")) {
+        req.setCacheKey(.{ "http://c.test/", req.path(), "/client=", req.header("X-Client") });
     }
 }
 ZIG
@@ -127,6 +136,14 @@ cn=$(fetches "/q/b?")
 [ "$n" = 1 ] && ok "a key without utm_ parameters: three requests, one fetch" || problem "query filter: $n origin fetches for /q/a, want 1: $(grep ' /q/a' "$T/origins.log" | tr '\n' ' ')"
 [ "$cn" = 3 ] && ok "control: a key with the whole query: three fetches" || problem "control: $cn origin fetches for /q/b, want 3"
 grep -q " /q/a?id=1&utm_source=mail\$" "$T/origins.log" && ok "the parent got the whole query" || problem "the parent did not get the whole query: $(grep ' /q/a' "$T/origins.log" | head -1)"
+
+# --- a header in the key, encoded ----------------------------------------
+as() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" -H "X-Client: $3" "http://127.0.0.1:$port$2"; }
+got="$(as k.test /e/a "app 2") $(as k.test /e/a "app 2") $(as k.test /e/a "app%202")"
+n=$(fetches "/e/a")
+[ "$got $n" = "200 200 200 2" ] && ok "an encoded header in the key: a space works, and 'app%202' is another key" || problem "encoded: got '$got' and $n fetches, want three 200s and 2"
+got="$(as c.test /e/b "app 2") $(as c.test /e/b app2)"
+[ "$got" = "500 200" ] && ok "control: not encoded, a space makes a 500" || problem "control: not encoded: got '$got', want '500 200'"
 
 # --- a parent key -------------------------------------------------------
 # Without a key of its own, a /v/ object is keyed on the first parent's

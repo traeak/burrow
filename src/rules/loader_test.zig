@@ -3524,6 +3524,90 @@ test "a pattern filter that reaches a bound fails the op, as a matches() test do
     try testing.expectEqualStrings("/k?b=2", host.cache_key.items);
 }
 
+test "encoded(): parts of a value are percent-encoded on their own" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    if (req.path().matches("^([^/]*)/(.*)$")) |m| {
+        \\        req.setCacheKey(.{ "/k%20/", m.group(1).encoded(), "/H:", req.header("X-H").encoded(), "/", req.cookie("c").encoded(), "/", m.group(2) });
+        \\    }
+        \\    req.setHeader("X-Path", req.path().encoded());
+        \\    req.setHeader("X-Decoded", req.path().decoded().encoded());
+        \\    req.setHeader("X-Param", .{ req.queryParam("q").encoded(), "|", req.query().encoded() });
+        \\    req.setHeader("X-None", .{ "[", req.header("X-Absent").encoded(), "]" });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    const req = &host.messages[@backingInt(Target.client_request)];
+    req.path = "a%2Fb/c~d";
+    req.query = "q=1,2&r=%20";
+    try host.addField(.client_request, "X-H", "one two");
+    try host.addField(.client_request, "Cookie", "c=x%y");
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    // Literals and the parts without encoded() stay as they are.
+    try testing.expectEqualStrings("/k%20/a%252Fb/H:one%20two/x%25y/c~d", host.cache_key.items);
+    try expectHeader(&host, .client_request, "X-Path", &.{"a%252Fb/c%7Ed"});
+    try expectHeader(&host, .client_request, "X-Decoded", &.{"a/b/c%7Ed"});
+    try expectHeader(&host, .client_request, "X-Param", &.{"1%2C2|q=1%2C2&r=%2520"});
+    try expectHeader(&host, .client_request, "X-None", &.{"[]"});
+}
+
+test "encoded() fails the op when the scratch buffer can't hold the escapes" {
+    const source =
+        \\const burrow = @import("burrow");
+        \\pub fn remap(req: burrow.ClientRequest) void {
+        \\    req.setCacheKey(.{ "/", req.path().encoded() });
+        \\}
+    ;
+    var rules = try loadOk(source);
+    defer rules.deinit();
+    const tildes: [100]u8 = @splat('~');
+    // runRemap's buffer is 256 bytes: "/" and 85 escapes fill it.
+    for ([_]struct { usize, usize }{ .{ 85, 1 }, .{ 86, 0 } }) |c| {
+        var host = MockHost.init(testing.allocator);
+        defer host.deinit();
+        host.messages[@backingInt(Target.client_request)].path = tildes[0..c[0]];
+        const outcome = runRemap(&rules, &host).outcome;
+        try testing.expectEqual(c[1] == 1, outcome == .completed);
+        try testing.expectEqual(c[1], host.cache_key_calls);
+    }
+}
+
+test "a value may encode each of its 16 parts" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    req.setCacheKey(.{ \"/\", ";
+    const one = "req.path().encoded(), ";
+    const most = plan.max_value_parts - 1;
+    var rules = try loadOk(head ++ @as([most * one.len]u8, @bitCast(@as([most][one.len]u8, @splat(one.*)))) ++ "});\n}");
+    defer rules.deinit();
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    host.messages[@backingInt(Target.client_request)].path = "~";
+    try testing.expectEqual(interp.Outcome.completed, runRemap(&rules, &host).outcome);
+    try testing.expectEqual(1 + 3 * most, host.cache_key.items.len);
+    try expectRejected(head ++ @as([(most + 1) * one.len]u8, @bitCast(@as([most + 1][one.len]u8, @splat(one.*)))) ++ "});\n}", 3, "joins at most 16 parts");
+}
+
+test "encoded() is checked when the rules load" {
+    const head = "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {\n    ";
+    const cases = [_]struct { []const u8, usize, []const u8 }{
+        .{ head ++ "req.setHeader(\"X\", req.method().encoded());\n}", 3, "encoded() applies to" },
+        .{ head ++ "req.setHeader(\"X\", \"a b\".encoded());\n}", 3, "encoded() applies to" },
+        .{ head ++ "req.setHeader(\"X\", req.sortedQuery().encoded());\n}", 3, "encoded() applies to" },
+        .{ head ++ "req.setHeader(\"X\", req.query().only(\"a\").encoded());\n}", 3, "encoded() applies to" },
+        .{ head ++ "req.setHeader(\"X\", req.path().encoded(1));\n}", 3, "takes 0 argument(s)" },
+        .{ head ++ "req.setHeader(\"X\", req.path().encoded().encoded());\n}", 3, "encoded() comes last" },
+        .{ head ++ "req.setHeader(\"X\", req.path().encoded().decoded());\n}", 3, "encoded() comes last" },
+        .{ head ++ "if (req.path().encoded().eql(\"a\")) {}\n}", 3, "can't be tested" },
+    };
+    for (cases) |c| {
+        try expectRejected(c[0], c[1], c[2]);
+    }
+}
+
 test "a pattern filter tests at most max_matched_params parameters" {
     const source =
         \\const burrow = @import("burrow");

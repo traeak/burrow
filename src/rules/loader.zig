@@ -2296,6 +2296,9 @@ const Lowerer = struct {
         if (queryFilterMethod(self.tokenText(method_token)) != null) {
             return self.fail(method_token, "{s}() is part of a value, such as a cache key; test query() or queryParam() instead", .{self.tokenText(method_token)});
         }
+        if (std.mem.eql(u8, self.tokenText(method_token), "encoded")) {
+            return self.fail(method_token, "encoded() comes last, on part of a value such as a cache key; it can't be tested", .{});
+        }
         if (self.isDslMember(call.ast.fn_expr, "cacheStatus")) {
             try self.expectArgs(method_token, args, 0);
             if (!plan.cacheStatusAvailable(self.hook)) {
@@ -2909,6 +2912,27 @@ const Lowerer = struct {
         return .{ negative, self.tokenText(self.tree.nodeMainToken(n)) };
     }
 
+    /// Adds a value's piece to parts: one part, or two for one followed by
+    /// .encoded().
+    fn appendPart(self: *Lowerer, node: Node.Index) Error!void {
+        var buf: [1]Node.Index = undefined;
+        if (self.tree.fullCall(&buf, node)) |call| {
+            if (self.tree.nodeTag(call.ast.fn_expr) == .field_access) {
+                const recv, const method_token = try self.methodCall(call.ast.fn_expr);
+                if (std.mem.eql(u8, self.tokenText(method_token), "encoded")) {
+                    try self.expectArgs(method_token, call.ast.params, 0);
+                    const part = try self.lowerPart(recv);
+                    if (!plan.encodable(part)) {
+                        return self.fail(method_token, "encoded() applies to header(...), cookie(...), queryParam(...), path(), query(), host() and a capture's group(n)", .{});
+                    }
+                    try self.parts.appendSlice(self.a, &.{ part, .encode_last });
+                    return;
+                }
+            }
+        }
+        try self.parts.append(self.a, try self.lowerPart(node));
+    }
+
     /// A value is a string, an accessor, or a tuple of them to concatenate.
     fn lowerValue(self: *Lowerer, node: Node.Index) Error!plan.Value {
         const start = std.math.cast(u16, self.parts.items.len) orelse return self.failNode(node, "too many value parts", .{});
@@ -2919,10 +2943,10 @@ const Lowerer = struct {
                     return self.failNode(node, "a value joins at most {d} parts", .{plan.max_value_parts});
                 }
                 for (elements) |element| {
-                    try self.parts.append(self.a, try self.lowerPart(element));
+                    try self.appendPart(element);
                 }
             },
-            else => try self.parts.append(self.a, try self.lowerPart(node)),
+            else => try self.appendPart(node),
         }
         const len = std.math.cast(u8, self.parts.items.len - start) orelse return self.failNode(node, "a value joins at most {d} parts", .{plan.max_value_parts});
         // The next value's start must also fit a u16.
@@ -3232,6 +3256,7 @@ fn validationMessage(err: plan.ValidationError) []const u8 {
         error.InvalidCidr => "internal error: invalid address range",
         error.InvalidStringSet => "internal error: invalid oneOf strings",
         error.InvalidDecode => "internal error: decoding a value that can't be decoded",
+        error.InvalidEncode => "internal error: encoding a value that can't be encoded",
         error.InvalidCookie => "invalid cookie name or value",
         error.InvalidQueryParam => "invalid query parameter name or value",
         error.BodyNotAllowed => "a body can only be set in remap (respond), read_response (setBodyFrom) or send_response (setBody)",

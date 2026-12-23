@@ -968,7 +968,11 @@ fn Context(comptime Host: type) type {
                 }
             }
             var len: usize = 0;
+            // Where the part before this one began.
+            var last: usize = 0;
             for (self.plan.parts[value.start..end]) |part| {
+                const begin = len;
+                defer last = begin;
                 switch (part) {
                     .literal => |id| try self.append(&len, try self.str(id)),
                     .header => |h| if (try self.headerValue(h.target, h.name)) |v| {
@@ -1034,6 +1038,7 @@ fn Context(comptime Host: type) type {
                     .number => |n| if (try self.number(n)) |got| {
                         try self.appendDecimal(&len, got);
                     },
+                    .encode_last => len = plan_mod.percentEncodeTail(self.scratch, last, len) orelse return error.ScratchOverflow,
                     .process_id => try self.append(&len, try self.host.processId()),
                     .http_date => {
                         var date: [plan_mod.http_date_len]u8 = undefined;

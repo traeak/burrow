@@ -43,6 +43,10 @@ pub const max_ops: usize = 4096;
 /// Upper bound on the parts one built value can concatenate.
 pub const max_value_parts: usize = 16;
 
+/// Upper bound on a value's length in Plan.parts, where each part may be
+/// followed by an encode_last.
+pub const max_value_slots: usize = 2 * max_value_parts;
+
 pub const Hook = enum(u8) {
     remap,
     read_request,
@@ -249,6 +253,70 @@ pub fn percentDecode(dst: []u8, src: []const u8) []u8 {
         i += 1;
     }
     return dst[0..out];
+}
+
+/// Whether percentEncodeTail escapes ch: controls, space, DEL and the other
+/// characters Traffic Server's cachekey plugin escapes in a key. Bytes past
+/// ASCII stay as they are.
+fn needsEncoding(ch: u8) bool {
+    return ch <= ' ' or ch == 0x7f or std.mem.indexOfScalar(u8, "\"#%,<>[\\]^`{|}~", ch) != null;
+}
+
+/// Percent-encodes buf[start..end] in place, with upper-case digits, and
+/// returns its new end, or null when buf is too short for it. '%' is encoded
+/// too, so different texts never encode alike.
+pub fn percentEncodeTail(buf: []u8, start: usize, end: usize) ?usize {
+    var escapes: usize = 0;
+    for (buf[start..end]) |ch| {
+        escapes += @intFromBool(needsEncoding(ch));
+    }
+    if (buf.len - end < 2 * escapes) {
+        return null;
+    }
+    const new_end = end + 2 * escapes;
+    // From the back, so each byte is read before its place is written.
+    var from = end;
+    var to = new_end;
+    while (from != to) {
+        from -= 1;
+        const ch = buf[from];
+        if (needsEncoding(ch)) {
+            to -= 3;
+            const hex = "0123456789ABCDEF";
+            buf[to..][0..3].* = .{ '%', hex[ch >> 4], hex[ch & 0xf] };
+        } else {
+            to -= 1;
+            buf[to] = ch;
+        }
+    }
+    return new_end;
+}
+
+test "percentEncodeTail escapes what a key can't hold, and nothing else" {
+    const reserved = " \"#%,<>[\\]^`{|}~";
+    for (0..256) |i| {
+        const ch = cast(u8, i);
+        var buf: [4]u8 = .{ 'x', ch, 0, 0 };
+        const end = percentEncodeTail(&buf, 1, 2).?;
+        const escaped = i < 0x20 or i == 0x7f or std.mem.indexOfScalar(u8, reserved, ch) != null;
+        var want_buf: [4]u8 = undefined;
+        const want = if (escaped) try std.fmt.bufPrint(&want_buf, "x%{X:0>2}", .{ch}) else try std.fmt.bufPrint(&want_buf, "x{c}", .{ch});
+        try testing.expectEqualStrings(want, buf[0..end]);
+    }
+}
+
+test "percentEncodeTail leaves what comes before the tail, and needs room for every escape" {
+    const text = "a b/%2f,c";
+    const want = "a b/%252f%2Cc";
+    var buf: [want.len]u8 = undefined;
+    @memcpy(buf[0..text.len], text);
+    try testing.expectEqualStrings(want, buf[0..percentEncodeTail(&buf, 4, text.len).?]);
+    @memcpy(buf[0..text.len], text);
+    try testing.expectEqual(@as(?usize, null), percentEncodeTail(buf[0 .. want.len - 1], 4, text.len));
+    // Nothing to encode needs no room.
+    @memcpy(buf[0..3], "abc");
+    try testing.expectEqual(@as(?usize, 3), percentEncodeTail(buf[0..3], 0, 3));
+    try testing.expectEqual(@as(?usize, 3), percentEncodeTail(buf[0..3], 3, 3));
 }
 
 test "percentDecode decodes once and keeps controls, '?', '#' and malformed escapes" {
@@ -546,7 +614,21 @@ pub const Part = union(enum) {
     /// The current UTC time as an HTTP date, from the same instant time_in
     /// tests; see httpDate.
     http_date,
+    /// Percent-encodes what the part before it added to the value; see
+    /// percentEncodeTail. That part must be one encodable allows.
+    encode_last,
 };
+
+/// Whether an encode_last may follow part: text from the request or a
+/// response that a client or an origin wrote. A query built for a key is
+/// not, since its separators must stay.
+pub fn encodable(part: Part) bool {
+    return switch (part) {
+        .header, .header_decoded, .cookie, .query_param, .query_param_decoded, .capture => true,
+        .url, .url_decoded => |p| p == .path or p == .query or p == .host,
+        else => false,
+    };
+}
 
 /// Which parameters a query_filter part keeps: the query's, without
 /// changing the request's (`query.filtered`). Burrow only.
@@ -1109,7 +1191,7 @@ pub fn partRead(part: Part) ?Read {
         .header, .header_decoded => |h| .{ .header = h },
         .url, .url_decoded => |p| if (p == .port) null else .{ .url = p },
         .query_param, .query_param_decoded, .query_suffix, .sorted_query, .query_filter => .{ .url = .query },
-        .literal, .cookie, .method, .capture, .ip, .ip_prefix, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id, .http_date => null,
+        .literal, .cookie, .method, .capture, .ip, .ip_prefix, .txn_text, .geo, .cache_status, .cache_key, .state, .number, .process_id, .unique_id, .http_date, .encode_last => null,
     };
 }
 
@@ -1196,7 +1278,7 @@ pub fn markRepeatedReads(gpa: std.mem.Allocator, plan: Plan) std.mem.Allocator.E
     defer names.deinit(gpa);
     const flags = try gpa.alloc(CacheFlags, plan.ops.len);
     @memset(flags, .{});
-    var keys: [max_value_parts + 1]u32 = undefined;
+    var keys: [max_value_slots + 1]u32 = undefined;
 
     // The reads that repeat, and the ops that make them.
     var any_read = false;
@@ -1257,8 +1339,8 @@ pub fn markRepeatedReads(gpa: std.mem.Allocator, plan: Plan) std.mem.Allocator.E
 /// The cache keys of the headers and URL parts op reads, in out. Header
 /// names get their ids from names, case ignored, in the order they are
 /// first seen.
-fn opReadKeys(gpa: std.mem.Allocator, plan: Plan, op: Op, names: anytype, out: *[max_value_parts + 1]u32) std.mem.Allocator.Error![]const u32 {
-    var reads: [max_value_parts + 1]?Read = @splat(null);
+fn opReadKeys(gpa: std.mem.Allocator, plan: Plan, op: Op, names: anytype, out: *[max_value_slots + 1]u32) std.mem.Allocator.Error![]const u32 {
+    var reads: [max_value_slots + 1]?Read = @splat(null);
     var n: usize = 0;
     if (op == .cond) {
         reads[0] = subjectRead(op.cond.subject);
@@ -1357,6 +1439,7 @@ pub const ValidationError = error{
     InvalidCidr,
     InvalidStringSet,
     InvalidDecode,
+    InvalidEncode,
     InvalidCookie,
     InvalidQueryParam,
     BodyNotAllowed,
@@ -2249,14 +2332,7 @@ fn validateWrite(plan: Plan, target: Target, name: StrId, value: Value) Validati
         return error.TargetNotWritable;
     }
     try validateHeaderName(try string(plan, name));
-    if (max_value_parts < value.len) {
-        return error.TooManyParts;
-    }
-    const end = cast(usize, value.start) + value.len;
-    if (plan.parts.len < end) {
-        return error.PartsOutOfRange;
-    }
-    for (plan.parts[value.start..end]) |part| {
+    for (try valueParts(plan, value)) |part| {
         try validatePart(plan, part);
         if (part == .literal) {
             try validateHeaderValue(try string(plan, part.literal));
@@ -2277,7 +2353,8 @@ fn validatePart(plan: Plan, part: Part) ValidationError!void {
         },
         .cookie => |c| try validateCookieRef(plan, c.target, c.name),
         .query_param, .query_param_decoded => |name| try validateQueryName(plan, name),
-        .url, .url_decoded, .method, .query_suffix, .sorted_query => {},
+        // valueParts checks where an encode_last stands.
+        .url, .url_decoded, .method, .query_suffix, .sorted_query, .encode_last => {},
         .ip => |addr| if (!addrAvailable(addr, plan.hook)) {
             return error.AddrNotAvailable;
         },
@@ -2368,14 +2445,20 @@ fn validateCapturePart(slot: u8, group: u8) ValidationError!void {
 }
 
 fn valueParts(plan: Plan, value: Value) ValidationError![]const Part {
-    if (max_value_parts < value.len) {
+    if (max_value_slots < value.len) {
         return error.TooManyParts;
     }
     const end = cast(usize, value.start) + value.len;
     if (plan.parts.len < end) {
         return error.PartsOutOfRange;
     }
-    return plan.parts[value.start..end];
+    const parts = plan.parts[value.start..end];
+    for (parts, 0..) |part, i| {
+        if (part == .encode_last and (i == 0 or !encodable(parts[i - 1]))) {
+            return error.InvalidEncode;
+        }
+    }
+    return parts;
 }
 
 fn string(plan: Plan, id: StrId) ValidationError![]const u8 {
@@ -2623,9 +2706,62 @@ test "each hook reads the client request and its own message, and writes only it
 
 test "validate rejects a value with too many parts" {
     const strings = [_][]const u8{ "X-Test", "v" };
-    const parts: [max_value_parts + 1]Part = @splat(.{ .literal = 1 });
-    const ops = [_]Op{.{ .set_header = .{ .target = .client_request, .name = 0, .value = .{ .start = 0, .len = max_value_parts + 1 } } }};
+    const parts: [max_value_slots + 1]Part = @splat(.{ .literal = 1 });
+    const ops = [_]Op{.{ .set_header = .{ .target = .client_request, .name = 0, .value = .{ .start = 0, .len = max_value_slots + 1 } } }};
     try expectInvalid(error.TooManyParts, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &parts }, 0);
+}
+
+test "validate takes encode_last only after a part it can encode" {
+    const strings = [_][]const u8{ "X-Test", "v" };
+    const header: Part = .{ .header = .{ .target = .client_request, .name = 0 } };
+    const cases = [_]struct { parts: []const Part, valid: bool }{
+        .{ .parts = &.{ header, .encode_last }, .valid = true },
+        .{ .parts = &.{ .{ .url = .path }, .encode_last, .{ .literal = 1 } }, .valid = true },
+        .{ .parts = &.{.encode_last}, .valid = false },
+        .{ .parts = &.{ .{ .literal = 1 }, .encode_last }, .valid = false },
+        .{ .parts = &.{ .sorted_query, .encode_last }, .valid = false },
+        .{ .parts = &.{ .{ .url = .port }, .encode_last }, .valid = false },
+        .{ .parts = &.{ header, .encode_last, .encode_last }, .valid = false },
+    };
+    for (cases) |c| {
+        const value: Value = .{ .start = 0, .len = cast(u8, c.parts.len) };
+        // set_header and set_cache_key check their parts apart.
+        const ops = [_]Op{ .{ .set_header = .{ .target = .client_request, .name = 0, .value = value } }, .{ .set_cache_key = value } };
+        for (&ops) |*op| {
+            const p: Plan = .{ .hook = .remap, .ops = op[0..1], .strings = &strings, .parts = c.parts };
+            if (c.valid) {
+                var diag: Diagnostic = .{};
+                try validate(p, &diag);
+            } else {
+                try expectInvalid(error.InvalidEncode, p, 0);
+            }
+        }
+    }
+}
+
+test "markRepeatedReads sees every read of a value whose parts are all encoded" {
+    // Sixteen encoded headers, each read again by an op of its own.
+    var strings: [max_value_parts + 1][]const u8 = undefined;
+    var names: [max_value_parts][3]u8 = undefined;
+    var parts: [max_value_slots + max_value_parts]Part = undefined;
+    var ops: [max_value_parts + 1]Op = undefined;
+    for (&names, 0..) |*n, i| {
+        n.* = .{ 'X', '-', cast(u8, 'a' + i) };
+        strings[i] = n;
+        const read: Part = .{ .header = .{ .target = .client_request, .name = cast(StrId, i) } };
+        parts[2 * i] = read;
+        parts[2 * i + 1] = .encode_last;
+        parts[max_value_slots + i] = read;
+        ops[i + 1] = .{ .set_header = .{ .target = .client_request, .name = max_value_parts, .value = .{ .start = cast(u16, max_value_slots + i), .len = 1 } } };
+    }
+    strings[max_value_parts] = "X-Out";
+    ops[0] = .{ .set_header = .{ .target = .client_request, .name = max_value_parts, .value = .{ .start = 0, .len = max_value_slots } } };
+    const flags = try markRepeatedReads(testing.allocator, .{ .hook = .remap, .ops = &ops, .strings = &strings, .parts = &parts });
+    defer testing.allocator.free(flags);
+    try testing.expectEqual(ops.len, flags.len);
+    for (flags) |f| {
+        try testing.expect(f.read);
+    }
 }
 
 test "validate rejects oversized plans and bad status values" {

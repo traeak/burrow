@@ -790,6 +790,35 @@ empty.
   the old keys stay until they expire or are evicted.
 - `HEAD` shares `GET`'s key, as without rules.
 
+### Encoding parts of a key
+
+A header, a cookie or a captured group can hold characters a key can't,
+such as a space, which fail the operation: a 500 by default.
+`.encoded()` percent-encodes one part of a value:
+
+```zig
+if (req.header("X-Client").exists()) {
+    // "X-Client: app 2" gives "http://www.example.com/PATH,client=app%202".
+    req.setCacheKey(.{ "http://www.example.com/", req.path().encoded(), ",client=", req.header("X-Client").encoded() });
+}
+```
+
+- **What it follows.** `header(...)`, `cookie(...)`, `queryParam(...)`,
+  `path()`, `query()`, `host()` and a capture's `group(n)`, with or
+  without `.decoded()` where that applies. It comes last, and works in any
+  value but not in a test.
+- **What it encodes.** Control characters, space, DEL and
+  `` " # % , < > [ \ ] ^ ` { | } ~ ``, as Traffic Server's `cachekey`
+  plugin does. A `%` is encoded too, so `a%20b` becomes `a%2520b` and
+  can't share a key with `a b`. `/`, `?`, `&` and bytes outside ASCII stay
+  as they are. CR, LF and NUL still fail the operation.
+- **Separators.** Between parts a client writes, put a character that
+  `.encoded()` encodes, such as the `,` above, and encode the parts on both
+  sides. With `/`, which stays, a client could move text from one part to
+  the next and have its response stored under another request's key.
+- **Size.** An encoded character takes three bytes, and the whole value is
+  still limited to 8 KiB.
+
 ### A key's query
 
 A key can leave out parameters that don't change the response, such as

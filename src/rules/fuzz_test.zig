@@ -341,6 +341,26 @@ test "fuzz plan.percentDecode" {
     }
 }
 
+test "fuzz plan.percentEncodeTail" {
+    const run = runParams(5000);
+    var buf: [8192]u8 = undefined;
+    for (run.start..run.start + run.iters) |i| {
+        var prng = iterRng(run, i);
+        const r = prng.random();
+        var src: [2048]u8 = undefined;
+        const n = @min(genLen(r), src.len);
+        for (src[0..n]) |*c| c.* = byte(r);
+        const s = src[0..n];
+        const start = r.uintLessThan(usize, n + 1);
+        @memcpy(buf[0..n], s);
+        const end = plan.percentEncodeTail(&buf, start, n) orelse return fail(run, i, "percentEncodeTail ran out of 8 KiB", s);
+        if (!std.mem.eql(u8, s[0..start], buf[0..start])) return fail(run, i, "percentEncodeTail changed the bytes before the tail", s);
+        // Standard decoding gives the text back.
+        const back = std.Uri.percentDecodeInPlace(buf[start..end]);
+        if (!std.mem.eql(u8, s[start..], back)) return fail(run, i, "percentEncodeTail lost a byte", s);
+    }
+}
+
 test "fuzz regex subjects" {
     const run = runParams(2000);
     const patterns = [_]struct { p: []const u8, nocase: bool }{
@@ -402,7 +422,8 @@ const keys_and_filters =
     \\    } else {
     \\        req.setCacheKey(.{ "/", req.host(), "/", req.path().decoded(), "?", req.sortedQuery().withoutMatching("^utm_") });
     \\    }
-    \\    req.setParentKey(.{ "k/", req.header("X-Tenant"), req.cookie("sid"), req.queryParam("id").decoded() });
+    \\    req.setHeader("X-Built-Encoded", .{ req.header("X-Tenant").encoded(), "/", req.query().encoded(), "/", req.path().decoded().encoded() });
+    \\    req.setParentKey(.{ "k/", req.header("X-Tenant").encoded(), "/", req.cookie("sid").encoded(), req.queryParam("id").decoded() });
     \\}
 ;
 
