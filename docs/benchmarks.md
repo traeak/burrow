@@ -58,8 +58,10 @@ connection, as HTTP/1.1's one request). Both proxies serve the same
 self-signed RSA certificate, and both negotiated TLS 1.3 with
 TLS_AES_256_GCM_SHA384. The machine above has no kTLS (the `tls` module
 is not loaded), so OpenSSL encrypts everything for both. Both are
-the builds above; burrow gathers TLS records four to a send and sends
-them without the ring (since 3f44a0a).
+the builds above; burrow sends without the ring (since 3f44a0a), over
+HTTP/1.1 four TLS records at a time. Over HTTP/2 that build still sent
+each 16 KiB DATA frame alone: large objects have got faster since
+([below](#how-much-a-thread-sends-at-once)).
 `--rounds 7`, medians; every response was a 2xx and none failed.
 
 | Scenario | h1s req/s ATS | h1s req/s burrow | h1s CPU ATS | h1s CPU burrow | h2s req/s ATS | h2s req/s burrow | h2s CPU ATS | h2s CPU burrow |
@@ -92,15 +94,68 @@ burrow's CPU per request as a share of ATS's, in the clear and over TLS:
 - **Large objects:** the lead narrows as encrypting the body becomes most
   of the work. On hit-64k and hit-1m burrow uses 0.70 to 0.79 times ATS's
   CPU, on disk-256k 0.96 times over HTTP/1.1 and 0.84 over HTTP/2.
-- **What batching the records did:** cafede4, from before it, run beside
+- **What sending without the ring did:** cafede4, from before it, run beside
   this one for 3 rounds, used 1.00 and 0.91 times ATS's CPU on hit-1m,
   over HTTP/1.1 and HTTP/2, and 1.08 and 0.88 times on disk-256k.
 - **p99** is lower for burrow but in two cases: miss-1k (0.99 against
   0.19 ms over HTTP/1.1, 1.00 against 0.43 ms over HTTP/2), and hit-1m
-  over HTTP/2, 5.7 against 4.4 ms, where cafede4 had 3.9: the likely
-  price of the batches, as a connection now sends more before the others
-  get their turn.
+  over HTTP/2, 5.7 against 4.4 ms, where cafede4 had 3.9: a thread sent up
+  to 1 MiB before its other connections ran, a whole response. Mended
+  since ([below](#how-much-a-thread-sends-at-once)).
 - Other programs used at most 0.18 of a CPU in any round.
+
+## How much a thread sends at once
+
+A thread sends without the ring while its client's socket has room, up to
+a limit, and then lets its other connections run. That limit was 1 MiB,
+so 1 MiB hits went out one whole response after another. Over HTTP/2 each
+16 KiB DATA frame was also a send of its own. Now the limit is 256 KiB,
+and a stream no other is waiting behind puts up to four DATA frames in a
+send, within its window (RFC 9113 §5.2) and the frame size the client
+takes (§4.2).
+
+Before is 686ee50. `tools/bench.sh --client h2s` and `h1s`, 9 rounds, the
+builds in turn, medians; on another machine than the tables above (Ryzen 5
+3600, 12 threads, the store on tmpfs), so only the two columns of a pair
+compare. The mixes are made-up sizes, log-uniform; "small" is under
+128 KiB. No request failed.
+
+| Scenario | h2s CPU before | h2s CPU now | h2s p99 before | h2s p99 now | h1s CPU before | h1s CPU now | h1s p99 before | h1s p99 now |
+|---|---|---|---|---|---|---|---|---|
+| hit-1k | 18.2 µs | 18.3 µs | 0.35 ms | 0.36 ms | 16.1 µs | 16.1 µs | 0.40 ms | 0.40 ms |
+| hit-64k | 89.4 µs | 79.1 µs | 2.55 ms | 2.66 ms | 66.2 µs | 66.1 µs | 1.57 ms | 1.56 ms |
+| hit-1m | 1107 µs | 982 µs | 16.0 ms | 10.9 ms | 863 µs | 868 µs | 9.26 ms | 8.51 ms |
+| disk-256k | 389 µs | 362 µs | 6.01 ms | 5.03 ms | 311 µs | 312 µs | 4.42 ms | 4.35 ms |
+| mix-mem | 401 µs | 348 µs | 11.4 ms | 13.2 ms | 309 µs | 309 µs | 7.95 ms | 9.80 ms |
+| mix-mem, small | | | 8.51 ms | 3.90 ms | | | 5.47 ms | 3.85 ms |
+| mix-mem, large | | | 12.5 ms | 14.2 ms | | | 8.64 ms | 10.6 ms |
+| mix-disk | 522 µs | 488 µs | 12.8 ms | 13.0 ms | 440 µs | 443 µs | 10.1 ms | 11.1 ms |
+| mix-disk, small | | | 10.9 ms | 7.38 ms | | | 7.97 ms | 6.89 ms |
+| mix-disk, large | | | 13.9 ms | 14.3 ms | | | 11.1 ms | 12.3 ms |
+
+- **Over HTTP/1.1** the limit saves no CPU, and the mixes' p99 over all
+  sizes is 10 to 23% higher: what it buys is small objects sooner, and
+  1 MiB hits with an 8% lower p99.
+- **Over HTTP/2** large objects take 7 to 13% less CPU, and 1 MiB hits
+  have two thirds of the p99.
+- **Mixed sizes: large objects pay for small ones.** A small one no longer
+  waits for whole large ones, so its p99 is 14 to 54% lower; a large one
+  gives way more often, and its p99 is 3 to 22% higher.
+- **Against ATS** there, 5 rounds over HTTP/2: hit-1m has a p99 of 10.0 ms
+  against 25.5, and 0.71 times the CPU per request.
+- **Other programs** used half a CPU or more in 111 of the 162 h2s runs,
+  all in the first seven rounds (none in the h1s ones). The last two
+  rounds, without them, agree: hit-1m's p99 is 16.0 ms before and 10.1
+  now, its CPU 1111 and 974 µs.
+- **In the clear** HTTP/1.1 is as it was: only TLS connections send
+  without the ring. HTTP/2's DATA frames go four to a send there too;
+  that is not measured here.
+- **Which limit:** on the machine of the tables above, HTTP/2 hit-1m took
+  350 µs with a p99 of 5.87 ms at 1 MiB, and 352 µs and 4.23 ms at
+  256 KiB; four frames a send as well, 300 µs and 3.42 ms (10 rounds). In
+  another 8 rounds, 128 KiB served small objects of a mix sooner still
+  (p99 0.93 ms against 1.33) and large ones later (5.24 against 4.76), and
+  over HTTP/1.1 cost 1 to 2% more CPU than 256 KiB on mixes and hit-1m.
 
 ## Rules: heavy-1k
 

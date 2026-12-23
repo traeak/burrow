@@ -18,6 +18,8 @@
 //!   stream with more to send waits behind the others, so the streams'
 //!   DATA interleave rather than one body going whole while the rest
 //!   wait (a mutex let the task that just let go take it straight back).
+//!   While none waits, a stream's DATA frames go several to a write, as
+//!   many as the writer's buffer holds (`Stream.another`).
 //!
 //! `mutex` guards the state (streams, windows, settings, who holds the
 //! writer and who waits for it) and is held for no I/O. The watchdog calls a stream's
@@ -705,6 +707,16 @@ pub const Conn = struct {
         c.mutex.unlock(c.io);
     }
 
+    /// How long a DATA frame may be with `left` to send, but for the
+    /// windows. One that more body follows fills one TLS record (16 KiB of
+    /// plaintext) with its header, not a full record and a 9-byte one. A
+    /// body that fits one frame goes as one. Under `mutex`.
+    fn dataLen(c: *const Conn, left: usize) u24 {
+        const max = c.peer.max_frame_size;
+        if (left <= max) return cast(u24, left);
+        return @min(max, (1 << 14) - frame.header_len);
+    }
+
     /// Gives the writer to the oldest waiting for it, if any. Under
     /// `mutex`, holding the writer.
     fn passWriter(c: *Conn) void {
@@ -1101,6 +1113,25 @@ pub const Stream = struct {
         if (end_stream and status[0] != '1') s.ended = true;
     }
 
+    /// The next DATA frame's length, if it may go in the same write as the
+    /// one before it: `left` is what is still to send. Not while another
+    /// waits for the writer, nor past what the writer's buffer or the
+    /// windows (§6.9.1) have room for. Its bytes are taken from the
+    /// windows. Holding the writer.
+    fn another(s: *Stream, left: usize) ?usize {
+        const c = s.conn;
+        if (left == 0) return null;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const n = c.dataLen(left);
+        if (c.out.buffer.len - c.out.end < frame.header_len + n) return null;
+        if (c.write_queue != null or s.reset or c.closed) return null;
+        if (@min(c.send_window, s.send_window) < n) return null;
+        c.send_window -= n;
+        s.send_window -= n;
+        return n;
+    }
+
     /// Sends `bytes` as DATA frames, as the windows allow, the last with
     /// END_STREAM if `end`.
     fn sendData(s: *Stream, bytes: []const u8, end_asked: bool) Io.Writer.Error!void {
@@ -1118,16 +1149,9 @@ pub const Stream = struct {
                         c.mutex.unlock(c.io);
                         return error.WriteFailed;
                     }
-                    // A frame that more body follows fills one TLS record (16 KiB
-                    // of plaintext) with its header, not a full record and a
-                    // 9-byte one. A body that fits one frame goes as one.
-                    const max_frame: u24 = if (rest.len <= c.peer.max_frame_size)
-                        c.peer.max_frame_size
-                    else
-                        @min(c.peer.max_frame_size, (1 << 14) - frame.header_len);
-                    const room = @min(c.send_window, s.send_window, max_frame);
-                    if (room > 0) {
-                        n = @min(cast(usize, room), rest.len);
+                    const room = @min(c.send_window, s.send_window, c.dataLen(rest.len));
+                    if (0 < room) {
+                        n = cast(usize, room);
                         c.send_window -= @intCast(n);
                         s.send_window -= @intCast(n);
                         break;
@@ -1148,17 +1172,26 @@ pub const Stream = struct {
                 }
                 c.mutex.unlock(c.io);
             } else if (!end) return;
-            const last = end and n == rest.len;
+            var last = end and n == rest.len;
+            var frames: usize = 1;
             {
                 _ = c.lockOutFor(s) catch return error.WriteFailed;
                 defer c.unlockOut();
                 if (last) s.ending.store(true, .release);
                 frame.writeDataHeader(c.out, s.id, @intCast(n), last) catch return c.failWrite();
                 c.out.writeAll(rest[0..n]) catch return c.failWrite();
+                while (s.another(rest.len - n)) |k| {
+                    last = end and n + k == rest.len;
+                    if (last) s.ending.store(true, .release);
+                    frame.writeDataHeader(c.out, s.id, cast(u24, k), last) catch return c.failWrite();
+                    c.out.writeAll(rest[n..][0..k]) catch return c.failWrite();
+                    n += k;
+                    frames += 1;
+                }
                 c.out.flush() catch return c.failWrite();
             }
             s.unflushed = false;
-            s.tally.add(frame.header_len + n);
+            s.tally.add(frames * frame.header_len + n);
             s.deadline.renew();
             if (s.body_left) |*l| l.* -|= n;
             rest = rest[n..];
@@ -1290,6 +1323,15 @@ const TestServer = struct {
     /// Set once every "/big" waits for the writer: from then on each
     /// gives it up only once the others wait for it (`beforePass`).
     pace: std.atomic.Value(bool) = .init(false),
+    /// The writer's buffer: by default as long as a client's (server.zig).
+    wbuf_len: usize = 64 * 1024,
+    /// How often the writer was given up (`countWrite`).
+    writes: std.atomic.Value(u32) = .init(0),
+
+    fn countWrite(ctx: *anyopaque, _: *Conn) void {
+        const t: *TestServer = @ptrCast(@alignCast(ctx));
+        _ = t.writes.fetchAdd(1, .acq_rel);
+    }
 
     /// While the "/big" bodies are sent (`pace`): the writer passes on
     /// only once every other "/big" stream not yet done waits for it, so
@@ -1354,6 +1396,10 @@ const TestServer = struct {
             try t.big_go.wait(io);
             try ex.respond(200, null, &.{}, body, true);
             _ = t.big_done.fetchAdd(1, .acq_rel);
+        } else if (std.mem.eql(u8, target, "/alone")) {
+            const body = try arena.alloc(u8, big_body_len);
+            for (body, 0..) |*b, i| b.* = @truncate(i / 251);
+            try ex.respond(200, null, &.{}, body, true);
         } else if (std.mem.eql(u8, target, "/echo")) {
             var body: Io.Writer.Allocating = .init(arena);
             const r = try ex.bodyReader();
@@ -1380,9 +1426,10 @@ const TestServer = struct {
         const stream = try listener.accept(io);
         defer stream.close(io);
         var rbuf: [16 * 1024]u8 = undefined;
-        var wbuf: [16 * 1024]u8 = undefined;
+        const wbuf = try testing.allocator.alloc(u8, t.wbuf_len);
+        defer testing.allocator.free(wbuf);
         var raw_in = stream.reader(io, &rbuf);
-        var raw_out = stream.writer(io, &wbuf);
+        var raw_out = stream.writer(io, wbuf);
         var mark: dscp.Mark = .{ .handle = null };
         var word: u64 = 0;
         var counted: Counted = .tally();
@@ -1610,6 +1657,66 @@ test "streams with bodies to send take turns at the writer" {
     // writer between them, and end before the others begin.
     const newest = try takeTurns(true);
     try testing.expect(newest.begun_at_first_end < big_streams);
+}
+
+/// Asks for "/alone", the only stream, with stream windows of `window`,
+/// and returns how many writes the answer took. Checks the body and, as it
+/// comes, that it keeps to the window.
+fn writesAlone(wbuf_len: usize, window: u32) !u32 {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var server: TestServer = .{ .wbuf_len = wbuf_len };
+    server.opts = .{ .before_pass = .{ .ctx = &server, .f = TestServer.countWrite } };
+    var task = try io.concurrent(TestServer.run, .{ &server, &listener });
+    defer _ = task.cancel(io) catch {};
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    errdefer stream.close(io);
+    var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
+    defer cl.decoder.deinit();
+    defer cl.encoder.deinit(testing.allocator);
+    defer cl.block.deinit(testing.allocator);
+    cl.in = stream.reader(io, &cl.rbuf);
+    cl.out = stream.writer(io, &cl.wbuf);
+    try cl.out.interface.writeAll(frame.preface);
+    try frame.writeSettings(&cl.out.interface, &.{.{ .id = .initial_window_size, .value = window }});
+    try frame.writeWindowUpdate(&cl.out.interface, 0, 1 << 30);
+    try cl.request(1, "GET", "/alone", &.{}, true);
+    var got: usize = 0;
+    var allowed: usize = window;
+    while (true) {
+        const h, const p = try cl.next();
+        switch (try frame.Frame.parse(h, p)) {
+            .data => |d| {
+                for (d.data, got..) |b, i| try testing.expectEqual(@as(u8, @truncate(i / 251)), b);
+                got += d.data.len;
+                try testing.expect(got <= allowed);
+                if (h.flags & frame.flags.end_stream != 0) break;
+                if (got == allowed) {
+                    allowed += window;
+                    try frame.writeWindowUpdate(&cl.out.interface, 1, cast(u31, window));
+                    try cl.out.interface.flush();
+                }
+            },
+            .rst_stream, .goaway => return error.TestUnexpectedReset,
+            else => {},
+        }
+    }
+    try testing.expectEqual(big_body_len, got);
+    stream.close(io);
+    try task.await(io);
+    return server.writes.load(.acquire);
+}
+
+test "a stream alone sends several DATA frames in a write, within its window" {
+    // 65 frames, the first with the HEADERS in the buffer: 3 with those,
+    // then 4 a write; and the connection's own few.
+    try testing.expect(try writesAlone(64 * 1024, 1 << 24) <= 17 + 6);
+    // Negative control: a buffer of one frame, a write for each.
+    try testing.expect(65 <= try writesAlone(16 * 1024, 1 << 24));
+    // A window smaller than the buffer.
+    _ = try writesAlone(64 * 1024, 40_000);
 }
 
 test "what counts as the client's fault, and what does not" {

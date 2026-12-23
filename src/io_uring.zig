@@ -5561,8 +5561,10 @@ fn netRead(
 /// How much the fibers of a thread may send one after the other without the
 /// ring (`sendDirect`) before the next send lets the thread's others run: a
 /// client that reads as fast as it is sent to would hold the thread for the
-/// whole of a response otherwise.
-const direct_send_max = 1024 * 1024;
+/// whole of a response otherwise. At 1 MiB it did for most: 1 MiB hits over
+/// HTTP/2 had a p99 of 5.9 ms, against 4.2 at this (docs/benchmarks.md,
+/// "How much a thread sends at once").
+const direct_send_max = 256 * 1024;
 
 fn netWrite(
     ev: *Evented,

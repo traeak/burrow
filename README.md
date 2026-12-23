@@ -509,7 +509,7 @@ burrow serves connections on io_uring fibers (src/io_uring.zig): one
 worker thread per CPU it may run on, each with its own ring, switching
 between connections as their I/O completes. Responses that OpenSSL
 encrypts (all, without `.ktls`) go to the socket without the ring while
-it has room, about 64 KiB at a time, and at most 1 MiB before the
+it has room, about 64 KiB at a time, and at most 256 KiB before the
 thread's other connections run. New connections go to the threads in
 turn and each stays on its thread, the origin fetches it makes too;
 nothing moves a connection later, so a few heavy ones on one thread
