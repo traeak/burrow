@@ -107,10 +107,13 @@ pub const Getter = struct {
     /// fetch failed). `fetch` returns a new reference or null; `canUse`
     /// says whether another requester's object will do. A key whose
     /// response could not be shared (`unshared`) is fetched at once, with
-    /// no flight: waiting for one would only put this fetch after it.
+    /// no flight: waiting for one would only put this fetch after it. So
+    /// is one that others could not share, by what this requester asks
+    /// (not `leads`), unless there is a flight for it to join.
     pub fn get(
         g: *Getter,
         key: []const u8,
+        leads: bool,
         ctx: anytype,
         comptime fetch: fn (@TypeOf(ctx), *Lease) ?*CacheObj,
         comptime canUse: fn (@TypeOf(ctx), *CacheObj) bool,
@@ -132,6 +135,10 @@ pub const Getter = struct {
                 if (canUse(ctx, obj)) return obj;
                 obj.release();
             }
+            return fetch(ctx, &alone);
+        }
+        if (!leads) {
+            g.mutex.unlock(g.io);
             return fetch(ctx, &alone);
         }
 
@@ -275,7 +282,7 @@ test "a lone getter fetches" {
         }
     };
     var ctx: Ctx = .{};
-    try std.testing.expect(g.get("k", &ctx, Ctx.fetch, Ctx.canUse) == null);
+    try std.testing.expect(g.get("k", true, &ctx, Ctx.fetch, Ctx.canUse) == null);
     try std.testing.expectEqual(cast(u32, 1), ctx.calls);
 }
 
@@ -317,7 +324,7 @@ test "a key whose response could not be shared is not waited for, for a while" {
             return true;
         }
         fn run(c: *@This()) void {
-            _ = c.g.get("k", c, fetch, canUse);
+            _ = c.g.get("k", true, c, fetch, canUse);
         }
     };
     for ([_]bool{ true, false }) |noted| {
@@ -336,6 +343,49 @@ test "a key whose response could not be shared is not waited for, for a while" {
         fa.await(io);
         if (!noted) fb.await(io);
     }
+}
+
+test "a requester that does not lead joins a flight, and starts none" {
+    const io = std.testing.io;
+    var g: Getter = .init(std.testing.allocator, io);
+    defer g.deinit();
+    const Ctx = struct {
+        g: *Getter,
+        leads: bool,
+        calls: u32 = 0,
+        started: Io.Event = .unset,
+        proceed: Io.Event = .unset,
+        fn fetch(c: *@This(), _: *Getter.Lease) ?*CacheObj {
+            c.calls += 1;
+            c.started.set(c.g.io);
+            c.proceed.wait(c.g.io) catch {};
+            return testObj() catch null;
+        }
+        fn canUse(_: *@This(), _: *CacheObj) bool {
+            return true;
+        }
+        fn run(c: *@This()) void {
+            if (c.g.get("k", c.leads, c, fetch, canUse)) |obj| obj.release();
+        }
+    };
+    // Under way, it is no flight: one that leads starts its own.
+    var alone: Ctx = .{ .g = &g, .leads = false };
+    var f_alone = try io.concurrent(Ctx.run, .{&alone});
+    try alone.started.wait(io);
+    var author: Ctx = .{ .g = &g, .leads = true };
+    var f_author = try io.concurrent(Ctx.run, .{&author});
+    try author.started.wait(io);
+    try std.testing.expectEqual(cast(u32, 0), g.waitingNow());
+    // That one's flight it joins, and gets its object.
+    var joins: Ctx = .{ .g = &g, .leads = false };
+    var f_joins = try io.concurrent(Ctx.run, .{&joins});
+    while (g.waitingNow() == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    author.proceed.set(io);
+    f_author.await(io);
+    f_joins.await(io);
+    try std.testing.expectEqual(cast(u32, 0), joins.calls);
+    alone.proceed.set(io);
+    f_alone.await(io);
 }
 
 test "an author that lets its flight go early frees its waiters" {
@@ -365,7 +415,7 @@ test "an author that lets its flight go early frees its waiters" {
             return true;
         }
         fn run(c: *@This()) void {
-            _ = c.g.get("k", c, fetch, canUse);
+            _ = c.g.get("k", true, c, fetch, canUse);
         }
     };
     var a: Ctx = .{ .g = &g, .author = true };
@@ -396,7 +446,7 @@ test "an author that lets its flight go early frees its waiters" {
     try std.testing.expectEqual(cast(u32, 0), g.waitingNow());
     // The flight is gone: a newcomer fetches for itself, at once.
     var b: Ctx = .{ .g = &g, .author = false };
-    _ = g.get("k", &b, Ctx.fetch, Ctx.canUse);
+    _ = g.get("k", true, &b, Ctx.fetch, Ctx.canUse);
     try std.testing.expect(b.fetched.isSet());
     a.proceed.set(io);
     fa.await(io);
@@ -439,19 +489,19 @@ test "a published flight gives its object to waiters and newcomers until ended" 
         }
     };
     var a: Ctx = .{};
-    const got_a = g.get("k", &a, Ctx.author, Ctx.canUse).?;
+    const got_a = g.get("k", true, &a, Ctx.author, Ctx.canUse).?;
     defer got_a.release();
     try std.testing.expect(a.hold != null);
     // Still open: a newcomer gets the object without fetching.
     var b: Ctx = .{};
-    const got_b = g.get("k", &b, Ctx.other, Ctx.canUse).?;
+    const got_b = g.get("k", true, &b, Ctx.other, Ctx.canUse).?;
     got_b.release();
     try std.testing.expectEqual(got_a, got_b);
     try std.testing.expectEqual(cast(u32, 0), b.calls);
     a.hold.?.end();
     // Ended: a newcomer fetches.
     var c: Ctx = .{};
-    try std.testing.expect(g.get("k", &c, Ctx.other, Ctx.canUse) == null);
+    try std.testing.expect(g.get("k", true, &c, Ctx.other, Ctx.canUse) == null);
     try std.testing.expectEqual(cast(u32, 1), c.calls);
     try std.testing.expectEqual(cast(usize, 0), g.flights.count());
 }

@@ -721,7 +721,10 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   not an error, which may pass, as a 404 for a live segment not yet there)
   is remembered for a minute after the last such response: requests for
   it go to the parent at once, each its own, rather than wait for one
-  another first. The first response that may be stored ends that.
+  another first. The first response that may be stored ends that. Nor
+  does a request wait for one that asked for `no-store` itself (but for a
+  validation, or where the rule shares errors), though that one may use
+  the response to another already under way.
   A rule can share errors too: [Held requests](#held-requests).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
   straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx

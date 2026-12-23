@@ -19,6 +19,10 @@
 #    go to the parent at once (control: they wait each time). Once the
 #    response may be stored, a burst makes one fetch again; and so it
 #    does after a 404 not to be stored, for what was asked for early.
+#    Requests with `no-store` (§5.2.1.5) go to the parent at once, and
+#    hold up no other (control: they do both). They still join another's
+#    fetch, make one validation of a stale response, and share an error
+#    where the rule does.
 #
 # usage: tools/check-cache.sh   (after `zig build`; needs python3 and
 # curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -56,7 +60,8 @@ cd "$tmp"
 # Foo, and VALUE the request's FIELD. POST /vary/NAME: a 200, not stored.
 # GET /nostore/NAME: as /swr/, not to be stored; GET /turns/NAME: the first
 # not to be stored, the next kept for a second; GET /early/NAME: the same,
-# the first a 404.
+# the first a 404. GET /etag/NAME: kept for a second, then a 304; GET
+# /err/NAME: a 503 not to be stored.
 # GET /size/NAME/BYTES: BYTES bytes, kept for an hour. GET /count/NAME:
 # how many fetches of NAME there were.
 cat > origin.py <<'PY'
@@ -87,6 +92,14 @@ class H(http.server.BaseHTTPRequestHandler):
         time.sleep(delay)
         if p[0] == "nostore" or (p[0] == "turns" and n == 1):
             return self.out([("Cache-Control", "no-store")], b"%s:%d" % (p[1].encode(), n))
+        if p[0] == "err":
+            self.send_response(503); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if p[0] == "etag":
+            if self.headers.get("If-None-Match"):
+                self.send_response(304); self.send_header("ETag", '"e"'); self.send_header("Cache-Control", "max-age=1")
+                return self.end_headers()
+            return self.out([("Cache-Control", "max-age=1"), ("ETag", '"e"')], b"%s:%d" % (p[1].encode(), n))
         if p[0] == "early" and n == 1:
             self.send_response(404); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", "0")
             return self.end_headers()
@@ -125,6 +138,7 @@ cat > remap.zon <<ZON
         .{ .name = "c", .from = "http://c.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
         .{ .name = "r", .from = "http://r.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }},
            .rules_file = "$tmp/send.zig" },
+        .{ .name = "e", .from = "http://e.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }}, .share_errors = true },
     },
 }
 ZON
@@ -143,8 +157,8 @@ config() { # [DISK-STORE]: burrow.zon, with that disk tier
 }
 ZON
 }
-start() {
-  "$burrow" -cfg burrow.zon >> burrow.log 2>&1 &
+start() { # [VAR=VALUE...]: with those in its environment
+  env "$@" "$burrow" -cfg burrow.zon >> burrow.log 2>&1 &
   bpid=$!
   for _ in $(seq 50); do
     curl -s -o /dev/null "http://127.0.0.1:$port/" && return 0
@@ -156,8 +170,8 @@ stop() { # a clean stop: the disk tier writes what it has queued
   kill "$bpid" 2>/dev/null; wait "$bpid" 2>/dev/null || true; bpid=
 }
 
-get() { # HOST PATH: "BODY SECONDS"
-  curl -s -m 10 -H "Host: $1" -w ' %{time_total}' "http://127.0.0.1:$port$2"
+get() { # HOST PATH [FIELD]: "BODY SECONDS"
+  curl -s -m 10 -H "Host: $1" ${3:+-H "$3"} -w ' %{time_total}' "http://127.0.0.1:$port$2"
 }
 fast() { # "BODY SECONDS": the body, and whether it came in under half a second
   echo "$1" | awk '{ print $1, ($2 < 0.5 ? "fast" : "slow") }'
@@ -199,11 +213,11 @@ sleep 5
 expect "swr, rules on the parent's request: stale is validated first" "$(fast "$(get r.test /swr/b)")" "b:2 slow"
 
 # --- a URL whose response may not be stored ---
-burst() { # PATH: eight at once; how many took over one of the parent's 1 s
+burst() { # PATH [FIELD [HOST]]: eight at once; how many took over one of the parent's 1 s
   rm -f b8.*
   pids=
   for i in $(seq 8); do
-    { get c.test "$1"; echo; } > b8.$i &
+    { get "${3:-c.test}" "$1" "${2:-}"; echo; } > b8.$i &
     pids="$pids $!"
   done
   wait $pids
@@ -221,6 +235,42 @@ expect "uncacheable, then not: a burst makes one fetch" "$(count t)" 3
 get c.test /early/e > /dev/null
 burst /early/e > /dev/null
 expect "a 404 not to be stored, then there: a burst makes one fetch" "$(count e)" 2
+
+# --- requests with no-store ---
+ns="Cache-Control: no-store"
+expect "no-store requests: a burst goes to the parent at once" "$(burst /swr/q "$ns")" 0
+expect "no-store requests: a fetch for each" "$(count q)" 8
+get c.test /swr/m "$ns" > /dev/null &
+first=$!
+sleep 0.3
+expect "no-store request: another does not wait for it" "$(get c.test /swr/m | awk '{ print ($2 < 1.5 ? "at once" : "waited") }')" "at once"
+wait $first
+get c.test /swr/j > /dev/null &
+first=$!
+sleep 0.3
+expect "no-store request: joins a fetch under way" "$(get c.test /swr/j "$ns" | awk '{ print $1 }')" "j:1"
+wait $first
+expect "no-store request: with no fetch of its own" "$(count j)" 1
+get c.test /etag/g > /dev/null
+sleep 2
+burst /etag/g "$ns" > /dev/null
+expect "no-store requests: a stale response is validated once" "$(count g)" 2
+burst /err/x "$ns" e.test > /dev/null
+expect "no-store requests: an error is shared where the rule says so" "$(count x)" 1
+
+# Control: with waiting always on, all of these wait.
+stop
+start BURROW_TEST_ALWAYS_COLLAPSE=1
+burst /nostore/cn > /dev/null
+expect "control: uncacheable: the next burst waits too" "$(burst /nostore/cn)" 7
+expect "control: no-store requests: a burst waits" "$(burst /swr/cq "$ns")" 7
+get c.test /swr/cm "$ns" > /dev/null &
+first=$!
+sleep 0.3
+expect "control: no-store request: another waits for it" "$(get c.test /swr/cm | awk '{ print ($2 < 1.5 ? "at once" : "waited") }')" "waited"
+wait $first
+stop
+start
 
 # A shutdown while a validation waits on the parent: burrow still ends,
 # at once.

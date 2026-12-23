@@ -33,8 +33,9 @@ const handover = @import("handover.zig");
 /// drops what a streamed response supersedes after the stream began as
 /// well, canceling it.
 pub var test_drop_after_stream: bool = false;
-/// Tests (the control of tools/check-cache.sh's uncacheable URLs): requests
-/// wait for another's fetch though its last response could not be shared.
+/// Tests (the control of tools/check-cache.sh's uncacheable URLs and
+/// `no-store` requests): requests wait for another's fetch though its last
+/// response could not be shared, or this one cannot be.
 pub var test_always_collapse: bool = false;
 /// Tests (tools/check-disk.sh): a negative control, a hit in fragments is
 /// answered without reading the first one it needs (`Request.readFirst`).
@@ -1120,13 +1121,20 @@ const Request = struct {
     /// once (each then fetches for itself); so does one too large to keep
     /// that cannot be shared through a window (`shareable`), which comes
     /// back as a relay, its body still to pass on.
+    /// Nobody waits for a request whose response may not be stored by its
+    /// own `no-store` (RFC 9111 §5.2.1.5), as §4 lets them share only one
+    /// that may; it still joins a fetch under way, whose response it may
+    /// use. But a validation's 304 freshens what is stored, whoever asked,
+    /// and an error may be shared by the rule (`share_errors`).
     fn fetch(r: *Request, rule: *const remap.Rule, cache: *const NamedCache, key: []const u8, reval: ?*CacheObj) Fetched {
         // Waiting on the parent, or on another request's fetch: no client
         // deadline (the parent has its own).
         r.deadline.disarm();
         defer r.armWrite();
         var f: Fetch = .{ .r = r, .rule = rule, .cache = cache, .key = key, .reval = reval };
-        if (r.h.getter.get(key, &f, Fetch.run, Fetch.canUse)) |obj| return .{ .obj = obj };
+        const no_store = if (r.req_cc) |cc| cc.has("no-store") else false;
+        const leads = !no_store or reval != null or rule.share_errors or test_always_collapse;
+        if (r.h.getter.get(key, leads, &f, Fetch.run, Fetch.canUse)) |obj| return .{ .obj = obj };
         if (f.relay) |rl| return .{ .relay = rl };
         if (f.sent) |failure| return .{ .sent = failure };
         return .{ .obj = f.failure() };

@@ -169,7 +169,9 @@ responses, HTTP/1.1 in the clear. A single connection's miss takes about
 Two things made misses wait on each other, both mended after 04b2a06.
 Requests for one URL waited for the first one's response, and when that
 could not be shared, each only then sent its own; now a URL is known not
-to be shareable for a minute (README, "Collapsed requests"). And every
+to be shareable for a minute (README, "Collapsed requests"); later, nor
+does a request wait for one that asked for `no-store` itself ([measured
+between burrows](#in-the-clear-again-after-two-more-changes)). And every
 fetch that ended woke all the requests waiting, for whatever URL. On a
 Ryzen 7 5700X, burrow on 2 cores, builds in turn, medians of 3 rounds of
 2 s, each connection with URLs of its own but for "one URL":
@@ -410,8 +412,10 @@ wins: HTTP/2 answers 1.4 times as many requests in the clear, with a p99
 of 14 ms against 37, and 3.7 times as many over TLS (p99 15 ms against
 101), where HTTP/1.1 keeps making TLS connections (its parent spends 13
 times the CPU). With 64 at once HTTP/1.1 is still about 7% faster, at a
-little less CPU. With 1 MiB bodies HTTP/2 answers about 11% fewer
-requests, the child spending about 11% more CPU and the parent more
+little less CPU. (Part of HTTP/1.1's deficit
+at 1000 was these `no-store` requests waiting for each other, since
+mended: [below](#in-the-clear-again-after-two-more-changes).) With 1 MiB
+bodies HTTP/2 answers about 11% fewer requests, the child spending about 11% more CPU and the parent more
 than for HTTP/1.1; its p99 is about HTTP/1.1's (14 ms against 17 in the
 clear, 19 against 14 over TLS). The machine has no kTLS (the tls module
 is not loaded), so OpenSSL encrypts every TLS record here.
@@ -476,6 +480,61 @@ both changes below, run one after the other (all scenarios, `--rounds
   stream for each frame, not one for 64). So does the p50: streams now
   end together rather than one after another (1 MiB h2s 13.2 ms against
   7.7; h2 9.7 against 8.6).
+
+### In the clear again, after two more changes
+
+The same tool with other cases (its scenarios edited, and h2load's
+threads never more than its connections) on a smaller machine with 12
+threads, 2 CPUs each for the child, the parent and h2load; 12 rounds, the
+builds and the protocols taking turns, medians. A is 686ee50; B is
+f547f2f, with large HTTP/2 bodies written without holding up other streams
+(27a86c8) and misses that do not wait for what cannot be shared; C is B
+and requests with `no-store` that wait for none of their kind. None
+failed.
+
+HTTP/2, the three builds:
+
+| scenario | req/s A | B | C | p99 ms A | B | C | parent µs/request A | B | C |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1m, 2 at once | 1658 | 1998 | 2000 | 1.35 | 1.13 | 1.19 | 588 | 388 | 397 |
+| 1m, 4 at once | 2377 | 2360 | 2372 | 2.50 | 2.00 | 1.92 | 499 | 341 | 344 |
+| 1m, 16 at once | 1787 | 1790 | 1786 | 12.55 | 12.55 | 10.34 | 560 | 557 | 548 |
+| 1m, 64 at once | 1708 | 1706 | 1704 | 51.34 | 53.34 | 48.13 | 552 | 551 | 517 |
+| 256k, 4 at once | 8550 | 8506 | 8560 | 0.57 | 0.60 | 0.53 | 139 | 94 | 91 |
+| 256k, 16 at once | 7412 | 7394 | 7682 | 2.75 | 2.95 | 2.24 | 102 | 85 | 76 |
+| 1k, 64 at once | 46110 | 45106 | 47600 | 2.52 | 2.73 | 1.65 | 13.2 | 13.3 | 12.1 |
+| 1k, 1000 at once | 30270 | 30290 | 33554 | 47.09 | 47.55 | 41.79 | 21.2 | 21.5 | 17.9 |
+
+HTTP/1.1 against HTTP/2, build C:
+
+| scenario | req/s h1 | h2 | p99 ms h1 | h2 | child µs/request h1 | h2 | parent h1 | h2 | conns h1 | h2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1m, 2 at once | 2382 | 2000 | 0.96 | 1.19 | 513 | 717 | 272 | 397 | 2 | 2 |
+| 1m, 4 at once | 3104 | 2372 | 1.79 | 1.92 | 524 | 736 | 296 | 344 | 4 | 2 |
+| 1m, 16 at once | 2455 | 1786 | 7.12 | 10.34 | 732 | 983 | 336 | 548 | 16 | 2 |
+| 1m, 64 at once | 2180 | 1704 | 42.63 | 48.13 | 818 | 1035 | 371 | 517 | 64 | 2 |
+| 256k, 4 at once | 10449 | 8560 | 0.48 | 0.53 | 156 | 205 | 79 | 91 | 4 | 2 |
+| 256k, 16 at once | 11132 | 7682 | 1.57 | 2.24 | 154 | 222 | 76 | 76 | 16 | 2 |
+| 1k, 64 at once | 46774 | 47600 | 1.53 | 1.65 | 34.9 | 33.7 | 11.5 | 12.1 | 64 | 2 |
+| 1k, 1000 at once | 30327 | 33554 | 176.52 | 41.79 | 54.3 | 45.1 | 14.6 | 17.9 | 791 | 2 |
+
+- **Between tiers in the clear, HTTP/1.1 suits large objects and HTTP/2
+  many small requests at once.** With 256 KiB and 1 MiB bodies HTTP/2
+  serves 16 to 31% fewer requests per second, and costs the child more
+  CPU. With 1 KiB and 64 at once they are about equal; with 1000 at once
+  HTTP/2 serves 11% more, its p99 a quarter of HTTP/1.1's.
+- **27a86c8 was for TLS**, and in the clear helps where few large requests
+  are in progress: the parent spends about a third less CPU, and with 2 at
+  once answers 21% more. With 16 or 64 of 1 MiB nothing changes.
+- **B's 1k, 64 at once is 2% slower than A's** over HTTP/2: each fetch
+  now wakes its own waiters, not all there are ([Misses](#misses)). Over
+  HTTP/1.1 with 1000 at once B is 26% faster than A (20185 to 25357),
+  likely for the same reason: the child's CPU fell from 81 to 58 µs.
+- **C gains because every request here carries `no-store`**, which other
+  traffic seldom does: h2load's connections go through one list together,
+  and each waited for another's response, which it could not use. Over
+  HTTP/1.1 with 1000 at once the p50 fell from 32 to 21 ms, but the p99
+  rose from 126 to 177: more requests go to the parent at a time.
 
 ## Common Access Tokens
 
