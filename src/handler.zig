@@ -476,6 +476,8 @@ pub const Handler = struct {
             .g = g,
             .arena = arena,
             .ex = ex,
+            .proto = ex.version(),
+            .start = start,
             .method = ex.method(),
             .now = Io.Clock.real.now(h.io).toSeconds(),
             .deadline = deadline,
@@ -497,7 +499,10 @@ pub const Handler = struct {
         var failure: ?anyerror = null;
         defer {
             const bytes = client.counted.count() - sent_before;
-            if (ctx.logging) if (g.access_log) |*sink| ctx.logLine(sink, client, arrived_ms, start, bytes, failure);
+            if (ctx.logging) if (g.access_log) |*sink| {
+                if (ctx.debug or sink.wants(ctx.txn_id, if (ctx.responded) ctx.status_sent else 0, failure != null))
+                    ctx.logLine(sink, client, arrived_ms, bytes, failure);
+            };
             // With the access log's fields, if there is one, so the two
             // lines read alike.
             if (ctx.debug) ctx.logLine(&.{
@@ -505,7 +510,8 @@ pub const Handler = struct {
                 .owned = false,
                 .options = if (g.access_log) |*s| s.options else .{},
                 .header_keys = if (g.access_log) |*s| s.header_keys else &.{},
-            }, client, arrived_ms, start, bytes, failure);
+                .response_keys = if (g.access_log) |*s| s.response_keys else &.{},
+            }, client, arrived_ms, bytes, failure);
         }
         // Every request counts, whatever comes of it.
         const verdict: shield.Verdict = if (g.shield) |*s| s.request(client_ip) else .serve;
@@ -676,6 +682,10 @@ const Request = struct {
     arena: std.mem.Allocator,
     /// The request and how it is answered on the wire.
     ex: *Exchange,
+    /// The HTTP version it came in, for the access log.
+    proto: []const u8,
+    /// When it arrived.
+    start: Io.Timestamp,
     method: []const u8,
     /// The rule matched, once it is.
     rule: ?*const remap.Rule = null,
@@ -746,6 +756,11 @@ const Request = struct {
     log_parent_us: ?u64 = null,
     log_attempts: u32 = 0,
     log_range: ?stats.RangeResult = null,
+    /// The response's fields the access log asks for, copied: what they
+    /// were taken from is let go before the line is written.
+    log_response: std.ArrayList(Field) = .empty,
+    /// When the response's head was ready to send.
+    head_at: ?Io.Timestamp = null,
     /// Why its URL's signature, or its token, was refused.
     log_refused: ?[]const u8 = null,
     /// Its rule takes tokens: every response says `private`.
@@ -800,9 +815,17 @@ const Request = struct {
         r.log_range = kind;
     }
 
+    /// The response is about to be sent, as `status`: from here on, the
+    /// client's reading is part of the time taken.
+    fn starting(r: *Request, status: u16) void {
+        r.responded = true;
+        r.status_sent = status;
+        if (r.head_at == null) r.head_at = Io.Clock.awake.now(r.h.io);
+    }
+
     /// Writes the request's access log line. `bytes` is what was written
     /// to the client for it, head included.
-    fn logLine(r: *Request, sink: *const access_log.Sink, client: *const Handler.Client, arrived_ms: i64, start: Io.Timestamp, bytes: u64, failure: ?anyerror) void {
+    fn logLine(r: *Request, sink: *const access_log.Sink, client: *const Handler.Client, arrived_ms: i64, bytes: u64, failure: ?anyerror) void {
         const host = for (r.fields) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "Host")) break f.value;
         } else "";
@@ -817,6 +840,7 @@ const Request = struct {
             .tls = client.secure,
             .ja3 = client.fingerprints.text(.ja3),
             .ja4 = client.fingerprints.text(.ja4),
+            .proto = r.proto,
             .method = r.method,
             .host = host,
             .path = r.target[0 .. q orelse r.target.len],
@@ -834,9 +858,11 @@ const Request = struct {
             .mark = r.mark.so_mark,
             .debug = r.debug,
             .parent_us = r.log_parent_us,
-            .us = @intCast(start.durationTo(Io.Clock.awake.now(r.h.io)).toMicroseconds()),
+            .head_us = if (r.head_at) |at| cast(u64, r.start.durationTo(at).toMicroseconds()) else null,
+            .us = cast(u64, r.start.durationTo(Io.Clock.awake.now(r.h.io)).toMicroseconds()),
             .err = if (failure) |e| @errorName(e) else null,
             .fields = r.fields,
+            .response_fields = r.log_response.items,
         }) catch {
             // Only with more logged headers than the line has room for:
             // it is cut there, and still ends.
@@ -1173,6 +1199,8 @@ const Request = struct {
                 // Never used: with no rules on the parent's request or
                 // response, fetching writes nothing to a client.
                 .ex = undefined,
+                .proto = r.proto,
+                .start = r.start,
                 .method = try a.dupe(u8, r.method),
                 .rule = rule,
                 .rule_set = r.rule_set,
@@ -1975,8 +2003,7 @@ const Request = struct {
             try r.sendRulesFailure();
             return null;
         }
-        r.responded = true;
-        r.status_sent = head.status;
+        r.starting(head.status);
         const st = head.status;
         if (st == 304 or st == 204 or (st >= 100 and st < 200)) {
             try r.ex.respondNoBody(st, head.reason, try r.outgoing(head.headers), r.keepAlive());
@@ -2307,9 +2334,17 @@ const Request = struct {
     }
 
     /// The fields that go out: what a token let through is `private`,
-    /// whatever made the response and whatever rules did to it.
+    /// whatever made the response and whatever rules did to it. Those the
+    /// access log asks for are kept for its line.
     fn outgoing(r: *Request, headers: []const std.http.Header) ![]const std.http.Header {
-        return if (r.private) cat.markPrivate(r.arena, headers) else headers;
+        const out = if (r.private) try cat.markPrivate(r.arena, headers) else headers;
+        if (r.g.access_log) |*sink| for (sink.options.response_headers) |name| {
+            for (out) |hd| if (std.ascii.eqlIgnoreCase(hd.name, name)) {
+                try r.log_response.append(r.arena, .{ .name = name, .value = try r.arena.dupe(u8, hd.value) });
+                break;
+            };
+        };
+        return out;
     }
 
     /// The engine's view of this request, with the client request, which
@@ -2612,8 +2647,7 @@ const Request = struct {
 
     /// Sends `head` with its whole body (`head.body`, or none).
     fn respondWhole(r: *Request, head: Head, body: []const u8) !void {
-        r.responded = true;
-        r.status_sent = head.status;
+        r.starting(head.status);
         try r.ex.respond(head.status, head.reason, try r.outgoing(head.headers), body, r.keepAlive());
     }
 
@@ -2673,8 +2707,7 @@ const Request = struct {
             try r.sendRulesFailure();
             return true;
         }
-        r.responded = true;
-        r.status_sent = 304;
+        r.starting(304);
         try r.ex.respondNoBody(304, head.reason, try r.outgoing(head.headers), r.keepAlive());
         return true;
     }
@@ -2721,8 +2754,7 @@ const Request = struct {
         if (s.code == 304 or s.code == 204 or (s.code >= 100 and s.code < 200)) {
             var head: Head = .{ .status = s.code, .headers = headers.items };
             if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
-            r.responded = true;
-            r.status_sent = s.code;
+            r.starting(s.code);
             return r.ex.respondNoBody(s.code, head.reason, try r.outgoing(head.headers), r.keepAlive());
         }
         const size = content.size();
@@ -2735,8 +2767,7 @@ const Request = struct {
                 if (!try r.sendResponseHook(&head, madeHere(s))) return r.sendRulesFailure();
                 // A body from `setBody` (on a response burrow made).
                 if (head.body) |b| return r.respondWhole(head, b);
-                r.responded = true;
-                r.status_sent = head.status;
+                r.starting(head.status);
                 var bw = try r.ex.respondStreaming(head.status, head.reason, try r.outgoing(head.headers), size, r.keepAlive());
                 try r.writeContent(&bw, content, .{ .start = 0, .end = size });
                 r.armWrite();
@@ -2762,8 +2793,7 @@ const Request = struct {
                     var head: Head = .{ .status = 206, .headers = headers.items };
                     if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
                     r.noteRange(.single);
-                    r.responded = true;
-                    r.status_sent = 206;
+                    r.starting(206);
                     var bw = try r.ex.respondStreaming(206, head.reason, try r.outgoing(head.headers), ranges[0].len(), r.keepAlive());
                     try r.writeContent(&bw, content, ranges[0]);
                     r.armWrite();
@@ -2795,8 +2825,7 @@ const Request = struct {
                 var head: Head = .{ .status = 206, .headers = headers.items };
                 if (!try r.sendResponseHook(&head, false)) return r.sendRulesFailure();
                 r.noteRange(.multipart);
-                r.responded = true;
-                r.status_sent = 206;
+                r.starting(206);
                 var out: std.ArrayList(std.http.Header) = .empty;
                 for (head.headers) |hd| if (!std.ascii.eqlIgnoreCase(hd.name, "Content-Type")) try out.append(r.arena, hd);
                 try out.append(r.arena, .{ .name = "Content-Type", .value = try std.fmt.allocPrint(r.arena, "multipart/byteranges; boundary={s}", .{boundary}) });
@@ -3502,24 +3531,22 @@ const Request = struct {
         if (!r.g.rules.statsAllowed(client_ip)) return r.sendError(403);
         if (!cacheableMethod(r.method)) {
             // RFC 9110 §15.5.6: a 405 lists the methods supported.
-            r.responded = true;
-            r.status_sent = 405;
+            r.starting(405);
             r.result = .error_response;
-            return r.ex.respond(405, null, &.{
+            return r.ex.respond(405, null, try r.outgoing(&.{
                 .{ .name = "Allow", .value = "GET, HEAD" },
                 .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
-            }, "Method Not Allowed", r.keepAlive());
+            }), "Method Not Allowed", r.keepAlive());
         }
         var out: std.Io.Writer.Allocating = .init(r.arena);
         try std.json.Stringify.value(try Stats.of(h, r.g, r.arena), .{ .whitespace = .indent_2 }, &out.writer);
         try out.writer.writeByte('\n');
         r.result = .stats;
-        r.responded = true;
-        r.status_sent = 200;
-        try r.ex.respond(200, null, &.{
+        r.starting(200);
+        try r.ex.respond(200, null, try r.outgoing(&.{
             .{ .name = "Content-Type", .value = "application/json" },
             .{ .name = "Cache-Control", .value = "no-store" },
-        }, out.written(), r.keepAlive());
+        }), out.written(), r.keepAlive());
     }
 
     fn sendError(r: *Request, code: u16) !void {

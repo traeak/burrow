@@ -10,6 +10,11 @@
 #    reach the collector once it is back;
 #  - a collector that accepts and never reads costs lines, not requests:
 #    they are answered as fast as without it, and lines are dropped;
+#  - each line's HTTP version, the time to its response's head (a slow
+#    parent adds to it, a slow client only to the whole time) and the
+#    response fields asked for, as the client got them;
+#  - sample: about one request in that many has a line, and every one that
+#    went wrong; without it, each has one;
 #  - a target that is not one (unix: with no path) refuses to start.
 #
 # usage: tools/check-access-log.sh   (after `zig build`; needs python3 and
@@ -46,13 +51,14 @@ expect() { # NAME GOT WANT
 
 cd "$tmp"
 cat > origin.py <<'PY'
-import http.server, sys
+import http.server, sys, time
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def do_GET(self):
-        b = b"ok"
-        self.send_response(200)
-        self.send_header("Cache-Control", "no-store")
+        b = b"x" * 40000000 if self.path == "/big" else b"ok"
+        if self.path == "/slow": time.sleep(0.5)
+        self.send_response(404 if self.path.startswith("/r/none") else 200)
+        self.send_header("Cache-Control", "no-store"); self.send_header("X-Tag", "a b")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
@@ -231,6 +237,71 @@ if [ "$ms" -le $((base * 2 + 2000)) ]; then ok "2000 requests in $ms ms with a c
 if [ "$dropped" -gt 0 ]; then ok "and lines were dropped and counted ($dropped)"; else problem "no line dropped with a collector that never reads"; fi
 stop
 rx_stop
+
+# --- the version, the time to the head, and response fields ---
+# In JSON, as burrow.zon could be too.
+rm -f fields.log
+cat > fields.json <<JSON
+{ "port": $port, "https_port": 0, "management_port": 0, "remap_rules_file": "remap.zon", "stats_path": "/_stats", "http2": true,
+  "access_log": { "path": "$tmp/fields.log", "response_headers": ["Content-Type", "X-Tag", "Age"] } }
+JSON
+value() { # PATH KEY: KEY's value in the line for PATH
+  grep " path=$1 " fields.log | sed -n 's/.* '"$2"'=\("[^"]*"\|[^ ]*\).*/\1/p'
+}
+under() { # NAME MS LIMIT
+  if [ -n "$2" ] && [ "${2%.*}" -lt "$3" ]; then ok "$1 ($2 ms)"; else problem "$1: '$2' ms, want under $3"; fi
+}
+atleast() { # NAME MS LIMIT
+  if [ -n "$2" ] && [ "$3" -le "${2%.*}" ]; then ok "$1 ($2 ms)"; else problem "$1: '$2' ms, want $3 or more"; fi
+}
+"$burrow" -cfg fields.json >> burrow.log 2>&1 &
+bpid=$!
+for _ in $(seq 50); do
+  curl -s -o /dev/null "http://127.0.0.1:$port/_stats" && break
+  sleep 0.1
+done
+ask() { curl -s -o /dev/null -H 'Host: o.test' "$@" || true; }
+ask --http1.0 "http://127.0.0.1:$port/v10"
+ask --http1.1 "http://127.0.0.1:$port/v11"
+ask --http2-prior-knowledge "http://127.0.0.1:$port/v2"
+ask "http://127.0.0.1:$port/slow"
+ask --limit-rate 15M "http://127.0.0.1:$port/big"
+sleep 0.3
+stop
+expect "an HTTP/1.0 request's version" "$(value /v10 proto)" HTTP/1.0
+expect "an HTTP/1.1 request's version" "$(value /v11 proto)" HTTP/1.1
+expect "an HTTP/2 request's version" "$(value /v2 proto)" HTTP/2
+atleast "a slow parent: time to the head" "$(value /slow head_ms)" 500
+under "a slow client: time to the head" "$(value /big head_ms)" 400
+atleast "a slow client: the whole time" "$(value /big ms)" 500
+expect "a response field" "$(value /v11 resp_x_tag)" '"a b"'
+expect "and over HTTP/2" "$(value /v2 resp_x_tag)" '"a b"'
+expect "burrow's own response's field" "$(value /_stats resp_content_type | head -1)" application/json
+expect "a field the response has not" "$(grep -c resp_age= fields.log || true)" 0
+
+# --- sampling: with it, and (the control) without ---
+for n in 10 1; do
+  rm -f s.log
+  cat > burrow.zon <<ZON
+.{ .port = $port, .https_port = 0, .management_port = 0, .remap_rules_file = "remap.zon",
+   .stats_path = "/_stats", .access_log = .{ .path = "$tmp/s.log", .sample = $n } }
+ZON
+  start
+  requests 2000
+  for i in $(seq 20); do ask "http://127.0.0.1:$port/r/none$i"; done
+  sleep 0.3
+  stop
+  lines=$(grep -c 'path=/r/x ' s.log || true)
+  if [ $n = 1 ]; then
+    expect "sample 1: every request has a line" "$lines" 2000
+    expect "and none a sample" "$(grep -c ' sample=' s.log || true)" 0
+    expect "nor has a response field, none asked for" "$(grep -c ' resp_' s.log || true)" 0
+  else
+    if [ 120 -le "$lines" ] && [ "$lines" -le 280 ]; then ok "sample 10: $lines lines for 2000 requests"; else problem "sample 10: $lines lines for 2000 requests"; fi
+    expect "each says so" "$(grep -c 'path=/r/x .* sample=10' s.log || true)" "$lines"
+  fi
+  expect "sample $n: each 404 has a line" "$(grep -c 'path=/r/none.* status=404' s.log || true)" 20
+done
 
 # --- a bad target ---
 config "unix:"

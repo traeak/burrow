@@ -990,6 +990,8 @@ pairs, in a fixed order.
     .path = "/var/log/burrow/access.log", // or "stdout" or "stderr", or a socket (below); "" (the default) for none
     .query = true, // log the query (it can hold tokens)
     .headers = .{ "User-Agent", "Referer" }, // request fields to log
+    .response_headers = .{ "Content-Type", "Age" }, // response fields to log
+    .sample = 1, // log one request in this many (below); 1 for all
 },
 ```
 
@@ -1006,7 +1008,7 @@ collector on the same host (Vector, Fluent Bit, rsyslog, syslog-ng):
 ```
 
 ```
-ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false method=GET host=www.example.com path=/a query="x=1" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 attempts=1 bytes=5388 dscp=10 parent_ms=1.145 ms=1.825 user_agent=curl/8.9
+ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false proto=HTTP/1.1 method=GET host=www.example.com path=/a query="x=1" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 attempts=1 bytes=5388 dscp=10 parent_ms=1.145 head_ms=1.302 ms=1.825 user_agent=curl/8.9 resp_content_type=text/html
 ```
 
 | Key | Value |
@@ -1017,6 +1019,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 | `effective` | The address a rules file's `setEffectiveAddress` gave the request, without a port; left out when none did. |
 | `tls` | Whether it came over HTTPS. |
 | `ja3`, `ja4` | The client's [TLS fingerprints](#tls-fingerprints), those `tls_fingerprints` or a rule of the abuse shield asks for; left out over plain HTTP. |
+| `proto` | The HTTP version the request came in: `HTTP/1.0`, `HTTP/1.1` or `HTTP/2`. |
 | `method`, `host`, `path`, `query` | As the client sent them; `query` is left out without one, or with `.query = false`. |
 | `status` | The status sent; left out if no response was. |
 | `result` | How it was answered, as in the [stats](#stats) `requests`: `mem_hit`, `miss`, `disk_revalidated`, `answered` (by a rules file), `error_response`, ... |
@@ -1028,9 +1031,25 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false met
 | `dscp` | The [DSCP](docs/rules.md#marking-packets) the response carried, if not 0. |
 | `mark` | The [socket mark](docs/rules.md#marking-packets) the client connection carried for the response, in hex, if not 0. |
 | `debug` | `true` when a rules file [flagged the request](docs/rules.md#debugging-a-request); the line is written to stderr as well. |
+| `head_ms` | Milliseconds from the request's arrival until its response's head was ready to send; left out if no response was. The time burrow took, with reading the request's body and asking its parent: a client that reads the response slowly adds to `ms`, not to this. |
 | `ms` | Milliseconds from the request's arrival to its response's end. |
 | `error` | Why the response ended early, such as `WriteFailed` when the client stopped reading. |
-| others | The `headers` asked for, under their names in lower case with `-` as `_` (`user_agent`); left out when the request has none. A name whose key is one of the above (`Host`) is refused. |
+| `sample` | How many requests the line stands for, with `sample` set (below); left out when that is one. |
+| others | The `headers` asked for, under their names in lower case with `-` as `_` (`user_agent`), then the `response_headers`, the same with `resp_` before (`resp_content_type`); left out when the request or response has none. A name whose key the line already has (`Host`) is refused. |
+
+- **Response fields** are logged as they went to the client, after any
+  rules. `Content-Length`, `Connection` and `Transfer-Encoding` are
+  refused: they are written later, with the response's framing. `bytes`
+  has the size.
+- **Sampling.** With `sample = 100`, one request in 100 is logged,
+  picked at random, and its line ends its fixed keys with `sample=100`:
+  add those up (1 where there is none) to count requests. A request that
+  went wrong always has its line: a 4xx or 5xx status, no response, or
+  one that ended early. So has one a rules file
+  [flagged](docs/rules.md#debugging-a-request). A request left out costs no formatting and no
+  write. Sizing the caches from a log (`tools/cache-sim.zig`) needs one
+  with every request: a sample hides how often an object is asked for
+  again.
 
 - **Values** with a space, `=`, `"`, a backslash, a control character or
   a byte over 0x7e are quoted, with `\"`, `\\`, `\n`, `\r`, `\t` and

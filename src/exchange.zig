@@ -35,6 +35,14 @@ pub const Exchange = union(enum) {
         };
     }
 
+    /// The HTTP version, as RFC 9112 §2.3 and RFC 9113 §1 write it.
+    pub fn version(x: *const Exchange) []const u8 {
+        return switch (x.*) {
+            .h1 => |*e| @tagName(e.request.head.version),
+            .h2 => "HTTP/2",
+        };
+    }
+
     /// Whether the request must have a Host field (RFC 9112 §3.2): in
     /// HTTP/1.1. HTTP/2 has `:authority` (RFC 9113 §8.3.1).
     pub fn needsHost(x: *const Exchange) bool {

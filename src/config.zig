@@ -455,6 +455,25 @@ test "a disk tier's queue_bytes and queue_wait_ms, in ZON and in JSON; their def
     try std.testing.expectEqual(cast(u32, 30_000), none_json.disk.?.queue_wait_ms);
 }
 
+test "the access log's options, in ZON and in JSON" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    const zon = try parse(Config, a.allocator(),
+        \\.{ .access_log = .{ .path = "a.log", .headers = .{"Referer"}, .response_headers = .{ "Content-Type", "Age" }, .sample = 100 } }
+    , &diag);
+    const json = try parseAs(Config, .json, a.allocator(),
+        \\{ "access_log": { "path": "a.log", "headers": ["Referer"], "response_headers": ["Content-Type", "Age"], "sample": 100 } }
+    , &diag);
+    try std.testing.expectEqualDeep(zon, json);
+    try std.testing.expectEqual(cast(u32, 100), json.access_log.sample);
+    try std.testing.expectEqualStrings("Age", json.access_log.response_headers[1]);
+    // Left out: every request, and no response fields.
+    const none = try parse(Config, a.allocator(), ".{ .access_log = .{ .path = \"a.log\" } }", &diag);
+    try std.testing.expectEqual(cast(u32, 1), none.access_log.sample);
+    try std.testing.expectEqual(cast(usize, 0), none.access_log.response_headers.len);
+}
+
 test "a JSON config loads, with defaults, as ZON does" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
