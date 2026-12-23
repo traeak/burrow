@@ -883,7 +883,8 @@ fn tierOptions(cfg: burrow.config.Config, dc: *const burrow.config.Disk, name: [
     };
 }
 
-/// Says what each store of a set just opened had.
+/// Says what each store of a set just opened had: each line in one print,
+/// as others are written meanwhile (the tier opens beside `main`).
 fn sayOpened(t: *burrow.disk_set.DiskSet, dc: *const burrow.config.Disk) void {
     const rep = t.report;
     for (rep.members) |m| {
@@ -893,17 +894,19 @@ fn sayOpened(t: *burrow.disk_set.DiskSet, dc: *const burrow.config.Disk) void {
         }
         const d = t.tiers[m.tier.?];
         const rec = d.store.recovery;
-        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop) });
         const ms = struct {
             fn f(us: u64) u64 {
                 return us / 1000;
             }
         }.f;
-        if (rec.passed) std.debug.print("; table passed", .{});
-        if (rec.gen != 0) std.debug.print(" (opened in ms: load {d}, replay {d}, {s} {d})", .{ ms(rec.times.load_us), ms(rec.times.replay_us), if (rec.marked) "mark" else "checkpoint", ms(rec.times.checkpoint_us) });
-        if (m.emptied) std.debug.print("; emptied (missed a change of the set)", .{});
-        if (m.dropped != 0) std.debug.print("; {d} entr(ies) dropped, now another store's", .{m.dropped});
-        std.debug.print("\n", .{});
+        // Room for all of it: fixed words and at most six numbers.
+        var buf: [512]u8 = undefined;
+        var more: Io.Writer = .fixed(&buf);
+        if (rec.passed) more.print("; table passed", .{}) catch {};
+        if (rec.gen != 0) more.print(" (opened in ms: load {d}, replay {d}, {s} {d})", .{ ms(rec.times.load_us), ms(rec.times.replay_us), if (rec.marked) "mark" else "checkpoint", ms(rec.times.checkpoint_us) }) catch {};
+        if (m.emptied) more.print("; emptied (missed a change of the set)", .{}) catch {};
+        if (m.dropped != 0) more.print("; {d} entr(ies) dropped, now another store's", .{m.dropped}) catch {};
+        std.debug.print("burrow: disk '{s}' (cache '{s}', set {x}): {d} object(s); checkpoint {d}, {d} record(s) replayed, stopped: {s}{s}\n", .{ m.path, d.store.sb.label(), &d.store.sb.set_id, d.store.count(), rec.gen, rec.replayed, @tagName(rec.stop), more.buffered() });
     }
     if (rep.state_lost) std.debug.print("burrow: disk set: the state file '{s}' is missing: every store emptied\n", .{dc.state});
     if (rep.changed) std.debug.print("burrow: disk set: {d} store(s), generation {d} (changed)\n", .{ t.tiers.len, rep.gen });
