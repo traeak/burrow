@@ -757,7 +757,9 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
 - **Storing (§3):** GET and HEAD only; never `no-store` or `private`
   responses, 206 (ranges are not cached) or unknown statuses; a response to
   a request with `Authorization` only with `public`, `s-maxage` or
-  `must-revalidate` (§3.5). `must-understand` is honoured. Without explicit
+  `must-revalidate` (§3.5). `no-store` always wins, beside
+  `must-understand` too, where §5.2.2.3 would let a cache ignore it; 428,
+  429, 431 and 511 are never stored (RFC 6585). Without explicit
   freshness, only the heuristically cacheable statuses are stored (200, 203,
   204, 206, 300, 301, 308, 404, 405, 410, 414, 501), or `public` ones.
 - **Freshness (§4.2):** `s-maxage`, then `max-age`, then `Expires` (an

@@ -42,9 +42,14 @@ pub fn heuristicallyCacheable(code: u16) bool {
 
 /// Whether burrow implements the caching rules of a status code (§3,
 /// "understood"). 206 is not: burrow never combines or serves ranges. 304
-/// only ever freshens a stored response (§4.3.4).
+/// only ever freshens a stored response (§4.3.4). 428, 429, 431 and 511
+/// must not be stored whatever they say (RFC 6585 §3 to §6).
 pub fn understood(code: u16) bool {
-    if (code == 206 or code == 304 or code < 200 or code > 599) return false;
+    switch (code) {
+        206, 304, 428, 429, 431, 511 => return false,
+        200...205, 207...303, 305...427, 430, 432...510, 512...599 => {},
+        else => return false,
+    }
     const st: std.http.Status = @fromBackingInt(@intCast(code));
     return st.phrase() != null;
 }
@@ -435,9 +440,10 @@ pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, c
     // A final status the cache implements (§3; 206 and 304 are not, see
     // `understood`).
     if (!understood(code)) return false;
-    // no-store, unless must-understand overrides it for an understood
-    // status (§5.2.2.3, §5.2.2.5).
-    if (resp_cc.has("no-store") and !resp_cc.has("must-understand")) return false;
+    // no-store, whatever else is said (§5.2.2.5). A cache SHOULD ignore it
+    // beside must-understand (§5.2.2.3), but burrow does not: an origin that
+    // sends both by mistake would have what it meant for one client shared.
+    if (resp_cc.has("no-store")) return false;
     if (resp_cc.has("private")) return false;
     // §3.5: a request with Authorization only with an explicit allowance.
     if (http.has(req, "Authorization") and
@@ -1192,11 +1198,20 @@ test "§3: what may be stored" {
     try testing.expect(!try store(ar, &.{}, 206, "max-age=5"));
     try testing.expect(!try store(ar, &.{}, 304, "max-age=5"));
     try testing.expect(!try store(ar, &.{}, 299, "max-age=5"));
-    // no-store, private (qualified too), and must-understand (§5.2.2.3).
+    // Nor what RFC 6585 says must not be, with a lifetime or without.
+    for ([_]u16{ 428, 429, 431, 511 }) |code| {
+        try testing.expect(!try store(ar, &.{}, code, "max-age=60"));
+        try testing.expect(!try store(ar, &.{}, code, "public, s-maxage=60"));
+    }
+    try testing.expect(try store(ar, &.{}, 426, "max-age=60"));
+    // no-store, private (qualified too); must-understand lifts neither.
     try testing.expect(!try store(ar, &.{}, 200, "no-store"));
     try testing.expect(!try store(ar, &.{}, 200, "private"));
     try testing.expect(!try store(ar, &.{}, 200, "private=\"Set-Cookie\""));
-    try testing.expect(try store(ar, &.{}, 200, "must-understand, no-store"));
+    try testing.expect(!try store(ar, &.{}, 200, "must-understand, no-store"));
+    try testing.expect(!try store(ar, &.{}, 200, "no-store, must-understand, public, max-age=60"));
+    try testing.expect(!try store(ar, &.{}, 425, "no-store, must-understand, max-age=60"));
+    try testing.expect(try store(ar, &.{}, 200, "must-understand, max-age=60"));
     try testing.expect(!try store(ar, &.{}, 299, "must-understand, no-store, max-age=5"));
     // no-cache may be stored; it is validated before every use.
     try testing.expect(try store(ar, &.{}, 200, "no-cache"));
