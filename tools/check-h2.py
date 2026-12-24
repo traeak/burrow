@@ -249,11 +249,16 @@ def timeouts():
     c.send(DataFrame(99, b"x")); fs, _ = c.frames(goaway)
     case("...and an error's GOAWAY names no higher stream", [(1, PROTOCOL)], [(f.last_stream_id, f.error_code) for f in fs if isinstance(f, GoAwayFrame)])
     # PINGs without end, their answers read: still 1 s idle, 1 s to leave.
+    # As many answers are read as PINGs sent: with more and more unread, both
+    # ends would come to wait in a write. A wait that times out is no close.
     c = C(); c.send(c.req(1)); c.frames(ended(1)); t0 = time.time(); closed = False
     ping = PingFrame(0, opaque_data=b"12345678").serialize() * 50
-    c.s.settimeout(1)
+    c.s.settimeout(5); owed = 0
     while not closed and time.time() - t0 < 10:
-        try: c.s.sendall(ping); closed = not c.s.recv(65536)
+        try:
+            c.s.sendall(ping); owed += len(ping)
+            while 0 < owed and not closed: got = len(c.s.recv(65536)); owed -= got; closed = got == 0
+        except TimeoutError: break
         except OSError: closed = True
     case("idle but for PINGs without end: closed after ~2 s", (True, 2), (closed, round(time.time() - t0)))
     c = C(); t0 = time.time(); c.send(c.req(1, path="/post", method="POST", end=False, extra=[("content-length", "10")]), DataFrame(1, b"12345")); fs, _ = c.frames(lambda f: isinstance(f, RstStreamFrame) or ended(1)(f), timeout=4)
