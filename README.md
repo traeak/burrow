@@ -800,8 +800,8 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   will do), unless `request_cache_control = false`. `Pragma` is deprecated
   (§5.4) and ignored.
 - **Vary (§4.1):** field values compare with whitespace and line splits
-  normalised; `Vary: *` never matches. A response is kept for each
-  combination of values of the fields Vary names, so `Foo: 1` and `Foo: 2`
+  normalised, an absent field matches only an absent one, and `Vary: *`
+  never matches. A response is kept for each combination of values of the fields Vary names, so `Foo: 1` and `Foo: 2`
   are both served from the cache. The URL's own key holds a record of
   those field names and a random generation, and each variant is stored
   under the URL's key, that generation and its values: invalidating the

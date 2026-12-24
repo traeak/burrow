@@ -177,6 +177,7 @@ pub const Management = struct {
     fn answer(m: *Management, arena: std.mem.Allocator, request: *std.http.Server.Request, body_buf: []u8) !Answer {
         const head = request.head;
         if (!localHost(request)) return errorAnswer(arena, .misdirected_request, "the Host must be localhost, 127.0.0.1 or [::1]");
+        if (head.method != .GET and head.method != .HEAD and !sameOrigin(request)) return errorAnswer(arena, .forbidden, "a page of another origin may not change anything");
         const target = head.target;
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
         const method = head.method;
@@ -325,6 +326,34 @@ fn isLocalHost(value: []const u8) bool {
     else
         value[0 .. std.mem.lastIndexOfScalar(u8, value, ':') orelse value.len];
     return std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "[::1]");
+}
+
+/// Whether the request comes from no web page, or one of this port's own:
+/// a browser names the page's origin with every request but GET and HEAD
+/// (Fetch's `Origin` header). A form on any page can POST here without
+/// asking first, where a PUT, or a body marked JSON, has to.
+fn sameOrigin(request: *const std.http.Server.Request) bool {
+    var host: []const u8 = "";
+    var it = request.iterateHeaders();
+    while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+        host = h.value;
+        break;
+    };
+    it = request.iterateHeaders();
+    while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "origin") and !isOriginOf(h.value, host)) return false;
+    return true;
+}
+
+fn isOriginOf(origin: []const u8, host: []const u8) bool {
+    const scheme = "http://";
+    return std.mem.startsWith(u8, origin, scheme) and std.ascii.eqlIgnoreCase(origin[scheme.len..], host);
+}
+
+test isOriginOf {
+    try std.testing.expect(isOriginOf("http://127.0.0.1:9900", "127.0.0.1:9900"));
+    try std.testing.expect(!isOriginOf("http://127.0.0.1:3000", "127.0.0.1:9900"));
+    try std.testing.expect(!isOriginOf("http://evil.example.com", "127.0.0.1:9900"));
+    try std.testing.expect(!isOriginOf("null", "127.0.0.1:9900"));
 }
 
 test isLocalHost {

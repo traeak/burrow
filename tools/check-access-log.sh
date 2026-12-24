@@ -312,4 +312,9 @@ else
 fi
 
 echo
+# The log has URLs, tokens in their queries included: not every local
+# user's to read.
+mode=$(command stat -c %a s.log 2>/dev/null || command stat -c %a "$tmp/s.log")
+if [ "$mode" = 640 ]; then ok "the log file is made 0640"; else problem "the log file's mode: $mode, not 640"; fi
+
 if [ $problems -eq 0 ]; then echo "check-access-log: all passed"; else echo "check-access-log: $problems problem(s)"; exit 1; fi

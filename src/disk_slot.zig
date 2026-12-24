@@ -142,7 +142,7 @@ pub const DiskSlot = struct {
             // A request given up on must still leave its key here.
             const old = s.io.swapCancelProtection(.blocked);
             defer _ = s.io.swapCancelProtection(old);
-            break :make try Io.Dir.cwd().createFile(s.io, path, .{ .read = true });
+            break :make try Io.Dir.cwd().createFile(s.io, path, .{ .read = true, .permissions = @import("disk/format.zig").owner_only });
         };
         s.file = f;
         const head: usize = if (s.end == 0) head_len else 0;

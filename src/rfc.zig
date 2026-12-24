@@ -620,6 +620,8 @@ pub fn varyMatches(req: []const Field, stored_req: []const Field, stored_resp: [
         var names = std.mem.tokenizeAny(u8, v, ", \t");
         while (names.next()) |name| {
             if (std.mem.eql(u8, name, "*")) return false;
+            // Absent matches only absent (§4.1), not an empty one.
+            if (http.has(req, name) != http.has(stored_req, name)) return false;
             if (!sameMembers(req, stored_req, name)) return false;
         }
     }
@@ -652,6 +654,7 @@ pub fn varyKey(arena: std.mem.Allocator, names: []const u8, req: []const Field) 
     var it = std.mem.splitScalar(u8, names, ',');
     while (it.next()) |name| {
         try out.append(arena, 0x01);
+        if (http.has(req, name)) try out.append(arena, 0x03);
         var m: Members = .{ .lines = http.values(req, name) };
         while (m.next()) |member| {
             try out.append(arena, 0x02);
@@ -1353,6 +1356,8 @@ test "§4.1: vary" {
     try testing.expect(!varyMatches(&.{.{ .name = "Accept-Encoding", .value = "identity" }}, gz, resp));
     try testing.expect(!varyMatches(&.{}, gz, resp));
     try testing.expect(varyMatches(&.{}, &.{}, resp));
+    // An empty field is not an absent one.
+    try testing.expect(!varyMatches(&.{.{ .name = "Accept-Encoding", .value = "" }}, &.{}, resp));
     try testing.expect(!varyMatches(gz, gz, &.{.{ .name = "Vary", .value = "*" }}));
 }
 

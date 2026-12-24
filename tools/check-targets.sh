@@ -19,11 +19,14 @@ port=18975  # plain HTTP
 sport=18976 # HTTPS
 oport=18977 # the rules' parent
 xport=18978 # the other server
+lport=18979 # burrow without its check of the head, the control
 problems=0
+lpid=
 bpid=
 opid=
 cleanup() {
   if [ -n "$bpid" ]; then kill "$bpid" 2>/dev/null || true; fi
+  if [ -n "$lpid" ]; then kill "$lpid" 2>/dev/null || true; fi
   if [ -n "$opid" ]; then kill "$opid" 2>/dev/null || true; fi
   wait 2>/dev/null || true
   rm -rf "$tmp"
@@ -145,6 +148,22 @@ expect "Host with the scheme's port" "$(ask a.test:80 /x)" "200 parent /x"
 expect "no Host, HTTP/1.1" "$(raw 'GET /x HTTP/1.1\r\nX-A: b')" "400 Bad Request"
 expect "no Host, HTTP/1.0" "$(raw 'GET /x HTTP/1.0\r\nX-A: b')" "404 Not Found"
 expect "two Hosts" "$(raw 'GET /x HTTP/1.1\r\nHost: a.test\r\nHost: a.test')" "400 Bad Request"
+
+# --- the head's own form: read otherwise by the parent, or a proxy in
+# front, each of these would put the request's end elsewhere ---
+heads() { # PORT: the statuses of the malformed heads
+  for h in 'Transfer-Encoding : chunked' 'Transfer-Encoding\t: chunked' 'Content-Length : 5' 'X Y: 1' 'X-A: a\rb' 'X-A: a\x00b' 'X-A: a\nX-B: b' 'Content-Length: +0' 'Content-Length: -0' 'Content-Length: 0_0'; do
+    python3 -I raw.py "$1" "GET /x HTTP/1.1\r\nHost: a.test\r\n$h" | cut -d' ' -f1
+  done | sort | uniq -c | sed 's/^ *//'
+}
+expect "malformed heads" "$(heads $port)" "10 400"
+expect "a well-formed Content-Length" "$(raw 'GET /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0')" "200 parent /x"
+sed "s/port = $port/port = $lport/; /https_port/d; /cert_file/d; /key_file/d" burrow.zon > lax.zon
+BURROW_TEST_LAX_HEAD=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
+lpid=$!
+for _ in $(seq 50); do if curl -s -o /dev/null "http://127.0.0.1:$lport/"; then break; fi; sleep 0.1; done
+expect "control: with the check off, they are served" "$(heads $lport)" "10 200"
+kill "$lpid"; wait "$lpid" 2>/dev/null || true; lpid=
 
 # --- absolute form ---
 expect "absolute form" "$(ask a.test 'http://a.test/x?q=1')" "200 parent /x?q=1"

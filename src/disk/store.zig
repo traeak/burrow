@@ -74,7 +74,7 @@ fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
     const file = dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
         error.WouldBlock => return error.InUse,
         error.FileNotFound => if (create)
-            dir.createFile(io, path, .{ .read = true, .truncate = false, .exclusive = true, .lock = .exclusive, .lock_nonblocking = true }) catch |e| switch (e) {
+            dir.createFile(io, path, .{ .read = true, .truncate = false, .exclusive = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = format.owner_only }) catch |e| switch (e) {
                 error.WouldBlock => return error.InUse,
                 else => return e,
             }
@@ -2789,6 +2789,37 @@ test "a sliced object's head and blocks read back after a clean restart and afte
     const c = try slicedRoundTrip(true, .{ .replay_skip_heads = true });
     try testing.expectEqual(null, c.head);
     try testing.expectEqual(3, c.blocks);
+}
+
+test "a head whose record claims a length no store has, under a CRC that fits, is a miss" {
+    // Added to the prefix's, it would wrap to a length that passes.
+    for ([_]u64{ 0, std.math.maxInt(u64), std.math.maxInt(u64) - 200, 1 << 57 }) |len| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        const s = &t.store;
+        const key = "GET http://a/k";
+        const info: SliceInfo = .{ .length = 100000, .block_bytes = 40000, .id = 7 };
+        const off = s.head;
+        _ = (try s.putHead(key, testMeta(200), info, null)).?;
+        var b: [block]u8 = undefined;
+        _ = try s.file.readPositionalAll(testing.io, &b, off);
+        var h = try Header.decode(b[0..format.header_len]);
+        // The control: the header written back, its CRC made again, reads.
+        if (len != 0) h.body_len = len;
+        const k = b[format.header_len..][0..h.key_len];
+        h.header_crc = format.headerCrc(h, k, b[format.header_len + h.key_len ..][0..h.meta_len]);
+        h.encode(b[0..format.header_len]);
+        try s.file.writePositionalAll(testing.io, &b, off);
+        try testing.expectEqual(if (len == 0) info else null, try headOf(s, key));
+    }
+}
+
+test "a store's file is its owner's only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try formatStore(testing.io, tmp.dir, "s", 4 << 20, .{ .avg_object_bytes = 4096 });
+    const st = try tmp.dir.statFile(testing.io, "s", .{});
+    try testing.expectEqual(0, st.permissions.toMode() & 0o077);
 }
 
 test "a head and an object of one key replace each other, and a head has no body to update" {

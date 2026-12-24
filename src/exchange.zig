@@ -14,6 +14,7 @@ const std = @import("std");
 const Io = std.Io;
 const Header = std.http.Header;
 const h2 = @import("h2/conn.zig");
+const http = @import("http.zig");
 
 pub const Exchange = union(enum) {
     h1: H1,
@@ -49,6 +50,15 @@ pub const Exchange = union(enum) {
         return switch (x.*) {
             .h1 => |*e| e.request.head.version == .@"HTTP/1.1",
             .h2 => false,
+        };
+    }
+
+    /// Whether the head is one to act on (`http.checkRequestHead`).
+    /// HTTP/2's was checked as it was decoded (RFC 9113 §8.2.1).
+    pub fn headOk(x: *const Exchange) bool {
+        return switch (x.*) {
+            .h1 => |*e| if (http.checkRequestHead(e.request.head_buffer, e.request.head.version == .@"HTTP/1.0")) true else |_| false,
+            .h2 => true,
         };
     }
 

@@ -427,7 +427,9 @@ pub const SliceInfo = struct {
     /// How many blocks the representation has.
     pub fn blocks(i: SliceInfo) u64 {
         if (i.block_bytes == 0) return 0;
-        return (i.length + i.block_bytes - 1) / i.block_bytes;
+        // Not `length + block_bytes - 1`: the length is a parent's word,
+        // or the disk's, up to the last u64.
+        return i.length / i.block_bytes + @intFromBool(i.length % i.block_bytes != 0);
     }
 
     /// Block `index`'s length: a whole block but the last; 0 past the end.
@@ -467,6 +469,10 @@ pub const FragRef = struct {
         return .{ .off = get(u64, b, 0), .seq = get(u64, b, 8), .len = get(u32, b, 16), .crc = get(u32, b, 20) };
     }
 };
+
+/// What burrow makes its stores and their notes with: cached responses,
+/// and the keys they are under, are not every local user's to read.
+pub const owner_only: std.Io.File.Permissions = .fromMode(0o600);
 
 pub const Header = struct {
     kind: Kind,
@@ -513,11 +519,18 @@ pub const Header = struct {
         put(u64, out, 72, h.body_at);
     }
 
-    pub const DecodeError = error{ NotARecord, UnknownVersion };
+    pub const DecodeError = error{ NotARecord, UnknownVersion, BadLength };
+
+    /// No store reaches this far: a length or an offset past it is none
+    /// burrow wrote, and those within it can be added up without wrapping.
+    const max_extent = 1 << 56;
 
     pub fn decode(b: *const [header_len]u8) DecodeError!Header {
         if (!std.mem.eql(u8, b[0..4], record_magic)) return error.NotARecord;
         if (get(u16, b, 4) != record_version) return error.UnknownVersion;
+        // body_len, body_off, body_at. The CRC is no proof: whoever can
+        // write the store can make one that fits.
+        for ([_]usize{ 40, 56, 72 }) |at| if (max_extent < get(u64, b, at)) return error.BadLength;
         return .{
             .kind = @fromBackingInt(@intCast(b[6])),
             .store_id = b[8..24].*,
@@ -743,6 +756,10 @@ test "a slice's blocks, and their keys: one for each representation and index, n
     try std.testing.expectEqual(0, info.blockLen(3));
     const even: SliceInfo = .{ .length = 2 * 4096, .block_bytes = 4096, .id = 1 };
     try std.testing.expectEqual(2, even.blocks());
+    const most: SliceInfo = .{ .length = std.math.maxInt(u64), .block_bytes = 4096, .id = 1 };
+    try std.testing.expectEqual(1 << 52, most.blocks());
+    try std.testing.expectEqual(4095, most.blockLen((1 << 52) - 1));
+    try std.testing.expectEqual(0, most.blockLen(1 << 52));
     try std.testing.expectEqual(4096, even.blockLen(1));
     var b: [SliceInfo.len_bytes]u8 = undefined;
     info.encode(&b);

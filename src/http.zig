@@ -98,13 +98,114 @@ test listedInConnection {
 /// to a client, and dropped from a parent's response.
 pub const transformed_from = "Burrow-Transformed-From";
 
+/// RFC 9110 §5.6.2: a token, as a field's name is (§5.1).
+pub fn isToken(s: []const u8) bool {
+    for (s) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
+        else => return false,
+    };
+    return s.len != 0;
+}
+
+/// Whether a field may be written into a message: its name a token, and
+/// no CR, LF or NUL in its value (RFC 9110 §5.5). A name with a space
+/// before the colon is one that only some readers take for the name
+/// without it: `Transfer-Encoding : chunked` passed on is a request that
+/// ends elsewhere for the parent than for burrow.
+pub fn wellFormed(f: Field) bool {
+    return isToken(f.name) and std.mem.indexOfAny(u8, f.value, "\r\n\x00") == null;
+}
+
+/// Checks an HTTP/1 request's head (`bytes`, request line and all),
+/// which std's parser takes more loosely than is safe with a proxy in
+/// front or a parent behind, where each must find the same end to the
+/// request. An error is a 400, and the connection's end:
+/// - a line without a colon, or with a name that is no token: whitespace
+///   before the colon above all (RFC 9112 §5.1);
+/// - CR, LF or NUL within a value (RFC 9110 §5.5; RFC 9112 §2.2);
+/// - a Content-Length that is not all digits (RFC 9110 §8.6): parseInt
+///   takes a sign, and underscores;
+/// - Transfer-Encoding beside Content-Length, or in HTTP/1.0 (RFC 9112
+///   §6.1), or that is not `chunked` alone, once: a last coding that is
+///   not chunked leaves the length unknown (§6.3), and burrow undoes no
+///   other.
+pub fn checkRequestHead(bytes: []const u8, http10: bool) error{BadHead}!void {
+    var lines = std.mem.splitSequence(u8, bytes, "\r\n");
+    _ = lines.next();
+    var length = false;
+    var coding = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadHead;
+        const f: Field = .{ .name = line[0..colon], .value = std.mem.trim(u8, line[colon + 1 ..], " \t") };
+        if (!wellFormed(f)) return error.BadHead;
+        if (std.ascii.eqlIgnoreCase(f.name, "Content-Length")) {
+            if (!allDigits(f.value)) return error.BadHead;
+            length = true;
+        } else if (std.ascii.eqlIgnoreCase(f.name, "Transfer-Encoding")) {
+            if (coding or !std.ascii.eqlIgnoreCase(f.value, "chunked")) return error.BadHead;
+            coding = true;
+        }
+    }
+    if (coding and (length or http10)) return error.BadHead;
+}
+
+/// RFC 9110 §8.6: a Content-Length is digits only.
+pub fn allDigits(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return s.len != 0;
+}
+
+test checkRequestHead {
+    const good = [_][]const u8{
+        "",
+        "X-A: 1\r\nx!#$%&'*+-.^_`|~9:\t v \r\n",
+        "Content-Length: 5\r\n",
+        "content-length:0\r\n",
+        "Transfer-Encoding: Chunked\r\n",
+        "X-Empty:\r\nX-High: \xc3\xa9\x01\r\n",
+    };
+    const bad = [_][]const u8{
+        "Transfer-Encoding : chunked\r\n",
+        "Transfer-Encoding\t: chunked\r\n",
+        "Content-Length : 5\r\n",
+        "X Y: 1\r\n",
+        "X(Y: 1\r\n",
+        ": 1\r\n",
+        "no colon\r\n",
+        "nocolon\r\n",
+        "X-A: a\rb\r\n",
+        "X-A: a\r\r\n",
+        "X-A: a\nX-B: b\r\n",
+        "X-A: a\x00b\r\n",
+        "X\r-A: a\r\n",
+        "Content-Length: +5\r\n",
+        "Content-Length: -0\r\n",
+        "Content-Length: 0_5\r\n",
+        "Content-Length:\r\n",
+        "Content-Length: 5, 5\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Transfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: identity\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+    };
+    var buf: [256]u8 = undefined;
+    for (good) |g| try checkRequestHead(try std.fmt.bufPrint(&buf, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{g}), false);
+    for (bad) |b| try std.testing.expectError(error.BadHead, checkRequestHead(try std.fmt.bufPrint(&buf, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{b}), false));
+    try std.testing.expectError(error.BadHead, checkRequestHead("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", true));
+    try checkRequestHead("POST / HTTP/1.0\r\nContent-Length: 5\r\n\r\n", true);
+}
+
 /// Whether a stored or received field may go to a client as it is: not
 /// hop-by-hop, not Content-Length (std's server writes its own), not
-/// burrow's own (`transformed_from`), and no CR or LF that would split it.
+/// burrow's own (`transformed_from`), and `wellFormed`.
 pub fn sendable(f: Field) bool {
     if (isHopByHop(f.name) or std.ascii.eqlIgnoreCase(f.name, "Content-Length")) return false;
     if (std.ascii.eqlIgnoreCase(f.name, transformed_from)) return false;
-    return std.mem.indexOfAny(u8, f.name, "\r\n") == null and std.mem.indexOfAny(u8, f.value, "\r\n") == null;
+    return wellFormed(f);
 }
 
 /// `fields` that are `sendable`, allocated with `a`.

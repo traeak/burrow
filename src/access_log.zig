@@ -131,7 +131,7 @@ pub const Sink = struct {
             .file => |path| {
                 // Not waited for: a FIFO no one reads would hold the start
                 // for good (open(2): ENXIO instead).
-                const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0o644);
+                const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0o640);
                 if (linux.errno(rc) != .SUCCESS) return cannotOpen(arena, path, linux.errno(rc), why);
                 sink.fd = cast(linux.fd_t, rc);
                 // Writes wait, as they do to a file.

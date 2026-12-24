@@ -127,6 +127,11 @@ if cmp -s "$tmp/before" "$tmp/burrow.zon"; then ok "a no-op change leaves the fi
 # Refused: not JSON, a foreign Host, an invalid value, an unknown key.
 expect "a body not marked JSON is 415" "$(m PATCH /config -d '{"port": 1}' | status)" 415
 expect "a foreign Host is 421" "$(m GET /config -H 'Host: evil.example.com' | status)" 421
+# A form on any web page can POST /reload: its browser says from where.
+expect "a reload from another site's page is 403" "$(m POST /reload -H 'Origin: http://evil.example.com' | status)" 403
+expect "a reload from a page without an origin is 403" "$(m POST /reload -H 'Origin: null' | status)" 403
+expect "a reload from another port's page is 403" "$(m POST /reload -H 'Origin: http://127.0.0.1:1' | status)" 403
+expect "control: a reload from no page is 200" "$(m POST /reload | status)" 200
 r=$(m PATCH /config -H 'Content-Type: application/json' -d '{"share_window_bytes": 10}')
 expect "an invalid value is 400" "$(echo "$r" | status)" 400
 contains "and says why" "$(echo "$r" | body)" "share_window_bytes"

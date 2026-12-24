@@ -991,7 +991,7 @@ pub fn writeStateFile(io: Io, arena: std.mem.Allocator, path: []const u8, sf: St
     const dir_path = std.fs.path.dirname(path) orelse ".";
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
-    var af = try dir.createFileAtomic(io, std.fs.path.basename(path), .{ .replace = true });
+    var af = try dir.createFileAtomic(io, std.fs.path.basename(path), .{ .replace = true, .permissions = @import("disk/format.zig").owner_only });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, w.written());
     try af.file.sync(io);

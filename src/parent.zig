@@ -1250,7 +1250,7 @@ fn exchangeH2(pool: *Pool, l: *H2Link, arena: std.mem.Allocator, method: []const
     for (send_fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
         if (http.listedInConnection(send_fields, f.name)) continue;
-        if (f.name.len == 0 or std.mem.indexOfAny(u8, f.name, "\r\n: \t") != null or std.mem.indexOfAny(u8, f.value, "\r\n\x00") != null) continue;
+        if (!http.wellFormed(f)) continue;
         list.appendAssumeCapacity(f);
     }
     const authority = host_field orelse authority: {
@@ -1638,7 +1638,7 @@ fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: 
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
         // The client's connection options (RFC 9110 §7.6.1).
         if (http.listedInConnection(fields, f.name)) continue;
-        if (std.mem.indexOfAny(u8, f.name, "\r\n:") != null or std.mem.indexOfAny(u8, f.value, "\r\n") != null) continue;
+        if (!http.wellFormed(f)) continue;
         try w.print("{s}: {s}\r\n", .{ f.name, f.value });
     }
     if (body) |b| try w.print("Content-Length: {d}\r\n", .{b.len});
@@ -1684,7 +1684,10 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
     var fields: std.ArrayList(Field) = .empty;
     var h: Head = .{ .status = status, .fields = &.{}, .keep_alive = !http10, .transfer_encoding = .none, .content_length = null };
     var it = std.http.HeaderIterator.init(bytes);
-    while (it.next()) |f| {
+    while (it.next()) |raw| {
+        // RFC 9112 §5.1: whitespace before the colon is taken off a
+        // response's field before it is passed on (and read).
+        const f: Field = .{ .name = std.mem.trimEnd(u8, raw.name, " \t"), .value = raw.value };
         try fields.append(arena, .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) });
         if (std.ascii.eqlIgnoreCase(f.name, "Connection")) {
             var toks = std.mem.tokenizeAny(u8, f.value, ", ");
@@ -1699,7 +1702,8 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
             const last = if (std.mem.lastIndexOfScalar(u8, v, ',')) |i| std.mem.trim(u8, v[i + 1 ..], " \t") else v;
             if (std.ascii.eqlIgnoreCase(last, "chunked")) h.transfer_encoding = .chunked else return error.BadResponse;
         } else if (std.ascii.eqlIgnoreCase(f.name, "Content-Length")) {
-            const n = std.fmt.parseInt(u64, std.mem.trim(u8, f.value, " \t"), 10) catch return error.BadResponse;
+            if (!http.allDigits(f.value)) return error.BadResponse;
+            const n = std.fmt.parseInt(u64, f.value, 10) catch return error.BadResponse;
             if (h.content_length) |prev| if (prev != n) return error.BadResponse;
             h.content_length = n;
         }
@@ -1738,6 +1742,18 @@ test "parse head drops the fields Connection names (RFC 9110 §7.6.1)" {
     try std.testing.expect(h.keep_alive);
 }
 
+test "parse head: whitespace before a colon, and a Content-Length of digits only (RFC 9112 §5.1, RFC 9110 §8.6)" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const h = try parseHead(a.allocator(), "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\nX-A\t: 1\r\n\r\n");
+    try std.testing.expectEqual(.chunked, h.transfer_encoding);
+    try std.testing.expectEqualStrings("1", http.get(h.fields, "X-A").?);
+    for ([_][]const u8{ "+5", "0_5", "-0", "" }) |v| {
+        const bytes = try std.mem.concat(a.allocator(), u8, &.{ "HTTP/1.1 200 OK\r\nContent-Length: ", v, "\r\n\r\n" });
+        try std.testing.expectError(error.BadResponse, parseHead(a.allocator(), bytes));
+    }
+}
+
 test "a request's connection options are not sent on" {
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
@@ -1746,9 +1762,14 @@ test "a request's connection options are not sent on" {
         .{ .name = "Connection", .value = "X-Hop" },
         .{ .name = "X-Hop", .value = "1" },
         .{ .name = "X-Kept", .value = "2" },
+        // Not well formed: no name another reader may take for one.
+        .{ .name = "Transfer-Encoding ", .value = "chunked" },
+        .{ .name = "X-Nul", .value = "a\x00b" },
     }, null, null);
     const out = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, "X-Hop") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Transfer-Encoding") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "X-Nul") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "X-Kept: 2\r\n") != null);
 }
 

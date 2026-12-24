@@ -79,6 +79,9 @@ pub var test_no_range_slice: bool = false;
 /// no `Vary: Accept-Encoding` on what a rule compresses; a Range request
 /// given a compressed copy.
 pub var test_compress_raw_accept: bool = false;
+/// Request heads are not checked (BURROW_TEST_LAX_HEAD): the control of
+/// tools/check-targets.sh.
+pub var test_lax_head: bool = false;
 pub var test_compress_no_vary: bool = false;
 pub var test_compress_ranges: bool = false;
 /// Another: a body the parent encoded is compressed again.
@@ -534,6 +537,14 @@ pub const Handler = struct {
     /// The rest of `serve`, with the request made: its result is what
     /// the access log records as the failure, if any.
     fn serveRest(r: *Request, h: *Handler, g: *Live, arena: std.mem.Allocator, ex: *Exchange, scheme: []const u8, client_ip: remap.Ip, mark: *dscp.Mark, deadline: *Deadline, verdict: shield.Verdict, failure: *?anyerror) !bool {
+        // A head others may read otherwise is answered 400, and the
+        // connection closed: what else it carries can't be told apart.
+        if (!ex.headOk() and !test_lax_head) {
+            r.keep_alive = false;
+            deadline.arm(.write, g.client_timeouts.write_ms);
+            try r.sendError(400);
+            return false;
+        }
         // Copy the request fields: the head's bytes are invalidated once a
         // response starts.
         var fields: std.ArrayList(Field) = .empty;
