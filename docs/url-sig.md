@@ -103,7 +103,7 @@ all. The rule's `from` must end before the signature.
   rules files and the access log have the URL without it, so clients
   with signatures of their own share one stored response.
 - One refused is logged with the reason, as `refused` in the
-  [access log](../README.md#access-log), and there the URL is as sent:
+  [access log](access-log.md), and there the URL is as sent:
 
 | `refused` | |
 |---|---|

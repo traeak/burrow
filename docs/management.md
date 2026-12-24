@@ -18,7 +18,7 @@ the default fails to start, saying the port is in use.
 | Method and path | What |
 | --- | --- |
 | `GET /` | the endpoints |
-| `GET /stats` | the stats report ([README](../README.md#stats)) |
+| `GET /stats` | the stats report ([stats](stats.md)) |
 | `GET /config` | the config file, as JSON: the keys it sets |
 | `GET /config/effective` | every setting in effect, defaults included; restart-only keys as burrow started |
 | `PUT /config` | replace the config file |
@@ -86,7 +86,7 @@ too. For each:
    keeping its permissions, with the old contents kept as `FILE.prev`.
    So burrow must be able to write in that directory, or the change is a
    500 and nothing changes: with conf/systemd's units it can't, until
-   allowed ([README](../README.md#under-systemd)).
+   allowed ([systemd](operations.md#under-systemd)).
 7. Only then does the new config take effect, for new requests; requests
    in progress finish with the old one.
 

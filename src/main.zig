@@ -23,7 +23,7 @@ const usage =
     \\       burrow -sign-revalidate KEY_FILE -alg es256|ps256 -regex REGEX
     \\                          -for SECONDS | -expires TIME [-at TIME] [-json]
     \\
-    \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see README.md);
+    \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see docs/configuration.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
     \\made with -format-disk (or several: .disk.paths, formatted with -set).
     \\.disks lists several disk tiers, each behind the cache its .name gives

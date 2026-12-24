@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of a parent that holds its answer back (README, "Held
+# End-to-end check of a parent that holds its answer back (docs/caching.md, "Held
 # requests"): many clients ask an edge burrow for one URL, the edge asks a
 # middle burrow, and that asks the parent, which answers only once every
 # client is waiting. The parent counts what it is asked: 1 where the

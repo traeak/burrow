@@ -113,7 +113,7 @@ processing, and only that message can be changed.
   answered the client's conditionals and chosen its ranges, against the
   stored response, and has added `Age` and `Accept-Ranges`.
 - **`X-Request-Id`** is on every client request: the client's, or the id
-  burrow gave the request (see the README's access log). Requests to
+  burrow gave the request (see [access log](access-log.md)). Requests to
   parents carry it; `send_request` can change it there.
 - A request that matches no rule, or whose address the rule refuses, runs
   no rules. Neither does the stats endpoint.
@@ -1105,7 +1105,7 @@ pub fn remap(req: burrow.ClientRequest) void {
 }
 ```
 
-The [stats endpoint](../README.md#stats) lists every counter under
+The [stats endpoint](stats.md) lists every counter under
 `counters`, by name:
 
 ```json
@@ -1300,7 +1300,7 @@ pub fn remap(req: burrow.ClientRequest) void {
 
 | Timeout | In place of | Limits |
 |---|---|---|
-| `.active` | remap.zon's `timeout_ms` | Each parent request, as `timeout_ms` does (see the README's timeouts). |
+| `.active` | remap.zon's `timeout_ms` | Each parent request, as `timeout_ms` does (see [timeouts](connections.md#timeouts)). |
 | `.inactive` | `timeout_ms` and `header_timeout_ms`, for the waits | The wait for the response head, and each wait for more of its body. A body read whole still has all of `.active` (or `timeout_ms`), not more. |
 | `.connect` | `parent_request_timeout_ms` | Connecting, TLS handshake included. |
 

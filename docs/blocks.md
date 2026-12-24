@@ -3,7 +3,7 @@
 burrow's disk tier ([disk.md](disk.md)) keeps an object whole, as one
 record of one store, and only if its body fits in `max_object_bytes`
 (32 MiB by default). A larger response is streamed to its clients
-([Large responses](../README.md#large-responses)) and kept nowhere, so
+([Large responses](caching.md#large-responses)) and kept nowhere, so
 every request for a large video or download goes back to the parent.
 And the tier has one store, so one device.
 
@@ -118,7 +118,7 @@ combined speed. A block read is one record read: the body is at most
 1 MiB, read whole into a buffer of the request's.
 
 If-Range, multipart ranges, 416 and the rest are answered as now
-([Range requests](../README.md#range-requests)), from the head's fields
+([Range requests](caching.md#range-requests)), from the head's fields
 and complete length.
 
 ## Filling

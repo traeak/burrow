@@ -1,4 +1,4 @@
-// burrow configuration; see README.md.
+// burrow configuration; see docs/configuration.md.
 .{
     // Honour clients' Cache-Control request directives (RFC 9111 §5.2.1).
     .request_cache_control = false,
@@ -7,8 +7,8 @@
     // .https_port = 443,
     // .cert_file = "/etc/burrow/default.pem",
     // .key_file = "/etc/burrow/default.key",
-    // .ktls = false, // true: the kernel encrypts responses, where it can (README: HTTPS)
-    // .http2 = false, // HTTP/2 to clients: ALPN h2, or prior knowledge (README: HTTP/2)
+    // .ktls = false, // true: the kernel encrypts responses, where it can (docs/connections.md)
+    // .http2 = false, // HTTP/2 to clients: ALPN h2, or prior knowledge (docs/connections.md)
     // CAs for https parents, trusted as well as the system's (a restart takes a change).
     // .parent_ca_file = "/etc/burrow/parents-ca.pem",
     .cache_size_bytes = 50000,
@@ -57,7 +57,7 @@
     //     .verify_bodies = true, // check each body's CRC on a hit; false is cheaper, unchecked
     // },
 
-    // One logfmt line per request (README.md, "Access log"). SIGHUP opens
+    // One logfmt line per request (docs/access-log.md). SIGHUP opens
     // the file again, for rotation.
     // .access_log = .{
     //     .path = "/var/log/burrow/access.log", // or "stdout"; "" for none

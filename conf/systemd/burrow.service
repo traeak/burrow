@@ -1,4 +1,4 @@
-# burrow, a caching reverse proxy. See README.md, "Under systemd".
+# burrow, a caching reverse proxy. See docs/operations.md.
 #
 #   systemctl reload burrow       a new burrow (a new binary, a new config)
 #                                 takes over in place; no request fails.

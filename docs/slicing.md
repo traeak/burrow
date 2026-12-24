@@ -173,7 +173,7 @@ read-ahead is one block a client, bounded so a full load does not
 flood the devices.
 
 If-Range, multipart ranges, 416 and the rest are answered as now
-([Range requests](../README.md#range-requests), RFC 9110 §14), from the
+([Range requests](caching.md#range-requests), RFC 9110 §14), from the
 head's fields and complete length. HEAD and a conditional need the head
 only.
 

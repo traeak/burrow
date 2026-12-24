@@ -1,4 +1,4 @@
-// Remap rules for burrow (an example; see README.md). Each rule maps a
+// Remap rules for burrow (an example; see docs/). Each rule maps a
 // client URL prefix (`from`) to its parents (`to`). The first rule whose
 // `from` prefixes the request wins. Paths are relative to the directory
 // burrow runs in.

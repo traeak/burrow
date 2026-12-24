@@ -217,7 +217,7 @@ responses, HTTP/1.1 in the clear. A single connection's miss takes about
 Two things made misses wait on each other, both mended after 04b2a06.
 Requests for one URL waited for the first one's response, and when that
 could not be shared, each only then sent its own; now a URL is known not
-to be shareable for a minute (README, "Collapsed requests"); later, nor
+to be shareable for a minute ([caching](caching.md), "Collapsed requests"); later, nor
 does a request wait for one that asked for `no-store` itself ([measured
 between burrows](#in-the-clear-again-after-two-more-changes)). And every
 fetch that ended woke all the requests waiting, for whatever URL. On a

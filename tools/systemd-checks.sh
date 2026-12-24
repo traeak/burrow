@@ -31,7 +31,7 @@
 #  5. a successor that dies while the old burrow drains: the old one takes
 #     over again, and systemd follows. Control: with NotifyAccess=main it
 #     does not, and starts another.
-#  6. a save through the management port: with the drop-in README.md gives,
+#  6. a save through the management port: with the drop-in docs/operations.md gives,
 #     written. Control: without it, refused.
 #  7. stop: a response in progress is sent whole.
 #  8. after a reboot: burrow is up, and serves what it had on disk.
@@ -331,7 +331,7 @@ sed -i 's/.management_port = 0/.management_port = 9900/' /etc/burrow/burrow.zon
 systemctl restart burrow.service
 await 10 tier_open
 expect "control: a save, /etc/burrow read-only to burrow: refused, and the file is as it was ($(save) $(cat $T/save.out))" "$(save) $(saved)" "500 0"
-# As README.md says.
+# As docs/operations.md says.
 printf '[Service]\nReadWritePaths=/etc/burrow\n' > /etc/systemd/system/burrow.service.d/save.conf
 chown burrow: /etc/burrow
 systemctl daemon-reload

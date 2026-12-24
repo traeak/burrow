@@ -91,7 +91,7 @@ pub const Config = struct {
     /// file, ZON or JSON. Empty for none.
     abuse_shield: []const u8 = "",
 
-    /// One logfmt line per request (see README.md); burrow's own messages
+    /// One logfmt line per request (docs/access-log.md); burrow's own messages
     /// go to stderr.
     access_log: access_log.Options = .{},
 
@@ -124,7 +124,7 @@ pub const Config = struct {
     /// than the memory cache itself.)
     max_object_bytes: u64 = 32 * mib,
     /// A larger response is shared with requests that come for it while
-    /// it arrives, through a window of this many bytes (see README.md).
+    /// it arrives, through a window of this many bytes (docs/caching.md).
     share_window_bytes: u64 = 4 * mib,
 
     /// The memory in front of each named disk cache.

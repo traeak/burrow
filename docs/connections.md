@@ -1,0 +1,287 @@
+# Clients and parents
+
+HTTPS, HTTP/2, proxies and timeouts, on both sides of burrow.
+
+## HTTPS
+
+With `cert_file` and `key_file` in burrow.zon (PEM; both or neither),
+burrow also serves HTTPS on `https_port` (default 443; 0 turns it off),
+with the same rules: a rule's `from` names the scheme it matches
+(`https://host:port`). TLS 1.2 and 1.3; no renegotiation. ALPN (RFC
+7301) picks `h2` when [HTTP/2](#http2) is on and the client offers it,
+else `http/1.1`; a client offering only protocols burrow doesn't serve
+(say, only `h2` with HTTP/2 off) is refused with a
+`no_application_protocol` alert, and one offering none gets HTTP/1.1.
+
+```zig
+.https_port = 443,
+.cert_file = "/etc/burrow/default.pem", // the chain: certificate, then intermediates
+.key_file = "/etc/burrow/default.key",
+```
+
+Keys must not be encrypted (burrow does not ask for a passphrase).
+
+OpenSSL encrypts responses. With `.ktls = true` the kernel does (kTLS),
+where it can: with Linux's `tls` module loaded (`modprobe tls`; burrow
+can't load it) and a cipher the kernel has (AES-GCM, ChaCha20-Poly1305);
+otherwise OpenSSL still does. OpenSSL makes the handshake; after it, a
+response's head and body go to the socket in one write, as for plain
+HTTP, and the kernel makes the records. Requests are still decrypted by
+OpenSSL. It is off because it took more CPU where it was measured (a
+Ryzen AI Max+ 395, Linux 7.3, AES-256-GCM, HTTP/1.1 on io_uring): 48%
+more for a 1 MiB response and 23% more for a 64 KiB one, and the same for
+1 KiB. Over HTTP/2 that was 28% and 24%. A Ryzen 5 3600 was much the
+same, and ATS takes more CPU with it too
+([docs/benchmarks.md](benchmarks.md#kernel-tls)). A network card that
+encrypts may differ, so measure there before turning it on. A reload
+applies it to new connections.
+`/proc/net/tls_stat`'s `TlsTxSw` counts the connections the kernel took.
+
+A rule can have its own certificate, chosen by the name the client asks
+for (SNI): the first rule's certificate that covers the name (as
+`X509_check_host` decides: its subject alternative names, wildcards
+included) is used, else the default one, also for a client that sends
+no name.
+
+```zig
+.{
+    .name = "media",
+    .from = "https://media.example.com",
+    .certificate_file = "/etc/burrow/media.pem",
+    .certificate_key_file = "/etc/burrow/media.key",
+    .to = .{.{ .url = "http://10.0.0.6" }},
+},
+```
+
+The handshake counts against `client_header_timeout_ms`, from the
+accept. A connection ends with close_notify (RFC 9112 §9.8), except
+after an error, such as a response cut short: its absence then tells the
+client so. A reload reads every
+certificate again, so a renewed one takes effect on SIGHUP; a certificate
+that does not load, or a key that does not match, keeps the running
+config. Connections keep the certificate they started with. Turning
+HTTPS on or off, or changing `https_port`, takes a restart.
+
+## HTTP/2
+
+`.http2 = true` serves HTTP/2 (RFC 9113) to clients: over HTTPS to those
+that ask for it (ALPN `h2`), and over plain HTTP to those that start with
+its preface (prior knowledge, §3.3; there is no `Upgrade: h2c`). It is
+off by default; a reload turns it on or off for new connections.
+Requests go through the same rules and cache as HTTP/1.1's; a parent
+asked over HTTP/1.1 gets `Host` from `:authority` and cookies joined
+into one field (§8.2.3). Parents can be asked over HTTP/2 too: see
+[HTTP/2 to parents](#http2-to-parents).
+
+Each request (stream) is served on a task of its own, at most
+`http2_max_concurrent_streams` (default 100) at once per connection
+(more are refused, `REFUSED_STREAM`, for the client to retry; a reload
+takes up a change for new connections). Malformed requests (§8.1.1: upper-case names, connection
+fields, a body unlike its `content-length` and the rest) are reset, and
+broken frames end the connection with RFC 9113's error codes. Header
+lists over 64 KiB are answered 431. The client timeouts apply per
+stream (`client_body_timeout_ms`, `client_write_timeout_ms`: a response
+stalled on the client's flow-control window is reset) and per connection
+(`client_idle_timeout_ms` while no stream is open,
+`client_header_timeout_ms` for the preface). A shutdown sends GOAWAY
+once the streams in progress finish, and at once on an idle connection, as
+the idle timeout does; the connection is closed when the client closes it,
+or 1 s later (sooner if `shutdown_timeout_ms` would pass). A request that
+crossed the GOAWAY is refused for the client to retry (§6.8). DSCP and
+SO_MARK are the connection's: the last stream to set them wins. `tools/check-h2.sh`
+checks it end to end, with curl, nghttp, h2load and frames of its own.
+
+## HTTPS parents
+
+A parent whose `url` is `https://` is asked over TLS (1.2 or 1.3), on
+OpenSSL as for clients. Its certificate must be trusted by the system's
+CAs (OpenSSL's default locations; `SSL_CERT_FILE` or `SSL_CERT_DIR` in
+burrow's environment replace them) or by a CA in burrow.zon's
+`parent_ca_file` (PEM, trusted as well; a restart takes up a change), must name the parent's host, and is
+checked against the clock at every handshake. A parent named by an IP
+address must have it in its certificate; a name is also sent as SNI.
+TLS connections are kept open and reused, as plain ones are, up to
+`parent_request_max_idle_connections` idle and for
+`parent_request_idle_connection_timeout_ms`.
+
+A handshake that fails, such as for an untrusted certificate, fails that
+attempt like an unreachable parent, and burrow's stderr says why
+(`burrow: TLS with parent host:443: self-signed certificate`).
+
+## HTTP/2 to parents
+
+Each `to` in remap.zon says how its parent is asked, with `protocol`:
+
+```zon
+.to = .{
+    .{ .url = "https://mid.example", .protocol = .http2 },
+},
+```
+
+| `protocol` | `https://` parent | `http://` parent |
+|---|---|---|
+| `.auto` (the default) | ALPN offers `h2` and `http/1.1`; the parent chooses (RFC 7301) | HTTP/1.1 |
+| `.http2` | ALPN offers `h2` alone | HTTP/2 by prior knowledge (RFC 9113 §3.3) |
+| `.http1` | HTTP/1.1, no ALPN | HTTP/1.1 |
+
+Over HTTP/2, each io_uring thread has a connection of its own to each
+parent, which carries that thread's requests to it, each on a stream of
+its own (with `BURROW_IO=threaded`, there are as many connections as
+cores, at most 64, taken in turn). The first request to need one makes
+it, and the thread's others wait for it; past the parent's
+`SETTINGS_MAX_CONCURRENT_STREAMS`, requests wait for a stream to end. Both
+waits count against the connect timeout; no extra connection is made. A
+parent that chose HTTP/1.1 under `.auto` is asked over HTTP/1.1 for the
+next 5 minutes without waiting, then asked again.
+
+A connection is closed (GOAWAY first) once no stream has been open on it
+for `parent_request_idle_connection_timeout_ms`; once the parent sent
+GOAWAY and its last stream ended (the next request makes a new one); or
+once the parent has been silent for 10 s and then leaves a PING
+unanswered for 5 s (its streams fail, and are retried as their method
+allows). Idle connections are pinged too, every 10 s until they close. A shutdown sends GOAWAY on each. A reload changes nothing here:
+a rule's new `protocol` applies to its next requests, and connections to
+parents no longer named close when idle.
+
+- **A parent that doesn't speak HTTP/2** under `.http2` (ALPN chose
+  nothing, or refused `h2` alone; or its answer to the preface wasn't
+  HTTP/2) fails that attempt before anything is sent, like an unreachable
+  parent: the retry goes to the next parent, whatever the method, and the
+  client gets 502 when none answer. The stats count it as
+  `protocol_mismatch`, and stderr says which parent.
+- **Requests the parent refuses unprocessed** (`REFUSED_STREAM`, or
+  streams above a GOAWAY's last) are sent again, up to twice, whatever
+  the method (RFC 9113 §8.7): on the same connection, or on a new one
+  if the parent is going away; then on the next parent (`unprocessed` in
+  the stats).
+- **Fields.** Those of the connection only (`Connection` and what it
+  names, `Keep-Alive`, `Transfer-Encoding`, `TE` but `trailers`,
+  `Upgrade`) are not sent; `Host` goes as `:authority` (a rules file's
+  `Host` too); names are lower-cased. Responses with fields HTTP/2 has no
+  place for, or a body unlike their `content-length`, fail as malformed.
+- **Timeouts** are as for HTTP/1.1, per request: a timed-out request ends
+  its stream (`RST_STREAM`), not the connection. A connection whose
+  parent stops reading what burrow sends ends after 60 s without
+  progress.
+- **Through a proxy**, an `https://` parent's tunnel carries HTTP/2 as it
+  would directly; an `http://` parent's proxy gets HTTP/1.1, so
+  `.http2` there is refused when the rules load.
+- Server push is never taken (`SETTINGS_ENABLE_PUSH` 0).
+
+`tools/check-h2-parent.sh` checks it end to end, burrow asking burrow;
+`tools/check-h2-origins.sh` asks `tools/h2-bad-origin.py`, a parent
+that breaks the rules on purpose (refused streams, GOAWAY, resets and
+closes mid-body, malformed responses, DATA past the window, one stream at
+a time), and nghttpd. `tools/bench-h2-parent.sh` measures HTTP/1.1
+against HTTP/2 between two burrows (docs/benchmarks.md).
+
+## Parents through a proxy
+
+A parent in `remap.zon` can be asked through a forward proxy:
+
+```zon
+.to = .{
+    .{ .url = "http://origin.example", .proxy_url = "http://user:secret@proxy.example:3128" },
+},
+```
+
+- **How it's sent to an `http://` parent.** burrow connects to the proxy
+  and sends the request with the parent's URL as its target (`GET
+  http://origin.example/a HTTP/1.1`, RFC 9112 §3.2.2). Connections to the
+  proxy are kept open and reused like a parent's.
+- **To an `https://` parent**, through a tunnel: burrow asks the proxy for
+  one with `CONNECT origin.example:443` (RFC 9110 §9.3.6), then speaks TLS
+  with the parent inside it, as it would directly. The proxy sees only the
+  CONNECT. Each tunnel is kept open and reused for that parent.
+- **Credentials.** A user and password in the URL, percent-decoded, become
+  `Proxy-Authorization: Basic ...`, on each request to an `http://` parent
+  and on the CONNECT for an `https://` one. A client's own `Proxy-Authorization`
+  is never passed on. Only `host:port` of the proxy is kept with a cached
+  object.
+- **Host.** For an `http://` parent it is the parent's, as RFC 9112 §3.2
+  requires and the proxy enforces, so a `Host` a rules file sets in
+  `send_request` doesn't apply. Inside a tunnel it does, as without a
+  proxy.
+- **Failures.** A 407 from the proxy, a CONNECT it refuses, or no
+  connection to it, fails that attempt like an unreachable parent: the
+  retry goes to the next parent, and the client gets 502 when none answer. For an `http://` parent, any other status the proxy
+  sends, such as its own 502 or 503, is the parent's answer, and
+  `retry_codes` applies to it.
+- **Limits.** The proxy is `http://`, with a name or an IPv4 address;
+  anything else is refused when the rules load. `proxy_url` still also
+  names the parent for `consistent_hash`, as in Go grove.
+
+## Timeouts
+
+Parent timeouts:
+
+| Key | Where | Description |
+| --- | --- | --- |
+| `parent_request_timeout_ms` | burrow.zon (default 30000) | Time to connect to a parent, TLS handshake included. |
+| `timeout_ms` | remap.zon: the top level, a rule, or a `to` | Time for one parent request, from connecting to the last byte of a body read whole before it is sent (up to 256 KiB, or chunked). A body sent as it arrives ([Large responses](caching.md#large-responses)) has `timeout_ms` to its response head and then for each read to make progress, with no bound on the whole (a slow parent that keeps sending, or slow clients, may make it take longer). The most specific level wins. |
+| `parent_response_header_timeout_ms` | burrow.zon (default 0: none beyond `timeout_ms`) | Time from having a connection, new or taken from the pool, to the parent's whole response head; sending the request is included. |
+| `header_timeout_ms` | remap.zon: the top level, a rule, or a `to` | Overrides `parent_response_header_timeout_ms` (0 turns it off there); the most specific level wins. |
+| `parent_request_idle_connection_timeout_ms` | burrow.zon (default 30000) | How long an idle pooled connection to a parent is kept for reuse (0 for no limit). Keep it below the parents' own keep-alive time. |
+
+Before a pooled connection is reused, burrow checks that the parent has
+not closed it meanwhile (a non-blocking peek at the socket, on Linux), so
+a parent with a short keep-alive does not cost a failed request. A parent
+that closes a connection at the very moment it is reused (or any closed
+connection, on other systems) still fails the request: GET and HEAD are
+sent again, but a POST gets 502, since it is never sent twice. Expired idle connections are closed within
+about a second of the next request finishing.
+`parent_request_max_idle_connections` (default 100) caps idle connections
+across all parents.
+
+The header clock stops only at the final response head: 1xx interim
+responses do not stop it. If a GET or HEAD is re-sent because a pooled
+connection turned out dead, the clock keeps running from the first
+connection.
+
+When a connect, header or request timeout passes, the request is canceled, its
+connection dropped, and the next parent is tried (up to `retry_num` retries). If every parent
+timed out the client gets 504 (502 when they refused or failed), or a stale
+cached copy where RFC 9111 allows serving stale.
+
+`retry_num` and `retry_codes` are set at the top level of remap.zon or in
+a rule, the rule's winning. A retry moves on to another parent, so they
+belong to the rule, not to a parent: one set in a `to` is refused when
+the rules load.
+
+Client timeouts, all in burrow.zon (0 for none):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `client_idle_timeout_ms` | 60000 | Waiting for the next request on a kept-alive connection. The connection is closed; over HTTP/2, a GOAWAY goes first, up to 1 s before. |
+| `client_header_timeout_ms` | 30000 | Receiving a request head, from its first byte (from the accept for a connection's first request). An absolute limit, so a head trickled a byte at a time still ends. The client gets 408. |
+| `client_body_timeout_ms` | 60000 | Receiving a request body: the longest time without progress. The client gets 408, and nothing is sent to the parent. |
+| `client_write_timeout_ms` | 60000 | Sending a response: the longest time without progress (bytes the client acknowledges, from the kernel), so a slow client that keeps reading is not cut off, however large the response. |
+
+While a request waits on a parent (or on another request's fetch of the
+same URL), no client timeout runs; the parent timeouts bound it. One
+watchdog task checks every connection's deadline about ten times a second
+and shuts the socket down when one passes, which wakes the connection's
+blocked read or write. Connections close in stages (RFC 9112 §9.6): the
+send side first, then up to 2 s of draining, to make it less likely that
+a TCP reset loses the last response (after a 408, whose receive side is
+already shut, a client still sending may see a reset anyway). A
+connection that sends nothing before the head timeout is closed without a
+response. A body shorter than its Content-Length is refused
+with 400, never forwarded.
+
+`CONNECT` gets 501 and the connection is closed: burrow is a reverse proxy
+and does not tunnel.
+
+burrow asks only the parents its rules name, whatever a client sends. A
+request target may be a path (`/a?b`) or a whole URL (`http://host/a?b`,
+whose host then counts in place of the Host field's, RFC 9112 §3.2.2).
+Anything else, a Host field that is not a host and port, two of them, or
+none in HTTP/1.1 gets 400 and the connection is closed; a whole URL of
+another scheme than the connection's gets 421. A rule's `from` must be
+`http://` or `https://` and a host, with a port and path if any, and
+matches that host and port whole: `http://www.example.com` is not a match
+for `www.example.com.other.test`, nor for `www.example.com:8080` (a port
+that is the scheme's own may be given or left out, on either side). Past
+the host, `from` is a literal prefix. What follows it goes after the
+parent's URL, always as a path: a `/` is put between where neither has
+one.

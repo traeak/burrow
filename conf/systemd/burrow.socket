@@ -1,7 +1,7 @@
 # burrow's ports, held by systemd so that they stay open across any restart
 # of burrow.service, a crash included: connections wait in the backlog.
 # The ports must be those of burrow.zon (.port, .https_port); burrow says so
-# in its log of one that is not. See README.md, "Under systemd".
+# in its log of one that is not. See docs/operations.md.
 [Unit]
 Description=burrow's ports
 
