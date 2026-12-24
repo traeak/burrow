@@ -125,8 +125,8 @@ pub fn wellFormed(f: Field) bool {
 /// - CR, LF or NUL within a value (RFC 9110 §5.5; RFC 9112 §2.2);
 /// - a Content-Length that is not all digits (RFC 9110 §8.6): parseInt
 ///   takes a sign, and underscores;
-/// - Transfer-Encoding beside Content-Length, or in HTTP/1.0 (RFC 9112
-///   §6.1), or that is not `chunked` alone, once: a last coding that is
+/// - Transfer-Encoding beside Content-Length, in HTTP/1.0 (RFC 9112
+///   §6.1) or with HEAD, or that is not `chunked` alone, once: a last coding that is
 ///   not chunked leaves the length unknown (§6.3), and burrow undoes no
 ///   other.
 pub fn checkRequestHead(bytes: []const u8, http10: bool) error{BadHead}!void {
@@ -147,7 +147,9 @@ pub fn checkRequestHead(bytes: []const u8, http10: bool) error{BadHead}!void {
             coding = true;
         }
     }
-    if (coding and (length or http10)) return error.BadHead;
+    // A HEAD's body has no meaning (RFC 9110 §9.3.2); one with a length is
+    // refused as it is read.
+    if (coding and (length or http10 or std.mem.startsWith(u8, bytes, "HEAD "))) return error.BadHead;
 }
 
 /// RFC 9110 §8.6: a Content-Length is digits only.
@@ -196,6 +198,7 @@ test checkRequestHead {
     for (good) |g| try checkRequestHead(try std.fmt.bufPrint(&buf, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{g}), false);
     for (bad) |b| try std.testing.expectError(error.BadHead, checkRequestHead(try std.fmt.bufPrint(&buf, "GET / HTTP/1.1\r\nHost: a\r\n{s}\r\n", .{b}), false));
     try std.testing.expectError(error.BadHead, checkRequestHead("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", true));
+    try std.testing.expectError(error.BadHead, checkRequestHead("HEAD / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", false));
     try checkRequestHead("POST / HTTP/1.0\r\nContent-Length: 5\r\n\r\n", true);
 }
 

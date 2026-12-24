@@ -15,6 +15,7 @@ const Io = std.Io;
 const Header = std.http.Header;
 const h2 = @import("h2/conn.zig");
 const http = @import("http.zig");
+const chunked = @import("chunked.zig");
 
 pub const Exchange = union(enum) {
     h1: H1,
@@ -99,8 +100,24 @@ pub const Exchange = union(enum) {
     /// the client waits for one).
     pub fn bodyReader(x: *Exchange) !*Io.Reader {
         return switch (x.*) {
-            .h1 => |*e| e.request.readerExpectContinue(e.buffer),
+            .h1 => |*e| {
+                // As `readerExpectContinue`, but for the chunked coding.
+                const rq = e.request;
+                const waits = rq.head.expect != null;
+                try rq.writeExpectContinue();
+                if (waits) try rq.server.out.flush();
+                return chunked.bodyReader(&rq.server.reader, e.buffer, rq.head.transfer_encoding, rq.head.content_length);
+            },
             .h2 => |s| s.bodyReader(),
+        };
+    }
+
+    /// Whether reading the body failed for what it is: a chunked coding
+    /// that is none (RFC 9112 §7.1).
+    pub fn bodyMalformed(x: *const Exchange) bool {
+        return switch (x.*) {
+            .h1 => |*e| if (e.request.server.reader.body_err) |err| err != error.HttpChunkTruncated else false,
+            .h2 => false,
         };
     }
 

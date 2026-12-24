@@ -19,6 +19,7 @@ pub const thread = @import("thread.zig");
 pub const parent = @import("parent.zig");
 pub const handler = @import("handler.zig");
 pub const exchange = @import("exchange.zig");
+pub const chunked = @import("chunked.zig");
 pub const h2 = @import("h2/h2.zig");
 pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");

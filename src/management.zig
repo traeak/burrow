@@ -35,6 +35,7 @@
 //! localhost, refusing a name pointed at 127.0.0.1 (DNS rebinding).
 
 const std = @import("std");
+const Exchange = @import("exchange.zig").Exchange;
 const Io = std.Io;
 const net = Io.net;
 const control = @import("control.zig");
@@ -168,7 +169,9 @@ pub const Management = struct {
             headers[n] = .{ .name = "Allow", .value = a };
             n += 1;
         }
-        const keep = request.head.keep_alive;
+        // A body not asked for is not read past: the connection ends.
+        const unread = request.server.reader.state == .received_head and request.head.transfer_encoding != .none;
+        const keep = request.head.keep_alive and !unread;
         deadline.arm(.write, timeout_ms);
         try request.respond(ans.body, .{ .status = ans.status, .keep_alive = keep, .extra_headers = headers[0..n] });
         return keep;
@@ -295,7 +298,8 @@ fn readJson(arena: std.mem.Allocator, request: *std.http.Server.Request, body_bu
         "the body must be application/json or application/merge-patch+json"
     else
         "the body must be application/json") };
-    const reader = request.readerExpectContinue(body_buf) catch return error.ReadFailed;
+    var ex: Exchange = .{ .h1 = .{ .request = request, .buffer = body_buf, .arena = arena } };
+    const reader = ex.bodyReader() catch return error.ReadFailed;
     const bytes = reader.allocRemaining(arena, .limited(max_body)) catch |err| switch (err) {
         error.StreamTooLong => return error.BodyTooLarge,
         error.OutOfMemory => return error.OutOfMemory,

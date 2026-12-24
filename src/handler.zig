@@ -644,7 +644,7 @@ pub const Handler = struct {
                     error.ReadFailed => {
                         r.keep_alive = false;
                         // RFC 9110 §15.5.9; the send side is still open.
-                        if (deadline.fired() == .body) try r.sendError(408);
+                        if (deadline.fired() == .body) try r.sendError(408) else if (ex.bodyMalformed()) try r.sendError(400);
                         return false;
                     },
                 };

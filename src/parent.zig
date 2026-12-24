@@ -20,6 +20,7 @@ const std = @import("std");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
+const chunked = @import("chunked.zig");
 const watchdog = @import("watchdog.zig");
 const tls = @import("tls.zig");
 const h2 = @import("h2/client.zig");
@@ -1193,7 +1194,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     out.read_timeout_ms = 0;
     out.read_until_ms = null;
     h1.keep_alive = head.keep_alive;
-    h1.in = reader.bodyReader(&h1.transfer_buf, head.transfer_encoding, head.content_length);
+    h1.in = chunked.bodyReader(reader, &h1.transfer_buf, head.transfer_encoding, head.content_length);
     if (head.content_length == 0) out.complete = true;
     out.open = true;
     handed = true;

@@ -50,25 +50,29 @@ def serve(port, name):
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def answer(self):
+            if self.path == "/huge": # a chunk of a size that is none
+                self.close_connection = True
+                return self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhello")
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
             b = ("%s %s" % (name, self.path)).encode()
             self.send_response(200)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             if self.command != "HEAD": self.wfile.write(b)
-        do_GET = do_OPTIONS = do_HEAD = answer
+        do_GET = do_OPTIONS = do_HEAD = do_POST = answer
         def log_message(self, *a): pass
     http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 threading.Thread(target=serve, args=(int(sys.argv[1]), "parent"), daemon=True).start()
 serve(int(sys.argv[2]), "OTHER")
 PY
 cat > raw.py <<'PY'
-# raw.py PORT REQUEST: sends REQUEST as given (\r and \n unescaped) with an
-# empty line after it, and prints "STATUS BODY" ("closed" for no answer).
+# raw.py PORT REQUEST [BODY]: sends REQUEST as given (\r and \n unescaped)
+# with an empty line after it, then BODY, and prints "STATUS BODY" ("closed" for no answer).
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
 s.settimeout(5)
-s.sendall(sys.argv[2].encode().decode("unicode_escape").encode("latin-1") + b"\r\nConnection: close\r\n\r\n")
+s.sendall(sys.argv[2].encode().decode("unicode_escape").encode("latin-1") + b"\r\nConnection: close\r\n\r\n" + "".join(sys.argv[3:]).encode().decode("unicode_escape").encode("latin-1"))
 got = b""
 try:
     while True:
@@ -159,10 +163,23 @@ heads() { # PORT: the statuses of the malformed heads
 expect "malformed heads" "$(heads $port)" "10 400"
 expect "a well-formed Content-Length" "$(raw 'GET /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0')" "200 parent /x"
 sed "s/port = $port/port = $lport/; /https_port/d; /cert_file/d; /key_file/d" burrow.zon > lax.zon
-BURROW_TEST_LAX_HEAD=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
+BURROW_TEST_LAX_HEAD=1 BURROW_TEST_STD_CHUNKS=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
 lpid=$!
 for _ in $(seq 50); do if curl -s -o /dev/null "http://127.0.0.1:$lport/"; then break; fi; sleep 0.1; done
 expect "control: with the check off, they are served" "$(heads $lport)" "10 200"
+
+# --- chunked bodies ---
+chunks() { # PORT BODY
+  python3 -I raw.py "$1" 'POST /x HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked' "$2" | cut -d' ' -f1
+}
+expect "a chunked body" "$(chunks $port '5\r\nhello\r\n0\r\n\r\n')" 200
+for c in '+5' '0x5' G '5 ' ffffffffffffffff; do
+  expect "a chunk's size of '$c'" "$(chunks $port "$c\r\nhello\r\n0\r\n\r\n")" 400
+done
+expect "a HEAD with a chunked body" "$(raw 'HEAD /x HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked' | cut -d' ' -f1)" 400
+expect "the parent's chunk of 2^64-1 bytes" "$(ask a.test /huge | cut -d' ' -f1)" 502
+expect "and burrow goes on" "$(ask a.test /x)" "200 parent /x"
+expect "control: std's reader takes +5 for the end" "$(chunks $lport '+5\r\nhello\r\n0\r\n\r\n')" 200
 kill "$lpid"; wait "$lpid" 2>/dev/null || true; lpid=
 
 # --- absolute form ---
