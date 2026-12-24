@@ -85,7 +85,7 @@ cat > remap.zon <<EOF
     },
 }
 EOF
-config() { # HTTP2 [TIMEOUT_MS]: burrow.zon
+config() { # HTTP2 [TIMEOUT_MS [SHUTDOWN_MS]]: burrow.zon
   t=${2:-60000}
   cat > burrow.zon <<EOF
 .{
@@ -100,6 +100,7 @@ config() { # HTTP2 [TIMEOUT_MS]: burrow.zon
     .client_header_timeout_ms = $t,
     .client_body_timeout_ms = $t,
     .client_write_timeout_ms = $t,
+    .shutdown_timeout_ms = ${3:-60000},
 }
 EOF
 }
@@ -175,6 +176,30 @@ if python3 -I "$here/check-h2.py" drain $port $bpid > drain.out; then ok "$(tail
 else grep "^FAIL" drain.out || true; problem "shutdown cases: $(tail -1 drain.out)"; fi
 for _ in $(seq 20); do kill -0 "$bpid" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$bpid" 2>/dev/null; then problem "burrow still running after the shutdown"; else ok "burrow exited"; bpid=; fi
+
+# Idle connections at a shutdown: told GOAWAY, then closed, in time for a
+# shutdown_timeout_ms shorter than the second they have to leave.
+idle() { # in ended.out: how 20 idle connections ended, and how burrow did
+  config true 60000 700
+  start
+  python3 -I "$here/idle-h2.py" $port $sport 20 /len/10 wait > idle.out 2>&1 &
+  ipid=$!
+  for _ in $(seq 100); do grep -q '^idle' idle.out && break; sleep 0.1; done
+  kill "$bpid"
+  wait "$ipid" || true
+  wait "$bpid" 2>/dev/null || true
+  bpid=
+  echo "$(tail -n +2 idle.out), $(grep '^burrow: stopped' burrow.log | tail -n 1)" > ended.out
+}
+idle
+expect "idle at a shutdown: told, then closed (close_notify too), before the shutdown times out" "$(cat ended.out)" "20 told, burrow: stopped"
+export BURROW_TEST_NO_IDLE_GOAWAY=1
+idle
+unset BURROW_TEST_NO_IDLE_GOAWAY
+case $(cat ended.out) in
+  *told*) problem "control: with no GOAWAY for idle connections: $(cat ended.out)" ;;
+  *) ok "control: switched off, none is told: $(cat ended.out)" ;;
+esac
 
 if grep -E 'panic|reached unreachable|Segmentation' burrow.log; then problem "burrow's log has a crash"; fi
 if [ $problems -ne 0 ]; then echo "$problems problem(s)"; exit 1; fi

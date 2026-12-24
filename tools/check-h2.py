@@ -244,6 +244,18 @@ def timeouts():
         case(name + ": then closed after ~1 s more", (True, 2), (closed, round(time.time() - t0)))
     t0 = time.time(); told_then_closed("idle connection", C(), t0, 0)
     c = C(); c.send(c.req(1)); c.frames(ended(1)); told_then_closed("idle again after a stream", c, time.time(), 1)
+    c = C(); c.send(c.req(1)); c.frames(ended(1)); c.frames(goaway); c.send(c.req(3)); fs, _ = c.frames(rst(3))
+    case("a request after the GOAWAY is refused", REFUSED, rst_code(fs, 3))
+    c.send(DataFrame(99, b"x")); fs, _ = c.frames(goaway)
+    case("...and an error's GOAWAY names no higher stream", [(1, PROTOCOL)], [(f.last_stream_id, f.error_code) for f in fs if isinstance(f, GoAwayFrame)])
+    # PINGs without end, their answers read: still 1 s idle, 1 s to leave.
+    c = C(); c.send(c.req(1)); c.frames(ended(1)); t0 = time.time(); closed = False
+    ping = PingFrame(0, opaque_data=b"12345678").serialize() * 50
+    c.s.settimeout(1)
+    while not closed and time.time() - t0 < 10:
+        try: c.s.sendall(ping); closed = not c.s.recv(65536)
+        except OSError: closed = True
+    case("idle but for PINGs without end: closed after ~2 s", (True, 2), (closed, round(time.time() - t0)))
     c = C(); t0 = time.time(); c.send(c.req(1, path="/post", method="POST", end=False, extra=[("content-length", "10")]), DataFrame(1, b"12345")); fs, _ = c.frames(lambda f: isinstance(f, RstStreamFrame) or ended(1)(f), timeout=4)
     case("a stalled body: 408 after ~1 s", ("408", 1), (status(fs, 1), round(time.time() - t0)))
     c.send(c.req(3)); fs, _ = c.frames(ended(3))

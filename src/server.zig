@@ -140,11 +140,12 @@ pub const Server = struct {
         stopAccepting(io, &s.accept_future);
         stopAccepting(io, &s.tls_accept_future);
         if (successor == null) s.closeListeners(io);
+        const deadline = watchdog.nowMs(io) + timeout_ms;
         s.gen.?.draining.store(true, .release);
+        s.watchdog.drain_by.store(if (timeout_ms == 0) 0 else deadline, .release);
         s.watchdog.draining.store(true, .release);
         s.stopping.store(true, .release);
 
-        const deadline = watchdog.nowMs(io) + timeout_ms;
         var result: Drained = .clean;
         while (s.active.load(.acquire) != 0) {
             if (toTakeOver(successor)) return .successor_died;
@@ -391,6 +392,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
             .timeouts = t,
             .first_by = first_head_by,
             .max_concurrent_streams = max_streams,
+            .no_idle_goaway = test_no_idle_goaway,
             .fault = .{ .context = h, .call = Handler.h2Fault },
         }) catch return;
         defer c.deinit();
@@ -444,6 +446,10 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         if (!keep_alive) return;
     }
 }
+
+/// Tests (the control of tools/check-h2.sh's idle connections): an idle
+/// HTTP/2 connection is closed without a GOAWAY.
+pub var test_no_idle_goaway: bool = false;
 
 /// Puts a ClientHello to the abuse shield (`tls.Conn.judge`).
 const HelloJudge = struct {

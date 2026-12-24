@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""For tools/check-handover.sh: HTTP/2 connections, half over TLS and half
+"""For tools/check-handover.sh and check-h2.sh: HTTP/2 connections, half over TLS and half
 cleartext, each idle after one request. Once the old burrow drains, each
 must be told GOAWAY, naming that request's stream the last, before it is
 closed (RFC 9113, 6.8). Then a third of them close, a third send a request
-as if it had crossed the GOAWAY, to be refused, and a third wait.
+as if it had crossed the GOAWAY, to be refused, and a third wait; with
+"wait", all wait. Over TLS, close_notify must come before the end.
 
-usage: idle-h2.py PORT TLS-PORT CONNECTIONS PATH
+usage: idle-h2.py PORT TLS-PORT CONNECTIONS PATH [wait]
 Prints "idle" once all are, then a line for each way they ended: COUNT HOW."""
 import collections, socket, ssl, struct, sys, threading
 
@@ -27,7 +28,7 @@ class Conn:
             c = ssl.create_default_context()
             c.check_hostname, c.verify_mode = False, ssl.CERT_NONE
             c.set_alpn_protocols(["h2"])
-            self.s = c.wrap_socket(self.s)
+            self.s = c.wrap_socket(self.s, suppress_ragged_eofs=False)
         self.block = (b"\x82\x87" if tls else b"\x82\x86") + lit(4, path) + lit(1, "127.0.0.1:%d" % p)
         self.s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b""))
         self.get(1)
@@ -75,17 +76,17 @@ class Conn:
         return "told" if f is None else "told, then %s" % (f,)
 
 conns = [Conn(i % 2 == 0) for i in range(count)]
-print("idle", flush=True)
 ends = collections.Counter()
 
 def watch(i, c):
     try:
-        how = c.end(i // 2 % 3)
+        how = c.end(2 if sys.argv[5:] == ["wait"] else i // 2 % 3)
     except (OSError, ssl.SSLError) as e:
         how = "failed: %s" % e
     ends[how] += 1
 
 threads = [threading.Thread(target=watch, args=x) for x in enumerate(conns)]
 for t in threads: t.start()
+print("idle", flush=True)
 for t in threads: t.join()
 for how, n in ends.items(): print(n, how)

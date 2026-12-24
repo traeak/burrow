@@ -356,9 +356,9 @@ stalled on the client's flow-control window is reset) and per connection
 `client_header_timeout_ms` for the preface). A shutdown sends GOAWAY
 once the streams in progress finish, and at once on an idle connection, as
 the idle timeout does; the connection is closed when the client closes it,
-or 1 s later. A request that crossed the GOAWAY is refused for the client
-to retry (§6.8). DSCP and SO_MARK are the
-connection's: the last stream to set them wins. `tools/check-h2.sh`
+or 1 s later (sooner if `shutdown_timeout_ms` would pass). A request that
+crossed the GOAWAY is refused for the client to retry (§6.8). DSCP and
+SO_MARK are the connection's: the last stream to set them wins. `tools/check-h2.sh`
 checks it end to end, with curl, nghttp, h2load and frames of its own.
 
 ## HTTP/2 to parents

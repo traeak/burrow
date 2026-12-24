@@ -437,8 +437,8 @@ cur=$next
 
 # Connections the old burrow accepted before the hand-over, their first
 # request (and TLS handshake) sent only once it drains: each is served
-# there, not closed. Idle HTTP/2 ones are told GOAWAY first (control: the
-# unit test's, src/h2/conn.zig).
+# there, not closed. Idle HTTP/2 ones are told GOAWAY first (control:
+# tools/check-h2.sh).
 rm -f "$T/go"
 python3 -I "$here/idle-h2.py" "$port" "$sport" 120 /obj/4096/7 > "$T/idle.txt" 2>&1 &
 idle=$!

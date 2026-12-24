@@ -154,8 +154,13 @@ pub const Conn = struct {
     /// No new streams. A GOAWAY of the client's own doesn't stop it from
     /// opening more: only the one who receives it may not (§6.8).
     goaway_sent: bool = false,
+    /// The last stream the first GOAWAY named: a later one may not name a
+    /// higher (§6.8).
+    goaway_last: u31 = 0,
     /// A task is on its way to say GOAWAY (`idleOver`).
     leaving: bool = false,
+    /// When the client's preface was complete (awake clock, ms).
+    settled_at: i64 = 0,
     /// A frame is being written: the connection's deadline is the write's.
     writing: bool = false,
     /// The deadline between writes.
@@ -263,9 +268,11 @@ pub const Conn = struct {
                 if (f != .settings or f.settings.ack) return c.lastFault(.protocol_error);
                 first = false;
                 c.mutex.lockUncancelable(c.io);
+                c.settled_at = watchdog.nowMs(c.io);
                 if (c.active == 0) c.setIdle();
                 c.mutex.unlock(c.io);
             }
+            if (try c.overdue(f)) return;
             c.dispatch(f) catch |err| switch (err) {
                 error.ConnectionError => return,
                 else => |e| return e,
@@ -359,8 +366,9 @@ pub const Conn = struct {
     /// NO_ERROR: a shutdown, letting streams finish).
     fn goAway(c: *Conn, code: frame.ErrorCode) ReadError!void {
         c.mutex.lockUncancelable(c.io);
-        const last = c.last_stream;
         const sent = c.goaway_sent;
+        if (!sent) c.goaway_last = c.last_stream;
+        const last = c.goaway_last;
         c.goaway_sent = true;
         c.mutex.unlock(c.io);
         if (sent and code == .no_error) return;
@@ -368,7 +376,33 @@ pub const Conn = struct {
         // The time to leave runs from when the client was told.
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        if (c.active == 0) c.setIdle();
+        if (c.rest.phase == .idle) c.setIdle();
+    }
+
+    /// The reader's own look at the time, at each frame: the answers to a
+    /// client that sends PINGs without end hide the deadline between them
+    /// from the watchdog. Whether the connection is to end now.
+    fn overdue(c: *Conn, f: frame.Frame) ReadError!bool {
+        c.mutex.lockUncancelable(c.io);
+        const phase = c.rest.phase;
+        const at = c.rest.at;
+        const told = c.leaving or c.goaway_sent;
+        const wait_first = c.awaitsFirst();
+        c.mutex.unlock(c.io);
+        if (phase != .idle and phase != .linger) return false;
+        const past = if (at) |t| t <= watchdog.nowMs(c.io) else false;
+        if (phase == .linger) return past;
+        // A request that comes first is served, its GOAWAY sent with it.
+        if (f == .headers or f == .continuation or told) return false;
+        if (past or (c.draining.load(.acquire) and !wait_first)) try c.goAway(.no_error);
+        return false;
+    }
+
+    /// Whether the client, its preface just read, has yet to make its first
+    /// request, which is likely on its way: a shutdown leaves it a moment.
+    /// Under `mutex`.
+    fn awaitsFirst(c: *const Conn) bool {
+        return c.last_stream == 0 and watchdog.nowMs(c.io) < c.settled_at + c.options.going_away_ms;
     }
 
     /// The watchdog's: no stream for `idle_ms`, or a shutdown finds the
@@ -381,6 +415,8 @@ pub const Conn = struct {
         if (c.closed) return false;
         // Told, or about to be; or a stream has come meanwhile.
         if (c.leaving or c.goaway_sent or c.rest.phase != .idle) return true;
+        const past = if (c.rest.at) |t| t <= watchdog.nowMs(c.io) else false;
+        if (!past and c.awaitsFirst()) return true;
         c.tasks.concurrent(c.io, leave, .{c}) catch return false;
         c.leaving = true;
         return true;
@@ -1854,7 +1890,7 @@ test "an idle connection is told GOAWAY before it is closed, at a shutdown and a
         var watching = try io.concurrent(watchdog.Watchdog.run, .{&wd});
         defer watching.cancel(io);
         var server: TestServer = .{ .wd = &wd };
-        server.opts = .{ .going_away_ms = 300, .no_idle_goaway = end == .control };
+        server.opts = .{ .going_away_ms = if (end == .late_request) 5000 else 300, .no_idle_goaway = end == .control };
         if (end == .timeout) server.opts.timeouts.idle_ms = 100;
         var task = try io.concurrent(TestServer.run, .{ &server, &listener });
         defer _ = task.cancel(io) catch {};
@@ -1873,6 +1909,7 @@ test "an idle connection is told GOAWAY before it is closed, at a shutdown and a
         try cl.request(1, "GET", "/none", &.{}, true);
         try testing.expectEqual(null, try testEnd(&cl, 1));
         try testIdle(&server);
+        const before = watchdog.nowMs(io);
         if (end != .timeout) {
             wd.draining.store(true, .release);
             server.draining.store(true, .release);
@@ -1886,15 +1923,22 @@ test "an idle connection is told GOAWAY before it is closed, at a shutdown and a
         const f = try frame.Frame.parse(h, p);
         try testing.expectEqual(frame.ErrorCode.no_error, f.goaway.code);
         try testing.expectEqual(1, f.goaway.last_stream);
-        const told = watchdog.nowMs(io);
-        // One that crossed it: above its last stream, and refused.
+        // One that crossed it: above its last stream, and refused; and an
+        // error after that names no higher stream.
         if (end == .late_request) {
             try cl.request(3, "GET", "/none", &.{}, true);
             try testing.expectEqual(.refused_stream, try testEnd(&cl, 3));
+            try frame.writeWindowUpdate(out, 99, 1);
+            try out.flush();
+            const h2_, const p2 = try cl.next();
+            const g = (try frame.Frame.parse(h2_, p2)).goaway;
+            try testing.expectEqual(frame.ErrorCode.protocol_error, g.code);
+            try testing.expectEqual(1, g.last_stream);
+        } else {
+            // Then closed, and only then, with nothing more said.
+            try testing.expectError(error.EndOfStream, cl.next());
+            try testing.expect(server.opts.going_away_ms <= watchdog.nowMs(io) - before);
         }
-        // Then closed, and only then, with nothing more said.
-        try testing.expectError(error.EndOfStream, cl.next());
-        try testing.expect(200 <= watchdog.nowMs(io) - told);
         try task.await(io);
     }
 }

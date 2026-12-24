@@ -56,6 +56,8 @@ pub const Phase = enum(u3) {
     fn shutdownHow(p: Phase) net.ShutdownHow {
         return switch (p) {
             .header, .body => .recv,
+            // The connection's end then says close_notify, over TLS.
+            .linger => .recv,
             else => .both,
         };
     }
@@ -189,6 +191,9 @@ pub const Watchdog = struct {
     /// connected to this burrow, and with a passed socket or a hand-over
     /// another burrow serves the port meanwhile, so it is served here.
     draining: std.atomic.Value(bool) = .init(false),
+    /// When the drain gives up (`nowMs`), 0 for never: what lingers ends a
+    /// little before, not to make it late.
+    drain_by: std.atomic.Value(i64) = .init(0),
 
     pub fn register(w: *Watchdog, d: *Deadline) void {
         w.mutex.lockUncancelable(w.io);
@@ -235,6 +240,8 @@ pub const Watchdog = struct {
     fn scan(w: *Watchdog) void {
         const now: u64 = @intCast(nowMs(w.io));
         const draining = w.draining.load(.acquire);
+        const drain_by = w.drain_by.load(.acquire);
+        const ending = draining and drain_by != 0 and drain_by <= nowMs(w.io) + 2 * w.tick_ms;
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
         var it = w.list.first;
@@ -253,7 +260,7 @@ pub const Watchdog = struct {
                 d.seen_state = s;
                 d.acked = bytesAcked(sock) orelse 0;
             };
-            const close_idle = draining and waiting == .idle;
+            const close_idle = (draining and waiting == .idle) or (ending and waiting == .linger);
             if (now < s >> 3 and !close_idle) continue;
             if (waiting == .idle) if (d.idle_over) |o| if (o.call(o.context)) continue;
             if (waiting == .write and d.write_ms != 0) if (socket) |sock| {
