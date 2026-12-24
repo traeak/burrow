@@ -82,6 +82,17 @@ pub const Deadline = struct {
     seen_state: u64 = 0,
     acked: u64 = 0,
     node: std.DoublyLinkedList.Node = .{},
+    /// Asked before an `idle` wait ends the connection. Set and cleared
+    /// under the watchdog's lock (`setIdleOver`).
+    idle_over: ?IdleOver = null,
+
+    /// As `Wake`, called at each tick while the `idle` wait is over: true
+    /// if the connection ends by itself (HTTP/2's says GOAWAY first), false
+    /// to shut its socket down.
+    pub const IdleOver = struct {
+        context: *anyopaque,
+        call: *const fn (context: *anyopaque) bool,
+    };
 
     pub const Target = union(enum) {
         socket: net.Stream,
@@ -194,6 +205,13 @@ pub const Watchdog = struct {
         w.list.remove(&d.node);
     }
 
+    /// Sets `d.idle_over`. After it returns, the one before is not called.
+    pub fn setIdleOver(w: *Watchdog, d: *Deadline, over: ?Deadline.IdleOver) void {
+        w.mutex.lockUncancelable(w.io);
+        defer w.mutex.unlock(w.io);
+        d.idle_over = over;
+    }
+
     /// Runs until canceled.
     pub fn run(w: *Watchdog) void {
         while (true) {
@@ -237,6 +255,7 @@ pub const Watchdog = struct {
             };
             const close_idle = draining and waiting == .idle;
             if (now < s >> 3 and !close_idle) continue;
+            if (waiting == .idle) if (d.idle_over) |o| if (o.call(o.context)) continue;
             if (waiting == .write and d.write_ms != 0) if (socket) |sock| {
                 if (bytesAcked(sock)) |acked| if (acked > d.acked) {
                     const again: u64 = ((now + d.write_ms) << 3) | @backingInt(Phase.write);

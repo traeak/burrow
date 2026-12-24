@@ -397,7 +397,7 @@ each() { # NAME CURL-ARGS URL-BASE: a connection a request until stop-load
     n=0
     while [ ! -e "$T/stop-load" ]; do
         n=$((n % 500 + 1))
-        curl -s -o /dev/null -w '%{http_code} %{http_version}\n' --max-time 10 $2 "$3/obj/4096/$n" >> "$T/tls-$1.txt" || echo "000 curl-exit-$?" >> "$T/tls-$1.txt"
+        curl -sS -o /dev/null -w '%{http_code} %{http_version}\n' --max-time 10 $2 "$3/obj/4096/$n" >> "$T/tls-$1.txt" 2> "$T/tls-$1.err" || echo "000 curl-exit-$?: $(cat "$T/tls-$1.err")" >> "$T/tls-$1.txt"
     done
 }
 : > "$T/tls-https.txt"; : > "$T/tls-h2.txt"; : > "$T/tls-h2c.txt"
@@ -409,7 +409,7 @@ each h2c "--http2-prior-knowledge" "http://127.0.0.1:$port" &
 p3=$!
 urls=$(for n in $(seq 1 300); do printf -- '-o /dev/null https://127.0.0.1:%s/obj/4096/%s ' "$sport" "$n"; done)
 # shellcheck disable=SC2086
-curl -s -k --http2 --rate 100/s -w '%{http_code} %{http_version} %{num_connects}\n' --max-time 30 $urls > "$T/tls-kept.txt" 2>&1 &
+curl -s -k --http2 --rate 100/s -w '%{http_code} %{http_version} %{num_connects} exit %{exitcode}, request %{urlnum}, after %{time_total} s: %{errormsg}\n' --max-time 30 $urls > "$T/tls-kept.txt" 2>&1 &
 p4=$!
 pids="$pids $p1 $p2 $p3 $p4"
 sleep 1
@@ -437,8 +437,14 @@ cur=$next
 
 # Connections the old burrow accepted before the hand-over, their first
 # request (and TLS handshake) sent only once it drains: each is served
-# there, not closed.
+# there, not closed. Idle HTTP/2 ones are told GOAWAY first (control: the
+# unit test's, src/h2/conn.zig).
 rm -f "$T/go"
+python3 -I "$here/idle-h2.py" "$port" "$sport" 120 /obj/4096/7 > "$T/idle.txt" 2>&1 &
+idle=$!
+pids="$pids $idle"
+i=0
+until grep -q '^idle' "$T/idle.txt"; do i=$((i + 1)); [ $i -lt 1000 ] || break; sleep 0.01; done
 python3 -I "$here/preconnect.py" "$port" "$sport" "$T/go" /obj/4096/7 > "$T/pre.txt" 2>&1 &
 pre=$!
 pids="$pids $pre"
@@ -452,6 +458,9 @@ until [ "$was" -lt "$(handed_over "$T/t.out")" ]; do i=$((i + 1)); [ $i -lt 3000
 sleep 0.2
 touch "$T/go"
 wait "$pre" || true
+wait "$idle" || true
+[ "$(cat "$T/idle.txt")" = "idle
+120 told" ] && ok "120 idle h2 connections: each told GOAWAY before it was closed, a request that crossed it refused" || problem "idle h2 connections at a hand-over: $(head -c 600 "$T/idle.txt" | tr '\n' ' ')"
 gone "$cur"
 next=$(successor_of "$T/t.out")
 echo "$next" >> "$T/pids"

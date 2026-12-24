@@ -354,7 +354,10 @@ stream (`client_body_timeout_ms`, `client_write_timeout_ms`: a response
 stalled on the client's flow-control window is reset) and per connection
 (`client_idle_timeout_ms` while no stream is open,
 `client_header_timeout_ms` for the preface). A shutdown sends GOAWAY
-once the streams in progress finish. DSCP and SO_MARK are the
+once the streams in progress finish, and at once on an idle connection, as
+the idle timeout does; the connection is closed when the client closes it,
+or 1 s later. A request that crossed the GOAWAY is refused for the client
+to retry (§6.8). DSCP and SO_MARK are the
 connection's: the last stream to set them wins. `tools/check-h2.sh`
 checks it end to end, with curl, nghttp, h2load and frames of its own.
 
@@ -659,7 +662,7 @@ Client timeouts, all in burrow.zon (0 for none):
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `client_idle_timeout_ms` | 60000 | Waiting for the next request on a kept-alive connection. The connection is closed. |
+| `client_idle_timeout_ms` | 60000 | Waiting for the next request on a kept-alive connection. The connection is closed; over HTTP/2, a GOAWAY goes first, up to 1 s before. |
 | `client_header_timeout_ms` | 30000 | Receiving a request head, from its first byte (from the accept for a connection's first request). An absolute limit, so a head trickled a byte at a time still ends. The client gets 408. |
 | `client_body_timeout_ms` | 60000 | Receiving a request body: the longest time without progress. The client gets 408, and nothing is sent to the parent. |
 | `client_write_timeout_ms` | 60000 | Sending a response: the longest time without progress (bytes the client acknowledges, from the kernel), so a slow client that keeps reading is not cut off, however large the response. |

@@ -235,10 +235,15 @@ def cases():
 
 def timeouts():
     # With check-h2.sh's short limits: 1 s.
-    t0 = time.time(); c = C(); fs, closed = c.frames(timeout=4)
-    case("idle connection closed after ~1 s", (True, 1), (closed, round(time.time() - t0)))
-    c = C(); c.send(c.req(1)); c.frames(ended(1)); t0 = time.time(); fs, closed = c.frames(timeout=4)
-    case("idle again after a stream: closed after ~1 s", (True, 1), (closed, round(time.time() - t0)))
+    # An idle connection is told (§6.8), then closed 1 s later.
+    def told_then_closed(name, c, t0, last):
+        fs, _ = c.frames(goaway, timeout=4)
+        said = [(f.last_stream_id, f.error_code) for f in fs if isinstance(f, GoAwayFrame)]
+        case(name + ": GOAWAY after ~1 s", ([(last, 0)], 1), (said, round(time.time() - t0)))
+        fs, closed = c.frames(timeout=4)
+        case(name + ": then closed after ~1 s more", (True, 2), (closed, round(time.time() - t0)))
+    t0 = time.time(); told_then_closed("idle connection", C(), t0, 0)
+    c = C(); c.send(c.req(1)); c.frames(ended(1)); told_then_closed("idle again after a stream", c, time.time(), 1)
     c = C(); t0 = time.time(); c.send(c.req(1, path="/post", method="POST", end=False, extra=[("content-length", "10")]), DataFrame(1, b"12345")); fs, _ = c.frames(lambda f: isinstance(f, RstStreamFrame) or ended(1)(f), timeout=4)
     case("a stalled body: 408 after ~1 s", ("408", 1), (status(fs, 1), round(time.time() - t0)))
     c.send(c.req(3)); fs, _ = c.frames(ended(3))

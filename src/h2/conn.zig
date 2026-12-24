@@ -70,6 +70,12 @@ pub const Options = struct {
     /// server going away as the connection opens, every stream refused
     /// for the client to retry elsewhere (§6.8). For tests of a client.
     go_away_at_start: bool = false,
+    /// How long a connection with no stream stays open after burrow's
+    /// GOAWAY, for the client to close it, or to hear that a request it had
+    /// sent already is refused (§6.8).
+    going_away_ms: u32 = 1000,
+    /// A negative control: an idle connection is closed without a GOAWAY.
+    no_idle_goaway: bool = false,
     /// Told of each error that is the client's fault (`Conn.fault`).
     fault: ?Fault = null,
     /// Tests: called as the writer is given up, before it passes to the
@@ -148,6 +154,8 @@ pub const Conn = struct {
     /// No new streams. A GOAWAY of the client's own doesn't stop it from
     /// opening more: only the one who receives it may not (§6.8).
     goaway_sent: bool = false,
+    /// A task is on its way to say GOAWAY (`idleOver`).
+    leaving: bool = false,
     /// A frame is being written: the connection's deadline is the write's.
     writing: bool = false,
     /// The deadline between writes.
@@ -202,6 +210,9 @@ pub const Conn = struct {
     /// Serves the connection until the client closes it, a connection
     /// error, a timeout or a shutdown; then waits for its streams' tasks.
     pub fn run(c: *Conn) void {
+        const over: ?Deadline.IdleOver = if (c.options.no_idle_goaway) null else .{ .context = c, .call = idleOver };
+        if (c.wd) |wd| wd.setIdleOver(c.deadline, over);
+        defer if (c.wd) |wd| wd.setIdleOver(c.deadline, null);
         c.readFrames() catch |err| switch (err) {
             error.Closed, error.ReadFailed, error.EndOfStream, error.OutOfMemory => {},
         };
@@ -252,7 +263,7 @@ pub const Conn = struct {
                 if (f != .settings or f.settings.ack) return c.lastFault(.protocol_error);
                 first = false;
                 c.mutex.lockUncancelable(c.io);
-                if (c.active == 0) c.setRest(.idle, c.idleAt());
+                if (c.active == 0) c.setIdle();
                 c.mutex.unlock(c.io);
             }
             c.dispatch(f) catch |err| switch (err) {
@@ -354,6 +365,29 @@ pub const Conn = struct {
         c.mutex.unlock(c.io);
         if (sent and code == .no_error) return;
         c.writeFrame(frame.writeGoAway, .{ last, code, "" }) catch {};
+        // The time to leave runs from when the client was told.
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        if (c.active == 0) c.setIdle();
+    }
+
+    /// The watchdog's: no stream for `idle_ms`, or a shutdown finds the
+    /// connection idle. The client is told before it is closed (§6.8), on a
+    /// task, as the reader waits for the client and this may not.
+    fn idleOver(context: *anyopaque) bool {
+        const c: *Conn = @ptrCast(@alignCast(context));
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        if (c.closed) return false;
+        // Told, or about to be; or a stream has come meanwhile.
+        if (c.leaving or c.goaway_sent or c.rest.phase != .idle) return true;
+        c.tasks.concurrent(c.io, leave, .{c}) catch return false;
+        c.leaving = true;
+        return true;
+    }
+
+    fn leave(c: *Conn) void {
+        c.goAway(.no_error) catch {};
     }
 
     fn applySettings(c: *Conn, s: frame.Frame.SettingsFrame) DispatchError!void {
@@ -589,7 +623,7 @@ pub const Conn = struct {
             c.mutex.lockUncancelable(c.io);
             _ = c.streams.remove(id);
             c.active -= 1;
-            if (c.active == 0) c.setRest(.idle, c.idleAt());
+            if (c.active == 0) c.setIdle();
             c.mutex.unlock(c.io);
             s.destroy();
             return c.resetStream(id, .refused_stream);
@@ -653,6 +687,12 @@ pub const Conn = struct {
     fn idleAt(c: *const Conn) ?i64 {
         const ms = c.options.timeouts.idle_ms;
         return if (ms == 0) null else watchdog.nowMs(c.io) + ms;
+    }
+
+    /// No stream is open: the idle timeout, or once the client was told
+    /// GOAWAY, the time it has to leave. Under `mutex`.
+    fn setIdle(c: *Conn) void {
+        if (c.goaway_sent) c.setRest(.linger, watchdog.nowMs(c.io) + c.options.going_away_ms) else c.setRest(.idle, c.idleAt());
     }
 
     /// The deadline between writes; under `mutex`.
@@ -864,7 +904,7 @@ pub const Stream = struct {
         _ = c.streams.remove(s.id);
         c.active -= 1;
         const done = c.active == 0;
-        if (done) c.setRest(.idle, c.idleAt());
+        if (done) c.setIdle();
         const draining = c.draining.load(.acquire) and !c.goaway_sent;
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
@@ -1327,6 +1367,8 @@ const TestServer = struct {
     wbuf_len: usize = 64 * 1024,
     /// How often the writer was given up (`countWrite`).
     writes: std.atomic.Value(u32) = .init(0),
+    /// Watches the connection's deadline.
+    wd: ?*watchdog.Watchdog = null,
 
     fn countWrite(ctx: *anyopaque, _: *Conn) void {
         const t: *TestServer = @ptrCast(@alignCast(ctx));
@@ -1442,9 +1484,11 @@ const TestServer = struct {
             .counted = &counted,
         };
         var deadline: Deadline = .init(io, stream);
+        if (t.wd) |w| w.register(&deadline);
+        defer if (t.wd) |w| w.unregister(&deadline);
         var payload: [frame.min_max_frame_size]u8 = undefined;
         var c: Conn = undefined;
-        try c.init(testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = t, .call = serve }, &t.draining, &payload, t.opts);
+        try c.init(testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, t.wd, .{ .context = t, .call = serve }, &t.draining, &payload, t.opts);
         defer c.deinit();
         t.conn = &c;
         c.run();
@@ -1797,6 +1841,62 @@ test "what counts as the client's fault, and what does not" {
     try testing.expectEqual(3, server.faults.load(.acquire));
     stream.close(io);
     try task.await(io);
+}
+
+test "an idle connection is told GOAWAY before it is closed, at a shutdown and at the idle timeout" {
+    const io = testing.io;
+    const End = enum { shutdown, timeout, late_request, control };
+    for ([_]End{ .shutdown, .timeout, .late_request, .control }) |end| {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(io, .{});
+        defer listener.deinit(io);
+        var wd: watchdog.Watchdog = .{ .io = io, .tick_ms = 10 };
+        var watching = try io.concurrent(watchdog.Watchdog.run, .{&wd});
+        defer watching.cancel(io);
+        var server: TestServer = .{ .wd = &wd };
+        server.opts = .{ .going_away_ms = 300, .no_idle_goaway = end == .control };
+        if (end == .timeout) server.opts.timeouts.idle_ms = 100;
+        var task = try io.concurrent(TestServer.run, .{ &server, &listener });
+        defer _ = task.cancel(io) catch {};
+
+        const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
+        defer cl.decoder.deinit();
+        defer cl.encoder.deinit(testing.allocator);
+        defer cl.block.deinit(testing.allocator);
+        cl.in = stream.reader(io, &cl.rbuf);
+        cl.out = stream.writer(io, &cl.wbuf);
+        const out = &cl.out.interface;
+        try out.writeAll(frame.preface);
+        try frame.writeSettings(out, &.{});
+        try cl.request(1, "GET", "/none", &.{}, true);
+        try testing.expectEqual(null, try testEnd(&cl, 1));
+        try testIdle(&server);
+        if (end != .timeout) {
+            wd.draining.store(true, .release);
+            server.draining.store(true, .release);
+        }
+        if (end == .control) {
+            try testing.expectError(error.EndOfStream, cl.next());
+            try task.await(io);
+            continue;
+        }
+        const h, const p = try cl.next();
+        const f = try frame.Frame.parse(h, p);
+        try testing.expectEqual(frame.ErrorCode.no_error, f.goaway.code);
+        try testing.expectEqual(1, f.goaway.last_stream);
+        const told = watchdog.nowMs(io);
+        // One that crossed it: above its last stream, and refused.
+        if (end == .late_request) {
+            try cl.request(3, "GET", "/none", &.{}, true);
+            try testing.expectEqual(.refused_stream, try testEnd(&cl, 3));
+        }
+        // Then closed, and only then, with nothing more said.
+        try testing.expectError(error.EndOfStream, cl.next());
+        try testing.expect(200 <= watchdog.nowMs(io) - told);
+        try task.await(io);
+    }
 }
 
 /// Reads until stream `id` ends: the code it was reset with, null if it
