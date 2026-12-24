@@ -9,6 +9,7 @@ const dpop = @import("dpop.zig");
 const ere = @import("ere.zig");
 const http = @import("../../http.zig");
 const remap = @import("../../remap.zig");
+const target = @import("../../target.zig");
 const regex = @import("rules").regex;
 const Allocator = std.mem.Allocator;
 
@@ -434,9 +435,9 @@ pub const Uri = struct {
     port: []const u8,
     path: []const u8,
     query: []const u8,
-    /// The path had dot segments, which are gone: what is matched is not
-    /// what a parent would be asked for.
-    had_dots: bool,
+    /// The path has dot segments, or slashes a parent may not take for
+    /// any (`%2f`, `\`): what is matched may not be what it is asked for.
+    unclear: bool,
 
     /// `url`: `scheme://host[:port]/path?query`, as `target.resolve` makes
     /// it, the token cut out.
@@ -450,7 +451,8 @@ pub const Uri = struct {
         const port = if (colon) |i| authority[i + 1 ..] else "";
         const own = if (std.mem.eql(u8, scheme, "https")) "443" else "80";
         const q = std.mem.indexOfScalarPos(u8, rest, end, '?');
-        const raw = try percent(arena, rest[end .. q orelse rest.len]);
+        const sent = rest[end .. q orelse rest.len];
+        const raw = try percent(arena, sent);
         const path = try withoutDots(arena, if (raw.len == 0) "/" else raw);
         return .{
             .scheme = scheme,
@@ -458,7 +460,7 @@ pub const Uri = struct {
             .port = if (std.mem.eql(u8, port, own)) "" else port,
             .path = path,
             .query = if (q) |i| try percent(arena, rest[i + 1 ..]) else "",
-            .had_dots = raw.len != 0 and path.len != raw.len,
+            .unclear = !target.test_any_claimed and (target.hasDotSegment(sent) or target.hidesSlash(sent)),
         };
     }
 

@@ -26,9 +26,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 burrow=${BURROW:-$here/../zig-out/bin/burrow}
 [ -x "$burrow" ] || { echo "build burrow first (zig build)" >&2; exit 1; }
 T=$(mktemp -d)
-bpid= opid=
+bpid= opid= apid=
 cleanup() {
-    for p in $bpid $opid; do kill "$p" 2>/dev/null || true; done
+    for p in $bpid $opid $apid; do kill "$p" 2>/dev/null || true; done
     wait 2>/dev/null || true
     rm -rf "$T"
 }
@@ -184,6 +184,29 @@ expect "the reason of the first" "$(refused)" cat_malformed
 expect "for another path" "$(get "http://vod.test/b?CAT=$t")" 403
 expect "its reason" "$(refused)" cat_claim.catu
 expect "out of its path by dots" "$(get "http://vod.test/a/%2e./b?CAT=$t")" 403
+expect "by an encoded slash" "$(get "http://vod.test/a/..%2fb?CAT=$t")" 403
+expect "its reason" "$(refused)" cat_path
+expect "an encoded slash in its path" "$(get "http://vod.test/a/b%2fc?CAT=$t")" 403
+expect "its reason" "$(refused)" cat_path
+expect "control: a slash" "$(get "http://vod.test/a/b/c?CAT=$t")" 200
+# With the rules' check of the path off, the token's refuses them; with
+# that off too, they are let in.
+main=$port port=$(free_port)
+for how in 1:403 tokens:200; do
+    sed "s/port = $main/port = $port/; s/access\.log/access2.log/" "$T/burrow.zon" > "$T/any.zon"
+    BURROW_TEST_ANY_READING=${how%:*} "$burrow" -cfg "$T/any.zon" >> "$T/burrow.log" 2>&1 &
+    apid=$!
+    i=0
+    until curl -s -o /dev/null "http://127.0.0.1:$port/"; do
+        i=$((i + 1)); [ $i -lt 100 ] || { problem "burrow for the control did not start"; break; }
+        sleep 0.05
+    done
+    for p in ..%2fb b%2fc; do
+        expect "control ${how%:*}: /a/$p" "$(get "http://vod.test/a/$p?CAT=$t")" "${how#*:}"
+    done
+    kill "$apid"; wait "$apid" 2>/dev/null || true; apid=
+done
+port=$main
 expect "cut, the URL of another rule" "$(get "http://vod.test/i;CAT=$(sign)/x")" 403
 expect "its reason" "$(refused)" cat_path
 expect "for another method" "$(get "$u?CAT=$(sign -method POST)")" 403

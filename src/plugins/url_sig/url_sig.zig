@@ -134,7 +134,7 @@ pub const UrlSig = struct {
             .remap => mapped,
         };
         // One with dot segments may be for elsewhere than it looks.
-        if (u.excl) |re| if (!hasDotSegment(pathOf(url))) {
+        if (u.excl) |re| if (!target.hasDotSegment(pathOf(url))) {
             const end = std.mem.indexOfAny(u8, signed_url, "?#") orelse signed_url.len;
             // One that cannot be matched (over 4 KiB) is not excluded.
             if ((regex.match(re, signed_url[0..end]) catch null) != null)
@@ -174,7 +174,7 @@ pub const UrlSig = struct {
         if (!good) return .{ .deny = .url_sig_mismatch };
         // Only part of the path may be signed: `/free/../paid` starts with
         // `/free`, and a parent may take it for `/paid`.
-        if (hasDotSegment(pathOf(clean))) return .{ .deny = .url_sig_path };
+        if (target.hasDotSegment(pathOf(clean))) return .{ .deny = .url_sig_path };
         return .{ .pass = clean };
     }
 };
@@ -441,35 +441,6 @@ fn pathOf(url: []const u8) []const u8 {
     const q = std.mem.indexOfScalar(u8, url, '?') orelse url.len;
     const slash = std.mem.indexOfScalar(u8, url[host..q], '/') orelse return "";
     return url[host + slash .. q];
-}
-
-/// Whether a segment is "." or "..", percent-encoded or not, or with a
-/// parameter after it (`..;x`): what some servers take as one.
-fn hasDotSegment(path: []const u8) bool {
-    var dots: usize = 0;
-    // Whether all of the segment so far is dots; `params`, past its ";".
-    var only = true;
-    var params = false;
-    var i: usize = 0;
-    while (i < path.len) {
-        var c = path[i];
-        i += 1;
-        if (c == '%' and i + 2 <= path.len) if (std.fmt.parseInt(u8, path[i .. i + 2], 16)) |b| {
-            c = b;
-            i += 2;
-        } else |_| {};
-        if (c == '/' or c == '\\') {
-            if (only and dots != 0 and dots < 3) return true;
-            dots = 0;
-            only = true;
-            params = false;
-        } else if (c == ';') {
-            params = true;
-        } else if (!params) {
-            if (c == '.') dots += 1 else only = false;
-        }
-    }
-    return only and dots != 0 and dots < 3;
 }
 
 const testing = std.testing;

@@ -330,7 +330,7 @@ test "one URL through two proxies is two parents" {
         .{ .url = "http://o", .proxy = try Proxy.parse(a.allocator(), "http://u:secret@m1:80"), .timeout_ms = 1 },
         .{ .url = "http://o", .proxy = try Proxy.parse(a.allocator(), "http://m2:80"), .timeout_ms = 1 },
     };
-    const rules: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to, .retry_codes = &.{} }};
+    const rules: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to, .retry_codes = &.{} }};
     const p = try c.parentsFor(a.allocator(), io, rules);
     _ = p[0][0].errors[@backingInt(ParentError.timeout)].fetchAdd(1, .monotonic);
     const rep = try c.report(a.allocator(), io, rules, p);
@@ -348,8 +348,8 @@ test "parent counters carry over a reload by rule name and URL" {
     defer c.deinit();
     const to_a: []const remap.To = &.{ .{ .url = "http://a", .timeout_ms = 1 }, .{ .url = "http://b", .timeout_ms = 1 } };
     const to_b: []const remap.To = &.{ to_a[1], .{ .url = "http://c", .timeout_ms = 1 } };
-    const old: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_a, .retry_codes = &.{} }};
-    const new: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_b, .retry_codes = &.{} }};
+    const old: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_a, .retry_codes = &.{} }};
+    const new: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_b, .retry_codes = &.{} }};
     const p_old = try c.parentsFor(a.allocator(), io, old);
     _ = p_old[0][1].attempts.fetchAdd(3, .monotonic);
     const p_new = try c.parentsFor(a.allocator(), io, new);

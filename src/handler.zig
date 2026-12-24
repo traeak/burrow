@@ -902,14 +902,18 @@ const Request = struct {
         const g = r.g;
         if (g.stats_path.len != 0 and std.mem.eql(u8, pathOf(r.target), g.stats_path)) return r.sendStats(client_ip);
         const rule = g.rules.find(r.from_uri) orelse return r.sendError(404);
+        const index = g.ruleIndex(rule);
+        // With a signature or a token in it, which the log must not have, a
+        // URL is looked at by `signed` and `admitted`, once it is cut out.
+        if (g.url_sigs[index] == null and g.cats[index] == null and try g.rules.misread(r.arena, r.from_uri, rule)) return r.sendError(400);
         if (!rule.allowed(client_ip)) return r.sendError(403);
         r.rule = rule;
         r.client_ip = client_ip;
         if (rule.connection_close) r.keep_alive = false;
-        r.rule_set = g.rule_sets[g.ruleIndex(rule)];
+        r.rule_set = g.rule_sets[index];
         // Before the cache: a stored response is for signed URLs too.
-        if (g.url_sigs[g.ruleIndex(rule)]) |*sig| if (!try r.signed(rule, sig, client_ip)) return;
-        if (g.cats[g.ruleIndex(rule)]) |*c| if (!try r.admitted(rule, c, client_ip)) return;
+        if (g.url_sigs[index]) |*sig| if (!try r.signed(rule, sig, client_ip)) return;
+        if (g.cats[index]) |*c| if (!try r.admitted(rule, c, client_ip)) return;
         if (r.passed_rules.len != 0) if (g.revalidates[g.ruleIndex(rule)]) |*v| {
             r.carried = try v.take(r.arena, &h.revalidate_rules, h.gpa, h.io, r.passed_rules, r.now);
         };
@@ -2314,7 +2318,7 @@ const Request = struct {
         const why: url_sig.Reason = switch (try sig.check(r.arena, r.from_uri, mapped, client_ip, r.now)) {
             .pass => |clean| pass: {
                 // Cut from the path, it must leave a URL of the same rule.
-                if (r.g.rules.find(clean) != rule) break :pass .url_sig_path;
+                if (r.g.rules.find(clean) != rule or try r.g.rules.misread(r.arena, clean, rule)) break :pass .url_sig_path;
                 const origin = r.from_uri.len - r.target.len;
                 r.from_uri = clean;
                 r.target = clean[origin..];
@@ -2350,7 +2354,7 @@ const Request = struct {
         r.log_refused = switch (a.result) {
             .deny => |d| try d.text(r.arena),
             // Cut from the path, it must leave a URL of the same rule.
-            .accept => if (r.g.rules.find(a.url) == rule) return true else @tagName(cat.Reason.cat_path),
+            .accept => if (r.g.rules.find(a.url) == rule and !try r.g.rules.misread(r.arena, a.url, rule)) return true else @tagName(cat.Reason.cat_path),
         };
         // §4.4 allows a 401, which must have a challenge (RFC 9110
         // §15.5.2): there is one where `Authorization` is for burrow.

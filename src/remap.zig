@@ -59,6 +59,8 @@ pub const min_slice_bytes: u32 = 64 * 1024;
 pub const Rule = struct {
     name: []const u8,
     from: []const u8,
+    /// `from` as `target.reading` gives it, for `Rules.misread`.
+    from_read: []const u8,
     certificate_file: []const u8 = "",
     certificate_key_file: []const u8 = "",
     /// The keys its URLs must be signed with (`url_sig.File`); null: they
@@ -209,6 +211,20 @@ pub const Rules = struct {
     pub fn find(rs: *const Rules, uri: []const u8) ?*const Rule {
         for (rs.rules) |*r| if (prefixes(r.from, uri)) return r;
         return null;
+    }
+
+    /// Whether `uri`, which `rule` is found for, may be read by the
+    /// parent as one of another rule: `//admin/` or `/%61dmin/`, say, where
+    /// a rule is for `/admin/`. Who may ask, and all else that rule says,
+    /// would then not hold. Also where it has a dot segment, which may
+    /// leave what a rules file looks at, or the path of a `to`; clients
+    /// take them out before they ask (RFC 3986 §5.2.4).
+    pub fn misread(rs: *const Rules, arena: std.mem.Allocator, uri: []const u8, rule: *const Rule) error{OutOfMemory}!bool {
+        if (target.test_any_reading or !target.hasReadings(uri)) return false;
+        if (target.hasDotSegment(target.pathPart(uri))) return true;
+        const read = try target.reading(arena, uri);
+        for (rs.rules) |*r| if (prefixes(r.from_read, read)) return r != rule;
+        return true;
     }
 
     pub fn statsAllowed(rs: *const Rules, ip: Ip) bool {
@@ -474,6 +490,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
         r.* = .{
             .name = jr.name,
             .from = from,
+            .from_read = try target.reading(arena, from),
             .certificate_file = jr.certificate_file,
             .certificate_key_file = jr.certificate_key_file,
             .url_sig = nonEmpty(jr.url_sig),
@@ -721,6 +738,50 @@ test "a rule's host is matched whole, and what follows from never changes the pa
         try testing.expectEqual(null, rs.find(u));
     // Negative control: put together as they are, the parent is another.
     try testing.expectEqualStrings("http://p@evil.test/x", try std.mem.concat(ar, u8, &.{ "http://p", "http://c.test/v1@evil.test/x"["http://c.test/v1".len..] }));
+}
+
+test "a path that may be read as another rule's" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, ar,
+        \\.{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin,
+        \\   .rules = .{
+        \\    .{ .name = "admin", .from = "http://a.test/admin", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .name = "odd", .from = "http://a.test/o%20d;1//x/", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .name = "all", .from = "http://a.test", .to = .{.{ .url = "http://p" }} },
+        \\} }
+    , &diag);
+    defer rs.deinit(testing.allocator);
+    for ([_]struct { []const u8, bool }{
+        .{ "/admin/x", false },
+        .{ "/admin/%61//b/c;d", false },
+        .{ "/x", false },
+        .{ "//x//y", false },
+        .{ "/x/y%2fz", false },
+        .{ "/x/...", false },
+        // Dots, whichever rule it is then.
+        .{ "/x/../y", true },
+        .{ "/admin/./x", true },
+        .{ "/admin/%2e%2e", true },
+        .{ "/x?u=//admin/../%61", false },
+        .{ "/o%20d;1//x/y", false },
+        .{ "/.well-known/admin", false },
+        .{ "//admin/x", true },
+        .{ "/%61dmin/x", true },
+        .{ "/%2fadmin/x", true },
+        .{ "/./admin/x", true },
+        .{ "/x/../admin/x", true },
+        .{ "/x/..%2fadmin/x", true },
+        .{ "/x/..;/admin/x", true },
+        .{ "/;/admin/x", true },
+        .{ "/\\admin/x", true },
+        .{ "/admin/../x", true },
+    }) |c| {
+        const uri = try std.mem.concat(ar, u8, &.{ "http://a.test", c[0] });
+        try testing.expectEqual(c[1], try rs.misread(ar, uri, rs.find(uri).?));
+    }
 }
 
 test "a rule's from without a scheme and a host is refused, from ZON or JSON" {

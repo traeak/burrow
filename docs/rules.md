@@ -276,7 +276,15 @@ req.setHeader("X-Decoded-Path", req.path().decoded());
 ```
 
 Test decoded values wherever a client could otherwise escape a character to
-get past a rule. The decoding follows header_rewrite's:
+get past a rule.
+
+Slashes in a row stay as they are: for `//private/x`, `req.path()` is
+`/private/x`, which the test above doesn't catch and many origins serve as
+`private/x`. To restrict a path, give it a rule of its own in remap.zon,
+which such a request can't get around ([Connections](connections.md)), or
+test for the slashes too: `req.path().decoded().matches("^/*private/")`.
+
+The decoding follows header_rewrite's:
 
 - Decoding happens once, as RFC 3986 section 2.4 requires, so
   `pr%2569vate` becomes `pr%69vate`, not `private`. A decoded value
@@ -293,9 +301,9 @@ get past a rule. The decoding follows header_rewrite's:
 
 - Decoding can make dot segments: `pub/%2e%2e%2fadmin` decodes to
   `pub/../admin`, which still starts with `pub/`. Passed to `setPath`,
-it reaches the origin as is, and many origins resolve it to `admin`.
-Test for `..` before using a decoded path that a prefix test let
-through.
+  it reaches the origin as is, and many origins resolve it to `admin`.
+  burrow refuses a client's path with dot segments, but not one with
+  characters escaped twice (`%252e%252e%252f`), if the origin decodes again.
 
 In `remap` they show any change the rules already made.
 

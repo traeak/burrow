@@ -15,6 +15,13 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// A target may have a "#", and a path is taken as written, whatever else
+/// it may be read as (BURROW_TEST_ANY_READING): the control of the checks
+/// of both.
+pub var test_any_reading: bool = false;
+/// Also by a token's claims (BURROW_TEST_ANY_READING=tokens).
+pub var test_any_claimed: bool = false;
+
 pub const Asked = struct {
     /// `scheme://host[:port]/path?query`, the port left out where it is
     /// the scheme's own. After the host, `*` for an `OPTIONS *`, which
@@ -31,7 +38,9 @@ pub const Asked = struct {
 /// https), with `host` the Host field ("" for none). CONNECT's target,
 /// an authority, is not for this.
 pub fn resolve(arena: std.mem.Allocator, scheme: []const u8, method: []const u8, target: []const u8, host: []const u8) Error!Asked {
-    for (target) |c| if (c <= 0x20 or c == 0x7f) return error.BadTarget;
+    // No form of a target has a fragment (RFC 9112 §3.2). Taken as part of
+    // the path, it would be matched and not fetched: `/a.key#.ts`.
+    for (target) |c| if (c <= 0x20 or c == 0x7f or (c == '#' and !test_any_reading)) return error.BadTarget;
     // The Host field is checked even where the target's host replaces it
     // (RFC 9112 §3.2: an invalid one is a 400, whatever the target).
     const host_authority = if (host.len == 0) "" else try authority(scheme, host);
@@ -110,7 +119,128 @@ pub fn normalize(arena: std.mem.Allocator, text: []const u8) Error![]const u8 {
     return url(arena, scheme, try authority(scheme, rest[0..end]), rest[end..]);
 }
 
+/// Whether a segment is "." or "..", percent-encoded or not, or with a
+/// parameter after it (`..;x`): what some servers take as one.
+pub fn hasDotSegment(path: []const u8) bool {
+    var dots: usize = 0;
+    // Whether all of the segment so far is dots; `params`, past its ";".
+    var only = true;
+    var params = false;
+    var i: usize = 0;
+    while (i < path.len) {
+        var c = path[i];
+        i += 1;
+        if (c == '%' and i + 2 <= path.len) if (std.fmt.parseInt(u8, path[i .. i + 2], 16)) |b| {
+            c = b;
+            i += 2;
+        } else |_| {};
+        if (c == '/' or c == '\\') {
+            if (only and dots != 0 and dots < 3) return true;
+            dots = 0;
+            only = true;
+            params = false;
+        } else if (c == ';') {
+            params = true;
+        } else if (!params) {
+            if (c == '.') dots += 1 else only = false;
+        }
+    }
+    return only and dots != 0 and dots < 3;
+}
+
+/// Whether a path has a slash some servers see and others don't: encoded,
+/// or a backslash.
+pub fn hidesSlash(path: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, path, '\\') != null) return true;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, path, i, '%')) |at| : (i = at + 1) {
+        const hex = path[at + 1 ..];
+        if (2 <= hex.len and (std.ascii.eqlIgnoreCase(hex[0..2], "2f") or std.ascii.eqlIgnoreCase(hex[0..2], "5c"))) return true;
+    }
+    return false;
+}
+
+/// Whether `url`'s path is written in a way that servers read
+/// differently: `reading` may then give another.
+pub fn hasReadings(url_: []const u8) bool {
+    const p = pathPart(url_);
+    return std.mem.indexOfAny(u8, p, "%\\;") != null or std.mem.indexOf(u8, p, "//") != null or std.mem.indexOf(u8, p, "/.") != null;
+}
+
+/// The path of `url_`, "" for none.
+pub fn pathPart(url_: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, url_, "://") orelse return "";
+    const from = std.mem.indexOfAnyPos(u8, url_, sep + 3, "/?#") orelse return "";
+    return url_[from .. std.mem.indexOfScalarPos(u8, url_, from, '?') orelse url_.len];
+}
+
+/// `url` with its path as the most liberal server reads it: decoded once,
+/// a backslash a slash, segments without their parameters (`;x`), slashes
+/// in a row one, and dot segments gone (RFC 3986 §5.2.4). To compare, not
+/// to ask for.
+pub fn reading(arena: std.mem.Allocator, url_: []const u8) error{OutOfMemory}![]const u8 {
+    const path = pathPart(url_);
+    if (path.len == 0 or path[0] != '/') return url_;
+    const start = @intFromPtr(path.ptr) - @intFromPtr(url_.ptr);
+    const plain = try arena.alloc(u8, path.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) : (n += 1) {
+        plain[n] = path[i];
+        i += 1;
+        if (path[i - 1] == '%' and i + 2 <= path.len and std.ascii.isHex(path[i]) and std.ascii.isHex(path[i + 1])) {
+            plain[n] = std.fmt.parseInt(u8, path[i..][0..2], 16) catch unreachable;
+            i += 2;
+        }
+        if (plain[n] == '\\') plain[n] = '/';
+    }
+    var out: std.ArrayList(u8) = try .initCapacity(arena, url_.len);
+    out.appendSliceAssumeCapacity(url_[0..start]);
+    var it = std.mem.splitScalar(u8, plain[1..n], '/');
+    while (it.next()) |whole| {
+        const segment = whole[0 .. std.mem.indexOfScalar(u8, whole, ';') orelse whole.len];
+        const dots = std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..");
+        if (segment.len == 2 and dots) out.items.len = @max(start, std.mem.lastIndexOfScalar(u8, out.items, '/') orelse start);
+        // An empty last one, or a dot: what is named is a directory.
+        if (dots or segment.len == 0) {
+            if (it.peek() == null) out.appendAssumeCapacity('/');
+            continue;
+        }
+        out.appendAssumeCapacity('/');
+        out.appendSliceAssumeCapacity(segment);
+    }
+    out.appendSliceAssumeCapacity(url_[start + path.len ..]);
+    return out.items;
+}
+
 const testing = std.testing;
+
+test reading {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    for ([_][2][]const u8{
+        .{ "http://h", "http://h" },
+        .{ "http://h?a=//b", "http://h?a=//b" },
+        .{ "http://h/", "http://h/" },
+        .{ "http://h/a/b?c=%61/../d", "http://h/a/b?c=%61/../d" },
+        .{ "http://h//a", "http://h/a" },
+        .{ "http://h/a//", "http://h/a/" },
+        .{ "http://h/%61%2Fb%5cc", "http://h/a/b/c" },
+        .{ "http://h/a\\b", "http://h/a/b" },
+        .{ "http://h/./a/../b/.", "http://h/b/" },
+        .{ "http://h/../../a", "http://h/a" },
+        .{ "http://h/a/..", "http://h/" },
+        .{ "http://h/x/%2e%2e;y/a", "http://h/a" },
+        .{ "http://h/;/a;v=1/b", "http://h/a/b" },
+        .{ "http://h/.well-known/...", "http://h/.well-known/..." },
+        .{ "http://h/%2561%", "http://h/%61%" },
+        .{ "http://h*", "http://h*" },
+    }) |c| {
+        try testing.expectEqualStrings(c[1], try reading(a.allocator(), c[0]));
+        // One nothing is odd about reads as it is.
+        if (!hasReadings(c[0])) try testing.expectEqualStrings(c[0], c[1]);
+    }
+}
 
 test "origin form: the Host field's host, and the path" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -159,10 +289,11 @@ test "a target or Host that could name another host is refused" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     for ([_][]const u8{
-        "@evil.test/x",      ":y@evil.test/x",     ".evil.test/x",     ":8080/x",            "",              "x",
-        "*",                 "evil.test:443",      "http://u@h.test/", "http://u:p@h.test/", "http:///x",     "http://h.test:x/",
-        "ftp://h.test/",     "/a b",               "/a\r\nX: y",       "http://h.test\\@e/", "http://[::1/x", "http://h.test:99999/",
-        "http://h.test:+1/", "http://[::1]evil/x", "http://:80/",
+        "@evil.test/x",  ":y@evil.test/x", ".evil.test/x",     ":8080/x",            "",                  "x",
+        "*",             "evil.test:443",  "http://u@h.test/", "http://u:p@h.test/", "http:///x",         "http://h.test:x/",
+        "ftp://h.test/", "/a b",           "/a\r\nX: y",       "http://h.test\\@e/", "http://[::1/x",     "http://h.test:99999/",
+        "/a#b",          "/a?b#c",         "http://h.test/#",  "http://h.test#a",    "http://h.test:+1/", "http://[::1]evil/x",
+        "http://:80/",
     }) |t| {
         if (resolve(a.allocator(), "http", "GET", t, "h.test")) |got| {
             std.debug.print("target '{s}' taken as {s}\n", .{ t, got.url });

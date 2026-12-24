@@ -339,6 +339,10 @@ pub fn main(init: std.process.Init) !void {
     burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
     burrow.server.test_no_idle_goaway = init.environ_map.get("BURROW_TEST_NO_IDLE_GOAWAY") != null;
     burrow.chunked.test_std = init.environ_map.get("BURROW_TEST_STD_CHUNKS") != null;
+    if (init.environ_map.get("BURROW_TEST_ANY_READING")) |v| {
+        burrow.target.test_any_reading = true;
+        burrow.target.test_any_claimed = std.mem.eql(u8, v, "tokens");
+    }
     burrow.handler.test_lax_head = init.environ_map.get("BURROW_TEST_LAX_HEAD") != null;
     burrow.handler.test_always_collapse = init.environ_map.get("BURROW_TEST_ALWAYS_COLLAPSE") != null;
     burrow.handler.test_no_first_read = init.environ_map.get("BURROW_TEST_NO_FIRST_READ") != null;

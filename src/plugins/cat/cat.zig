@@ -298,7 +298,7 @@ pub const Cat = struct {
             error.BadUrl => deny(.cat_path),
             error.OutOfMemory => error.OutOfMemory,
         };
-        if (uri.had_dots) return deny(.cat_path);
+        if (uri.unclear) return deny(.cat_path);
         const sent: ?claims.Uri = if (r.sent) |s| claims.Uri.parse(arena, s) catch |err| switch (err) {
             error.BadUrl => null,
             error.OutOfMemory => return error.OutOfMemory,

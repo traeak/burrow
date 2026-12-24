@@ -285,3 +285,18 @@ that is the scheme's own may be given or left out, on either side). Past
 the host, `from` is a literal prefix. What follows it goes after the
 parent's URL, always as a path: a `/` is put between where neither has
 one.
+
+Servers differ in how they read a path, so one that could be read as
+another gets 400 (403 where the rule has `url_sig` or `cat`):
+
+- One with `#`, which no request target has.
+- One with a dot segment (`/a/../b`, `/./b`), also as `%2e`, `..;x`, or
+  with an encoded slash or a backslash beside it. Browsers and curl
+  resolve the plain ones before they ask.
+- One that would match another rule once decoded, with `//` read as `/`,
+  `\` as `/` and `;x` left out. With a rule for `/admin/`, these are
+  `//admin/x` and `/%61dmin/x`, also from a client the rule allows.
+
+Any other path goes to the parent as it came, and `/a//b` and `/a/b` are
+two cached objects. Upper and lower case differ: for a parent that takes
+`/Admin/` for `/admin/`, write a rule for each.

@@ -181,8 +181,9 @@ burrow -sign-cat portal.key -alg es256 -kid 2026-12 -path /vod/1.ts -replay 1
   pattern that reaches a limit, a subject over 4 KiB, more than 9 groups
   or 16 patterns in a token refuse it.
 - **URLs are normalized before they are matched** (§4.6.10), and one with
-  dot segments is refused: the parent is asked for the URL as it came, so
-  what is matched must be what is fetched.
+  dot segments, an encoded slash (`%2f`, `%5c`) or a backslash is
+  refused: the parent is asked for the URL as it came, so what is matched
+  must be what is fetched.
 - **`catnip` networks** are matched with the connection's address, and AS
   numbers with a MaxMind ASN database if the file names one. An address
   or a network smaller than a /24 or /56 makes a token invalid, since it

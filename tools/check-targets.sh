@@ -98,6 +98,8 @@ cat > remap.zon <<ZON
         .{ .name = "path", .from = "http://c.test/v1", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
         .{ .name = "named", .from = "http://d.test", .to = .{.{ .url = "http://127.0.0" }} },
         .{ .name = "tls", .from = "https://a.test", .certificate_file = "$tmp/cert.pem", .certificate_key_file = "$tmp/key.pem", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "admin", .from = "http://e.test/admin", .to = .{.{ .url = "http://127.0.0.1:$xport/admin" }} },
+        .{ .name = "all", .from = "http://e.test", .query_string = .{ .remap = true, .cache = true }, .to = .{.{ .url = "http://127.0.0.1:$oport/base" }} },
         .{ .name = "other", .from = "http://other.test", .to = .{.{ .url = "http://127.0.0.1:$xport" }} },
     },
 }
@@ -163,7 +165,7 @@ heads() { # PORT: the statuses of the malformed heads
 expect "malformed heads" "$(heads $port)" "10 400"
 expect "a well-formed Content-Length" "$(raw 'GET /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0')" "200 parent /x"
 sed "s/port = $port/port = $lport/; /https_port/d; /cert_file/d; /key_file/d" burrow.zon > lax.zon
-BURROW_TEST_LAX_HEAD=1 BURROW_TEST_STD_CHUNKS=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
+BURROW_TEST_ANY_READING=1 BURROW_TEST_LAX_HEAD=1 BURROW_TEST_STD_CHUNKS=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
 lpid=$!
 for _ in $(seq 50); do if curl -s -o /dev/null "http://127.0.0.1:$lport/"; then break; fi; sleep 0.1; done
 expect "control: with the check off, they are served" "$(heads $lport)" "10 200"
@@ -180,6 +182,20 @@ expect "a HEAD with a chunked body" "$(raw 'HEAD /x HTTP/1.1\r\nHost: a.test\r\n
 expect "the parent's chunk of 2^64-1 bytes" "$(ask a.test /huge | cut -d' ' -f1)" 502
 expect "and burrow goes on" "$(ask a.test /x)" "200 parent /x"
 expect "control: std's reader takes +5 for the end" "$(chunks $lport '+5\r\nhello\r\n0\r\n\r\n')" 200
+
+# --- a path that others read as another one ---
+# Each may be /admin/x for the parent, which has a rule of its own, or
+# leave the /base of the rule it is asked by.
+odd() { # PORT: the statuses, and who answered
+  for p in //admin/x /%61dmin/x /%2fadmin/x '/;a/admin/x' '/\\\\admin/x' /./admin/x /y/../admin/x /y/..%2fadmin/x '/y/..;/admin/x' /../secret /%2e%2e/secret '/a#b' '/a?b#c'; do
+    python3 -I raw.py "$1" "GET $p HTTP/1.1\r\nHost: e.test" | cut -d' ' -f1,2
+  done | sort | uniq -c | sed 's/^ *//'
+}
+expect "paths of another rule, dots and #" "$(odd $port)" "13 400 Bad"
+expect "control: with the check off, the parent is asked for them" "$(odd $lport)" "13 200 parent"
+expect "the rule's own path" "$(ask e.test /admin/x)" "200 OTHER /admin/x"
+expect "a path none may read as another rule's goes on as it came" "$(ask e.test '//y/%61%2fb;c/.d?e=/../%2e')" "200 parent /base//y/%61%2fb;c/.d?e=/../%2e"
+expect "h2: another rule's path" "$(h2 e.test //admin/x)" "Bad Request 400"
 kill "$lpid"; wait "$lpid" 2>/dev/null || true; lpid=
 
 # --- absolute form ---
