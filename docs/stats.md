@@ -84,7 +84,7 @@ requests are not counted.
   fresh (`*_hit`), after a 304 (`*_revalidated`), stale because the
   parents failed or under `stale-while-revalidate` (`*_stale`); `miss` when a parent was asked with
   nothing usable stored (its failures included); `write_through` for
-  unsafe methods, `not_cached` for methods never cached (OPTIONS,
+  unsafe methods, `not_cached` for a GET or HEAD with a body and methods never cached (OPTIONS,
   TRACE), `error_response` for burrow's own errors (no rule, refused,
   bad request), `answered` for a rules file's own answer (a redirect or
   `respond`).

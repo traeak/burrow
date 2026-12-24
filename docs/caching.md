@@ -72,6 +72,11 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   straight to the parent with their bodies (up to 64 MiB: [Request bodies](connections.md#request-bodies)). A 2xx or 3xx
   answer removes the URL, every variant of it, from memory and the disk
   tier.
+- **GET and HEAD with a body** (RFC 9110 §9.3.1) are sent to the parent with
+  it, each on its own: the response is not stored, and no stored one is
+  used, since a parent may answer by the body and the cache's key does not
+  have it. A body of no bytes is none. The stats count them as
+  `not_cached`. A HEAD goes to the parent as a GET, as on a miss.
 - **Memory accounting** counts response fields as well as bodies.
 - **Retries (RFC 9110 §9.2.2):** each retry goes to the next *distinct*
   parent on the ring. POST, PATCH and unknown methods are tried again

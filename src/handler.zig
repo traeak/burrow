@@ -83,6 +83,9 @@ pub var test_compress_raw_accept: bool = false;
 /// limit for all together (BURROW_TEST_BODY_FIRST): the control of
 /// tools/check-bodies.sh.
 pub var test_body_first: bool = false;
+/// A GET or HEAD with a body is cached as one without
+/// (BURROW_TEST_CACHE_WITH_BODY): another control of that check.
+pub var test_cache_with_body: bool = false;
 /// Request heads are not checked (BURROW_TEST_LAX_HEAD): the control of
 /// tools/check-targets.sh.
 pub var test_lax_head: bool = false;
@@ -1039,6 +1042,19 @@ const Request = struct {
         if (g.request_cache_control) r.req_cc = try rfc.parseCacheControl(r.arena, r.fields);
         // §5.2.1.7: a stored response, or 504.
         const only_if_cached = if (r.req_cc) |cc| cc.has("only-if-cached") else false;
+        // RFC 9110 §9.3.1: a GET's body has no defined meaning, but a parent
+        // may give it one, and the key does not have it. So its response is
+        // for this client alone: not stored, not from the cache, and nobody
+        // waits for it.
+        if (r.body) |b| if (b.len != 0 and !test_cache_with_body) {
+            if (only_if_cached) return r.sendError(504);
+            r.result = .not_cached;
+            r.cache_status = "skipped";
+            // A Range goes along (`sendRelay` would ask again for it), but
+            // not where a plugin may change the body, as on a miss.
+            const as_sent = r.rangeRequested() and !r.rule_set.transforms();
+            return r.sendRelay(rule, .{ .got = r.fetchFromParents(rule, null, .{ .as_sent = as_sent }) }, as_sent);
+        };
         const key = try r.cacheKey(r.method);
         r.lookup_key = r.cache_url;
         r.cache_status = "miss";

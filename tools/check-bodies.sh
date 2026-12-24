@@ -3,9 +3,10 @@
 # bodies"): a request refused for its host, its client or its size is
 # answered without its body, and without a 100-continue; bodies arrive at
 # the parent whole; all together take no more memory than
-# request_body_memory_bytes; and over HTTP/2 a refused one leaves the
-# connection's other streams be. The control reads every body first, with
-# no limit (BURROW_TEST_BODY_FIRST).
+# request_body_memory_bytes; over HTTP/2 a refused one leaves the
+# connection's other streams be; and a GET with one neither fills the cache
+# nor is answered from it. The control reads every body first, with no
+# limit (BURROW_TEST_BODY_FIRST), and caches (BURROW_TEST_CACHE_WITH_BODY).
 #
 # usage: tools/check-bodies.sh   (after zig build; needs python3 with hpack
 # and curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -37,15 +38,22 @@ expect() { # NAME GOT WANT
 
 cat > "$tmp/origin.py" <<'PY'
 # Answers with the length and hash of the body it got.
-import hashlib, http.server, sys
+# Under /c/, storable, the body itself, or "plain"; /c/slow takes 1 s.
+import hashlib, http.server, sys, time
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def answer(self):
         got = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         b = ("%d %s" % (len(got), hashlib.md5(got).hexdigest())).encode()
-        self.send_response(200)
-        self.send_header("Cache-Control", "no-store")
+        stored = self.path.startswith("/c/")
+        if stored: b = got or b"plain"
+        if self.path == "/c/slow": time.sleep(1)
+        part = stored and self.headers.get("Range") == "bytes=1-2"
+        self.send_response(206 if part else 200)
+        if part: self.send_header("Content-Range", "bytes 1-2/%d" % len(b)); b = b[1:3]
+        self.send_header("Cache-Control", "max-age=600" if stored else "no-store")
+        if stored and not part: self.send_header("ETag", '"%s"' % b.decode())
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
@@ -198,7 +206,7 @@ conf $port > "$tmp/burrow.zon"
 conf $cport > "$tmp/control.zon"
 "$burrow" -cfg "$tmp/burrow.zon" > "$tmp/burrow.log" 2>&1 &
 bpid=$!
-BURROW_TEST_BODY_FIRST=1 "$burrow" -cfg "$tmp/control.zon" > "$tmp/control.log" 2>&1 &
+BURROW_TEST_CACHE_WITH_BODY=1 BURROW_TEST_BODY_FIRST=1 "$burrow" -cfg "$tmp/control.zon" > "$tmp/control.log" 2>&1 &
 cpid=$!
 up=
 for _ in $(seq 50); do
@@ -266,6 +274,39 @@ got=$(python3 -I "$tmp/h2.py" $port many)
 case $got in "some 503"*"[]") ok "h2: 40 streams on one connection, $got" ;; *) problem "h2: 40 streams: $got" ;; esac
 got=$(python3 -I "$tmp/h2.py" $cport many)
 case $got in "no 503"*) ok "control: h2, $got" ;; *) problem "control: h2: $got" ;; esac
+
+# --- a GET's body, and the cache ---
+c() { # PATH CURL-OPTIONS...: the answer, its status, and "stored" for a stored one
+  p=$1; shift
+  curl -s -m 5 -X GET -H 'Host: open.test' -D "$tmp/head" -w ' %{http_code}' "$@" "http://127.0.0.1:$port/c/$p"
+  if grep -qi '^age:' "$tmp/head"; then echo " stored"; fi
+}
+for how in --http1.1 --http2-prior-knowledge; do
+  expect "$how: a GET with a body gets its own answer" "$(c "a$how" $how -d other)" "other 200"
+  expect "$how: the next, without, not that one" "$(c "a$how" $how)" "plain 200"
+  expect "$how: which is stored" "$(c "a$how" $how)" "plain 200 stored"
+  expect "$how: one with a body, then, its own" "$(c "a$how" $how -d third)" "third 200"
+  expect "$how: and what is stored stays" "$(c "a$how" $how)" "plain 200 stored"
+  expect "$how: a body of no bytes is none" "$(c "a$how" $how -d '')" "plain 200 stored"
+done
+expect "chunked" "$(c a--http1.1 --http1.1 -HTransfer-Encoding:chunked -d other)" "other 200"
+expect "a range of its own answer" "$(c a--http1.1 -d other -H 'Range: bytes=1-2')" "th 206"
+expect "its own validator" "$(c a--http1.1 -d other -H 'If-None-Match: "other"')" " 304"
+expect "not the stored one's" "$(c a--http1.1 -d other -H 'If-None-Match: "plain"')" "other 200"
+expect "only-if-cached" "$(c a--http1.1 -d other -H 'Cache-Control: only-if-cached' -o "$tmp/null")" " 504"
+expect "a HEAD with a body" "$(h1 $port 'HEAD /c/a--http1.1 HTTP/1.1\r\nHost: open.test\r\nContent-Length: 5' other "$get")" "200 200"
+c slow -d other > "$tmp/slow" &
+slow=$!
+sleep 0.3
+expect "a GET meanwhile does not wait for it" "$(curl -s -m 5 -H 'Host: open.test' "http://127.0.0.1:$port/c/slow")" plain
+wait $slow || true
+expect "which got its own" "$(cat "$tmp/slow")" "other 200"
+real=$port port=$cport
+expect "control: cached with a body" "$(c b -d other) $(c b)" "other 200 other 200 stored"
+port=$real
+
+n=$(curl -s "http://127.0.0.1:$port/_stats" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["requests"]["not_cached"])')
+expect "the stats count them" "$n" 10
 
 if grep -E 'panic|reached unreachable|Segmentation' "$tmp/burrow.log"; then problem "burrow's log has a crash"; fi
 if [ $problems -ne 0 ]; then echo "$problems problem(s)"; exit 1; fi
