@@ -651,7 +651,7 @@ pub const Pool = struct {
         p.gpa.destroy(t);
     }
 
-    /// Small frames (WINDOW_UPDATE, a request's HEADERS) go at once, not
+    /// Small writes (WINDOW_UPDATE, the end of a request) go at once, not
     /// held for an ACK the parent delays (Nagle's algorithm): a window
     /// update held 40 ms stalls every stream of the connection.
     fn noDelay(stream: Io.net.Stream) void {
@@ -670,7 +670,11 @@ pub const Pool = struct {
             conn.closing = true;
             pool.release(conn, io); // closes it
         }
-        return p.client.connect(host, port, protocol);
+        const conn = try p.client.connect(host, port, protocol);
+        // A request longer than its write buffer (1 KB: a cookie does it)
+        // leaves in several writes, each held for the last one's ACK.
+        if (!test_nagle) noDelay(conn.stream_writer.stream);
+        return conn;
     }
 
     /// Returns a connection: to the pool if `reusable`, else closed.
@@ -761,6 +765,10 @@ pub const Pool = struct {
         for (stale.items) |k| _ = p.released.remove(k);
     }
 };
+
+/// Plain HTTP/1.1 connections to parents keep Nagle's algorithm
+/// (BURROW_TEST_NAGLE): the control of tools/check-delay.sh.
+pub var test_nagle: bool = false;
 
 /// Whether the parent has left an idle connection open: a non-blocking
 /// peek finds neither its close nor stray bytes. (Linux; elsewhere the
