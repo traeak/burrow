@@ -175,26 +175,41 @@ pub const DiskSet = struct {
         return ok;
     }
 
-    /// What `open` checks that needs no store opened (and so no store's
-    /// lock): each readable store's cache and set, and the state file's
-    /// set. An error here would refuse the open.
+    /// What `open` checks that needs no store's lock: each store's cache
+    /// and set, whether any could be opened, the state file, and whether
+    /// it could be written if the open would. An error here would refuse
+    /// the open. A store that can't be opened is left out, as `open` does.
     pub fn check(io: Io, arena: std.mem.Allocator, paths: []const []const u8, state_path: ?[]const u8, opts: disk_tier.Options, why: *[]const u8) OpenError!void {
         var set_id: ?format.StoreId = null;
         var failed: std.Io.Writer.Allocating = .init(arena);
+        // Those that would open: their ids, and what each last ran with.
+        var ids: std.ArrayList(format.StoreId) = .empty;
+        var ran: std.ArrayList(format.SetState) = .empty;
         for (paths) |p| {
-            const sb = disk.store.readSuperblock(io, Io.Dir.cwd(), p) catch |err| {
+            const found = disk.store.look(io, Io.Dir.cwd(), p) catch |err| {
                 failed.writer.print(" '{s}' ({s})", .{ p, @errorName(err) }) catch return error.OutOfMemory;
                 continue;
             };
-            try checkSuperblock(arena, p, sb, opts, &set_id, why);
+            try checkSuperblock(arena, p, found.sb, opts, &set_id, why);
+            if (found.refused) |err| {
+                failed.writer.print(" '{s}' ({s})", .{ p, @errorName(err) }) catch return error.OutOfMemory;
+                continue;
+            }
+            if (state_path == null and needsState(found.set, found.sb.store_id)) {
+                why.* = std.fmt.allocPrint(arena, "disk '{s}': the store ran in a set of several; give the set's .disk.state", .{p}) catch "disk: a store of a set needs .disk.state";
+                return error.StateFile;
+            }
+            try ids.append(arena, found.sb.store_id);
+            try ran.append(arena, found.set);
         }
-        const id = set_id orelse {
-            why.* = std.fmt.allocPrint(arena, "disk: no store could be read:{s}", .{failed.written()}) catch "disk: no store could be read";
+        if (ids.items.len == 0) {
+            why.* = std.fmt.allocPrint(arena, "disk: no store could be opened:{s}", .{failed.written()}) catch "disk: no store could be opened";
             return error.NoStore;
-        };
+        }
+        const id = set_id.?;
         if (state_path) |sp| {
             const sf = readStateFile(io, arena, sp) catch |err| switch (err) {
-                error.FileNotFound => return,
+                error.FileNotFound => return checkStateDir(io, arena, sp, why),
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     why.* = std.fmt.allocPrint(arena, "disk: the set's state file '{s}': {s} (remove it to start with every store emptied)", .{ sp, @errorName(err) }) catch "disk: a bad state file";
@@ -205,7 +220,30 @@ pub const DiskSet = struct {
                 why.* = std.fmt.allocPrint(arena, "disk: the state file '{s}' is for set {x}, the stores are of {x}", .{ sp, &sf.set_id, &id }) catch "disk: a state file of another set";
                 return error.OtherSet;
             }
+            // Written again if these are not the stores it last ran with.
+            const digest = format.membersDigest(sf.members);
+            var same = sameMembers(ids.items, sf.members);
+            for (ran.items) |r| {
+                if (r.gen != sf.gen or r.members != digest) same = false;
+            }
+            if (!same) return checkStateDir(io, arena, sp, why);
         }
+    }
+
+    /// Whether a store that last ran as `st` ran in a set of several, and
+    /// so can't be opened without the set's state file: the others may have
+    /// run without it.
+    fn needsState(st: format.SetState, id: format.StoreId) bool {
+        return 0 < st.gen and st.members != format.membersDigest(&.{id});
+    }
+
+    /// Whether `writeStateFile` could write in the state file's directory.
+    fn checkStateDir(io: Io, arena: std.mem.Allocator, path: []const u8, why: *[]const u8) OpenError!void {
+        const dir = std.fs.path.dirname(path) orelse ".";
+        Io.Dir.cwd().access(io, dir, .{ .write = true, .execute = true }) catch |err| {
+            why.* = std.fmt.allocPrint(arena, "disk: writing the set's state file '{s}': {s}", .{ path, @errorName(err) }) catch "disk: writing the set's state file";
+            return error.StateFile;
+        };
     }
 
     /// A store's superblock refuses the set if it is for another cache, or
@@ -405,7 +443,7 @@ pub const DiskSet = struct {
                 // One that ran in a set of several needs the set's file:
                 // the others may have run without it.
                 if (!ctl.no_state_ok) for (stores) |s| if (s) |st| {
-                    if (st.set.gen > 0 and st.set.members != format.membersDigest(&.{st.sb.store_id})) {
+                    if (needsState(st.set, st.sb.store_id)) {
                         why.* = std.fmt.allocPrint(arena, "disk '{s}': the store ran in a set of several; give the set's .disk.state", .{st.sb.label()}) catch "disk: a store of a set needs .disk.state";
                         for (members, stores) |m, s2| if (s2 != null and std.mem.eql(u8, &s2.?.sb.store_id, &st.sb.store_id)) {
                             why.* = std.fmt.allocPrint(arena, "disk '{s}': the store ran in a set of several; give the set's .disk.state", .{m.path}) catch why.*;
@@ -1526,6 +1564,68 @@ test "a store that ran in a set of several, opened without the state file, refus
         const set = try DiskSet.open(testing.allocator, testing.io, ts.arena.allocator(), &.{c}, null, .{ .checkpoint_interval_s = 0 }, &why);
         set.stop();
     }
+}
+
+test "check: refuses what open refuses, with the same words, and takes what it takes" {
+    var ts = try TestStores.init();
+    defer ts.deinit();
+    const ar = ts.arena.allocator();
+    const io = testing.io;
+    const a = try ts.add("a", 8);
+    const b = try ts.add("b", 8);
+    const Both = struct {
+        /// The words both refuse with, or null if both take it.
+        fn say(arena: std.mem.Allocator, paths: []const []const u8, state: ?[]const u8) !?[]const u8 {
+            const opts: disk_tier.Options = .{ .checkpoint_interval_s = 0 };
+            var checked: []const u8 = "";
+            var opened: []const u8 = "";
+            const c = DiskSet.check(testing.io, arena, paths, state, opts, &checked);
+            const set = DiskSet.open(testing.allocator, testing.io, arena, paths, state, opts, &opened) catch |err| {
+                try testing.expectError(err, c);
+                try testing.expectEqualStrings(opened, checked);
+                return checked;
+            };
+            set.stop();
+            try c;
+            return null;
+        }
+        fn has(words: ?[]const u8, part: []const u8) !void {
+            try testing.expect(std.mem.indexOf(u8, words orelse return error.Taken, part) != null);
+        }
+        fn chmod(arena: std.mem.Allocator, path: []const u8, mode: std.os.linux.mode_t) !void {
+            const rc = std.os.linux.chmod(try arena.dupeSentinel(u8, path, 0), mode);
+            if (std.os.linux.errno(rc) != .SUCCESS) return error.Chmod;
+        }
+    };
+    const state = try ts.path("dir/set.state");
+    // No directory for the state file; then one.
+    try Both.has(try Both.say(ar, &.{ a, b }, state), "writing the set's state file");
+    try ts.tmp.dir.createDir(io, "dir", .default_dir);
+    try testing.expectEqual(null, try Both.say(ar, &.{ a, b }, state));
+    // One that ran in a set of two, alone and without the file.
+    try Both.has(try Both.say(ar, &.{a}, null), "give the set's .disk.state");
+    // A store cut short: refused alone, left out of two.
+    const c = try ts.add("c", 8);
+    {
+        const f = try ts.tmp.dir.openFile(io, "c", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, 1 << 20);
+    }
+    try Both.has(try Both.say(ar, &.{c}, null), "(Truncated)");
+    try testing.expectEqual(null, try Both.say(ar, &.{ a, b, c }, state));
+    // Root may write these all the same.
+    if (std.os.linux.geteuid() == 0) return;
+    const dir = try ts.path("dir");
+    try Both.chmod(ar, dir, 0o555);
+    defer Both.chmod(ar, dir, 0o755) catch {};
+    // The file is written only if the stores are not those it ran with.
+    try testing.expectEqual(null, try Both.say(ar, &.{ a, b }, state));
+    try Both.has(try Both.say(ar, &.{a}, state), "writing the set's state file");
+    try Both.chmod(ar, dir, 0o755);
+    const d = try ts.add("d", 8);
+    try Both.chmod(ar, d, 0o444);
+    try Both.has(try Both.say(ar, &.{d}, null), "(AccessDenied)");
+    try testing.expectEqual(null, try Both.say(ar, &.{ a, b, d }, state));
 }
 
 test "a tier opening in the background: a key changed meanwhile is dropped from it before its first find" {

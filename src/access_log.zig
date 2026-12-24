@@ -129,9 +129,14 @@ pub const Sink = struct {
                 };
             },
             .file => |path| {
-                const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o644);
+                // Not waited for: a FIFO no one reads would hold the start
+                // for good (open(2): ENXIO instead).
+                const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0o644);
                 if (linux.errno(rc) != .SUCCESS) return cannotOpen(arena, path, linux.errno(rc), why);
                 sink.fd = cast(linux.fd_t, rc);
+                // Writes wait, as they do to a file.
+                const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true };
+                _ = linux.fcntl(sink.fd, linux.F.SETFL, @as(u32, @bitCast(flags)));
                 sink.owned = true;
             },
         }
@@ -151,13 +156,31 @@ pub const Sink = struct {
         switch (linux.errno(rc)) {
             .SUCCESS => _ = linux.close(cast(linux.fd_t, rc)),
             .NOENT => {
-                const dir = try arena.dupeSentinel(u8, std.fs.path.dirname(path) orelse ".", 0);
+                const dir = try arena.dupeSentinel(u8, std.fs.path.dirname(try linkedTo(arena, path)) orelse ".", 0);
                 const e = linux.errno(linux.access(dir, linux.W_OK | linux.X_OK));
                 if (e != .SUCCESS) return cannotOpen(arena, path, e, why);
             },
             else => |e| return cannotOpen(arena, path, e, why),
         }
         return null;
+    }
+
+    /// The file `open` would create at `path`, which is not there: where
+    /// it leads, if it is a symlink.
+    fn linkedTo(arena: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}![:0]const u8 {
+        var at = path;
+        // As many as the kernel follows.
+        for (0..40) |_| {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const rc = linux.readlink(at, &buf, buf.len);
+            if (linux.errno(rc) != .SUCCESS) break;
+            const to = buf[0..rc];
+            at = if (std.fs.path.isAbsolute(to))
+                try arena.dupeSentinel(u8, to, 0)
+            else
+                try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ std.fs.path.dirname(at) orelse ".", to }, 0);
+        }
+        return at;
     }
 
     fn cannotOpen(arena: std.mem.Allocator, path: []const u8, e: linux.E, why: *[]const u8) OpenError {
@@ -510,6 +533,52 @@ test "check: says what open would, and creates no file" {
     const in_none = try std.fmt.allocPrint(a.allocator(), "{s}.d/access.log", .{path});
     try testing.expectError(error.OpenFailed, Sink.check(a.allocator(), .{ .path = in_none }, &why));
     try testing.expectError(error.InvalidSample, Sink.check(a.allocator(), .{ .path = path, .sample = 0 }, &why));
+}
+
+test "check and open agree on links and FIFOs, and open does not wait for a reader" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(ar, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    // Through two links, each from its own directory.
+    try tmp.dir.symLink(io, "sub/second", "good", .{});
+    try tmp.dir.symLink(io, "../made.log", "sub/second", .{});
+    try tmp.dir.symLink(io, "nowhere/x.log", "dangling", .{});
+    const fifo = try std.fmt.allocPrintSentinel(ar, "{s}/fifo", .{dir}, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mknod(fifo, linux.S.IFIFO | 0o600, 0)));
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "good", null },
+        .{ "dangling", "NOENT" },
+        .{ "fifo", "NXIO" },
+    }) |case| {
+        const opts: Options = .{ .path = try std.fmt.allocPrint(ar, "{s}/{s}", .{ dir, case[0] }) };
+        var checked: []const u8 = "";
+        var opened: []const u8 = "";
+        if (case[1]) |e| {
+            try testing.expectError(error.OpenFailed, Sink.check(ar, opts, &checked));
+            try testing.expectError(error.OpenFailed, Sink.open(ar, opts, null, &opened));
+            try testing.expectEqualStrings(opened, checked);
+            try testing.expect(std.mem.endsWith(u8, checked, e));
+        } else {
+            try testing.expectEqual(null, try Sink.check(ar, opts, &checked));
+            var sink = (try Sink.open(ar, opts, null, &opened)).?;
+            sink.close();
+        }
+    }
+    _ = try tmp.dir.statFile(io, "made.log", .{});
+    // One that is read is taken, and its writes wait for room.
+    const rc = linux.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(rc));
+    defer _ = linux.close(cast(linux.fd_t, rc));
+    var why: []const u8 = "";
+    var sink = (try Sink.open(ar, .{ .path = fifo }, null, &why)).?;
+    defer sink.close();
+    const flags: linux.O = @bitCast(cast(u32, linux.fcntl(sink.fd, linux.F.GETFL, 0)));
+    try testing.expect(!flags.NONBLOCK and flags.APPEND);
 }
 
 test "a line has its fields in order, and leaves out the absent ones" {

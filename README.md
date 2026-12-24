@@ -434,10 +434,10 @@ and the message a start would end with. It stops at the first thing wrong.
 - **Checked:** burrow.zon, the remap rules, rules files, the files of
   `url_sig`, `cat`, `revalidate`, `compress` and `abuse_shield`,
   certificates and keys, `parent_ca_file`, plugins (which are loaded, and
-  so run their set-up), the stores' labels and state files, and whether the
-  access log can be written.
-- **Not checked:** whether the ports are free, what the stores hold, and
-  whether parents answer.
+  so run their set-up), the stores' labels and sizes, and whether the
+  stores, their state file and the access log can be written.
+- **Not checked:** whether the ports are free, whether another program has
+  a store, what the stores hold, and whether parents answer.
 - **It writes nothing** and takes no port, so it can run beside a burrow
   that serves.
 - **As burrow's user, in its directory.** What can be read depends on the
@@ -559,6 +559,18 @@ not start, and the log says `AccessDenied`.
 | `systemctl kill -s HUP --kill-whom=main burrow` | The config, rules and certificates are read again by the same burrow. |
 | `systemctl restart burrow` | Requests in progress finish, then burrow starts again. New connections wait meanwhile, up to `shutdown_timeout_ms`: prefer `reload`. |
 | `systemctl stop burrow.socket burrow.service` | Both: with the socket alone, the next connection starts burrow. |
+
+The [management port](#management-port) can't save a change under these
+units: `/etc/burrow` is read-only to burrow, and a `PUT` or `PATCH` of the
+config or the rules is a 500. To allow it, give burrow the directory
+(`chown burrow: /etc/burrow`), and the unit a drop-in
+(`systemctl edit burrow.service`), then restart. A burrow that is broken
+into could then change its config too.
+
+```ini
+[Service]
+ReadWritePaths=/etc/burrow
+```
 
 `systemctl reload` runs [`burrow -check`](#checking-a-config) first: with a
 config burrow refuses, or a binary that does not run, it fails, the log

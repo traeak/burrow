@@ -31,8 +31,10 @@
 #  5. a successor that dies while the old burrow drains: the old one takes
 #     over again, and systemd follows. Control: with NotifyAccess=main it
 #     does not, and starts another.
-#  6. stop: a response in progress is sent whole.
-#  7. after a reboot: burrow is up, and serves what it had on disk.
+#  6. a save through the management port: with the drop-in README.md gives,
+#     written. Control: without it, refused.
+#  7. stop: a response in progress is sent whole.
+#  8. after a reboot: burrow is up, and serves what it had on disk.
 set -u
 dir=$1 what=$2 device=${3:-}
 T=/var/tmp/burrow-checks
@@ -255,9 +257,10 @@ await 10 tier_open
 
 # --- 4. a reload that cannot be ---
 a=$(main)
-for how in config binary unchecked; do
+for how in config state binary unchecked; do
   load "bad-$how"
-  if [ $how != binary ]; then echo ".{ .port = 80, .no_such_key = 1 }" > /etc/burrow/burrow.zon
+  if [ $how = state ]; then sed 's|/var/lib/burrow/store.state|store.state|' $T/good.zon > /etc/burrow/burrow.zon
+  elif [ $how != binary ]; then echo ".{ .port = 80, .no_such_key = 1 }" > /etc/burrow/burrow.zon
   else mv /usr/local/bin/burrow $T/kept; printf '#!/bin/false\n' > /usr/local/bin/burrow; chmod 755 /usr/local/bin/burrow; fi
   if [ $how = unchecked ]; then
     printf '[Service]\nExecReload=\nExecReload=/bin/kill -USR2 $MAINPID\n' > /etc/systemd/system/burrow.service.d/reload.conf
@@ -272,6 +275,9 @@ for how in config binary unchecked; do
   else expect "reload, bad $how: systemctl says it failed" "$([ "$said" != 0 ] && echo failed)" failed; fi
   if [ $how = config ]; then
     expect "reload, bad config: the log says why" "$(journalctl -u burrow.service --since "@$since" --no-pager -o cat | grep -c "unexpected field 'no_such_key'")" 1
+  fi
+  if [ $how = state ]; then
+    expect "reload, a state file where burrow may not write: the log says why" "$(journalctl -u burrow.service --since "@$since" --no-pager -o cat | grep -c "writing the set's state file 'store.state'")" 1
   fi
   expect "reload, bad $how: the old burrow goes on, no request failed ($answered)" "$(main) $(prop ActiveState) $kept $fresh $tls" "$a active 0 0 0"
   if [ $how != binary ]; then cp $T/good.zon /etc/burrow/burrow.zon; else mv $T/kept /usr/local/bin/burrow; fi
@@ -307,8 +313,9 @@ await 10 tier_open
 a=$(main)
 slow
 systemctl reload burrow.service
-await 10 new_main "$a"
-kill -9 "$(main)"
+await 10 new_main "$a" || problem "control, NotifyAccess=main: no hand-over"
+b=$(main)
+[ "$b" = "$a" ] || kill -9 "$b"
 sleep 2
 expect "control: with NotifyAccess=main, the old burrow is not the main process again" "$([ "$(main)" = "$a" ] && echo yes || echo no)" no
 wait "$slow_pid"
@@ -317,7 +324,31 @@ systemctl daemon-reload
 systemctl restart burrow.service
 await 10 tier_open
 
-# --- 6. stop ---
+# --- 6. saves through the management port ---
+save() { curl -s -m 10 -o $T/save.out -w '%{http_code}' -X PATCH -H 'Content-Type: application/merge-patch+json' -d '{"client_idle_timeout_ms": 61000}' http://127.0.0.1:9900/config; }
+saved() { grep -c 'client_idle_timeout_ms = 61000' /etc/burrow/burrow.zon; }
+sed -i 's/.management_port = 0/.management_port = 9900/' /etc/burrow/burrow.zon
+systemctl restart burrow.service
+await 10 tier_open
+expect "control: a save, /etc/burrow read-only to burrow: refused, and the file is as it was ($(save) $(cat $T/save.out))" "$(save) $(saved)" "500 0"
+# As README.md says.
+printf '[Service]\nReadWritePaths=/etc/burrow\n' > /etc/systemd/system/burrow.service.d/save.conf
+chown burrow: /etc/burrow
+systemctl daemon-reload
+systemctl restart burrow.service
+await 10 tier_open
+expect "a save, with ReadWritePaths and the directory burrow's: written" "$(save) $(saved)" "200 1"
+systemctl restart burrow.service
+await 10 tier_open
+expect "and burrow starts from it" "$(status /obj/100/s)" 200
+rm /etc/systemd/system/burrow.service.d/save.conf /etc/burrow/burrow.zon.prev
+chown root: /etc/burrow
+cp $T/good.zon /etc/burrow/burrow.zon
+systemctl daemon-reload
+systemctl restart burrow.service
+await 10 tier_open
+
+# --- 7. stop ---
 for i in $(seq 50); do status /obj/4096/r$i > /dev/null; done
 slow
 systemctl stop burrow.socket burrow.service

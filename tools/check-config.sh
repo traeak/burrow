@@ -2,7 +2,7 @@
 # End-to-end check of burrow -check, which says whether a config would start.
 #  - Each config here, good (ZON and JSON) or bad in one way, is given to
 #    -check and to a start: both take it, or both refuse it with the same
-#    message.
+#    message (a start with a disk tier: once the tier is open).
 #  - It writes nothing: the directory is as it was, the access log not
 #    created and a tier's noted keys untouched. Control: a start does create
 #    the log.
@@ -89,6 +89,16 @@ cat > json-remap.json <<'JSON'
 JSON
 
 plain='.remap_rules_file = "plain.zon",'
+# A set of two, and one with a store that is not there: left out.
+"$burrow" -format-disk p1 64M > "$tmp/out/format" 2>&1
+set_id=$(grep -o 'set [0-9a-f]\{32\}' "$tmp/out/format" | head -n 1 | cut -d' ' -f2)
+"$burrow" -format-disk p2 64M -set "$set_id" > /dev/null 2>&1
+config pair <<ZON
+  $plain .disk = .{ .paths = .{ "p1", "p2" }, .state = "pair.state" },
+ZON
+config left-out <<ZON
+  $plain .disk = .{ .paths = .{ "p1", "p2", "nowhere" }, .state = "pair.state" },
+ZON
 bad() { # NAME WHY [REMAP], the config's body on stdin: refused with WHY in the message
   config "bad-$1"
   echo "$2" > "bad-$1.why"
@@ -151,6 +161,25 @@ ZON
 bad disk-label "for cache 'other'" <<ZON
   $plain .disk = .{ .path = "other", .name = "" },
 ZON
+cp store short
+truncate -s 1M short
+bad disk-short "'short' (Truncated)" <<ZON
+  $plain .disk = .{ .path = "short" },
+ZON
+bad disk-of-a-set "give the set's .disk.state" <<ZON
+  $plain .disk = .{ .path = "p1" },
+ZON
+bad state-dir "writing the set's state file 'nowhere/set.state': FileNotFound" <<ZON
+  $plain .disk = .{ .path = "store", .state = "nowhere/set.state" },
+ZON
+ln -s nowhere/x.log dangling.log
+bad log-dangling "'dangling.log': NOENT" <<ZON
+  $plain .access_log = .{ .path = "dangling.log" },
+ZON
+mkfifo fifo.log
+bad log-fifo "'fifo.log': NXIO" <<ZON
+  $plain .access_log = .{ .path = "fifo.log" },
+ZON
 bad log-dir "'nowhere/access.log': NOENT" <<ZON
   $plain .access_log = .{ .path = "nowhere/access.log" },
 ZON
@@ -174,10 +203,18 @@ if [ "$(id -u)" != 0 ]; then
   cp one.key secret.key
   touch full.log
   mkdir closed
+  cp store readonly
   chmod 000 secret.key full.log
+  chmod 444 readonly
   chmod 555 closed
   bad key-unreadable "secret.key" <<ZON
   $plain .https_port = $https, .cert_file = "one.pem", .key_file = "secret.key",
+ZON
+  bad disk-unwritable "'readonly' (AccessDenied)" <<ZON
+  $plain .disk = .{ .path = "readonly" },
+ZON
+  bad state-dir-unwritable "writing the set's state file 'closed/set.state': AccessDenied" <<ZON
+  $plain .disk = .{ .path = "store", .state = "closed/set.state" },
 ZON
   bad log-unwritable "'full.log': ACCES" <<ZON
   $plain .access_log = .{ .path = "full.log" },
@@ -190,21 +227,27 @@ fi
 check() { # CONFIG: its exit status, and in $tmp/out/check what it said
   "$burrow" -check -cfg "$1" > "$tmp/out/check" 2>&1 && echo 0 || echo $?
 }
-start() { # CONFIG: "up" or its exit status, and in $tmp/out/start what it said
+start() { # CONFIG: "up", "hung" or its exit status, and in $tmp/out/start what it said
+  up=hung
+  # A tier opens after the ports, and may end burrow then.
+  ready="burrow: listening on"
+  if grep -q disk "$1"; then ready=": open after"; fi
   "$burrow" -cfg "$1" > "$tmp/out/start" 2>&1 &
   bpid=$!
   n=0
   while [ $n -lt 100 ]; do
-    if grep -q "burrow: listening on" "$tmp/out/start"; then
+    if grep -q "$ready" "$tmp/out/start"; then
       up=up
       return
     fi
-    if ! kill -0 "$bpid" 2>/dev/null; then break; fi
+    if ! kill -0 "$bpid" 2>/dev/null; then
+      wait "$bpid" && up=0 || up=$?
+      bpid=
+      return
+    fi
     sleep 0.1
     n=$((n + 1))
   done
-  wait "$bpid" && up=0 || up=$?
-  bpid=
 }
 stop() {
   if [ -n "$bpid" ]; then
@@ -215,6 +258,10 @@ stop() {
 }
 # Every file, with its size, times and contents.
 listing() { find . -type f -printf '%p %s %T@ %C@\n' | sort; find . -type f -readable -exec cksum {} + | sort; }
+
+# The set of two has run (so p1 alone needs its state file).
+start pair.zon
+stop
 
 # --- nothing written ---
 echo "keys a tier noted" > store.state.noted
@@ -227,9 +274,10 @@ expect "nothing is written" "$(cmp "$tmp/out/before" "$tmp/out/after" && echo sa
 rm store.state.noted
 
 # --- the same verdict as a start ---
-for c in full.zon json.json; do
+for c in full.zon json.json pair.zon left-out.zon; do
+  got=$(check "$c")
   start "$c"
-  expect "a start takes $c too" "$up" up
+  expect "$c: good, and a start takes it too" "$got $up" "0 up"
   stop
 done
 expect "control: a start creates the access log" "$([ -f logs/access.log ] && echo yes || echo no)" yes

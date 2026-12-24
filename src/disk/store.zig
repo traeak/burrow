@@ -196,6 +196,29 @@ pub fn readSuperblock(io: Io, dir: Io.Dir, path: []const u8) (Superblock.DecodeE
     return Superblock.decode(&b);
 }
 
+/// What `look` finds of a store.
+pub const Look = struct {
+    sb: Superblock,
+    set: format.SetState,
+    /// Why `Store.open` would refuse it, if it would.
+    refused: ?(Io.Dir.AccessError || error{Truncated}) = null,
+};
+
+/// The store at `path` as `Store.open` would find it, short of its lock
+/// and its index: nothing is opened for writing (a running burrow may have
+/// it open, and closing a device so opened makes udev probe it).
+pub fn look(io: Io, dir: Io.Dir, path: []const u8) !Look {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    var b: [block]u8 = undefined;
+    if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
+    var l: Look = .{ .sb = try Superblock.decode(&b), .set = format.SetState.read(&b) };
+    if (dir.access(io, path, .{ .read = true, .write = true })) |_| {
+        if (try storeLength(io, file) < l.sb.size) l.refused = error.Truncated;
+    } else |err| l.refused = err;
+    return l;
+}
+
 /// An empty checkpoint (generation 1) in A, nothing in B, and nothing at
 /// the start of the log that could pass for a record; synced.
 fn writeFirstCheckpoint(io: Io, file: Io.File, sb: Superblock) !void {

@@ -84,6 +84,9 @@ too. For each:
 6. They replace the file atomically (a temporary file in the same
    directory, renamed over it; through a symlink, the file it names),
    keeping its permissions, with the old contents kept as `FILE.prev`.
+   So burrow must be able to write in that directory, or the change is a
+   500 and nothing changes: with conf/systemd's units it can't, until
+   allowed ([README](../README.md#under-systemd)).
 7. Only then does the new config take effect, for new requests; requests
    in progress finish with the old one.
 
