@@ -20,7 +20,8 @@ pub const CacheObj = struct {
     refs: std.atomic.Value(u32) = .init(1),
 
     body: []const u8,
-    /// The request that fetched it (for Vary).
+    /// Of the request that fetched it, those Vary names
+    /// (`rfc.keptRequestFields`).
     req_fields: []const Field,
     resp_fields: []const Field,
     resp_cc: rfc.CacheControl,
@@ -49,7 +50,12 @@ pub const CacheObj = struct {
     shared_error: bool,
     /// burrow made it, as no parent answered: for all who waited.
     no_answer: bool,
-    /// Bytes counted against the cache: the body and the response fields.
+    /// What the body is in, of its exact length and not the arena's, which
+    /// takes half as much again as it is asked for.
+    body_buf: []u8 = &.{},
+    /// Bytes counted against the cache: all the object holds
+    /// (`footprint`). Its key and place there are counted beside it
+    /// (`MemCache.cost`).
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
     /// A background validation of it is under way (RFC 5861 §3): one at
@@ -391,11 +397,18 @@ pub const CacheObj = struct {
         obj.arena = .init(gpa);
         errdefer obj.arena.deinit();
         const a = obj.arena.allocator();
+        // One block for the fields, about as large as they need: an arena
+        // left to grow has several, each half as large again as the last.
+        const need = fieldBytes(in.resp_fields) + 2 * @sizeOf(Field) * in.resp_fields.len + in.proxy.len + 384;
+        a.free(try a.alloc(u8, need * 2 / 3));
         const resp = try http.dupe(a, in.resp_fields);
+        const body = try gpa.dupe(u8, in.body);
+        errdefer gpa.free(body);
         obj.* = .{
             .arena = obj.arena,
-            .body = try a.dupe(u8, in.body),
-            .req_fields = try http.dupe(a, in.req_fields),
+            .body = body,
+            .body_buf = body,
+            .req_fields = try rfc.keptRequestFields(a, in.req_fields, resp),
             .resp_fields = resp,
             .resp_cc = try rfc.responseCacheControl(a, resp),
             .resp_date = http.getDate(resp, "Date") orelse in.response_time,
@@ -408,11 +421,19 @@ pub const CacheObj = struct {
             .storable = in.storable,
             .shared_error = in.shared_error,
             .no_answer = in.no_answer,
-            .size = in.body.len + fieldBytes(resp),
+            .size = 0,
             .on_disk = if (in.on_disk) |od| try od.dupe(a) else null,
             .sliced = if (in.sliced) |sl| try sl.dupe(a) else null,
         };
+        obj.size = obj.footprint();
         return obj;
+    }
+
+    /// The memory the object holds, as the allocator has it, not what was
+    /// asked of it: small objects are mostly fields and slack.
+    fn footprint(obj: *const CacheObj) u64 {
+        if (test_count_body) return obj.body_buf.len + fieldBytes(obj.resp_fields);
+        return @sizeOf(CacheObj) + obj.arena.queryCapacity() + obj.body_buf.len + 3 * block_overhead;
     }
 
     /// Like `create`, with a body of `len` bytes for the caller to fill
@@ -423,9 +444,10 @@ pub const CacheObj = struct {
         init.body = "";
         const obj = try create(gpa, init);
         errdefer obj.release();
-        const body = try obj.arena.allocator().alloc(u8, len);
+        const body = try gpa.alloc(u8, len);
         obj.body = body;
-        obj.size += len;
+        obj.body_buf = body;
+        obj.size = obj.footprint();
         return .{ .obj = obj, .body = body };
     }
 
@@ -439,12 +461,12 @@ pub const CacheObj = struct {
         init.body = "";
         const obj = try create(gpa, init);
         errdefer obj.release();
-        const a = obj.arena.allocator();
-        const buf = try a.alloc(u8, if (window) |w| @min(w, len) else len);
-        const f = try a.create(Fill);
+        const buf = try gpa.alloc(u8, if (window) |w| @min(w, len) else len);
+        obj.body_buf = buf;
+        const f = try obj.arena.allocator().create(Fill);
         f.* = .{ .io = io, .buf = buf, .total = len, .ring = window != null, .ahead = @max(1, buf.len / 8) };
         obj.body = if (f.windowed()) "" else buf;
-        obj.size += buf.len;
+        obj.size = obj.footprint();
         obj.fill = f;
         return obj;
     }
@@ -478,10 +500,18 @@ pub const CacheObj = struct {
     pub fn release(obj: *CacheObj) void {
         if (obj.refs.fetchSub(1, .acq_rel) != 1) return;
         const gpa = obj.arena.child_allocator;
+        gpa.free(obj.body_buf);
         obj.arena.deinit();
         gpa.destroy(obj);
     }
 };
+
+/// Counted for each block of memory, for what malloc keeps beside it.
+pub const block_overhead = 16;
+
+/// Only bodies and response fields are counted, as burrow once did
+/// (BURROW_TEST_COUNT_BODY): the control of tools/check-memory.sh.
+pub var test_count_body: bool = false;
 
 fn fieldBytes(fields: []const Field) u64 {
     var n: u64 = 0;

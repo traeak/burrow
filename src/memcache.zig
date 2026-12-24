@@ -9,7 +9,8 @@
 const std = @import("std");
 const cast = @import("cast").cast;
 const Io = std.Io;
-const CacheObj = @import("cacheobj.zig").CacheObj;
+const cacheobj = @import("cacheobj.zig");
+const CacheObj = cacheobj.CacheObj;
 
 pub const MemCache = struct {
     gpa: std.mem.Allocator,
@@ -45,8 +46,26 @@ pub const MemCache = struct {
         /// Owned by the entry.
         key: []u8,
         obj: *CacheObj,
+        /// What it is counted as (`cost`).
+        cost: u64 = 0,
         part: u1 = 1,
     };
+
+    /// A key's place in `map`: its slot (key, value and hash) and its
+    /// index entry, with the room the map keeps to grow.
+    const map_slot = 64;
+
+    /// The bytes an object of `size` (`CacheObj.size`) is counted as,
+    /// under a key of `key_len` bytes: with its key and its entry.
+    pub fn cost(key_len: usize, size_: u64) u64 {
+        if (cacheobj.test_count_body) return size_;
+        return size_ + key_len + @sizeOf(Entry) + map_slot + 2 * cacheobj.block_overhead;
+    }
+
+    /// Whether `add` would keep an object of `size` under `key`.
+    pub fn holds(c: *const MemCache, key: []const u8, size_: u64) bool {
+        return c.fits(cost(key.len, size_));
+    }
 
     pub fn init(gpa: std.mem.Allocator, io: Io, max_bytes: u64) MemCache {
         var c: MemCache = .{ .gpa = gpa, .io = io, .max_bytes = max_bytes };
@@ -77,7 +96,7 @@ pub const MemCache = struct {
         return if (len < c.small_below) 0 else 1;
     }
 
-    /// Whether an object of `len` bytes would be kept: its part holds it.
+    /// Whether what counts as `len` bytes would be kept: its part holds it.
     pub fn fits(c: *const MemCache, len: u64) bool {
         return len <= c.parts[c.partOf(len)].max_bytes;
     }
@@ -91,16 +110,17 @@ pub const MemCache = struct {
 
     fn link(c: *MemCache, e: *Entry, part: u1) void {
         e.part = part;
+        e.cost = cost(e.key.len, e.obj.size);
         const p = &c.parts[part];
         p.lru.prepend(&e.node);
-        p.bytes += e.obj.size;
+        p.bytes += e.cost;
         p.objects += 1;
     }
 
     fn unlink(c: *MemCache, e: *Entry) void {
         const p = &c.parts[e.part];
         p.lru.remove(&e.node);
-        p.bytes -= e.obj.size;
+        p.bytes -= e.cost;
         p.objects -= 1;
     }
 
@@ -138,8 +158,9 @@ pub const MemCache = struct {
         // One larger than its part would only push everything else there
         // out, then itself; and any earlier object for the key is now out
         // of date.
-        const part = c.partOf(obj.size);
-        if (!c.fits(obj.size)) {
+        const len = cost(key.len, obj.size);
+        const part = c.partOf(len);
+        if (!c.fits(len)) {
             if (c.map.fetchSwapRemove(key)) |kv| {
                 c.unlink(kv.value);
                 c.freeEntry(kv.value);
@@ -238,8 +259,78 @@ fn testObj(len: usize) !*CacheObj {
     });
 }
 
+/// What `testObj(len)` counts as under a key of `key_len` bytes.
+fn testCost(key_len: usize, len: usize) !u64 {
+    const o = try testObj(len);
+    defer o.release();
+    return MemCache.cost(key_len, o.size);
+}
+
+test "the bytes counted are the bytes held" {
+    // What the allocator was asked for, over keys, bodies and fields of
+    // several sizes. Control: bodies and response fields alone, as
+    // burrow once counted.
+    const testing = std.testing;
+    const n = 300;
+    const long: []const u8 = &@as([3000]u8, @splat('x'));
+    const Case = struct { key: usize, body: usize, req: []const u8, vary: bool, resp: []const u8 };
+    const cases = [_]Case{
+        .{ .key = 20, .body = 0, .req = "", .vary = false, .resp = "" },
+        .{ .key = 3000, .body = 0, .req = "", .vary = false, .resp = "" },
+        .{ .key = 40, .body = 0, .req = long, .vary = true, .resp = "" },
+        .{ .key = 40, .body = 100, .req = long, .vary = false, .resp = "" },
+        .{ .key = 40, .body = 1000, .req = "gzip", .vary = true, .resp = long },
+        .{ .key = 40, .body = 30_000, .req = "gzip", .vary = true, .resp = "a" },
+        .{ .key = 40, .body = 300_000, .req = "", .vary = false, .resp = "" },
+    };
+    defer cacheobj.test_count_body = false;
+    for ([_]bool{ false, true }) |control| {
+        cacheobj.test_count_body = control;
+        for (cases, 0..) |k, which| {
+            var counting: testing.FailingAllocator = .init(testing.allocator, .{});
+            const gpa = counting.allocator();
+            var c: MemCache = .init(gpa, testing.io, 1 << 30);
+            defer c.deinit();
+            const body = try testing.allocator.alloc(u8, k.body);
+            defer testing.allocator.free(body);
+            @memset(body, 'b');
+            const name = try testing.allocator.alloc(u8, k.key);
+            defer testing.allocator.free(name);
+            @memset(name, 'k');
+            for (0..n) |i| {
+                _ = try std.fmt.bufPrint(name, "{d:0>4}", .{i});
+                const o = try CacheObj.create(gpa, .{
+                    .body = body,
+                    .req_fields = &.{.{ .name = "X-Client", .value = k.req }},
+                    .resp_fields = &.{
+                        .{ .name = "Cache-Control", .value = "public, max-age=60, stale-while-revalidate=30" },
+                        .{ .name = "Vary", .value = if (k.vary) "X-Client" else "Origin" },
+                        .{ .name = "X-More", .value = k.resp },
+                    },
+                    .code = 200,
+                    .origin_code = 200,
+                    .request_time = 0,
+                    .response_time = 0,
+                });
+                defer o.release();
+                try c.add(name, o);
+            }
+            const held = counting.allocated_bytes - counting.freed_bytes;
+            errdefer std.debug.print("case {d}: held {d}, counted {d}, {d} an object\n", .{ which, held, c.size(), held / n });
+            if (control) {
+                // The large body is most of its object either way.
+                if (k.body < 30_000) try testing.expect(c.size() < held * 9 / 10);
+            } else {
+                try testing.expect(held <= c.size() + c.size() / 50);
+                try testing.expect(c.size() <= held + 200 * n);
+            }
+        }
+    }
+}
+
 test "least recently used goes first" {
-    var c: MemCache = .init(std.testing.allocator, std.testing.io, 25);
+    const one = try testCost(1, 10);
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, one * 5 / 2);
     defer c.deinit();
     for ([_][]const u8{ "a", "b", "c" }) |k| {
         const o = try testObj(10);
@@ -251,7 +342,7 @@ test "least recently used goes first" {
     try std.testing.expect(c.peek("b") == null);
     const a = c.peek("a").?;
     a.release();
-    try std.testing.expectEqual(cast(u64, 20), c.size());
+    try std.testing.expectEqual(2 * one, c.size());
 }
 
 /// Adds `n` objects of `len` bytes, keyed PREFIX0, PREFIX1 and so on.
@@ -281,7 +372,7 @@ test "split by size, small objects keep their part however many large ones come"
     const large_len = 20_000;
     for ([_]bool{ true, false }) |split| {
         // Control: in one list, the large ones push the small ones out.
-        var c: MemCache = if (split) .initSplit(std.testing.allocator, std.testing.io, 200_000, 10_000, 20) else .init(std.testing.allocator, std.testing.io, 200_000);
+        var c: MemCache = if (split) .initSplit(std.testing.allocator, std.testing.io, 400_000, 10_000, 20) else .init(std.testing.allocator, std.testing.io, 400_000);
         defer c.deinit();
         try testAdd(&c, "s", 30, small_len);
         try testAdd(&c, "l", 50, large_len);
@@ -289,12 +380,10 @@ test "split by size, small objects keep their part however many large ones come"
         const large = testHeld(&c, "l", 50);
         if (split) {
             try std.testing.expectEqual(30, small);
-            // 160 kB for the large ones.
-            const one = try testObj(large_len);
-            defer one.release();
-            try std.testing.expectEqual(160_000 / one.size, large);
+            // 320 kB for the large ones.
+            try std.testing.expectEqual(320_000 / try testCost(3, large_len), large);
             const s = c.smallStats().?;
-            try std.testing.expectEqual(40_000, s.max_bytes);
+            try std.testing.expectEqual(80_000, s.max_bytes);
             try std.testing.expectEqual(30, s.objects);
             try std.testing.expect(s.bytes <= s.max_bytes);
             try std.testing.expectEqual(30 + large, c.count());
@@ -302,7 +391,7 @@ test "split by size, small objects keep their part however many large ones come"
             try std.testing.expectEqual(0, small);
             try std.testing.expect(c.smallStats() == null);
         }
-        try std.testing.expect(c.size() <= 200_000);
+        try std.testing.expect(c.size() <= 400_000);
         // Small ones push out small ones only.
         try testAdd(&c, "t", 60, small_len);
         if (split) {
@@ -379,7 +468,7 @@ test "split by size, an object larger than its part is not kept, nor the key's o
 }
 
 test "an object outlives its eviction while held" {
-    var c: MemCache = .init(std.testing.allocator, std.testing.io, 10);
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, try testCost(1, 10));
     defer c.deinit();
     const o = try testObj(10);
     try c.add("a", o);
@@ -394,20 +483,21 @@ test "an object outlives its eviction while held" {
 }
 
 test "an object larger than the cache is not kept, and drops the key's older one" {
-    var c: MemCache = .init(std.testing.allocator, std.testing.io, 25);
+    const limit = try testCost(1, 10) * 5 / 2;
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, limit);
     defer c.deinit();
     const small = try testObj(10);
     defer small.release();
     try c.add("k", small);
     try c.add("other", small);
-    const big = try testObj(30);
+    const big = try testObj(@intCast(limit));
     defer big.release();
     try c.add("k", big);
     try std.testing.expect(c.peek("k") == null);
     // Nothing else was pushed out for it.
     const other = c.peek("other").?;
     other.release();
-    try std.testing.expectEqual(cast(u64, 10), c.size());
+    try std.testing.expectEqual(MemCache.cost("other".len, small.size), c.size());
 }
 
 test "a full cache's evictions do not slow its misses" {
@@ -419,7 +509,7 @@ test "a full cache's evictions do not slow its misses" {
     const live = 5000;
     const o = try testObj(16);
     defer o.release();
-    var c: MemCache = .init(std.testing.allocator, std.testing.io, live * o.size);
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, live * MemCache.cost("GET:http://h/0000000".len, o.size));
     defer c.deinit();
     var key: [32]u8 = undefined;
     var n: usize = 0;
@@ -427,7 +517,7 @@ test "a full cache's evictions do not slow its misses" {
         fn run(cache: *MemCache, obj: *CacheObj, k: *[32]u8, next: *usize, steps: usize) !u64 {
             const t0 = Io.Clock.awake.now(cache.io);
             for (0..steps) |_| {
-                const name = std.fmt.bufPrint(k, "GET:http://h/{d}", .{next.*}) catch unreachable;
+                const name = std.fmt.bufPrint(k, "GET:http://h/{d:0>7}", .{next.*}) catch unreachable;
                 next.* += 1;
                 if (cache.get(name)) |hit| hit.release();
                 try cache.add(name, obj);

@@ -253,7 +253,7 @@ pub const NamedCache = struct {
                 // written again, with the new fields (docs/index-size.md,
                 // step 7C).
                 d.freshen(key, obj);
-            } else if (!obj.storable or !obj.complete() or !c.mem.fits(obj.size) or obj.on_disk != null) {
+            } else if (!obj.storable or !obj.complete() or !c.mem.holds(key, obj.size) or obj.on_disk != null) {
                 // Not written: what the disk has for the key is out of date.
                 tombstone = d.drop(key);
             } else if (freshened) d.freshen(key, obj) else d.keep(key, obj);
@@ -2369,7 +2369,7 @@ const Request = struct {
         const storable = !r.no_store and rfc.canStore("GET", old.req_fields, null, old.code, fields, cc);
         const obj = try CacheObj.create(r.h.gpa, .{
             .body = old.body,
-            .req_fields = old.req_fields,
+            .req_fields = try rfc.freshenedRequestFields(r.arena, old.req_fields, old.resp_fields, r.fields, fields),
             .resp_fields = fields,
             .code = old.code,
             .origin_code = 304,

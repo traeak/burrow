@@ -1538,18 +1538,7 @@ pub const DiskTier = struct {
             t.writeManifest(job.stream.?, Store.block_meta);
             return null;
         }
-        var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
-        defer arena_state.deinit();
         const obj = job.obj.?;
-        const req = diskRequestFields(arena_state.allocator(), obj.req_fields, obj.resp_fields) catch {
-            _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-            if (job.stream) |s| {
-                t.mutex.lockUncancelable(t.io);
-                defer t.mutex.unlock(t.io);
-                s.endLocked();
-            }
-            return null;
-        };
         const meta: disk.Meta = .{
             .code = obj.code,
             .origin_code = obj.origin_code,
@@ -1557,7 +1546,7 @@ pub const DiskTier = struct {
             .request_time = obj.request_time,
             .response_time = obj.response_time,
             .proxy = obj.proxy,
-            .req_fields = req,
+            .req_fields = obj.req_fields,
             .resp_fields = obj.resp_fields,
         };
         if (job.kind == .manifest or job.kind == .remanifest) {
@@ -1700,32 +1689,6 @@ pub const DiskTier = struct {
     }
 };
 
-/// The request fields written with an object: only those its Vary names
-/// (all a later request is matched on), and Authorization's presence
-/// (it decides whether the response may be stored, RFC 9111 §3.5), with
-/// its value only if Vary names it. Cookies and credentials stay off disk.
-pub fn diskRequestFields(arena: std.mem.Allocator, req: []const Field, resp: []const Field) ![]const Field {
-    var out: std.ArrayList(Field) = .empty;
-    var auth_named = false;
-    for (req) |f| {
-        if (varyNames(resp, f.name)) {
-            if (std.ascii.eqlIgnoreCase(f.name, "Authorization")) auth_named = true;
-            try out.append(arena, f);
-        }
-    }
-    if (!auth_named and http.has(req, "Authorization")) try out.append(arena, .{ .name = "Authorization", .value = "" });
-    return out.items;
-}
-
-fn varyNames(resp: []const Field, name: []const u8) bool {
-    var vary = http.values(resp, "Vary");
-    while (vary.next()) |v| {
-        var names = std.mem.tokenizeAny(u8, v, ", \t");
-        while (names.next()) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
-    }
-    return false;
-}
-
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -1781,7 +1744,7 @@ test "pending jobs: a deep queue drained, then steady writes, keep lookups short
     try std.testing.expect(later <= 4 * first);
 }
 
-test "request fields on disk: only what Vary names, and Authorization's presence" {
+test "request fields kept: only what Vary names, and Authorization's presence" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const req = [_]Field{
@@ -1791,7 +1754,7 @@ test "request fields on disk: only what Vary names, and Authorization's presence
         .{ .name = "User-Agent", .value = "x" },
     };
     const resp = [_]Field{ .{ .name = "Vary", .value = "accept-encoding" }, .{ .name = "Cache-Control", .value = "public" } };
-    const kept = try diskRequestFields(a.allocator(), &req, &resp);
+    const kept = try rfc.keptRequestFields(a.allocator(), &req, &resp);
     try testing.expectEqual(2, kept.len);
     try testing.expectEqualStrings("gzip", kept[0].value);
     try testing.expectEqualStrings("", kept[1].value);
@@ -1803,6 +1766,26 @@ test "request fields on disk: only what Vary names, and Authorization's presence
     const pcc = try rfc.parseCacheControl(a.allocator(), &private);
     try testing.expectEqual(rfc.canStore("GET", &req, null, 200, &private, pcc), rfc.canStore("GET", kept, null, 200, &private, pcc));
     for (kept) |f| try testing.expect(std.mem.indexOf(u8, f.value, "secret") == null);
+}
+
+test "request fields of a response whose 304 varies by more" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const was = [_]Field{.{ .name = "Vary", .value = "Accept-Encoding" }};
+    const now = [_]Field{.{ .name = "Vary", .value = "Accept-Encoding, X-Lang, Authorization" }};
+    const first = [_]Field{ .{ .name = "Accept-Encoding", .value = "gzip" }, .{ .name = "X-Lang", .value = "en" }, .{ .name = "Authorization", .value = "a" } };
+    const later = [_]Field{ .{ .name = "Accept-Encoding", .value = "gzip" }, .{ .name = "X-Lang", .value = "en" }, .{ .name = "Authorization", .value = "b" } };
+    const kept = try rfc.keptRequestFields(a.allocator(), &first, &was);
+    const got = try rfc.freshenedRequestFields(a.allocator(), kept, &was, &later, &now);
+    try testing.expect(rfc.varyMatches(&later, got, &now));
+    try testing.expect(!rfc.varyMatches(&first, got, &now));
+    // Not for a request without them: what the kept ones alone say.
+    try testing.expect(!rfc.varyMatches(later[0..1], got, &now));
+    try testing.expect(rfc.varyMatches(later[0..1], kept[0..1], &now));
+    // Vary as it was: the first request's stay.
+    const same = try rfc.freshenedRequestFields(a.allocator(), kept, &was, &later, &was);
+    try testing.expect(rfc.varyMatches(&first, same, &was));
+    try testing.expect(http.has(same, "Authorization"));
 }
 
 fn testObj(body: []const u8, code: u16) !*CacheObj {

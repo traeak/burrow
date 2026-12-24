@@ -628,6 +628,50 @@ pub fn varyMatches(req: []const Field, stored_req: []const Field, stored_resp: [
     return true;
 }
 
+/// The request fields kept with a stored response: only those its Vary
+/// names (all a later request is matched on), and Authorization's presence
+/// (it decides whether the response may be stored, §3.5), with its value
+/// only if Vary names it. A client's cookies and credentials are kept
+/// neither in memory nor on disk, and take no room there.
+pub fn keptRequestFields(arena: std.mem.Allocator, req: []const Field, resp: []const Field) ![]const Field {
+    const auth = http.has(req, "Authorization") and !varies(resp, "Authorization");
+    var n: usize = @intFromBool(auth);
+    for (req) |f| n += @intFromBool(varies(resp, f.name));
+    const out = try arena.alloc(Field, n);
+    var i: usize = 0;
+    for (req) |f| if (varies(resp, f.name)) {
+        out[i] = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
+        i += 1;
+    };
+    if (auth) out[i] = .{ .name = "Authorization", .value = "" };
+    return out;
+}
+
+/// The request fields of a stored response a 304 freshened, whose Vary may
+/// name more than it did (`was`, now `resp`): what the first request had in
+/// the new ones was not kept. The 304 says the stored response is the one
+/// for the request it answers, `req` (§4.3.4), so `req`'s are taken.
+pub fn freshenedRequestFields(arena: std.mem.Allocator, kept: []const Field, was: []const Field, req: []const Field, resp: []const Field) ![]const Field {
+    var out: std.ArrayList(Field) = .empty;
+    for (kept) |f| {
+        if (varies(was, f.name) or !varies(resp, f.name)) try out.append(arena, f);
+    }
+    for (req) |f| {
+        if (varies(resp, f.name) and !varies(was, f.name)) try out.append(arena, f);
+    }
+    return out.items;
+}
+
+/// Whether a response's Vary names the field `name`.
+fn varies(resp: []const Field, name: []const u8) bool {
+    var vary = http.values(resp, "Vary");
+    while (vary.next()) |v| {
+        var names = std.mem.tokenizeAny(u8, v, ", \t");
+        while (names.next()) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+    }
+    return false;
+}
+
 /// The field names a response's Vary lists, in lower case, joined by
 /// commas: what tells its variants apart (`varyKey`). Null for none, and
 /// for `Vary: *`, which no request matches.

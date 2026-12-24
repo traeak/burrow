@@ -77,7 +77,13 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   used, since a parent may answer by the body and the cache's key does not
   have it. A body of no bytes is none. The stats count them as
   `not_cached`. A HEAD goes to the parent as a GET, as on a miss.
-- **Memory accounting** counts response fields as well as bodies.
+- **Memory accounting** counts all a cached object holds against the
+  cache's limit: its body, its fields, its key and burrow's own records of
+  it. The last come to about 1.5 KB an object: little beside a body of
+  25 KB, more than half of what one of 1 KB takes. Of the request's
+  fields only those `Vary` names are kept, so cookies and credentials
+  stay out of memory, as they do off disk, unless it names them.
+  Responses on their way and connections' buffers are not in the limit.
 - **Retries (RFC 9110 §9.2.2):** each retry goes to the next *distinct*
   parent on the ring. POST, PATCH and unknown methods are tried again
   only when the connection could not be made (nothing was sent), and never
@@ -313,7 +319,7 @@ nor they large ones. Where most requests are for small objects but most
 bytes for large ones, one list lets a single large object push out
 dozens of small ones: the split keeps more requests in memory, at the
 cost of fewer large objects there. An object's size here is what it is
-counted as: its body and response fields. It is kept in the part of its
+counted as (all it holds, about 1.5 KB more than its body). It is kept in the part of its
 size, moving if it is kept again at another, and only if that part holds
 it (`max_object_bytes` applies too). The stats report the small part's
 bytes, objects and limit (`small`, null when not split). Both keys take a
