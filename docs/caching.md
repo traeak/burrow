@@ -263,6 +263,11 @@ is. The stats endpoint's `waiting` says how many wait. For such a rule:
   on to the parent, all at once. With it they all get that error. It is
   not stored: the next request asks the parent again.
 
+When burrow gets no answer from a parent, all who waited get its 502 or
+504, on any rule. A parent's own 502 or 504 is shared too, as it is what a
+tier above says when it got none; but not a `no-store` one, unless the
+rule shares errors.
+
 RFC 9111 §4 lets waiting requests share only a response that may be
 stored, so `share_errors` departs from it: set it only where an error
 does not depend on who asks (by Cookie, say). An error marked

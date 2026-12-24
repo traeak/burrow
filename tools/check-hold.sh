@@ -4,7 +4,10 @@
 # middle burrow, and that asks the parent, which answers only once every
 # client is waiting. The parent counts what it is asked: 1 where the
 # answer is shared. Errors that may not be stored are shared only by a
-# rule with share_errors; the rule without it is the control.
+# rule with share_errors; the rule without it is the control. A parent's
+# 502 or 504 is shared by any rule, unless it is for one client or not to
+# be stored; the control is a burrow that shares them all
+# (BURROW_TEST_SHARE_ALL_502).
 #
 # usage: tools/check-hold.sh   (after "zig build"; needs python3.
 # BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -16,6 +19,7 @@ tmp=$(mktemp -d)
 eport=18995 # the edge
 mport=18996 # the middle tier
 oport=18997 # the parent
+cport=18998 # the control
 pids=
 cleanup() {
   for p in $pids; do kill "$p" 2>/dev/null || true; done
@@ -47,10 +51,13 @@ EOF
 }
 config middle $mport "http://127.0.0.1:$mport" "http://127.0.0.1:$oport" 30000 2000
 config edge $eport "http://live.test" "http://127.0.0.1:$mport" 40000 8000
+export BURROW_TEST_SHARE_ALL_502=1
+config control $cport "http://live.test" "http://127.0.0.1:$oport" 40000 8000
+unset BURROW_TEST_SHARE_ALL_502
 
 cat > "$tmp/hold.py" <<'PY'
 import collections, http.server, json, socket, sys, threading, time, urllib.request
-eport, mport, oport = map(int, sys.argv[1:4])
+eport, mport, oport, cport = map(int, sys.argv[1:5])
 N = 100
 no_store = {"Cache-Control": "no-store"}
 answers = {  # the path's last part: status, body length, fields
@@ -64,6 +71,13 @@ answers = {  # the path's last part: status, body length, fields
     "private": (404, 9, {"Cache-Control": "private"}),
     "cookie": (404, 9, {"Cache-Control": "no-store", "Set-Cookie": "id=1"}),
     "vary": (404, 9, {"Cache-Control": "no-store", "Vary": "X-Client"}),
+    "502": (502, 9, {}),
+    "504": (504, 9, {}),
+    "private502": (502, 9, {"Cache-Control": "private"}),
+    "private504": (504, 9, {"Cache-Control": "private"}),
+    "nostore502": (502, 9, no_store),
+    "cookie502": (502, 9, {"Set-Cookie": "id=1"}),
+    "auth502": (502, 9, {}),
     "auth": (404, 9, no_store),
     "auth-first": (404, 9, no_store),
     "auth-later": (404, 9, no_store),
@@ -168,12 +182,26 @@ expect("share_errors: nor is the error of one with Authorization", (2 <= n, earl
 expect("share_errors: nor do others' errors go to those with it", ask("/shared/auth-later", auth, first=[]), (N, 0, {(404, 9): N}))
 expect("share_errors: an error that varies goes to its own only",
        ask("/shared/vary", lambda i: [("X-Client", str(i))]), (N, 0, {(404, 9): N}))
+for code in 502, 504:
+    expect("a parent's plain %d: asked once, sent to all" % code, ask("/plain/%d" % code), (1, 0, {(code, 9): N}))
+own = [("private502", 502), ("private504", 504), ("nostore502", 502), ("cookie502", 502)]
+for kind, code in own:
+    expect("a parent's %s goes to its own client only" % kind, ask("/plain/" + kind), (N, 0, {(code, 9): N}))
+expect("nor is a 502 shared with, or by, those with Authorization", ask("/plain/auth502", auth), (N, 0, {(502, 9): N}))
+expect("share_errors: a no-store 502, asked once", ask("/shared/nostore502"), (1, 0, {(502, 9): N}))
+expect("share_errors: a private 502 is not shared", ask("/shared/private502"), (N, 0, {(502, 9): N}))
+edge, eport = eport, cport
+until(lambda: stats(eport), "the control to start")
+for kind, code in own:
+    asked.clear()
+    expect("control: with all shared, one client's %s goes to all" % kind, ask("/plain/" + kind), (1, 0, {(code, 9): N}))
+eport = edge
 expect("nothing is left waiting", (stats(eport)["waiting"], stats(mport)["waiting"]), (0, 0))
 if problems: sys.exit("check-hold: %d problem(s)" % problems)
 print("check-hold: all passed")
 PY
 status=0
-python3 "$tmp/hold.py" $eport $mport $oport || status=$?
+python3 "$tmp/hold.py" $eport $mport $oport $cport || status=$?
 if [ "$status" -ne 0 ]; then
   echo "edge:" && tail -5 "$tmp/edge.out"
   echo "middle:" && tail -5 "$tmp/middle.out"

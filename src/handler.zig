@@ -86,6 +86,9 @@ pub var test_body_first: bool = false;
 /// A GET or HEAD with a body is cached as one without
 /// (BURROW_TEST_CACHE_WITH_BODY): another control of that check.
 pub var test_cache_with_body: bool = false;
+/// A parent's 502 or 504 goes to all who wait, whatever it says
+/// (BURROW_TEST_SHARE_ALL_502): a control of tools/check-hold.sh.
+pub var test_share_all_502: bool = false;
 /// Request heads are not checked (BURROW_TEST_LAX_HEAD): the control of
 /// tools/check-targets.sh.
 pub var test_lax_head: bool = false;
@@ -127,7 +130,8 @@ pub const code_connect_failure: u16 = 502;
 /// The status sent when no parent answered in time.
 pub const code_gateway_timeout: u16 = 504;
 
-/// A status burrow made up because no parent answered.
+/// A status burrow makes up when no parent answers; a parent, burrow
+/// itself or another proxy, may send it too.
 fn noParent(code: u16) bool {
     return code == code_connect_failure or code == code_gateway_timeout;
 }
@@ -1466,13 +1470,14 @@ const Request = struct {
 
         /// Whether a request collapsed onto another's fetch may use its
         /// result (RFC 9111 §4): only a storable response, a failure to
-        /// reach the parent, or an error the rule shares (not with a
-        /// request of one client's own), and only for the same Vary field
-        /// values; one still arriving only while it can all be read
+        /// reach the parent, or an error that is shared (`sharesError`; not
+        /// with a request of one client's own), and only for the same Vary
+        /// field values; one still arriving only while it can all be read
         /// (`Fill.joinable`).
         fn canUse(f: *Fetch, obj: *CacheObj) bool {
             const shared_error = obj.shared_error and !http.has(f.r.fields, "Authorization");
-            if (!obj.storable and !noParent(obj.origin_code) and !shared_error) return false;
+            const no_parent = obj.no_answer or (test_share_all_502 and noParent(obj.origin_code));
+            if (!obj.storable and !no_parent and !shared_error) return false;
             if (obj.fill) |fl| if (!fl.joinable()) return false;
             return rfc.varyMatches(f.r.fields, obj.req_fields, obj.resp_fields);
         }
@@ -1558,11 +1563,11 @@ const Request = struct {
         const fields = try storedFields(r.arena, got.fields);
         const cc = try rfc.responseCacheControl(r.arena, fields);
         const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, cc);
-        // Collapsed requests can use only what may be stored, a parent's
-        // failure, or an error the rule shares (`Fetch.canUse`).
+        // Collapsed requests can use only what may be stored, or an error
+        // that is shared (`Fetch.canUse`).
         if (storable) {
             r.h.getter.unshared.forget(key);
-        } else if (!noParent(got.status) and !try r.sharesError(got.status, fields)) {
+        } else if (!try r.sharesError(got.status, fields) and !(test_share_all_502 and noParent(got.status))) {
             if (lease) |l| l.release();
             // Nor is the next one waited for, if it was the response's own
             // doing: a wait for nothing.
@@ -1618,11 +1623,15 @@ const Request = struct {
         return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
     }
 
-    /// Whether the requests waiting for this one's fetch get its error,
-    /// though it may not be stored (the rule's `share_errors`).
+    /// Whether the requests waiting for this one's fetch get the parent's
+    /// error, though it may not be stored: where the rule says so
+    /// (`share_errors`); and a 502 or 504, as a tier above gives when it
+    /// got no answer, unless it is `no-store`. Never one for one client.
     fn sharesError(r: *Request, code: u16, fields: []const Field) !bool {
         const rule = r.rule orelse return false;
-        return rule.share_errors and rfc.mayShareError(r.fields, code, fields, try rfc.responseCacheControl(r.arena, fields));
+        const cc = try rfc.responseCacheControl(r.arena, fields);
+        if (!rfc.mayShareError(r.fields, code, fields, cc)) return false;
+        return rule.share_errors or (noParent(code) and !r.no_store and !cc.has("no-store"));
     }
 
     /// Bodies up to this size are read whole before anything is sent.
@@ -2340,6 +2349,7 @@ const Request = struct {
             .request_time = got.req_time,
             .response_time = got.resp_time,
             .storable = storable,
+            .no_answer = got.failed and noParent(got.origin_status orelse got.status),
             .shared_error = !storable and !got.failed and !got.generated and try r.sharesError(got.status, fields),
         });
         errdefer obj.release();

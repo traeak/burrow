@@ -47,6 +47,8 @@ pub const CacheObj = struct {
     /// An error that may not be stored, but answers the requests already
     /// waiting for its fetch (`rfc.mayShareError`).
     shared_error: bool,
+    /// burrow made it, as no parent answered: for all who waited.
+    no_answer: bool,
     /// Bytes counted against the cache: the body and the response fields.
     size: u64,
     hit_count: std.atomic.Value(u64) = .init(1),
@@ -375,6 +377,7 @@ pub const CacheObj = struct {
         response_time: i64,
         storable: bool = false,
         shared_error: bool = false,
+        no_answer: bool = false,
         /// Copied with its fragments' list.
         on_disk: ?*const OnDisk = null,
         /// Copied with its key.
@@ -404,6 +407,7 @@ pub const CacheObj = struct {
             .response_time = in.response_time,
             .storable = in.storable,
             .shared_error = in.shared_error,
+            .no_answer = in.no_answer,
             .size = in.body.len + fieldBytes(resp),
             .on_disk = if (in.on_disk) |od| try od.dupe(a) else null,
             .sliced = if (in.sliced) |sl| try sl.dupe(a) else null,
