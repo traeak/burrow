@@ -248,6 +248,46 @@ a rule, the rule's winning. A retry moves on to another parent, so they
 belong to the rule, not to a parent: one set in a `to` is refused when
 the rules load.
 
+### Parents that are down
+
+A dead parent costs every request sent to it a failed attempt, and one that
+no longer answers at all costs it the whole timeout. burrow can remember
+such a parent (burrow.zon; a reload takes both up):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `parent_down_failures` | 0 (off) | Failures in a row that mark a parent down. 3 is a good start. |
+| `parent_down_ms` | 10000 | How long it is then left alone, before one request tries it. |
+
+- **What counts.** No connection (refused, timed out, or its TLS handshake
+  failed), no answer in time, or a connection lost before the answer. Any
+  answer starts the count again, whatever its status: `retry_codes` are for
+  those. A failed request that was sent before the parent's latest answer
+  does not count, so slow URLs do not mark down a parent that answers others.
+- **While it is down** its requests go to the parents they would have gone to
+  after a failed attempt, by the same `parent_selection`, and that does not
+  use up `retry_num`. The other parents' URLs stay where they are.
+- **When its time is up** one request tries it. If it answers, it has its
+  share again at once. If not, it stays down as long again, and that request
+  goes on to another parent if the rule has one, even with `retry_num = 0`. The client only waits
+  longer. A request that must not be sent twice, such as a POST, tries it only
+  when no other has for another `parent_down_ms`, and gets the error if the
+  parent took it and did not answer.
+- **It is never ruled out.** Parents that are down are asked last. With every
+  one of a rule's down, they are asked as if none were.
+- **A parent is a scheme, host and port**, and the proxy it is asked through.
+  Every rule that names it shares what is known, so a rule with a very short
+  timeout can mark it down for the others. A forward proxy's own 502 or 504 for
+  an `http://` parent is an answer like any other, so it marks nothing down.
+
+burrow says on stderr when a parent goes down and when it is up again, and the
+[stats](stats.md) have `down` and `marked_down` for each. A restart starts
+with all of them up.
+
+Finding out takes as long as the timeouts allow: with
+`parent_request_timeout_ms` at its default, 30 s for a host that is gone. A
+second or two is enough for most networks.
+
 Client timeouts, all in burrow.zon (0 for none):
 
 | Key | Default | Description |

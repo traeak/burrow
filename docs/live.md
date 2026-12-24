@@ -27,7 +27,11 @@ seconds between them.
   one, and the origin is asked again for those segments. A mid that still
   accepts connections but never answers is found out only after
   `timeout_ms`; the edge then asks the other, so a player may wait 20 s and
-  up to 15 s more.
+  up to 15 s more. With `parent_down_failures` set in the edge's file, only
+  the first few wait so long: the mid is then left alone for a while
+  ([Parents that are down](connections.md#parents-that-are-down)). The files
+  leave it off, since requests for segments that never come run out too, and
+  with no other traffic they count against a mid that is well.
 - **Every edge asks once.** Edges pick the mid by the path and query the
   player asked for, so all of them wait at the same mid for a segment, and
   the origin sees one request. Where players ask for one segment by several

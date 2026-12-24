@@ -16,6 +16,7 @@ const parent = @import("parent.zig");
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const stats = @import("stats.zig");
+const health = @import("health.zig");
 const tls = @import("tls.zig");
 const rules_host = @import("rules_host.zig");
 const plugin = @import("plugin.zig");
@@ -63,6 +64,8 @@ pub const Live = struct {
     http2: bool,
     http2_max_concurrent_streams: u32,
     parent_options: parent.Options,
+    /// When a parent is down (`health`).
+    parent_down: health.Limits,
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
     max_object_bytes: u64,
@@ -137,6 +140,10 @@ pub const Live = struct {
                 diag.set("config '{s}': {s}", .{ cfg_path, if (err == error.InvalidConfig) cdiag.message else @errorName(err) });
             return error.InvalidConfig;
         };
+        if (cfg.parent_down_failures != 0 and cfg.parent_down_ms == 0) {
+            diag.set("config '{s}': parent_down_ms must be above 0", .{cfg_path});
+            return error.InvalidConfig;
+        }
         if (cfg.share_window_bytes < 16 * 1024) {
             diag.set("config '{s}': share_window_bytes: at least 16384", .{cfg_path});
             return error.InvalidConfig;
@@ -285,6 +292,7 @@ pub const Live = struct {
                 .connect_timeout_ms = cfg.parent_request_timeout_ms,
                 .header_timeout_ms = cfg.parent_response_header_timeout_ms,
             },
+            .parent_down = .{ .failures = cfg.parent_down_failures, .ms = cfg.parent_down_ms },
             .stats_path = cfg.stats_path,
             .max_object_bytes = cfg.max_object_bytes,
             .request_body_memory_bytes = cfg.request_body_memory_bytes,
@@ -478,6 +486,8 @@ const reloadable = [_][]const u8{
     "http2_max_concurrent_streams",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",
+    "parent_down_failures",
+    "parent_down_ms",
     "client_idle_timeout_ms",
     "client_header_timeout_ms",
     "client_body_timeout_ms",
@@ -605,6 +615,23 @@ test "restart-only changes are named; reloadable ones are not" {
     }
     // Every reloadable key is a config key.
     inline for (reloadable) |n| try std.testing.expect(@hasField(config.Config, n));
+}
+
+test "a parent down for no time is refused" {
+    var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
+    defer counters.deinit();
+    const rules = ".{ .retry_num = 0, .retry_codes = .{}, .timeout_ms = 1, .parent_selection = .round_robin, .rules = .{} }";
+    for ([_][]const u8{ ".{ .parent_down_failures = 3, .parent_down_ms = 0 }", ".{ .parent_down_ms = 0 }" }, [_]bool{ false, true }) |cfg, ok| {
+        var diag: Live.Diagnostic = .{};
+        if (Live.loadFrom(std.testing.allocator, std.testing.io, .{ .cfg_path = "burrow.zon", .cfg_bytes = cfg, .remap_bytes = rules }, &.{""}, &counters, &diag)) |l| {
+            defer l.release();
+            try std.testing.expect(ok);
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidConfig, err);
+            try std.testing.expect(!ok);
+            try std.testing.expect(std.mem.indexOf(u8, diag.message, "parent_down_ms") != null);
+        }
+    }
 }
 
 test "a rule that slices needs a cache with a disk tier" {

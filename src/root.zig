@@ -24,6 +24,7 @@ pub const h2 = @import("h2/h2.zig");
 pub const server = @import("server.zig");
 pub const watchdog = @import("watchdog.zig");
 pub const udi = @import("udi.zig");
+pub const health = @import("health.zig");
 pub const stats = @import("stats.zig");
 pub const live = @import("live.zig");
 pub const signals = @import("signals.zig");

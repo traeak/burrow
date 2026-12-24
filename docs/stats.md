@@ -29,7 +29,8 @@ one:
   },
   "parents": [
     { "rule": "lab", "url": "http://127.0.0.1:18082", "attempts": 7,
-      "responses_5xx": 2, "errors": { "header_timeout": 1, ... } }
+      "responses_5xx": 2, "down": false, "marked_down": 0,
+      "errors": { "header_timeout": 1, ... } }
   ],
   "counters": [ { "name": "rules.denied", "value": 3 } ],
   "access_log": { "sent": 0, "dropped": 0, "connects": 0 },
@@ -75,7 +76,7 @@ one:
 ```
 
 Everything but `waiting` and what is there now (a cache's `bytes` and
-`objects`, the shield's `blocked_now` and `used`) counts since start; for rates, read twice and divide the
+`objects`, a parent's `down`, the shield's `blocked_now` and `used`) counts since start; for rates, read twice and divide the
 differences by the difference in `uptime_s`. The stats endpoint's own
 requests are not counted.
 
@@ -100,7 +101,10 @@ requests are not counted.
   failure.
 - **`parents`**: per rule and parent (its `url`, and the `proxy` it is
   asked through): attempts (retries included),
-  responses with a 5xx status (not errors: the parent answered), and
+  responses with a 5xx status (not errors: the parent answered), whether it
+  is marked down now and how often it was (`down`, `marked_down`: of its host
+  and port, so the same in every rule;
+  [Parents that are down](connections.md#parents-that-are-down)), and
   errors by kind.
 - **`counters`**: the counters rules files declare, by name
   ([docs/rules.md](rules.md#counters)).

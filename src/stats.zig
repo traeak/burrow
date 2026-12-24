@@ -6,6 +6,7 @@ const std = @import("std");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const remap = @import("remap.zig");
+const health = @import("health.zig");
 const log_socket = @import("access_log_socket.zig");
 
 const Counter = std.atomic.Value(u64);
@@ -54,6 +55,9 @@ pub const Parent = struct {
     /// Responses with a 5xx status.
     responses_5xx: Counter = .init(0),
     errors: [n_errors]Counter = @splat(.init(0)),
+    /// Whether it is down: one for all the rules' entries of the same
+    /// host and proxy.
+    health: *health.State,
 };
 
 /// The counters rules files declare (`burrow.counter("name")`), by name:
@@ -122,6 +126,8 @@ pub const Counters = struct {
     /// config reloads so they count since start. Never freed before `deinit`: a parent
     /// dropped by a reload costs its counters until exit.
     parent_map: std.StringHashMapUnmanaged(*Parent) = .empty,
+    /// By `health.name`, kept as long.
+    health_map: std.StringHashMapUnmanaged(*health.State) = .empty,
     parent_arena: std.heap.ArenaAllocator,
     mutex: Io.Mutex = .init,
 
@@ -147,16 +153,25 @@ pub const Counters = struct {
             ps.* = try arena.alloc(*Parent, r.to.len);
             for (r.to, ps.*) |to, *p| {
                 const key = try std.mem.concat(arena, u8, &.{ r.name, "\x00", r.from, "\x00", to.url, "\x00", if (to.proxy) |x| x.name else "" });
-                const gop = try c.parent_map.getOrPut(a, key);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = try a.dupe(u8, key);
-                    gop.value_ptr.* = try a.create(Parent);
-                    gop.value_ptr.*.* = .{};
-                }
-                p.* = gop.value_ptr.*;
+                p.* = c.parent_map.get(key) orelse new: {
+                    const made = try a.create(Parent);
+                    made.* = .{ .health = try c.healthOf(try health.name(arena, to.url, if (to.proxy) |x| x.name else "")) };
+                    try c.parent_map.put(a, try a.dupe(u8, key), made);
+                    break :new made;
+                };
             }
         }
         return out;
+    }
+
+    /// The state kept under `name`. Under the mutex.
+    fn healthOf(c: *Counters, name: []const u8) !*health.State {
+        if (c.health_map.get(name)) |s| return s;
+        const a = c.parent_arena.allocator();
+        const s = try a.create(health.State);
+        s.* = .{};
+        try c.health_map.put(a, try a.dupe(u8, name), s);
+        return s;
     }
 
     /// Counts a 206 or 416.
@@ -200,6 +215,8 @@ pub const Counters = struct {
                 .proxy = if (to.proxy) |x| x.name else "",
                 .attempts = p.attempts.load(.monotonic),
                 .responses_5xx = p.responses_5xx.load(.monotonic),
+                .down = p.health.isDown(),
+                .marked_down = p.health.marked.load(.monotonic),
                 .errors = errors,
             });
         };
@@ -265,6 +282,10 @@ pub const ParentReport = struct {
     proxy: []const u8,
     attempts: u64,
     responses_5xx: u64,
+    /// Marked down now, and how often it was (`parent_down_failures`):
+    /// the same for each rule that names its host.
+    down: bool,
+    marked_down: u64,
     errors: ErrorCounts,
 };
 
@@ -359,4 +380,27 @@ test "parent counters carry over a reload by rule name and URL" {
     const rep = try c.report(a.allocator(), io, new, p_new);
     try std.testing.expectEqualStrings("http://b", rep.parents[0].url);
     try std.testing.expectEqual(cast(u64, 3), rep.parents[0].attempts);
+}
+
+test "rules share what is known of a parent" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var c: Counters = .init(std.testing.allocator, io);
+    defer c.deinit();
+    const to: []const remap.To = &.{ .{ .url = "http://a/x", .timeout_ms = 1 }, .{ .url = "http://b", .timeout_ms = 1 } };
+    const to_2: []const remap.To = &.{.{ .url = "http://A:80", .timeout_ms = 1 }};
+    const rules: []const remap.Rule = &.{
+        .{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to, .retry_codes = &.{} },
+        .{ .name = "s", .from = "http://y", .from_read = "http://y", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_2, .retry_codes = &.{} },
+    };
+    const p = try c.parentsFor(a.allocator(), io, rules);
+    try std.testing.expectEqual(p[0][0].health, p[1][0].health);
+    try std.testing.expect(p[0][0] != p[1][0] and p[0][0].health != p[0][1].health);
+    try std.testing.expect(p[0][0].health.failed(.{ .failures = 1, .ms = 1000 }, 1, 1));
+    // Also after a reload.
+    const again = try c.parentsFor(a.allocator(), io, rules);
+    const rep = try c.report(a.allocator(), io, rules, again);
+    try std.testing.expect(rep.parents[0].down and !rep.parents[1].down and rep.parents[2].down);
+    try std.testing.expectEqual(cast(u64, 1), rep.parents[2].marked_down);
 }

@@ -117,6 +117,7 @@ const udi = @import("udi.zig");
 const tls_fingerprint = @import("tls_fingerprint.zig");
 const shield = @import("shield.zig");
 const stats = @import("stats.zig");
+const health = @import("health.zig");
 const Live = @import("live.zig").Live;
 const rules_host = @import("rules_host.zig");
 const plugin = @import("plugin.zig");
@@ -2225,9 +2226,13 @@ const Request = struct {
         const idempotent = rfc.idempotentMethod(r.method);
         var last: Got = r.failedGot();
         var failures: usize = 0;
-        const start = rule.firstParent();
-        while (failures <= rule.retry_num) : (failures += 1) {
-            const to = if (r.parent_key) |k| rule.parentByKey(k, failures, start) else rule.parent(path, query, failures, start);
+        // One more try where the first was of a parent that had been down:
+        // that it still is should cost the client nothing but time.
+        var extra: usize = 0;
+        var parents = r.parentsOf(rule, path, query, r.parent_key) catch return last;
+        while (failures <= rule.retry_num + extra) : (failures += 1) {
+            const chosen = parents.next(failures, idempotent) orelse break;
+            const to = &rule.to[chosen.index];
             const uri = r.mappedUri(rule, to.url, rule.query_string.remap) catch return last;
             var opts = g.parent_options;
             const ot = r.origin_timeouts;
@@ -2244,7 +2249,7 @@ const Request = struct {
             var send_ctx: SendRules = .{ .r = r, .uri = uri, .fields = fields };
             const before_send: parent.BeforeSend = .{ .ctx = &send_ctx, .edit = SendRules.edit };
             if (send_rules) opts.before_send = &before_send;
-            const counters = g.parents[ri][(@intFromPtr(to) - @intFromPtr(rule.to.ptr)) / @sizeOf(remap.To)];
+            const counters = g.parents[ri][chosen.index];
             _ = counters.attempts.fetchAdd(1, .monotonic);
             r.log_parent = to.url;
             r.log_attempts += 1;
@@ -2264,6 +2269,8 @@ const Request = struct {
                 }
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
+                parents.failed(chosen, err, asked);
+                if (chosen.trying and parents.others()) extra = 1;
                 // When every parent timed out, the client is told so.
                 if (last.failed) {
                     const timed_out = err == error.Timeout or err == error.ConnectTimeout or err == error.HeaderTimeout;
@@ -2276,6 +2283,7 @@ const Request = struct {
                 if (!idempotent and !unsent) break;
                 continue;
             };
+            parents.answered(chosen);
             r.log_parent_status = resp.status;
             r.log_parent_us = @intCast(asked.durationTo(Io.Clock.awake.now(h.io)).toMicroseconds());
             if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
@@ -2314,6 +2322,77 @@ const Request = struct {
             last.throttler = &g.throttlers[ri];
         }
         return last;
+    }
+
+    /// The parents of one request, in the order it is to ask them.
+    const Parents = struct {
+        r: *Request,
+        rule: *const remap.Rule,
+        counters: []const *stats.Parent,
+        path: []const u8,
+        query: []const u8,
+        /// Chosen by it instead, if set (`setParentKey`).
+        key: ?[]const u8,
+        start: usize,
+        /// Per parent, whether it was asked; empty where none is ever down.
+        asked: []bool,
+        tried: bool = false,
+
+        /// The next one, after `failures` that failed. `again`: the
+        /// request may be sent again if this one fails.
+        fn next(p: *Parents, failures: usize, again: bool) ?health.Choice {
+            const l = p.r.g.parent_down;
+            if (!l.on()) return .{ .index = p.at(failures) };
+            const trying: health.Trying = if (p.tried) .no else if (again) .yes else .patient;
+            const c = health.next(p.asked, l, p.nowMs(), trying, p) orelse return null;
+            if (c.trying) p.tried = true;
+            return c;
+        }
+
+        /// Whether there is one not asked yet.
+        fn others(p: *const Parents) bool {
+            return std.mem.indexOfScalar(bool, p.asked, false) != null;
+        }
+
+        pub fn at(p: *const Parents, rank: usize) usize {
+            const to = if (p.key) |k| p.rule.parentByKey(k, rank, p.start) else p.rule.parent(p.path, p.query, rank, p.start);
+            return (@intFromPtr(to) - @intFromPtr(p.rule.to.ptr)) / @sizeOf(remap.To);
+        }
+
+        pub fn state(p: *const Parents, i: usize) *health.State {
+            return p.counters[i].health;
+        }
+
+        fn nowMs(p: *const Parents) i64 {
+            return Io.Clock.awake.now(p.r.h.io).toMilliseconds();
+        }
+
+        /// A request sent to it at `asked` failed so.
+        fn failed(p: *const Parents, c: health.Choice, err: anyerror, asked: Io.Timestamp) void {
+            const l = p.r.g.parent_down;
+            if (!l.on() or !health.counts(err)) return;
+            if (p.state(c.index).failed(l, asked.toMilliseconds(), p.nowMs()))
+                std.debug.print("burrow: parent {s} is down: {d} failures in a row, the last {s}\n", .{ p.nameOf(c), l.failures, @errorName(err) });
+        }
+
+        /// Its response head came, whatever the status.
+        fn answered(p: *const Parents, c: health.Choice) void {
+            if (!p.r.g.parent_down.on()) return;
+            if (p.state(c.index).answered(p.nowMs()))
+                std.debug.print("burrow: parent {s} is up again\n", .{p.nameOf(c)});
+        }
+
+        /// For a message: without the path or any password.
+        fn nameOf(p: *const Parents, c: health.Choice) []const u8 {
+            const to = &p.rule.to[c.index];
+            return health.name(p.r.arena, to.url, if (to.proxy) |x| x.name else "") catch "";
+        }
+    };
+
+    fn parentsOf(r: *Request, rule: *const remap.Rule, path: []const u8, query: []const u8, key: ?[]const u8) !Parents {
+        const asked: []bool = if (r.g.parent_down.on()) try r.arena.alloc(bool, rule.to.len) else &.{};
+        @memset(asked, false);
+        return .{ .r = r, .rule = rule, .counters = r.g.parents[r.g.ruleIndex(rule)], .path = path, .query = query, .key = key, .start = rule.firstParent(), .asked = asked };
     }
 
     fn armWrite(r: *Request) void {
@@ -2701,17 +2780,23 @@ const Request = struct {
         const authority = url[(std.mem.indexOf(u8, url, "://") orelse return null) + 3 ..];
         const target = authority[std.mem.indexOfAny(u8, authority, "/?") orelse authority.len ..];
         const q = std.mem.indexOfScalar(u8, target, '?');
-        const to = rule.parent(target[0 .. q orelse target.len], if (q) |i| target[i + 1 ..] else "", 0, rule.firstParent());
+        var parents = r.parentsOf(rule, target[0 .. q orelse target.len], if (q) |i| target[i + 1 ..] else "", null) catch return null;
+        // Asked once, so not the one to try a parent that was down.
+        const chosen = parents.next(0, false) orelse return null;
+        const to = &rule.to[chosen.index];
         const uri = remap.join(r.arena, to.url, url[rule.from.len..]) catch return null;
         var opts = g.parent_options;
         opts.max_body = @intCast(@min(g.max_object_bytes, std.math.maxInt(usize)));
         opts.timeout_ms = to.timeout_ms;
         if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
         if (to.proxy) |*p| opts.proxy = p;
+        const sent = Io.Clock.awake.now(r.h.io);
         const resp = parent.request(r.h.pool, r.arena, "GET", uri, &.{}, null, opts) catch |err| {
+            parents.failed(chosen, err, sent);
             std.debug.print("burrow: setBodyFrom fetch of {s}: {s}\n", .{ uri, @errorName(err) });
             return null;
         };
+        parents.answered(chosen);
         if (resp.status != 200 or resp.body.len == 0) return null;
         return resp;
     }
