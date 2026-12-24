@@ -18,6 +18,16 @@ const target = @import("target.zig");
 /// request the next in turn (`round_robin`).
 pub const ParentSelection = enum { consistent_hash, round_robin, rendezvous };
 
+/// Where a request goes on after a parent of one group failed it.
+pub const RetryGroup = enum {
+    /// To the group's other parents; to the next group once it has asked
+    /// them all.
+    same,
+    /// To the next group each time, and after the last to what is left of
+    /// the first.
+    next,
+};
+
 /// What a Range request does when nothing is stored for it.
 pub const RangeMiss = enum {
     /// Fetch the whole representation (to store it, if it may be and
@@ -48,6 +58,101 @@ pub const To = struct {
     /// Time from having a connection to the whole response head; null:
     /// `parent_response_header_timeout_ms` from the config.
     header_timeout_ms: ?u32 = null,
+    /// Its group in the rule's `groups`.
+    group: u32 = 0,
+};
+
+/// Parents that stand in for each other, chosen among by one selection.
+pub const Group = struct {
+    /// A part of the rule's `to`, which starts there at `first`.
+    to: []const To,
+    first: usize = 0,
+    parent_selection: ParentSelection,
+    /// The query is hashed with the path (the rule's `query_string.remap`).
+    hash_query: bool = false,
+    /// How many of its parents `parent` gives, one after another: not one
+    /// of weight 0 on the ring.
+    reach: usize = 1,
+    /// For `.consistent_hash` parent selection.
+    ring: ?chash.Ring = null,
+    /// For `.rendezvous` parent selection.
+    hrw: ?rendezvous.Rendezvous = null,
+    /// Round robin's next turn, shared by every request of the rule.
+    rr_next: ?*std.atomic.Value(usize) = null,
+
+    /// Makes what its selection needs: a ring with `gpa`, the rest in
+    /// `arena`.
+    fn init(g: *Group, gpa: std.mem.Allocator, arena: std.mem.Allocator) !void {
+        switch (g.parent_selection) {
+            .round_robin => {
+                g.rr_next = try arena.create(std.atomic.Value(usize));
+                g.rr_next.?.* = .init(0);
+                g.reach = g.to.len;
+            },
+            .consistent_hash => {
+                const nodes = try arena.alloc(chash.Ring.Node, g.to.len);
+                for (g.to, nodes) |t, *n| n.* = .{ .name = t.url, .proxy_host = if (t.proxy_url) |p| proxyHost(p) else null, .weight = t.weight };
+                g.ring = try chash.Ring.init(gpa, nodes, chash.default_replicas);
+                g.reach = @max(1, g.ring.?.reach());
+            },
+            .rendezvous => {
+                const names = try arena.alloc([]const u8, g.to.len);
+                const weights = try arena.alloc(f64, g.to.len);
+                // Named by all that makes it another parent: its URL, and the
+                // proxy it is asked through. (The ring, as Go grove, names it by
+                // the proxy's host alone.)
+                for (g.to, names, weights) |t, *n, *w| {
+                    n.* = if (t.proxy_url) |p| try std.mem.concat(arena, u8, &.{ t.url, " via ", p }) else t.url;
+                    w.* = t.weight;
+                }
+                g.hrw = try rendezvous.Rendezvous.init(arena, names, weights);
+                g.reach = g.to.len;
+            },
+        }
+    }
+
+    /// Where a request's parents in it start: for round robin the next in turn,
+    /// else 0. Taken once per request that comes to it; `parent` counts from it.
+    pub fn firstParent(g: *const Group) usize {
+        if (g.parent_selection != .round_robin) return 0;
+        const next = g.rr_next orelse return 0;
+        return next.fetchAdd(1, .monotonic);
+    }
+
+    /// The parent to try after `failures` failed ones; `start` is
+    /// `firstParent`'s.
+    pub fn parent(g: *const Group, path: []const u8, query: []const u8, failures: usize, start: usize) *const To {
+        switch (g.parent_selection) {
+            .consistent_hash, .rendezvous => {
+                // Hashed on the decoded path (Go's `r.URL.Path`), and the
+                // raw query if it is passed on.
+                var buf: [4096]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                const name = blk: {
+                    percentDecode(&w, path) catch break :blk path;
+                    if (g.hash_query and query.len != 0) w.print("?{s}", .{query}) catch break :blk path;
+                    break :blk w.buffered();
+                };
+                return g.parentByKey(name, failures, start);
+            },
+            // Each request the next parent in turn, each retry the one
+            // after; weights are for the hashing ones.
+            .round_robin => return &g.to[(start +% failures) % g.to.len],
+        }
+    }
+
+    /// As `parent`, by `key` (a rules file's `setParentKey`), hashed as it
+    /// is: no decoding, and no query added.
+    pub fn parentByKey(g: *const Group, key: []const u8, failures: usize, start: usize) *const To {
+        switch (g.parent_selection) {
+            .consistent_hash => if (g.ring) |ring| {
+                if (ring.parent(key, failures)) |i| return &g.to[i];
+            },
+            .rendezvous => if (g.hrw) |h| return &g.to[h.pick(key, failures)],
+            .round_robin => return &g.to[(start +% failures) % g.to.len],
+        }
+        return &g.to[0];
+    }
 };
 
 /// A sliced object's block size unless a rule says (docs/slicing.md).
@@ -87,17 +192,14 @@ pub const Rule = struct {
     /// go out; rules files can change it per request.
     mark: u32 = 0,
     timeout_ms: u32,
-    parent_selection: ParentSelection,
+    /// Every parent, group by group.
     to: []const To,
+    /// Which of them are asked first, and which only then.
+    groups: []const Group = &.{},
+    retry_group: RetryGroup = .same,
     allow: []const Cidr = &.{},
     deny: []const Cidr = &.{},
     retry_codes: []const u16,
-    /// For `.consistent_hash` parent selection.
-    ring: ?chash.Ring = null,
-    /// For `.rendezvous` parent selection.
-    hrw: ?rendezvous.Rendezvous = null,
-    /// Round robin's next turn, shared by every request of the rule.
-    rr_next: ?*std.atomic.Value(usize) = null,
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
     range_miss: RangeMiss = .full,
@@ -138,47 +240,15 @@ pub const Rule = struct {
         return std.mem.concat(arena, u8, &.{ m, ":", try r.cacheUrl(arena, from_uri) });
     }
 
-    /// Where a request's parents start: for round robin the next in turn,
-    /// else 0. Taken once per request; `parent` counts from it.
-    pub fn firstParent(r: *const Rule) usize {
-        if (r.parent_selection != .round_robin) return 0;
-        const next = r.rr_next orelse return 0;
-        return next.fetchAdd(1, .monotonic);
-    }
-
-    /// The parent to try after `failures` failed ones; `start` is
-    /// `firstParent`'s.
-    pub fn parent(r: *const Rule, path: []const u8, query: []const u8, failures: usize, start: usize) *const To {
-        switch (r.parent_selection) {
-            .consistent_hash, .rendezvous => {
-                // Hashed on the decoded path (Go's `r.URL.Path`), and the
-                // raw query if it is passed on.
-                var buf: [4096]u8 = undefined;
-                var w: std.Io.Writer = .fixed(&buf);
-                const name = blk: {
-                    percentDecode(&w, path) catch break :blk path;
-                    if (r.query_string.remap and query.len != 0) w.print("?{s}", .{query}) catch break :blk path;
-                    break :blk w.buffered();
-                };
-                return r.parentByKey(name, failures, start);
-            },
-            // Each request the next parent in turn, each retry the one
-            // after; weights are for the hashing ones.
-            .round_robin => return &r.to[(start +% failures) % r.to.len],
-        }
-    }
-
-    /// As `parent`, by `key` (a rules file's `setParentKey`), hashed as it
-    /// is: no decoding, and no query added.
-    pub fn parentByKey(r: *const Rule, key: []const u8, failures: usize, start: usize) *const To {
-        switch (r.parent_selection) {
-            .consistent_hash => if (r.ring) |ring| {
-                if (ring.parent(key, failures)) |i| return &r.to[i];
-            },
-            .rendezvous => if (r.hrw) |h| return &r.to[h.pick(key, failures)],
-            .round_robin => return &r.to[(start +% failures) % r.to.len],
-        }
-        return &r.to[0];
+    /// The retries after which every group has been asked, with no parent
+    /// known to be down.
+    pub fn retriesForGroups(r: *const Rule) usize {
+        if (r.groups.len == 0) return 0;
+        const before = r.groups[0 .. r.groups.len - 1];
+        if (r.retry_group == .next) return before.len;
+        var n: usize = 0;
+        for (before) |g| n += g.reach;
+        return n;
     }
 
     /// The URI to request from `to`.
@@ -232,9 +302,13 @@ pub const Rules = struct {
     }
 
     pub fn deinit(rs: *Rules, gpa: std.mem.Allocator) void {
-        for (rs.rules) |*r| if (r.ring) |*ring| @constCast(ring).deinit(gpa);
+        for (rs.rules) |*r| freeRings(gpa, r);
     }
 };
+
+fn freeRings(gpa: std.mem.Allocator, r: *const Rule) void {
+    for (r.groups) |*g| if (g.ring) |*ring| @constCast(ring).deinit(gpa);
+}
 
 /// Whether `from` prefixes `uri`, its host and port whole: a `from` that
 /// ends with them (`http://a.test`) is no prefix of a longer name
@@ -348,6 +422,12 @@ const ToFile = struct {
     retry_codes: ?[]const u16 = null,
 };
 
+const GroupFile = struct {
+    to: []const ToFile = &.{},
+    /// Null: the rule's.
+    parent_selection: ?ParentSelection = null,
+};
+
 const RuleFile = struct {
     name: []const u8 = "",
     from: []const u8,
@@ -366,7 +446,10 @@ const RuleFile = struct {
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
+    /// Its parents: a list, or `groups` of them in the order they are asked.
     to: []const ToFile = &.{},
+    groups: []const GroupFile = &.{},
+    retry_group: ?RetryGroup = null,
     allow: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
     retry_codes: ?[]const u16 = null,
@@ -399,6 +482,7 @@ pub const RulesFile = struct {
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
+    retry_group: ?RetryGroup = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
     slice: ?bool = null,
@@ -450,9 +534,12 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
 
     const rules = try arena.alloc(Rule, j.rules.len);
     var built: usize = 0;
-    errdefer for (rules[0..built]) |*r| if (r.ring) |*ring| ring.deinit(gpa);
+    errdefer for (rules[0..built]) |*r| freeRings(gpa, r);
     for (j.rules, rules) |jr, *r| {
-        const ps = jr.parent_selection orelse j.parent_selection orelse
+        const rule_ps = jr.parent_selection orelse j.parent_selection;
+        const one_group = [_]GroupFile{.{ .to = jr.to }};
+        const file_groups: []const GroupFile = if (jr.groups.len != 0) jr.groups else &one_group;
+        for (file_groups) |fg| if (fg.parent_selection == null and rule_ps == null)
             return fail(diag, arena, "rule {s}: no parent_selection - must be set at the top level or in the rule", .{jr.name});
         const retry_codes = jr.retry_codes orelse j.retry_codes orelse
             return fail(diag, arena, "rule {s}: no retry_codes - must be set at the top level or in the rule", .{jr.name});
@@ -461,7 +548,15 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             error.OutOfMemory => return error.OutOfMemory,
             else => return fail(diag, arena, "rule {s}: from must be http:// or https://, a host, and a port and path if any: {s}", .{ jr.name, jr.from }),
         };
-        if (jr.to.len == 0) return fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name});
+        if (jr.groups.len != 0 and jr.to.len != 0) return fail(diag, arena, "rule {s}: both to and groups - its parents are in one of them", .{jr.name});
+        var parents: usize = 0;
+        for (file_groups, 0..) |fg, gi| {
+            if (fg.to.len == 0) return if (jr.groups.len == 0)
+                fail(diag, arena, "rule {s}: no to - must have at least one parent", .{jr.name})
+            else
+                fail(diag, arena, "rule {s}: group {d}: no to - must have at least one parent", .{ jr.name, gi });
+            parents += fg.to.len;
+        }
         const range_miss = jr.range_miss orelse j.range_miss orelse .full;
         const slice_bytes = jr.slice_bytes orelse j.slice_bytes orelse default_slice_bytes;
         if (slice_bytes < min_slice_bytes) return fail(diag, arena, "rule {s}: slice_bytes must be at least {d}", .{ jr.name, min_slice_bytes });
@@ -470,21 +565,31 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
         const retry_num = jr.retry_num orelse j.retry_num orelse
             return fail(diag, arena, "rule {s}: no retry_num - must be set at the top level or in the rule", .{jr.name});
 
-        const tos = try arena.alloc(To, jr.to.len);
-        for (jr.to, tos) |jt, *t| {
-            // A request's retries move from parent to parent, so a
-            // parent's own count or codes would have no clear meaning.
-            if (jt.retry_num != null or jt.retry_codes != null)
-                return fail(diag, arena, "to {s}: retry_num and retry_codes belong to the rule or the top level, not a to", .{jt.url});
-            const timeout = jt.timeout_ms orelse rule_timeout orelse
-                return fail(diag, arena, "to {s}: no timeout_ms - must be set at the top level, in the rule, or in the to", .{jt.url});
-            const proxy_url = nonEmpty(jt.proxy_url);
-            const proxy = if (proxy_url) |p| try parseProxy(arena, jt.url, p, diag) else null;
-            // Through a proxy, an http parent's requests go to the proxy,
-            // in HTTP/1.1; only an https parent's tunnel can carry HTTP/2.
-            if (jt.protocol == .http2 and proxy != null and !std.ascii.startsWithIgnoreCase(jt.url, "https://"))
-                return fail(diag, arena, "to {s}: protocol http2 through proxy_url needs an https parent", .{jt.url});
-            t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .protocol = jt.protocol, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout };
+        const tos = try arena.alloc(To, parents);
+        const groups = try arena.alloc(Group, file_groups.len);
+        var first: usize = 0;
+        for (file_groups, groups, 0..) |fg, *g, gi| {
+            const own = tos[first..][0..fg.to.len];
+            g.* = .{ .to = own, .first = first, .parent_selection = fg.parent_selection orelse rule_ps.?, .hash_query = jr.query_string.remap };
+            for (fg.to, own) |jt, *t| {
+                // A request's retries move from parent to parent, so a
+                // parent's own count or codes would have no clear meaning.
+                if (jt.retry_num != null or jt.retry_codes != null)
+                    return fail(diag, arena, "to {s}: retry_num and retry_codes belong to the rule or the top level, not a to", .{jt.url});
+                const timeout = jt.timeout_ms orelse rule_timeout orelse
+                    return fail(diag, arena, "to {s}: no timeout_ms - must be set at the top level, in the rule, or in the to", .{jt.url});
+                const proxy_url = nonEmpty(jt.proxy_url);
+                const proxy = if (proxy_url) |p| try parseProxy(arena, jt.url, p, diag) else null;
+                // Through a proxy, an http parent's requests go to the proxy,
+                // in HTTP/1.1; only an https parent's tunnel can carry HTTP/2.
+                if (jt.protocol == .http2 and proxy != null and !std.ascii.startsWithIgnoreCase(jt.url, "https://"))
+                    return fail(diag, arena, "to {s}: protocol http2 through proxy_url needs an https parent", .{jt.url});
+                t.* = .{ .url = jt.url, .weight = jt.weight orelse 1.0, .proxy_url = proxy_url, .proxy = proxy, .protocol = jt.protocol, .timeout_ms = timeout, .header_timeout_ms = jt.header_timeout_ms orelse rule_header_timeout, .group = cast(u32, gi) };
+                // One request asks each parent once, and it has one count.
+                for (tos[0..first]) |o| if (std.mem.eql(u8, o.url, t.url) and std.mem.eql(u8, if (o.proxy) |p| p.name else "", if (proxy) |p| p.name else ""))
+                    return fail(diag, arena, "to {s}: in two groups of rule {s}", .{ jt.url, jr.name });
+            }
+            first += own.len;
         }
 
         r.* = .{
@@ -506,8 +611,9 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .dscp = jr.dscp,
             .mark = jr.mark,
             .timeout_ms = rule_timeout orelse tos[0].timeout_ms,
-            .parent_selection = ps,
             .to = tos,
+            .groups = groups,
+            .retry_group = jr.retry_group orelse j.retry_group orelse .same,
             .allow = try cidrs(arena, jr.allow, diag),
             .deny = try cidrs(arena, jr.deny, diag),
             .retry_codes = retry_codes,
@@ -519,28 +625,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .rules_file = nonEmpty(jr.rules_file),
             .plugins = jr.plugins,
         };
-        if (ps == .round_robin) {
-            r.rr_next = try arena.create(std.atomic.Value(usize));
-            r.rr_next.?.* = .init(0);
-        }
-        if (ps == .consistent_hash) {
-            const nodes = try arena.alloc(chash.Ring.Node, tos.len);
-            for (tos, nodes) |t, *n| n.* = .{ .name = t.url, .proxy_host = if (t.proxy_url) |p| proxyHost(p) else null, .weight = t.weight };
-            r.ring = try chash.Ring.init(gpa, nodes, chash.default_replicas);
-        }
-        if (ps == .rendezvous) {
-            const names = try arena.alloc([]const u8, tos.len);
-            const weights = try arena.alloc(f64, tos.len);
-            // Named by all that makes it another parent: its URL, and the
-            // proxy it is asked through. (The ring, as Go grove, names it by
-            // the proxy's host alone.)
-            for (tos, names, weights) |t, *n, *w| {
-                n.* = if (t.proxy_url) |p| try std.mem.concat(arena, u8, &.{ t.url, " via ", p }) else t.url;
-                w.* = t.weight;
-            }
-            r.hrw = try rendezvous.Rendezvous.init(arena, names, weights);
-        }
         built += 1;
+        for (groups) |*g| try g.init(gpa, arena);
     }
     out.rules = rules;
     return out;
@@ -647,7 +733,7 @@ test "rules" {
     try testing.expectEqualStrings("GET:https://www.example.com/a/b?x=1", try r.cacheKey(ar, "GET", "http://localhost:8080/a/b?x=1"));
     try testing.expect(r.connection_close);
     try testing.expectEqual(cast(u32, 2), r.retry_num);
-    try testing.expectEqual(cast(usize, 1024 + 512), r.ring.?.points.len);
+    try testing.expectEqual(cast(usize, 1024 + 512), r.groups[0].ring.?.points.len);
     try testing.expectEqualSlices(u16, &.{ 500, 502 }, r.retry_codes);
     try testing.expect(r.allowed(try Ip.parse("::1")));
     try testing.expect(rs.statsAllowed(try Ip.parse("127.0.0.1")));
@@ -839,9 +925,13 @@ test "the example rules read the same in ZON and JSON" {
         \\            .range_miss = .forward,
         \\            .share_errors = true,
         \\            .concurrent_rule_requests = 500,
-        \\            .to = .{
-        \\                .{ .url = "http://10.0.1.5" },
-        \\                .{ .url = "http://10.0.1.6", .timeout_ms = 30000 },
+        \\            .retry_group = .same,
+        \\            .groups = .{
+        \\                .{ .to = .{
+        \\                    .{ .url = "http://10.0.1.5" },
+        \\                    .{ .url = "http://10.0.1.6", .timeout_ms = 30000 },
+        \\                } },
+        \\                .{ .parent_selection = .round_robin, .to = .{.{ .url = "http://10.8.1.5" }} },
         \\            },
         \\        },
         \\        .{
@@ -893,9 +983,13 @@ test "the example rules read the same in ZON and JSON" {
         \\      "range_miss": "forward",
         \\      "share_errors": true,
         \\      "concurrent_rule_requests": 500,
-        \\      "to": [
-        \\        { "url": "http://10.0.1.5" },
-        \\        { "url": "http://10.0.1.6", "timeout_ms": 30000 }
+        \\      "retry_group": "same",
+        \\      "groups": [
+        \\        { "to": [
+        \\          { "url": "http://10.0.1.5" },
+        \\          { "url": "http://10.0.1.6", "timeout_ms": 30000 }
+        \\        ] },
+        \\        { "parent_selection": "round_robin", "to": [{ "url": "http://10.8.1.5" }] }
         \\      ]
         \\    },
         \\    {
@@ -1015,10 +1109,10 @@ test "round robin takes each parent in turn, and a retry the next one" {
     defer rs.deinit(testing.allocator);
     const r = &rs.rules[0];
     for (0..7) |i| {
-        const start = r.firstParent();
+        const start = r.groups[0].firstParent();
         try testing.expectEqual(i, start);
         for (0..3) |f| {
-            try testing.expectEqual(&r.to[(i + f) % 3], r.parent("/x", "", f, start));
+            try testing.expectEqual(&r.to[(i + f) % 3], r.groups[0].parent("/x", "", f, start));
         }
     }
 }
@@ -1046,17 +1140,17 @@ test "a parent key picks one parent for every path that shares it; round robin i
         var buf: [32]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "/video/abc/seg-{d}.ts", .{i});
         // Each retry too: the key's next parent, the same for every path.
-        for (0..3) |f| try testing.expectEqual(r.parentByKey("video/abc", f, 0), r.parentByKey("video/abc", f, 7));
-        by_path[r.parent(path, "", 0, 0) - &r.to[0]] += 1;
+        for (0..3) |f| try testing.expectEqual(r.groups[0].parentByKey("video/abc", f, 0), r.groups[0].parentByKey("video/abc", f, 7));
+        by_path[r.groups[0].parent(path, "", 0, 0) - &r.to[0]] += 1;
     }
-    try testing.expect(r.parentByKey("video/abc", 0, 0) != r.parentByKey("video/abc", 1, 0));
+    try testing.expect(r.groups[0].parentByKey("video/abc", 0, 0) != r.groups[0].parentByKey("video/abc", 1, 0));
     // Control: by path, the same requests spread.
     var spread: usize = 0;
     for (by_path) |n| spread += @intFromBool(n != 0);
     try testing.expect(2 <= spread);
     // Round robin: the key changes nothing.
     const rr = &rs.rules[1];
-    for (0..3) |start| try testing.expectEqual(rr.parent("/x", "", 0, start), rr.parentByKey("video/abc", 0, start));
+    for (0..3) |start| try testing.expectEqual(rr.groups[0].parent("/x", "", 0, start), rr.groups[0].parentByKey("video/abc", 0, start));
 }
 
 test "rendezvous: from ZON or JSON alike, retries to other parents, not always the ring's choice" {
@@ -1079,20 +1173,20 @@ test "rendezvous: from ZON or JSON alike, retries to other parents, not always t
     const r = &zon.rules[0];
     const j = &json.rules[0];
     const ring = &zon.rules[1];
-    try testing.expectEqual(ParentSelection.rendezvous, r.parent_selection);
+    try testing.expectEqual(ParentSelection.rendezvous, r.groups[0].parent_selection);
     var counts: [3]usize = @splat(0);
     var differs: usize = 0;
     for (0..3000) |i| {
         var buf: [32]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "/obj/{d}", .{i});
-        const first = r.parent(path, "", 0, 0) - &r.to[0];
+        const first = r.groups[0].parent(path, "", 0, 0) - &r.to[0];
         counts[first] += 1;
-        try testing.expectEqual(first, j.parent(path, "", 0, 0) - &j.to[0]);
+        try testing.expectEqual(first, j.groups[0].parent(path, "", 0, 0) - &j.to[0]);
         // Each retry another parent.
-        const second = r.parent(path, "", 1, 0) - &r.to[0];
-        const third = r.parent(path, "", 2, 0) - &r.to[0];
+        const second = r.groups[0].parent(path, "", 1, 0) - &r.to[0];
+        const third = r.groups[0].parent(path, "", 2, 0) - &r.to[0];
         try testing.expect(first != second and first != third and second != third);
-        differs += @intFromBool(first != ring.parent(path, "", 0, 0) - &ring.to[0]);
+        differs += @intFromBool(first != ring.groups[0].parent(path, "", 0, 0) - &ring.to[0]);
     }
     // p1 weighs twice the others: about half.
     try testing.expect(1350 < counts[0] and counts[0] < 1650);
@@ -1115,10 +1209,102 @@ test "rendezvous: one URL through two proxies is two parents" {
     var counts: [2]usize = @splat(0);
     for (0..1000) |i| {
         var buf: [32]u8 = undefined;
-        counts[r.parent(try std.fmt.bufPrint(&buf, "/obj/{d}", .{i}), "", 0, 0) - &r.to[0]] += 1;
+        counts[r.groups[0].parent(try std.fmt.bufPrint(&buf, "/obj/{d}", .{i}), "", 0, 0) - &r.to[0]] += 1;
     }
     // Named by the URL alone, both would score alike, and the first win all.
     try testing.expect(400 < counts[0] and 400 < counts[1]);
+}
+
+test "groups: ZON and JSON alike, each with its own parents, selection and turns" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var zon = try parseAs(testing.allocator, a.allocator(), .zon,
+        \\.{ .retry_num = 3, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .consistent_hash, .retry_group = .next, .rules = .{
+        \\    .{ .name = "g", .from = "http://a", .retry_group = .same, .query_string = .{ .remap = true }, .groups = .{
+        \\        .{ .to = .{ .{ .url = "http://p0" }, .{ .url = "http://p1", .weight = 0.0 }, .{ .url = "http://p2" } } },
+        \\        .{ .parent_selection = .round_robin, .to = .{ .{ .url = "http://b0", .timeout_ms = 7 }, .{ .url = "http://b1" } } },
+        \\        .{ .parent_selection = .rendezvous, .to = .{.{ .url = "http://o" }} },
+        \\    } },
+        \\    .{ .from = "http://b", .to = .{ .{ .url = "http://p0" }, .{ .url = "http://p2" } } },
+        \\} }
+    , &diag);
+    defer zon.deinit(testing.allocator);
+    var json = try parseAs(testing.allocator, a.allocator(), .json,
+        \\{ "retry_num": 3, "timeout_ms": 1, "retry_codes": [], "parent_selection": "consistent_hash", "retry_group": "next", "rules": [
+        \\    { "name": "g", "from": "http://a", "retry_group": "same", "query_string": { "remap": true }, "groups": [
+        \\        { "to": [ { "url": "http://p0" }, { "url": "http://p1", "weight": 0.0 }, { "url": "http://p2" } ] },
+        \\        { "parent_selection": "round_robin", "to": [ { "url": "http://b0", "timeout_ms": 7 }, { "url": "http://b1" } ] },
+        \\        { "parent_selection": "rendezvous", "to": [{ "url": "http://o" }] }
+        \\    ] },
+        \\    { "from": "http://b", "to": [ { "url": "http://p0" }, { "url": "http://p2" } ] }
+        \\] }
+    , &diag);
+    defer json.deinit(testing.allocator);
+    for ([_]*const Rules{ &zon, &json }) |rs| {
+        const r = &rs.rules[0];
+        try testing.expectEqual(cast(usize, 6), r.to.len);
+        try testing.expectEqual(cast(usize, 3), r.groups.len);
+        for ([_]usize{ 0, 3, 5 }, [_]usize{ 2, 2, 1 }, [_]ParentSelection{ .consistent_hash, .round_robin, .rendezvous }, r.groups, 0..) |first, reach, ps, g, gi| {
+            try testing.expectEqual(first, g.first);
+            try testing.expectEqual(&r.to[first], &g.to[0]);
+            try testing.expectEqual(reach, g.reach);
+            try testing.expectEqual(ps, g.parent_selection);
+            for (g.to) |t| try testing.expectEqual(gi, t.group);
+        }
+        try testing.expectEqual(cast(u32, 7), r.to[3].timeout_ms);
+        try testing.expectEqual(RetryGroup.same, r.retry_group);
+        try testing.expectEqual(cast(usize, 4), r.retriesForGroups());
+        // The cache key has the first group's first parent.
+        try testing.expectEqualStrings("http://p0/x", try r.cacheUrl(a.allocator(), "http://a/x"));
+
+        // A list is one group, which picks as it would among groups.
+        const plain = &rs.rules[1];
+        try testing.expectEqual(RetryGroup.next, plain.retry_group);
+        try testing.expectEqual(cast(usize, 1), plain.groups.len);
+        try testing.expectEqual(cast(usize, 0), plain.retriesForGroups());
+        for ([_][]const u8{ "/1", "/2", "/3", "/4", "/5", "/6" }) |path|
+            try testing.expectEqualStrings(plain.groups[0].parent(path, "", 0, 0).url, r.groups[0].parent(path, "", 0, 0).url);
+
+        try testing.expectEqual(cast(usize, 0), r.groups[1].firstParent());
+        try testing.expectEqual(cast(usize, 1), r.groups[1].firstParent());
+    }
+    // With `.next`, one retry a group.
+    var next = zon.rules[0];
+    next.retry_group = .next;
+    try testing.expectEqual(cast(usize, 2), next.retriesForGroups());
+}
+
+test "groups: what is refused" {
+    const head = ".{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{}, .rules = .{ ";
+    const ok = ".{ .from = \"http://ok\", .parent_selection = .consistent_hash, .to = .{.{ .url = \"http://p\" }} }, .{ .name = \"g\", .from = \"http://a\", ";
+    for ([_][2][]const u8{
+        .{ ".parent_selection = .round_robin, .to = .{.{ .url = \"http://p\" }}, .groups = .{.{ .to = .{.{ .url = \"http://q\" }} }}", "both to and groups" },
+        .{ ".parent_selection = .round_robin, .groups = .{ .{ .to = .{.{ .url = \"http://p\" }} }, .{} }", "group 1: no to" },
+        .{ ".parent_selection = .round_robin", "rule g: no to" },
+        .{ ".parent_selection = .round_robin, .groups = .{ .{ .to = .{.{ .url = \"http://p\" }} }, .{ .to = .{.{ .url = \"http://p\" }} } }", "in two groups" },
+        .{ ".parent_selection = .round_robin, .groups = .{ .{ .to = .{.{ .url = \"http://p\", .proxy_url = \"http://u:w@x:1\" }} }, .{ .to = .{.{ .url = \"http://p\", .proxy_url = \"http://x:1\" }} } }", "in two groups" },
+        .{ ".groups = .{ .{ .parent_selection = .round_robin, .to = .{.{ .url = \"http://p\" }} }, .{ .to = .{.{ .url = \"http://q\" }} } }", "no parent_selection" },
+        .{ ".parent_selection = .round_robin, .groups = .{.{ .to = .{.{ .url = \"http://p\", .retry_num = 1 }} }}", "belong to the rule" },
+    }) |c| {
+        var a: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer a.deinit();
+        var diag: Diagnostic = .{};
+        const src = try std.mem.concat(a.allocator(), u8, &.{ head, ok, c[0], " } } }" });
+        try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(), src, &diag));
+        if (std.mem.indexOf(u8, diag.message, c[1]) == null) {
+            std.debug.print("want {s}, got {s}\n", .{ c[1], diag.message });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Each group with a selection of its own needs none from the rule, and
+    // one URL through two proxies is two parents.
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var rs = try parse(testing.allocator, a.allocator(), head ++ ok ++
+        ".groups = .{ .{ .parent_selection = .round_robin, .to = .{.{ .url = \"http://p\", .proxy_url = \"http://x1:1\" }} }, .{ .parent_selection = .rendezvous, .to = .{.{ .url = \"http://p\", .proxy_url = \"http://x2:1\" }} } } } } }", &diag);
+    defer rs.deinit(testing.allocator);
 }
 
 test "parent hashing decodes the path" {
@@ -1143,7 +1329,7 @@ test "parent hashing decodes the path" {
         var buf: [64]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         for (decoded) |c| if (c == ' ' or c >= 0x80) try w.print("%{X:0>2}", .{c}) else try w.writeByte(c);
-        try testing.expectEqual(r.parent(decoded, "", 0, 0), r.parent(w.buffered(), "", 0, 0));
+        try testing.expectEqual(r.groups[0].parent(decoded, "", 0, 0), r.groups[0].parent(w.buffered(), "", 0, 0));
     }
 }
 

@@ -92,6 +92,19 @@ pub const Ring = struct {
         }
         return seen[failures % n];
     }
+
+    /// How many parents `parent` can give, one after another.
+    pub fn reach(r: Ring) usize {
+        var seen: [64]u32 = undefined;
+        var n: usize = 0;
+        for (r.points) |p| {
+            if (std.mem.indexOfScalar(u32, seen[0..n], p.node) != null) continue;
+            seen[n] = p.node;
+            n += 1;
+            if (n == seen.len) break;
+        }
+        return n;
+    }
 };
 
 /// Go grove's `round`: half away from zero.

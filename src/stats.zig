@@ -211,6 +211,7 @@ pub const Counters = struct {
             }
             try parents.append(arena, .{
                 .rule = r.name,
+                .group = to.group,
                 .url = to.url,
                 .proxy = if (to.proxy) |x| x.name else "",
                 .attempts = p.attempts.load(.monotonic),
@@ -277,6 +278,8 @@ pub const ErrorCounts = struct {
 
 pub const ParentReport = struct {
     rule: []const u8,
+    /// Its group in the rule's `groups`, 0 the first.
+    group: u32,
     url: []const u8,
     /// `host:port` of its `proxy_url`; "" without one.
     proxy: []const u8,
@@ -351,7 +354,7 @@ test "one URL through two proxies is two parents" {
         .{ .url = "http://o", .proxy = try Proxy.parse(a.allocator(), "http://u:secret@m1:80"), .timeout_ms = 1 },
         .{ .url = "http://o", .proxy = try Proxy.parse(a.allocator(), "http://m2:80"), .timeout_ms = 1 },
     };
-    const rules: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to, .retry_codes = &.{} }};
+    const rules: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .to = to, .retry_codes = &.{} }};
     const p = try c.parentsFor(a.allocator(), io, rules);
     _ = p[0][0].errors[@backingInt(ParentError.timeout)].fetchAdd(1, .monotonic);
     const rep = try c.report(a.allocator(), io, rules, p);
@@ -369,8 +372,8 @@ test "parent counters carry over a reload by rule name and URL" {
     defer c.deinit();
     const to_a: []const remap.To = &.{ .{ .url = "http://a", .timeout_ms = 1 }, .{ .url = "http://b", .timeout_ms = 1 } };
     const to_b: []const remap.To = &.{ to_a[1], .{ .url = "http://c", .timeout_ms = 1 } };
-    const old: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_a, .retry_codes = &.{} }};
-    const new: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_b, .retry_codes = &.{} }};
+    const old: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .to = to_a, .retry_codes = &.{} }};
+    const new: []const remap.Rule = &.{.{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .to = to_b, .retry_codes = &.{} }};
     const p_old = try c.parentsFor(a.allocator(), io, old);
     _ = p_old[0][1].attempts.fetchAdd(3, .monotonic);
     const p_new = try c.parentsFor(a.allocator(), io, new);
@@ -391,8 +394,8 @@ test "rules share what is known of a parent" {
     const to: []const remap.To = &.{ .{ .url = "http://a/x", .timeout_ms = 1 }, .{ .url = "http://b", .timeout_ms = 1 } };
     const to_2: []const remap.To = &.{.{ .url = "http://A:80", .timeout_ms = 1 }};
     const rules: []const remap.Rule = &.{
-        .{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to, .retry_codes = &.{} },
-        .{ .name = "s", .from = "http://y", .from_read = "http://y", .retry_num = 0, .timeout_ms = 1, .parent_selection = .round_robin, .to = to_2, .retry_codes = &.{} },
+        .{ .name = "r", .from = "http://x", .from_read = "http://x", .retry_num = 0, .timeout_ms = 1, .to = to, .retry_codes = &.{} },
+        .{ .name = "s", .from = "http://y", .from_read = "http://y", .retry_num = 0, .timeout_ms = 1, .to = to_2, .retry_codes = &.{} },
     };
     const p = try c.parentsFor(a.allocator(), io, rules);
     try std.testing.expectEqual(p[0][0].health, p[1][0].health);

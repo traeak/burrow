@@ -20,6 +20,9 @@ It is not compatible with it.
 - **`round_robin` takes turns.** Each request of a rule goes to the next
   of its parents, and a retry to the one after; Go grove always asked the
   first. Weights are for the hashing policies only.
+- **Parents can be in groups**, asked in order
+  ([docs/connections.md](connections.md#groups-of-parents)); Go grove had
+  one list.
 - **`rendezvous` hashes without the ring.** `.parent_selection =
   .rendezvous` picks the parent whose score for the URL is highest
   (weighted rendezvous hashing over Wyhash), a retry the next highest.

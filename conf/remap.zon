@@ -40,7 +40,8 @@
 
         // Large media files: ranges sent to the parent, more requests in
         // flight, a longer timeout on the slower parent, and packets
-        // marked AF41 (DSCP 34) for the network's video class.
+        // marked AF41 (DSCP 34) for the network's video class. The parents
+        // of another site stand by for when both here fail.
         .{
             .name = "media",
             .from = "http://media.example.com",
@@ -48,9 +49,13 @@
             // .mark = 0x100, // SO_MARK, for policy routing (needs CAP_NET_ADMIN)
             .range_miss = .forward,
             .concurrent_rule_requests = 500,
-            .to = .{
-                .{ .url = "http://10.0.1.5" },
-                .{ .url = "http://10.0.1.6", .timeout_ms = 30000 },
+            .retry_group = .same, // use a group up first; .next: go straight to the next
+            .groups = .{
+                .{ .to = .{
+                    .{ .url = "http://10.0.1.5" },
+                    .{ .url = "http://10.0.1.6", .timeout_ms = 30000 },
+                } },
+                .{ .parent_selection = .round_robin, .to = .{.{ .url = "http://10.8.1.5" }} },
             },
         },
 

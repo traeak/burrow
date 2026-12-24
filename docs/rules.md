@@ -880,7 +880,8 @@ if (req.path().matches("^video/([^/]+)/")) |m| {
 
 - **The first key stays,** as a cache key's does.
 - **Hashed as it is:** not decoded, and no query added.
-- **Retries** go to the key's next parent, and a background revalidation
+- **Retries** go to the key's next parent (each of a rule's
+  [groups](connections.md#groups-of-parents) picks by the same key), and a background revalidation
   uses the key too.
 - **Only when parents are hashed.** Under `.round_robin` it changes
   nothing.

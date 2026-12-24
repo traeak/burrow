@@ -2333,29 +2333,45 @@ const Request = struct {
         query: []const u8,
         /// Chosen by it instead, if set (`setParentKey`).
         key: ?[]const u8,
-        start: usize,
-        /// Per parent, whether it was asked; empty where none is ever down.
-        asked: []bool,
+        /// Per group, `firstParent`'s, once the request has come to it.
+        starts: []?usize,
+        /// No entries where the order is simply by rank: one group, and
+        /// none is ever down.
+        asking: health.Asking,
         tried: bool = false,
 
         /// The next one, after `failures` that failed. `again`: the
         /// request may be sent again if this one fails.
         fn next(p: *Parents, failures: usize, again: bool) ?health.Choice {
             const l = p.r.g.parent_down;
-            if (!l.on()) return .{ .index = p.at(failures) };
+            if (p.asking.asked.len == 0) return .{ .index = p.at(0, failures) };
             const trying: health.Trying = if (p.tried) .no else if (again) .yes else .patient;
-            const c = health.next(p.asked, l, p.nowMs(), trying, p) orelse return null;
+            const c = p.asking.next(l, p.nowMs(), trying, p) orelse return null;
             if (c.trying) p.tried = true;
             return c;
         }
 
         /// Whether there is one not asked yet.
         fn others(p: *const Parents) bool {
-            return std.mem.indexOfScalar(bool, p.asked, false) != null;
+            return std.mem.indexOfScalar(bool, p.asking.asked, false) != null;
         }
 
-        pub fn at(p: *const Parents, rank: usize) usize {
-            const to = if (p.key) |k| p.rule.parentByKey(k, rank, p.start) else p.rule.parent(p.path, p.query, rank, p.start);
+        pub fn count(p: *const Parents) usize {
+            return p.rule.groups.len;
+        }
+
+        pub fn span(p: *const Parents, group: usize) health.Span {
+            const g = &p.rule.groups[group];
+            return .{ .first = g.first, .len = g.to.len, .reach = g.reach };
+        }
+
+        pub fn at(p: *Parents, group: usize, rank: usize) usize {
+            const g = &p.rule.groups[group];
+            // A turn is taken only of a group that is asked: a backup's
+            // would else go with the first group's, and not come round.
+            const start = p.starts[group] orelse g.firstParent();
+            p.starts[group] = start;
+            const to = if (p.key) |k| g.parentByKey(k, rank, start) else g.parent(p.path, p.query, rank, start);
             return (@intFromPtr(to) - @intFromPtr(p.rule.to.ptr)) / @sizeOf(remap.To);
         }
 
@@ -2390,9 +2406,12 @@ const Request = struct {
     };
 
     fn parentsOf(r: *Request, rule: *const remap.Rule, path: []const u8, query: []const u8, key: ?[]const u8) !Parents {
-        const asked: []bool = if (r.g.parent_down.on()) try r.arena.alloc(bool, rule.to.len) else &.{};
+        const by_rank = rule.groups.len == 1 and !r.g.parent_down.on();
+        const asked: []bool = if (by_rank) &.{} else try r.arena.alloc(bool, rule.to.len);
         @memset(asked, false);
-        return .{ .r = r, .rule = rule, .counters = r.g.parents[r.g.ruleIndex(rule)], .path = path, .query = query, .key = key, .start = rule.firstParent(), .asked = asked };
+        const starts = try r.arena.alloc(?usize, rule.groups.len);
+        @memset(starts, null);
+        return .{ .r = r, .rule = rule, .counters = r.g.parents[r.g.ruleIndex(rule)], .path = path, .query = query, .key = key, .starts = starts, .asking = .{ .asked = asked, .alternate = rule.retry_group == .next } };
     }
 
     fn armWrite(r: *Request) void {

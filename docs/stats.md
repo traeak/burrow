@@ -28,8 +28,8 @@ one:
     "protocol_mismatch": 0, "unprocessed": 0, "failed": 0
   },
   "parents": [
-    { "rule": "lab", "url": "http://127.0.0.1:18082", "attempts": 7,
-      "responses_5xx": 2, "down": false, "marked_down": 0,
+    { "rule": "lab", "group": 0, "url": "http://127.0.0.1:18082",
+      "attempts": 7, "responses_5xx": 2, "down": false, "marked_down": 0,
       "errors": { "header_timeout": 1, ... } }
   ],
   "counters": [ { "name": "rules.denied", "value": 3 } ],
@@ -100,7 +100,8 @@ requests are not counted.
   `failed` is a connection lost after the request was sent, or any other
   failure.
 - **`parents`**: per rule and parent (its `url`, and the `proxy` it is
-  asked through): attempts (retries included),
+  asked through): its `group` ([Groups of
+  parents](connections.md#groups-of-parents), 0 the first), attempts (retries included),
   responses with a 5xx status (not errors: the parent answered), whether it
   is marked down now and how often it was (`down`, `marked_down`: of its host
   and port, so the same in every rule;

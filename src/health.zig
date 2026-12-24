@@ -74,12 +74,16 @@ pub const State = struct {
     /// period more for another request to do it.
     fn claim(s: *State, l: Limits, now: i64, patient: bool) bool {
         const until = s.down_until.load(.monotonic);
-        const from = if (patient) until + l.ms else until;
-        if (until == 0 or now < from) return false;
+        if (!due(until, l, now, patient)) return false;
         if (test_all_try) return true;
         return s.down_until.cmpxchgStrong(until, @max(1, now + l.ms), .monotonic, .monotonic) == null;
     }
 };
+
+/// Whether a parent down until `until` may be tried (`State.claim`).
+fn due(until: i64, l: Limits, now: i64, patient: bool) bool {
+    return until != 0 and (if (patient) until + l.ms else until) <= now;
+}
 
 /// Whether a request that failed so says its parent may be gone: no
 /// connection, or no answer on it. What a setting is wrong for (a protocol
@@ -107,35 +111,76 @@ pub const Choice = struct {
     trying: bool = false,
 };
 
-/// The parent to ask next: the first by rank that this request has not
-/// asked and that is up, else the first it has not asked. With every one
-/// asked, again from the start. So with none down, simply by rank.
+/// A group of a rule's parents: where they are among all of the rule's, and
+/// how many of them its ranks lead to (a parent of weight 0 has none on the
+/// ring).
+pub const Span = struct { first: usize, len: usize, reach: usize };
+
+/// Which of a rule's parents one request has asked, and so which is next.
 ///
-/// `asked` has an entry for each parent; `ranks.at(rank)` is the index of
-/// the parent ranked so, and `ranks.state(index)` its state. Null only
-/// under `test_no_last_resort`.
-pub fn next(asked: []bool, l: Limits, now: i64, trying: Trying, ranks: anytype) ?Choice {
-    while (true) {
-        for (0..asked.len) |rank| {
-            const i = ranks.at(rank);
-            if (asked[i]) continue;
-            const s: *State = ranks.state(i);
-            const try_it = s.isDown() and trying != .no and s.claim(l, now, trying == .patient);
-            if (s.isDown() and !try_it) continue;
-            asked[i] = true;
-            return .{ .index = i, .trying = try_it };
+/// `ranks` is what it chooses from: `ranks.count()` groups, at least one,
+/// `ranks.span(group)` each, `ranks.at(group, rank)` the index of the parent
+/// ranked so in a group, and `ranks.state(index)` its state.
+pub const Asking = struct {
+    /// For each parent.
+    asked: []bool,
+    /// Go on to the next group after each, not once a group is used up.
+    alternate: bool = false,
+    /// The group last asked.
+    last: ?usize = null,
+
+    /// The next one: of the first group with a parent that is up and not
+    /// asked yet, the first such by rank. With none in any group, the same
+    /// among those that are down. With every one asked, again from the
+    /// start. So with none down, simply by group and rank.
+    ///
+    /// Null only under `test_no_last_resort`.
+    pub fn next(a: *Asking, l: Limits, now: i64, trying: Trying, ranks: anytype) ?Choice {
+        while (true) {
+            if (a.pick(l, now, trying, ranks, false)) |c| return c;
+            if (test_no_last_resort) return null;
+            if (a.pick(l, now, trying, ranks, true)) |c| return c;
+            // Rank 0 is there to be asked now, so this ends.
+            @memset(a.asked, false);
+            a.last = null;
         }
-        if (test_no_last_resort) return null;
-        for (0..asked.len) |rank| {
-            const i = ranks.at(rank);
-            if (asked[i]) continue;
-            asked[i] = true;
-            return .{ .index = i };
-        }
-        // Rank 0 is there to be asked now, so this ends.
-        @memset(asked, false);
     }
-}
+
+    fn pick(a: *Asking, l: Limits, now: i64, trying: Trying, ranks: anytype, down_too: bool) ?Choice {
+        const n = ranks.count();
+        const from = if (a.alternate) (if (a.last) |g| g + 1 else 0) else 0;
+        for (0..n) |k| {
+            const g = (from + k) % n;
+            const span: Span = ranks.span(g);
+            // Ranks take hashing, so not for a group that is all down.
+            if (!a.any(l, now, trying, ranks, down_too, span)) continue;
+            for (0..span.reach) |rank| {
+                const i = ranks.at(g, rank);
+                if (a.asked[i]) continue;
+                const s: *State = ranks.state(i);
+                // One marked before a reload turned this off is not down.
+                const down = !down_too and l.on() and s.isDown();
+                const try_it = down and trying != .no and s.claim(l, now, trying == .patient);
+                if (down and !try_it) continue;
+                a.asked[i] = true;
+                a.last = g;
+                return .{ .index = i, .trying = try_it };
+            }
+        }
+        return null;
+    }
+
+    /// Whether `span` may have one for `pick`.
+    fn any(a: *const Asking, l: Limits, now: i64, trying: Trying, ranks: anytype, down_too: bool, span: Span) bool {
+        for (span.first..span.first + span.len) |i| {
+            if (a.asked[i]) continue;
+            if (down_too or !l.on()) return true;
+            const until = ranks.state(i).down_until.load(.monotonic);
+            if (until == 0 or (trying != .no and due(until, l, now, trying == .patient))) return true;
+        }
+        return false;
+    }
+};
 
 /// What a parent's state is kept under: its URL's scheme, host and port,
 /// and its proxy's `host:port` (`""` for none).
@@ -204,54 +249,115 @@ test "a request sent before the last answer counts for nothing" {
     try testing.expect(s.failed(limits, 100, 200));
 }
 
+/// Groups of parents, each group's `order` the indexes by rank.
 const TestRanks = struct {
-    order: []const usize,
+    order: []const []const usize,
+    spans: []const Span,
     states: []State,
 
-    fn at(t: TestRanks, rank: usize) usize {
-        return t.order[rank % t.order.len];
+    fn count(t: TestRanks) usize {
+        return t.spans.len;
+    }
+    fn span(t: TestRanks, g: usize) Span {
+        return t.spans[g];
+    }
+    fn at(t: TestRanks, g: usize, rank: usize) usize {
+        return t.order[g][rank % t.order[g].len];
     }
     fn state(t: TestRanks, i: usize) *State {
         return &t.states[i];
+    }
+
+    fn expect(t: TestRanks, a: *Asking, now: i64, trying: Trying, want: []const usize) !void {
+        for (want) |w| {
+            const c = a.next(limits, now, trying, t).?;
+            try testing.expectEqual(w, c.index);
+            try testing.expect(!c.trying);
+        }
     }
 };
 
 test "the order: by rank, those that are down last" {
     var states: [4]State = @splat(.{});
-    const ranks: TestRanks = .{ .order = &.{ 2, 0, 3, 1 }, .states = &states };
+    const ranks: TestRanks = .{ .order = &.{&.{ 2, 0, 3, 1 }}, .spans = &.{.{ .first = 0, .len = 4, .reach = 4 }}, .states = &states };
     var asked: [4]bool = @splat(false);
-    // None down: by rank, and round again.
-    for ([_]usize{ 2, 0, 3, 1, 2, 0 }) |want| try testing.expectEqual(want, next(&asked, limits, 0, .yes, ranks).?.index);
+    // None down: by rank, and round again. The same whichever way it goes on
+    // to other groups, as there are none.
+    for ([_]bool{ false, true }) |alternate| {
+        asked = @splat(false);
+        var a: Asking = .{ .asked = &asked, .alternate = alternate };
+        try ranks.expect(&a, 0, .yes, &.{ 2, 0, 3, 1, 2, 0 });
+    }
 
     states[2].down_until.store(500, .monotonic);
     states[3].down_until.store(500, .monotonic);
     asked = @splat(false);
-    for ([_]usize{ 0, 1, 2, 3, 0 }) |want| {
-        const c = next(&asked, limits, 499, .yes, ranks).?;
-        try testing.expectEqual(want, c.index);
-        try testing.expect(!c.trying);
-    }
+    var a: Asking = .{ .asked = &asked };
+    try ranks.expect(&a, 499, .yes, &.{ 0, 1, 2, 3, 0 });
+    // With the limits off, none is.
+    asked = @splat(false);
+    for ([_]usize{ 2, 0, 3, 1 }) |want| try testing.expectEqual(want, a.next(.{}, 499, .yes, ranks).?.index);
     // Its time is up: in its place again, for one request.
     asked = @splat(false);
-    const c = next(&asked, limits, 500, .yes, ranks).?;
+    const c = a.next(limits, 500, .yes, ranks).?;
     try testing.expectEqual(cast(usize, 2), c.index);
     try testing.expect(c.trying);
     asked = @splat(false);
-    try testing.expectEqual(cast(usize, 0), next(&asked, limits, 500, .no, ranks).?.index);
+    try ranks.expect(&a, 500, .no, &.{0});
     asked = @splat(false);
-    try testing.expectEqual(cast(usize, 0), next(&asked, limits, 500, .patient, ranks).?.index);
+    try ranks.expect(&a, 500, .patient, &.{0});
 
     // All down: by rank.
     for (&states) |*s| s.down_until.store(5000, .monotonic);
     asked = @splat(false);
-    for ([_]usize{ 2, 0, 3, 1, 2 }) |want| try testing.expectEqual(want, next(&asked, limits, 600, .yes, ranks).?.index);
+    try ranks.expect(&a, 600, .yes, &.{ 2, 0, 3, 1, 2 });
+}
+
+test "groups: one used up first, or the next each time; those with none up passed over" {
+    var states: [6]State = @splat(.{});
+    // Three parents, then one, then two.
+    const ranks: TestRanks = .{
+        .order = &.{ &.{ 1, 2, 0 }, &.{3}, &.{ 5, 4 } },
+        .spans = &.{ .{ .first = 0, .len = 3, .reach = 3 }, .{ .first = 3, .len = 1, .reach = 1 }, .{ .first = 4, .len = 2, .reach = 2 } },
+        .states = &states,
+    };
+    const Case = struct { down: []const usize, same: []const usize, alternate: []const usize };
+    for ([_]Case{
+        // Each parent once, then again from the start.
+        .{ .down = &.{}, .same = &.{ 1, 2, 0, 3, 5, 4, 1, 2 }, .alternate = &.{ 1, 3, 5, 2, 4, 0, 1, 3 } },
+        // One down: the others of its group have its requests, either way.
+        .{ .down = &.{1}, .same = &.{ 2, 0, 3, 5, 4, 1, 2 }, .alternate = &.{ 2, 3, 5, 0, 4, 1, 2 } },
+        // The whole first group.
+        .{ .down = &.{ 0, 1, 2 }, .same = &.{ 3, 5, 4, 1, 2, 0, 3 }, .alternate = &.{ 3, 5, 4, 1, 2, 0, 3 } },
+        .{ .down = &.{ 0, 1, 2, 3 }, .same = &.{ 5, 4, 1, 2, 0, 3, 5 }, .alternate = &.{ 5, 4, 1, 3, 2, 0, 5 } },
+        // Every one: as if none were.
+        .{ .down = &.{ 0, 1, 2, 3, 4, 5 }, .same = &.{ 1, 2, 0, 3, 5, 4, 1 }, .alternate = &.{ 1, 3, 5, 2, 4, 0, 1 } },
+    }) |case| {
+        for (&states) |*s| s.* = .{};
+        for (case.down) |i| states[i].down_until.store(500, .monotonic);
+        for ([_]bool{ false, true }) |alternate| {
+            var asked: [6]bool = @splat(false);
+            var a: Asking = .{ .asked = &asked, .alternate = alternate };
+            try ranks.expect(&a, 100, .yes, if (alternate) case.alternate else case.same);
+        }
+    }
+    // The first group down and its time up: one request tries it, though
+    // another group is up, and goes on from there if it fails.
+    for (&states) |*s| s.* = .{};
+    for (0..3) |i| states[i].down_until.store(500, .monotonic);
+    var asked: [6]bool = @splat(false);
+    var a: Asking = .{ .asked = &asked };
+    const c = a.next(limits, 500, .yes, ranks).?;
+    try testing.expect(c.trying and c.index == 1);
+    try ranks.expect(&a, 500, .no, &.{ 3, 5, 4, 2, 0 });
 }
 
 test "a parent no rank leads to (weight 0 on the ring) is never asked" {
     var states: [3]State = @splat(.{});
-    const ranks: TestRanks = .{ .order = &.{ 1, 0 }, .states = &states };
+    const ranks: TestRanks = .{ .order = &.{&.{ 1, 0 }}, .spans = &.{.{ .first = 0, .len = 3, .reach = 2 }}, .states = &states };
     var asked: [3]bool = @splat(false);
-    for ([_]usize{ 1, 0, 1, 0 }) |want| try testing.expectEqual(want, next(&asked, limits, 0, .yes, ranks).?.index);
+    var a: Asking = .{ .asked = &asked };
+    try ranks.expect(&a, 0, .yes, &.{ 1, 0, 1, 0 });
 }
 
 test "what counts" {

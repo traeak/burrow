@@ -168,6 +168,12 @@ pub const Live = struct {
                 diag.set("rule {s}: cache name '{s}' not found", .{ r.name, r.cache_name });
                 return error.UnknownCache;
             }
+            // A group that is never asked is a backup that isn't there.
+            const needed = r.retriesForGroups();
+            if (cfg.parent_down_failures == 0 and r.retry_num < needed) {
+                diag.set("rule {s}: its last group is never asked: with parent_down_failures 0, that takes a retry_num of at least {d}", .{ r.name, needed });
+                return error.InvalidRules;
+            }
             // Blocks are kept on disk only.
             if (r.slice) if (sources.disk_caches) |dcs| {
                 for (dcs) |n| {
@@ -630,6 +636,36 @@ test "a parent down for no time is refused" {
             try std.testing.expectEqual(error.InvalidConfig, err);
             try std.testing.expect(!ok);
             try std.testing.expect(std.mem.indexOf(u8, diag.message, "parent_down_ms") != null);
+        }
+    }
+}
+
+test "a rule whose last group is never asked is refused" {
+    var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
+    defer counters.deinit();
+    const Case = struct { cfg: []const u8, retry_num: u32, retry_group: []const u8, ok: bool };
+    for ([_]Case{
+        .{ .cfg = ".{}", .retry_num = 1, .retry_group = ".same", .ok = false },
+        .{ .cfg = ".{}", .retry_num = 2, .retry_group = ".same", .ok = true },
+        .{ .cfg = ".{}", .retry_num = 0, .retry_group = ".next", .ok = false },
+        .{ .cfg = ".{}", .retry_num = 1, .retry_group = ".next", .ok = true },
+        // Once the first group's parents are down, it is asked.
+        .{ .cfg = ".{ .parent_down_failures = 3 }", .retry_num = 0, .retry_group = ".same", .ok = true },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        const rules = try std.fmt.bufPrint(&buf,
+            \\.{{ .retry_num = {d}, .retry_codes = .{{}}, .timeout_ms = 1, .parent_selection = .round_robin, .retry_group = {s}, .rules = .{{
+            \\    .{{ .name = "g", .from = "http://a", .groups = .{{ .{{ .to = .{{ .{{ .url = "http://p" }}, .{{ .url = "http://q" }} }} }}, .{{ .to = .{{.{{ .url = "http://b" }}}} }} }} }},
+            \\}} }}
+        , .{ c.retry_num, c.retry_group });
+        var diag: Live.Diagnostic = .{};
+        if (Live.loadFrom(std.testing.allocator, std.testing.io, .{ .cfg_path = "burrow.zon", .cfg_bytes = c.cfg, .remap_bytes = rules }, &.{""}, &counters, &diag)) |l| {
+            defer l.release();
+            try std.testing.expect(c.ok);
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidRules, err);
+            try std.testing.expect(!c.ok);
+            try std.testing.expect(std.mem.indexOf(u8, diag.message, "never asked") != null);
         }
     }
 }

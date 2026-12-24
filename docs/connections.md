@@ -248,6 +248,51 @@ a rule, the rule's winning. A retry moves on to another parent, so they
 belong to the rule, not to a parent: one set in a `to` is refused when
 the rules load.
 
+### Groups of parents
+
+A rule's parents can be in groups, asked in order: the caches of this site,
+say, then those of another, then the origin. `groups` takes the place of
+`to`:
+
+```zon
+.retry_num = 4,
+.retry_group = .same,
+.groups = .{
+    .{ .to = .{ .{ .url = "http://10.0.0.5" }, .{ .url = "http://10.0.0.6" } } },
+    .{ .parent_selection = .round_robin, .to = .{ .{ .url = "http://10.8.0.5" }, .{ .url = "http://10.8.0.6" } } },
+    .{ .to = .{.{ .url = "https://origin.example.com" }} },
+},
+```
+
+- **The first group has every request** while its parents answer. The others
+  get only what it failed.
+- **Each group chooses among its own**, by its `parent_selection`, or the
+  rule's if it has none, and by its parents' weights.
+- **`retry_group`** (a rule's, or the top level's) says where a retry goes:
+  - `.same` (the default): to the group's other parents, then to the next
+    group. For caches that share the load, so that a URL stays on few of
+    them.
+  - `.next`: straight to the next group, and after the last to what is left
+    of the first. For groups whose parents fail together, such as one site's.
+- **`retry_num` counts them all.** With `.same`, the origin above is asked
+  after four failures, so `retry_num` must be at least 4 (with `.next`, 2).
+  Where it is too low for the last group ever to be asked, the rules are
+  refused, unless `parent_down_failures` is on.
+- **Parents that are down** ([below](#parents-that-are-down)) are passed over,
+  and that uses up no retries. A group with some up still has its requests,
+  with `.next` too; one with none up is passed over whole, until one of its
+  parents answers again. With `.same`, turn this on: each request otherwise
+  goes through all of a dead group first. A parent of a later group that was
+  marked down stays so until a request comes to its group again: nothing else
+  tries it.
+- **The cache key** has the first group's first parent, as it has the first
+  of a plain `to`. An object is the same one whichever group it came from, so
+  every group must serve the same content.
+- **A parent is in one group** of a rule; the same one in two is refused.
+
+The [stats](stats.md) say which group each parent is in.
+`tools/check-groups.sh` checks it end to end.
+
 ### Parents that are down
 
 A dead parent costs every request sent to it a failed attempt, and one that
@@ -273,8 +318,9 @@ such a parent (burrow.zon; a reload takes both up):
   longer. A request that must not be sent twice, such as a POST, tries it only
   when no other has for another `parent_down_ms`, and gets the error if the
   parent took it and did not answer.
-- **It is never ruled out.** Parents that are down are asked last. With every
-  one of a rule's down, they are asked as if none were.
+- **It is never ruled out.** Parents that are down are asked last, after every
+  group's others. With every one of a rule's down, they are asked as if none
+  were.
 - **A parent is a scheme, host and port**, and the proxy it is asked through.
   Every rule that names it shares what is known, so a rule with a very short
   timeout can mark it down for the others. A forward proxy's own 502 or 504 for
