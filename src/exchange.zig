@@ -130,8 +130,18 @@ pub const Exchange = union(enum) {
         };
     }
 
+    /// A final response with the client's `Expect: 100-continue` not yet
+    /// answered is the answer (RFC 9110 §10.1.1): std would send the 100
+    /// first, and so ask for the body that is not wanted.
+    fn withoutContinue(rq: *std.http.Server.Request) void {
+        if (rq.head.expect) |v| if (std.mem.eql(u8, v, "100-continue")) {
+            rq.head.expect = null;
+        };
+    }
+
     /// Sends a response with all of its body (none for HEAD).
     pub fn respond(x: *Exchange, status: u16, reason: ?[]const u8, headers: []const Header, body: []const u8, keep_alive: bool) !void {
+        if (x.* == .h1) withoutContinue(x.h1.request);
         return switch (x.*) {
             .h1 => |*e| e.request.respond(body, .{
                 .status = @fromBackingInt(@intCast(status)),
@@ -157,6 +167,7 @@ pub const Exchange = union(enum) {
     /// returned `Body`: of `length` bytes, or of unknown length (chunked;
     /// ended by closing, without keep-alive, where `endsByClose`).
     pub fn respondStreaming(x: *Exchange, status: u16, reason: ?[]const u8, headers: []const Header, length: ?u64, keep_alive: bool) !Body {
+        if (x.* == .h1) withoutContinue(x.h1.request);
         return switch (x.*) {
             .h1 => |*e| .{ .h1 = try e.request.respondStreaming(e.buffer, .{
                 .content_length = length,
@@ -236,7 +247,8 @@ pub const Body = union(enum) {
 /// A 304, 204 or 1xx: no Content-Length at all (`respond` would send
 /// `content-length: 0`, which for a 304 claims an empty representation).
 fn respondWithoutBody(request: *std.http.Server.Request, status: u16, reason: ?[]const u8, headers: []const Header, keep_alive: bool) !void {
-    // Any request body has been read in full by now (`Handler.serve`).
+    // Any request body has been read in full by now, or `keep_alive` is
+    // false (`handler.Request.keepAlive`).
     const ka = keep_alive and request.head.keep_alive;
     if (ka) request.server.reader.state = .ready;
     const out = request.server.out;

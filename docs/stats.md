@@ -34,6 +34,7 @@ one:
   "counters": [ { "name": "rules.denied", "value": 3 } ],
   "access_log": { "sent": 0, "dropped": 0, "connects": 0 },
   "waiting": 0,
+  "request_bodies": { "bytes": 0, "refused": 0 },
   "cat_replay": { "used": 0, "refused": 0, "forgotten": 0 },
   "shield": {
     "matched": 12, "refused": 40, "blocked": 1, "block_failed": 0,
@@ -108,6 +109,8 @@ requests are not counted.
   for a file.
 - **`waiting`**: requests waiting, now, for another's fetch of the same
   URL.
+- **`request_bodies`**: the memory request bodies take now, and those that
+  got 503 for want of it ([Request bodies](connections.md#request-bodies)).
 - **`cat_replay`**: tokens good for one request
   ([docs/cat.md](cat.md#tokens-good-for-one-request)).
 - **`revalidate`**: hits validated because of a revalidation rule (`forced`),

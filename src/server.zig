@@ -474,7 +474,8 @@ fn lingeringClose(io: Io, stream: net.Stream, in: *Io.Reader, deadline: *Deadlin
     stream.shutdown(io, .send) catch return;
     deadline.arm(.linger, ms);
     var drained: usize = 0;
-    while (drained < 1024 * 1024) {
+    // As much as a refused request's body may be: only its time is short.
+    while (drained < 64 * 1024 * 1024) {
         const n = in.discard(.limited(64 * 1024)) catch return;
         if (n == 0) return;
         drained += n;

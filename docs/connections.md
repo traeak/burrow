@@ -269,6 +269,29 @@ connection that sends nothing before the head timeout is closed without a
 response. A body shorter than its Content-Length is refused
 with 400, never forwarded.
 
+### Request bodies
+
+A request body is held in memory until the parent has it, so that nothing
+is sent for one that is cut short.
+
+- **It is read last.** A request refused for its host, its client's
+  address, its signature or token, or by a rules file, is answered without
+  its body, and without the `100 Continue` a client may wait for (RFC 9110
+  §10.1.1). Its HTTP/1.1 connection then closes; a client that sends on
+  regardless has up to 2 s, and may see a reset. A body with a
+  `Content-Length` of up to 16 KiB is read at once instead, and the
+  connection stays open.
+- **One body** may have 64 MiB; a larger one gets 413, before any of it is
+  read where its `Content-Length` says so.
+- **All together** may take `request_body_memory_bytes` (burrow.zon, default
+  256 MiB; 0 for no limit), counted as they arrive. One there is no room for
+  gets 503 with `Retry-After: 1`. Those of up to 16 KiB are not counted. A
+  limit under 64 MiB is also the limit for one.
+
+A few clients the rules let in can fill that memory and keep others'
+bodies out. The [abuse shield](abuse-shield.md) limits what one address may
+ask for.
+
 `CONNECT` gets 501 and the connection is closed: burrow is a reverse proxy
 and does not tunnel.
 

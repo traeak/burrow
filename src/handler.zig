@@ -79,6 +79,10 @@ pub var test_no_range_slice: bool = false;
 /// no `Vary: Accept-Encoding` on what a rule compresses; a Range request
 /// given a compressed copy.
 pub var test_compress_raw_accept: bool = false;
+/// Every request body is read first, whatever the request, and with no
+/// limit for all together (BURROW_TEST_BODY_FIRST): the control of
+/// tools/check-bodies.sh.
+pub var test_body_first: bool = false;
 /// Request heads are not checked (BURROW_TEST_LAX_HEAD): the control of
 /// tools/check-targets.sh.
 pub var test_lax_head: bool = false;
@@ -349,6 +353,9 @@ pub const Handler = struct {
     fills: Io.Group = .init,
     /// The largest request body forwarded; a larger one gets 413.
     max_request_body: usize = 64 * 1024 * 1024,
+    /// The request bodies in memory now, small ones apart, and those there
+    /// was no room for (`config.Config.request_body_memory_bytes`).
+    bodies: struct { bytes: std.atomic.Value(u64) = .init(0), refused: std.atomic.Value(u64) = .init(0) } = .{},
     counters: *stats.Counters,
     /// Request ids, for the access log and `X-Request-Id`.
     ids: access_log.Ids = .{ .prefix = 0 },
@@ -618,7 +625,7 @@ pub const Handler = struct {
         // seconds (RFC 9110 §10.2.3). A body still to come is not read, so
         // HTTP/1.1 can't go on with the connection.
         if (verdict == .reject) {
-            if (ex.hasBody()) r.keep_alive = false;
+            r.unread = ex.hasBody();
             deadline.arm(.write, g.client_timeouts.write_ms);
             try r.sendOwn(429, &.{
                 .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
@@ -627,49 +634,13 @@ pub const Handler = struct {
             return r.keepAlive();
         }
 
-        // The request body, forwarded to the parent: read in chunks, each
-        // within the body timeout.
-        if (ex.hasBody()) {
-            deadline.arm(.write, g.client_timeouts.write_ms); // a 100-continue
-            const reader = ex.bodyReader() catch {
-                r.keep_alive = false;
-                return false;
-            };
-            var body: Io.Writer.Allocating = .init(arena);
-            while (true) {
-                deadline.arm(.body, g.client_timeouts.body_ms);
-                _ = reader.stream(&body.writer, .limited(64 * 1024)) catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    error.WriteFailed => return error.OutOfMemory,
-                    error.ReadFailed => {
-                        r.keep_alive = false;
-                        // RFC 9110 §15.5.9; the send side is still open.
-                        if (deadline.fired() == .body) try r.sendError(408) else if (ex.bodyMalformed()) try r.sendError(400);
-                        return false;
-                    },
-                };
-                if (body.written().len > h.max_request_body) {
-                    r.keep_alive = false;
-                    try r.sendError(413);
-                    return false;
-                }
-            }
-            // A receive side shut by the body timeout reads as the end of
-            // the stream; and a body shorter than its Content-Length is
-            // never forwarded as if complete.
-            // With a Content-Length, the length decides: a body that is all
-            // there is complete, even if its deadline passed as it landed.
-            const incomplete = if (ex.bodyLength()) |n|
-                body.written().len != n
-            else
-                deadline.fired() == .body;
-            if (incomplete) {
-                r.keep_alive = false;
-                try r.sendError(if (deadline.fired() == .body) 408 else 400);
-                return false;
-            }
-            r.body = body.written();
-        }
+        // A small body is read at once, so that whatever the answer, the
+        // connection can go on. Any other waits until the request is known
+        // to be for a parent (`run`).
+        r.unread = ex.hasBody();
+        defer r.freeBody();
+        const at_once = if (ex.bodyLength()) |n| n <= small_body else false;
+        if (r.unread and (at_once or test_body_first) and !try r.readBody()) return false;
         // Writing is what is left to wait on, but for the parent.
         deadline.arm(.write, g.client_timeouts.write_ms);
 
@@ -683,6 +654,13 @@ pub const Handler = struct {
         return r.keepAlive();
     }
 };
+
+/// The largest request body read before it is known what the request is
+/// for: no more than a connection's own buffers take.
+const small_body = 16 * 1024;
+/// Where larger ones are: whole mappings, which grow without a copy (on
+/// Linux) and are given back at once.
+const body_pages = std.heap.page_allocator;
 
 /// How a request was answered, for the log.
 const Result = stats.Result;
@@ -744,7 +722,12 @@ const Request = struct {
     carried: revalidate.Carried = &.{},
     /// The revalidation rules that apply to it, once looked for (`due`).
     due_rules: ??revalidate.Due = null,
+    /// The request body, once read; and whether there is one that is not.
     body: ?[]const u8 = null,
+    unread: bool = false,
+    /// Where it is, and what `Handler.bodies` counts of it.
+    body_buf: std.ArrayList(u8) = .empty,
+    body_counted: u64 = 0,
     /// Null when request directives are not honoured.
     req_cc: ?rfc.CacheControl = null,
     now: i64,
@@ -821,8 +804,104 @@ const Request = struct {
     /// closes its connection (RFC 9112 §9.6), even for a request that came
     /// in before.
     fn keepAlive(r: *Request) bool {
-        if (r.draining.load(.acquire)) r.keep_alive = false;
+        // A body not read: HTTP/1.1 can't go on past it (std would read it
+        // here, however long). Over HTTP/2 only its stream ends.
+        if (r.unread or r.draining.load(.acquire)) r.keep_alive = false;
         return r.keep_alive;
+    }
+
+    /// Reads the request body, each part within the body timeout, into
+    /// `body`. False: it cannot be, and the client has its answer.
+    fn readBody(r: *Request) !bool {
+        const h = r.h;
+        const ex = r.ex;
+        const ms = r.g.client_timeouts;
+        const cap = if (test_body_first) 0 else r.g.request_body_memory_bytes;
+        const most: u64 = if (cap == 0) h.max_request_body else @min(h.max_request_body, cap);
+        const length = ex.bodyLength();
+        // RFC 9110 §15.5.14: without a byte of it read.
+        if (length) |n| if (most < n) return r.refuseBody(413);
+        r.deadline.arm(.write, ms.write_ms); // a 100-continue
+        const reader = ex.bodyReader() catch {
+            r.keep_alive = false;
+            return false;
+        };
+        // One byte more than it may have, to see that it ends there.
+        const room = @min(length orelse most, most) + 1;
+        const small = room <= small_body + 1;
+        if (small) r.body_buf = .initBuffer(try r.arena.alloc(u8, cast(usize, room)));
+        while (true) {
+            if (r.body_buf.items.len == r.body_buf.capacity) {
+                if (room <= r.body_buf.capacity) return r.refuseBody(413);
+                // As it comes, not as announced: what is only promised
+                // must not keep others' bodies out.
+                const grown = @min(room, @max(64 * 1024, 2 * cast(u64, r.body_buf.capacity)));
+                // Not the byte more, or one as large as may be never fits.
+                const more = @min(grown, most) - @min(r.body_buf.capacity, most);
+                if (cap != 0 and cap < h.bodies.bytes.fetchAdd(more, .monotonic) + more) {
+                    _ = h.bodies.bytes.fetchSub(more, .monotonic);
+                    _ = h.bodies.refused.fetchAdd(1, .monotonic);
+                    return r.refuseBody(503);
+                }
+                r.body_counted += if (cap != 0) more else 0;
+                try r.body_buf.ensureTotalCapacityPrecise(body_pages, cast(usize, grown));
+            }
+            r.deadline.arm(.body, ms.body_ms);
+            const spare = r.body_buf.unusedCapacitySlice();
+            var w: Io.Writer = .fixed(spare[0..@min(spare.len, 64 * 1024)]);
+            const n = reader.stream(&w, .limited(w.buffer.len)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.WriteFailed => unreachable, // there is room
+                error.ReadFailed => {
+                    r.keep_alive = false;
+                    // RFC 9110 §15.5.9; the send side is still open.
+                    if (r.deadline.fired() == .body) try r.sendError(408) else if (ex.bodyMalformed()) try r.sendError(400);
+                    return false;
+                },
+            };
+            r.body_buf.items.len += n;
+        }
+        // A receive side shut by the body timeout reads as the end of
+        // the stream; and a body shorter than its Content-Length is
+        // never forwarded as if complete.
+        // With a Content-Length, the length decides: a body that is all
+        // there is complete, even if its deadline passed as it landed.
+        const incomplete = if (length) |n|
+            r.body_buf.items.len != n
+        else
+            r.deadline.fired() == .body;
+        if (incomplete) {
+            r.keep_alive = false;
+            try r.sendError(if (r.deadline.fired() == .body) 408 else 400);
+            return false;
+        }
+        r.unread = false;
+        r.body = r.body_buf.items;
+        // Writing is what is left to wait on, but for the parent.
+        r.deadline.arm(.write, ms.write_ms);
+        return true;
+    }
+
+    /// `status` for a body too large, or one there is no memory for now
+    /// (RFC 9110 §15.6.4), without the rest of it.
+    fn refuseBody(r: *Request, status: u16) !bool {
+        r.keep_alive = false;
+        r.deadline.arm(.write, r.g.client_timeouts.write_ms);
+        if (status == 503) try r.sendOwn(503, &.{
+            .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+            .{ .name = "Cache-Control", .value = "no-store" },
+            .{ .name = "Retry-After", .value = "1" },
+        }, "Service Unavailable") else try r.sendError(status);
+        return false;
+    }
+
+    fn freeBody(r: *Request) void {
+        // A small one is the arena's.
+        if (small_body + 1 < r.body_buf.capacity) r.body_buf.deinit(body_pages);
+        r.body_buf = .empty;
+        r.body = null;
+        _ = r.h.bodies.bytes.fetchSub(r.body_counted, .monotonic);
+        r.body_counted = 0;
     }
 
     fn noteRange(r: *Request, kind: stats.RangeResult) void {
@@ -928,6 +1007,8 @@ const Request = struct {
                 .answered => return,
             }
         }
+        // Not before: a client refused above can't make burrow hold one.
+        if (r.unread and !try r.readBody()) return;
         r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
         r.named_cache = cache;
@@ -3619,6 +3700,8 @@ const Stats = struct {
     access_log: stats.LogCounts,
     /// Requests waiting, now, for another's fetch of the same URL.
     waiting: u32,
+    /// Request bodies in memory now, and those refused for want of it.
+    request_bodies: struct { bytes: u64, refused: u64 },
     /// Common Access Tokens good for one request.
     cat_replay: cat.replay.Table.Stats,
     /// Revalidation rules.
@@ -3668,6 +3751,7 @@ const Stats = struct {
             .counters = rep.counters,
             .access_log = rep.access_log,
             .waiting = h.getter.waitingNow(),
+            .request_bodies = .{ .bytes = h.bodies.bytes.load(.monotonic), .refused = h.bodies.refused.load(.monotonic) },
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),
             .shield = if (g.shield) |*s| try s.report(arena) else null,

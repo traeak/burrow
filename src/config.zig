@@ -127,6 +127,12 @@ pub const Config = struct {
     /// it arrives, through a window of this many bytes (docs/caching.md).
     share_window_bytes: u64 = 4 * mib,
 
+    /// The memory request bodies may take, all together, while they are
+    /// received and passed on (those up to 16 KiB are not counted); one
+    /// there is no room for gets 503. Nor may one be larger than this, or
+    /// than 64 MiB (413). 0: no limit for all together.
+    request_body_memory_bytes: u64 = 256 * mib,
+
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,
 
@@ -481,14 +487,14 @@ test "a JSON config loads, with defaults, as ZON does" {
     var diag: Diagnostic = .{};
     const zon = try parse(Config, a.allocator(),
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
-        \\   .cat_replay_tokens = 500, .ktls = true,
+        \\   .cat_replay_tokens = 500, .ktls = true, .request_body_memory_bytes = 1048576,
         \\   .ram_small_object_bytes = 98304, .ram_small_share_pct = 25,
         \\   .remap_rules_file = "./remap.json",
         \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
     , &diag);
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
-        \\  "cat_replay_tokens": 500, "ktls": true,
+        \\  "cat_replay_tokens": 500, "ktls": true, "request_body_memory_bytes": 1048576,
         \\  "ram_small_object_bytes": 98304, "ram_small_share_pct": 25,
         \\  "remap_rules_file": "./remap.json",
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
@@ -496,6 +502,7 @@ test "a JSON config loads, with defaults, as ZON does" {
     try std.testing.expectEqualDeep(zon, json);
     try std.testing.expectEqual(cast(u32, 500), json.cat_replay_tokens);
     try std.testing.expect(json.ktls);
+    try std.testing.expectEqual(cast(u64, 1048576), json.request_body_memory_bytes);
     try std.testing.expectEqual(cast(u64, 98304), json.ram_small_object_bytes);
     try std.testing.expectEqual(cast(u8, 25), json.ram_small_share_pct);
     try std.testing.expectEqual(cast(u32, 30000), json.parent_request_timeout_ms);

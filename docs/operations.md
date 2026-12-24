@@ -15,7 +15,7 @@ again), `request_cache_control`,
 `connection_close`, `http2`, `tls_fingerprints`, `abuse_shield` (its file is read again; counts and blocks are kept), `http2_max_concurrent_streams`,
 `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `client_*_timeout_ms`,
-`shutdown_timeout_ms`, `max_object_bytes`, `share_window_bytes`, and
+`shutdown_timeout_ms`, `max_object_bytes`, `request_body_memory_bytes`, `share_window_bytes`, and
 `cert_file` and
 `key_file` (with the certificates themselves). The management port's
 `POST /reload` does the same. Any other key that

@@ -69,7 +69,7 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   the response to another already under way.
   A rule can share errors too: [Held requests](#held-requests).
 - **Unsafe methods (§4.4):** POST, PUT, DELETE and unknown methods are sent
-  straight to the parent with their bodies (up to 64 MiB). A 2xx or 3xx
+  straight to the parent with their bodies (up to 64 MiB: [Request bodies](connections.md#request-bodies)). A 2xx or 3xx
   answer removes the URL, every variant of it, from memory and the disk
   tier.
 - **Memory accounting** counts response fields as well as bodies.
