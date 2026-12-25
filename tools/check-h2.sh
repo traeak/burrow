@@ -162,6 +162,12 @@ fi
 if python3 -I "$here/check-h2.py" cases $port > cases.out; then ok "$(tail -1 cases.out) frame-level cases"
 else grep "^FAIL" cases.out || true; problem "frame-level cases: $(tail -1 cases.out)"; fi
 stop
+export BURROW_TEST_HPACK_REPEATS=1
+start
+unset BURROW_TEST_HPACK_REPEATS
+expect "control: with no limit on repeats, a field named twice is taken twice" \
+  "$(python3 -I "$here/check-h2.py" repeats $port)" "200 200 200"
+stop
 
 # --- timeouts (1 s), and a shutdown ---
 

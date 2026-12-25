@@ -79,7 +79,14 @@ Each request (stream) is served on a task of its own, at most
 takes up a change for new connections). Malformed requests (§8.1.1: upper-case names, connection
 fields, a body unlike its `content-length` and the rest) are reset, and
 broken frames end the connection with RFC 9113's error codes. Header
-lists over 64 KiB are answered 431. The client timeouts apply per
+lists over 24 KiB are answered 431: HTTP/1.1's 16 KiB of head, and room for
+the 32 bytes that §6.5.2 counts for each field. So are requests that repeat
+large fields by naming them in the connection's header table (HPACK, RFC
+7541) again and again, a byte each: what a request takes from the table may
+come to no more than the table holds, 4 KiB, which one naming each field
+once never passes.
+
+The client timeouts apply per
 stream (`client_body_timeout_ms`, `client_write_timeout_ms`: a response
 stalled on the client's flow-control window is reset) and per connection
 (`client_idle_timeout_ms` while no stream is open,

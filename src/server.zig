@@ -393,6 +393,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
             .first_by = first_head_by,
             .max_concurrent_streams = max_streams,
             .no_idle_goaway = test_no_idle_goaway,
+            .any_repeats = test_any_repeats,
             .fault = .{ .context = h, .call = Handler.h2Fault },
         }) catch return;
         defer c.deinit();
@@ -450,6 +451,10 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
 /// Tests (the control of tools/check-h2.sh's idle connections): an idle
 /// HTTP/2 connection is closed without a GOAWAY.
 pub var test_no_idle_goaway: bool = false;
+
+/// Tests (the control of tools/check-h2.sh's repeated fields): see
+/// `h2.conn.Options.any_repeats`.
+pub var test_any_repeats: bool = false;
 
 /// Puts a ClientHello to the abuse shield (`tls.Conn.judge`).
 const HelloJudge = struct {

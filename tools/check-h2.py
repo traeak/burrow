@@ -4,7 +4,7 @@ names its rule's outcome), and to ones that keep them; its client
 timeouts; a shutdown with a stream in progress. Over plain HTTP (prior
 knowledge), against check-h2.sh's origin.
 
-usage: check-h2.py cases PORT | timeouts PORT | drain PORT BURROW_PID
+usage: check-h2.py cases PORT | repeats PORT | timeouts PORT | drain PORT BURROW_PID
 (needs python3's hyperframe and hpack)"""
 import os, signal, socket, sys, time
 from hyperframe.frame import (Frame, SettingsFrame, HeadersFrame, DataFrame, ContinuationFrame,
@@ -82,6 +82,18 @@ def rst_code(fs, sid):
 def status(fs, sid):
     for f in fs:
         if isinstance(f, HeadersFrame) and f.stream_id == sid: return dict(f.decoded).get(":status")
+
+REPEATS = ["200", "431", "200"]
+def repeats():
+    """How requests of a few bytes are answered whose 3000-byte field is
+    from the table: there once, twice, and once again, on one connection."""
+    c = C(); big = ("x-big", "v" * 3000); got = []
+    c.send(c.req(1, extra=[big])); c.frames(ended(1))
+    for sid, times in ((3, 1), (5, 2), (7, 1)):
+        h = c.req(sid, extra=[big] * times)
+        if 20 < len(h.data): return "not from the table: %d bytes" % len(h.data)
+        c.send(h); fs, _ = c.frames(ended(sid)); got.append(status(fs, sid))
+    return got
 
 def cases():
     c = None
@@ -220,6 +232,16 @@ def cases():
     case("header list over the limit: 431", "431", status(fs, 1))
     c = C(); c.send(c.req(1)); fs, _ = c.frames(ended(1))
     case("...and the connection goes on", "200", status(fs, 1))
+    # As much as HTTP/1.1's 16 KiB of head, whatever its fields: 24 KiB
+    # counting 32 bytes for each (§6.5.2). Here 1000 a field, counted so.
+    for n, want in ((23, "200"), (25, "431")):
+        c = C(); h = c.req(1, extra=[("x-%02d" % i, "0" * 964) for i in range(n)]); blk = h.data; h.data = blk[:16384]
+        rest = [ContinuationFrame(1, blk[16384:], flags=["END_HEADERS"])] if 16384 < len(blk) else []
+        if rest: h.flags.discard("END_HEADERS")
+        c.send(h, *rest); fs, _ = c.frames(ended(1))
+        case("a header list of %d KB" % n, want, status(fs, 1))
+    # A few bytes naming one large table entry over and over (RFC 7541 §7.3).
+    case("a large field named once, twice, once again", REPEATS, repeats())
     c = C(); c.send(c.req(1, path="/len/200000")); fs, _ = c.frames(timeout=0.5)
     got = sum(len(f.data) for f in fs if isinstance(f, DataFrame))
     case("a response stops at the stream's window", 65535, got)
@@ -281,6 +303,8 @@ def drain(pid):
     case("then GOAWAY NO_ERROR", 0, last_goaway(fs))
     case("then the connection closes", True, closed)
 
+if sys.argv[1] == "repeats":
+    r = repeats(); print(r if isinstance(r, str) else " ".join(map(str, r))); sys.exit(0)
 {"cases": lambda: cases(), "timeouts": lambda: timeouts(), "drain": lambda: drain(int(sys.argv[3]))}[sys.argv[1]]()
 print("%d/%d" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

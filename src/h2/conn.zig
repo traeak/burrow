@@ -56,9 +56,10 @@ pub const Options = struct {
     /// Streams served at once; more are refused (REFUSED_STREAM, which a
     /// client may retry).
     max_concurrent_streams: u32 = 100,
-    /// The largest header list a request may have (§6.5.2's count);
-    /// a larger one is answered 431.
-    max_header_list_size: u32 = 64 * 1024,
+    /// The largest header list a request may have (§6.5.2's count); a
+    /// larger one is answered 431. HTTP/1.1's 16 KiB of head (server.zig's
+    /// read buffer), and room for the 32 bytes §6.5.2 counts for each field.
+    max_header_list_size: u32 = 24 * 1024,
     /// The connection's receive window: what all streams' bodies may have
     /// in flight together.
     connection_window: u31 = 1 << 20,
@@ -81,6 +82,9 @@ pub const Options = struct {
     /// Tests: called as the writer is given up, before it passes to the
     /// next waiting for it (`unlockOut`).
     before_pass: ?Hook = null,
+    /// A negative control: a request may name the header table's entries as
+    /// often as the list's limit allows (`hpack.Decoder.bound_repeats`).
+    any_repeats: bool = false,
     /// A negative control: the writer goes to the newest waiting for it,
     /// not the oldest.
     newest_first: bool = false,
@@ -101,6 +105,10 @@ pub const Options = struct {
 /// value, which burrow does not change; the most of a request body held
 /// at once.
 const stream_window = 65535;
+/// The most a field block may have, as sent. One past the list's limit but
+/// not this is read to its end, for the table (§4.3), and answered 431; past
+/// it, the connection ends.
+const max_block_len = 128 * 1024;
 /// What a response body's writer holds before it sends a DATA frame.
 const body_buffer_len = 16 * 1024;
 
@@ -196,10 +204,11 @@ pub const Conn = struct {
             .options = options,
             .payload = payload,
             .decoder = try .init(gpa, 4096),
-            .field_block = .{ .max_bytes = 2 * cast(usize, options.max_header_list_size), .max_frames = 128 },
+            .field_block = .{ .max_bytes = max_block_len, .max_frames = 128 },
             .scratch = .init(gpa),
             .rest = .{ .phase = .header, .at = options.first_by },
         };
+        c.decoder.bound_repeats = !options.any_repeats;
     }
 
     pub fn deinit(c: *Conn) void {

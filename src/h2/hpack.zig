@@ -388,6 +388,13 @@ pub const Decoder = struct {
     /// SETTINGS_HEADER_TABLE_SIZE as this side sent it: the largest size
     /// an update may set (§6.3).
     limit: usize,
+    /// For a client's requests: what a block copies out of the dynamic table
+    /// may come to no more than the table's size, as a list that names each
+    /// entry once never does. Else a few bytes naming one large entry again
+    /// and again would make a list as large as any allowed, in memory and to
+    /// the parent. Not for a parent's responses: it gains nothing by it, and
+    /// may honestly send a large field twice.
+    bound_repeats: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, limit: usize) Error!Decoder {
         return .{ .gpa = gpa, .table = try .init(gpa, limit), .limit = limit };
@@ -400,10 +407,15 @@ pub const Decoder = struct {
     pub const Result = struct {
         /// The fields, in order, their bytes in the arena given.
         fields: []Field,
-        /// The list was over the size allowed: `fields` holds only those
-        /// before it was.
+        /// The list was over the size allowed, or took too much from the
+        /// table (`bound_repeats`): `fields` holds only those before.
         too_large: bool,
     };
+
+    /// Whether an index is the dynamic table's (§2.3.3).
+    fn isDynamic(i: u64) bool {
+        return tables.static.len < i;
+    }
 
     /// The `i`th entry of the static then dynamic table (§2.3.3).
     fn entry(d: *const Decoder, i: u64) Error!tables.Entry {
@@ -418,6 +430,7 @@ pub const Decoder = struct {
     pub fn decode(d: *Decoder, arena: std.mem.Allocator, block: []const u8, max_list_size: usize) Error!Result {
         var fields: std.ArrayList(Field) = .empty;
         var list_size: usize = 0;
+        var from_table: usize = 0;
         var too_large = false;
         var pos: usize = 0;
         var at_start = true;
@@ -430,9 +443,11 @@ pub const Decoder = struct {
             var indexing = false;
             if (b & 0x80 != 0) {
                 // §6.1: indexed.
-                const e = try d.entry(try readInt(block, &pos, 7));
+                const index = try readInt(block, &pos, 7);
+                const e = try d.entry(index);
                 name = e.name;
                 value = e.value;
+                if (isDynamic(index)) from_table += name.len + value.len;
             } else if (b & 0xe0 == 0x20) {
                 // §6.3: a size update, only at the start of a block (§4.2).
                 if (!at_start) return error.CompressionError;
@@ -446,6 +461,7 @@ pub const Decoder = struct {
                 indexing = b & 0xc0 == 0x40;
                 const index = try readInt(block, &pos, if (indexing) 6 else 4);
                 name = if (index == 0) try readString(block, &pos, arena) else (try d.entry(index)).name;
+                if (isDynamic(index)) from_table += name.len;
                 value = try readString(block, &pos, arena);
             }
             at_start = false;
@@ -454,7 +470,7 @@ pub const Decoder = struct {
             // limit costs no more than the block's own bytes.
             if (!too_large) {
                 list_size += fieldSize(name, value);
-                if (list_size > max_list_size) {
+                if (max_list_size < list_size or (d.bound_repeats and d.limit < from_table)) {
                     too_large = true;
                 } else {
                     // Copied: a table entry can be evicted later in this
@@ -956,6 +972,58 @@ test "a list over the limit costs no more than its block, whatever its form" {
     try testing.expect(r.too_large);
     // Two fields of 4032 fit in 8192.
     try testing.expectEqual(2, r.fields.len);
+}
+
+test "a client's block may copy no more out of the table than the table holds" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var block: std.ArrayList(u8) = .empty;
+    defer block.deinit(gpa);
+
+    // A table filled to its last byte: 32 fields of 2 + 94 + 32 bytes. A
+    // list of each once is an honest one, and is kept whole.
+    var d: Decoder = try .init(gpa, 4096);
+    defer d.deinit();
+    d.bound_repeats = true;
+    for (0..32) |i| {
+        try block.appendSlice(gpa, &.{ 0x40, 2, 'x', 'a' + cast(u8, i), 94 });
+        try block.appendNTimes(gpa, 'v', 94);
+    }
+    const first = try d.decode(a, block.items, 1 << 20);
+    try testing.expect(!first.too_large);
+    try testing.expectEqual(4096, d.table.size);
+    block.clearRetainingCapacity();
+    for (0..32) |i| try writeInt(&block, gpa, 0x80, 7, 62 + i);
+    const once = try d.decode(a, block.items, 1 << 20);
+    try testing.expect(!once.too_large);
+    try testing.expectEqual(32, once.fields.len);
+    // Nor do names alone count for more than they are.
+    for (0..32) |i| {
+        try writeInt(&block, gpa, 0, 4, 62 + i);
+        try block.appendSlice(gpa, &.{ 1, 'w' });
+    }
+    try testing.expect(!(try d.decode(a, block.items, 1 << 20)).too_large);
+
+    // Each twice, or one large one twice: refused, and the table goes on
+    // as the peer has it.
+    block.clearRetainingCapacity();
+    for (0..64) |i| try writeInt(&block, gpa, 0x80, 7, 62 + i % 32);
+    const twice = try d.decode(a, block.items, 1 << 20);
+    try testing.expect(twice.too_large);
+    try testing.expectEqual(4096 / 96, twice.fields.len);
+    try testing.expect(!(try d.decode(a, &hex("be"), 1 << 20)).too_large);
+    // Static entries are small, and only the list's own limit counts them.
+    block.clearRetainingCapacity();
+    try block.appendNTimes(gpa, 0x90, 1000);
+    try testing.expect(!(try d.decode(a, block.items, 1 << 20)).too_large);
+
+    // The control, and a parent's block.
+    d.bound_repeats = false;
+    block.clearRetainingCapacity();
+    for (0..64) |i| try writeInt(&block, gpa, 0x80, 7, 62 + i % 32);
+    try testing.expect(!(try d.decode(a, block.items, 1 << 20)).too_large);
 }
 
 test "the encoder: static references, literals, lower-case names, round trip" {

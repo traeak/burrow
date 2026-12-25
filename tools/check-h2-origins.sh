@@ -136,6 +136,11 @@ expect "a plain 200" "$(fetch m.test /ok/1000) $(wc -c < body)" "200 0 1000"
 expect "then a hit" "$(fetch m.test /ok/1000) $(asked 'GET /ok/1000')" "200 0 1"
 c0=$(conns $bport)
 
+# Limited for clients only (tools/check-h2.sh): an origin may send a large
+# field twice, and does so in a few bytes from its second response on.
+expect "a large field sent again and again is taken" "$(fetch m.test /repeats?1)" "200 0"
+expect "and once it is all from the header table" "$(fetch m.test /repeats?2)" "200 0"
+
 expect "a refused GET is retried" "$(fetch m.test /refuse-get) $(cat body)" "200 0 after refuse-get"
 expect "it reached the origin twice" "$(asked 'GET /refuse-get')" "2"
 head -c 50000 /dev/urandom > post.bin

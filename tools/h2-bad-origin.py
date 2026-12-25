@@ -23,6 +23,8 @@ Paths (GET unless said; cacheable 200s carry max-age=60):
   /close-mid       the same, then the connection closes
   /cl-mismatch     content-length 100, 50 bytes, END_STREAM
   /no-status       a response with no :status
+  /repeats         one 3000-byte field 20 times: all but the first are a
+                   byte each, naming it in the HPACK table
   /over-window     DATA as the client's window allows until it stays shut
                    (a client reading slowly), then a frame past it
   /slow            2 MiB, 64 KiB every 100 ms, sent on after any RST_STREAM
@@ -153,6 +155,9 @@ class Conn:
             self.data(sid, body_of(50)); return
         if p == "/no-status":
             self.headers(sid, [("content-type", "text/plain"), ("cache-control", "max-age=60")], end=True); return
+        if p == "/repeats":
+            self.headers(sid, [(":status", "200"), ("content-length", "0"), ("cache-control", "max-age=60")]
+                         + [("x-big", "v" * 3000)] * 20, end=True); return
         if p == "/over-window":
             self.headers(sid, [(":status", "200"), ("cache-control", "max-age=60")])
             chunk = body_of(self.peer_frame); sent = 0

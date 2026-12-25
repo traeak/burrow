@@ -338,6 +338,7 @@ pub fn main(init: std.process.Init) !void {
     // Tests (the control of tools/check-disk.sh's streamed revalidation).
     burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
     burrow.server.test_no_idle_goaway = init.environ_map.get("BURROW_TEST_NO_IDLE_GOAWAY") != null;
+    burrow.server.test_any_repeats = init.environ_map.get("BURROW_TEST_HPACK_REPEATS") != null;
     burrow.chunked.test_std = init.environ_map.get("BURROW_TEST_STD_CHUNKS") != null;
     if (init.environ_map.get("BURROW_TEST_ANY_READING")) |v| {
         burrow.target.test_any_reading = true;
