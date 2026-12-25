@@ -128,7 +128,7 @@ but `zig ast-check` reports them as errors.
 
 | Accessor | Value |
 |----|----|
-| `msg.header("Name")` | The value of the first field named `Name` in that message. The name is not case sensitive. Duplicate fields after the first are ignored. |
+| `msg.header("Name")` | The value of the first field named `Name` in that message. The name is not case sensitive. Duplicate fields after the first are ignored. A client request's `Connection`, and the fields it names, are gone before any rule runs (RFC 9110 §7.6.1). |
 | `req.method()` | The client request's method, such as `GET`. |
 | `req.path()` | The client request's URL path, with no leading slash (`a/b` for `/a/b`), as header_rewrite presents it. It is the path the rule maps the request to, at its first parent (see [Changing the path and query](#changing-the-path-and-query)). |
 | `req.host()` | The client request's URL host. It is the host of the rule's first parent (its first `to`), not the one the client asked for. |

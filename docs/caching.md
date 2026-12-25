@@ -56,6 +56,10 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   under the URL's key, that generation and its values: invalidating the
   URL (an unsafe method, a superseded response) drops the record and so
   every variant, and a response varying on other fields replaces them.
+  Fields a client's `Connection` names (RFC 9110 §7.6.1) are for burrow
+  alone: they are taken off, with `Connection`, as the request comes, so
+  they choose no variant, and rules, plugins and the access log don't see
+  them either.
 - **Collapsed requests (§4):** concurrent misses for a URL make one parent
   request, but its response is shared only if it may be stored (so a
   `private` or authenticated response is never handed to another client).

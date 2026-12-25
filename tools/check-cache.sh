@@ -10,6 +10,10 @@
 #    of the fields Vary names is kept at once, in memory and on disk; an
 #    unsafe request's invalidation (§4.4) drops all of them, and so does a
 #    response varying on other fields.
+#  - fields a client's Connection names (RFC 9110 §7.6.1): taken off as the
+#    request comes, so that the response made without them is not kept as
+#    the variant for them, and what burrow and its rules send stays (control:
+#    taken off as the parent is asked).
 #  - a memory cache split by size (ram_small_object_bytes): small objects
 #    keep their part while large ones pass through; in one list
 #    (control) they are pushed out. A share out of range is refused, and
@@ -97,6 +101,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.end_headers()
         if p[0] == "etag":
             if self.headers.get("If-None-Match"):
+                with lock: counts[p[1] + "-304"] = counts.get(p[1] + "-304", 0) + 1
                 self.send_response(304); self.send_header("ETag", '"e"'); self.send_header("Cache-Control", "max-age=1")
                 return self.end_headers()
             return self.out([("Cache-Control", "max-age=1"), ("ETag", '"e"')], b"%s:%d" % (p[1].encode(), n))
@@ -310,6 +315,60 @@ expect "vary: a response varying on another field" "$(foo va 3 Bar)" "va:-:6"
 expect "vary: replaces the variants on Foo" "$(foo va 1)$(foo va 2)" "va:-:6va:-:6"
 expect "vary: six fetches" "$(count va)" 6
 
+# --- Fields a client's Connection names (RFC 9110 §7.6.1) ---
+
+# They end at burrow, and the parent never sees them: so nor may they choose
+# the variant a response is kept as, or be taken from what burrow and its
+# rules send.
+named() { # HOST PATH CURL-ARGS...: the body
+  h=$1 p=$2
+  shift 2
+  curl -s -m 10 -H "Host: $h" "$@" "http://127.0.0.1:$port$p"
+}
+kept_as() { # NAME CURL-ARGS...: what that request got, then an honest `Foo: 1`, and one without
+  n=$1
+  shift
+  echo "$(named c.test /vary/$n "$@") $(foo $n 1) $(named c.test /vary/$n)"
+}
+by_rule() { # NAME CURL-ARGS...: X-Sent-By, set by a rule, as the parent got it
+  n=$1
+  shift
+  named r.test /vary/$n -H "X-By: X-Sent-By" "$@"
+}
+connection_checks() { # WHERE
+  expect "Connection naming a field$1: kept as a request without it" \
+    "$(kept_as na$2 -H 'Foo: 1' -H 'Connection: Foo')" "na$2:-:1 na$2:1:2 na$2:-:1"
+  expect "Connection naming a field$1: before it, in any case, on a second line" \
+    "$(kept_as nb$2 -H 'Connection: keep-alive' -H 'connection: x, fOO' -H 'Foo: 1')" "nb$2:-:1 nb$2:1:2 nb$2:-:1"
+}
+connection_checks "" 1
+expect "Connection naming what a rule sets: the parent still gets it" "$(by_rule nc -H 'Connection: X-Sent-By')" "nc:rules:1"
+expect "Connection naming X-Request-Id: the parent still gets one" \
+  "$(named c.test /vary/nd -H 'X-By: X-Request-Id' -H 'Connection: X-Request-Id' | grep -c '^nd:[0-9A-Za-z][^:]*:1$')" "1"
+expect "Connection naming If-None-Match: a stale response is still validated" \
+  "$(named c.test /etag/ne > /dev/null; sleep 2; named c.test /etag/ne -H 'Connection: If-None-Match'; echo " $(count ne-304)")" "ne:1 1"
+expect "Connection naming Host: answered as ever" "$(named c.test /vary/nf -H 'Foo: 1' -H 'Connection: Host')" "nf:1:1"
+ends() { # CONNECTION-VALUE: whether burrow closes the connection after its response, within 2 s
+  python3 -I - "$port" "$1" <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(b"GET /vary/ng HTTP/1.1\r\nHost: c.test\r\nFoo: 1\r\nConnection: %s\r\n\r\n" % sys.argv[2].encode())
+s.settimeout(2)
+try:
+    while s.recv(65536): pass
+    print("closed")
+except TimeoutError: print("open")
+PY
+}
+expect "Connection: close, with others: closed all the same" "$(ends 'close') $(ends 'close, Foo') $(ends 'Foo')" "closed closed open"
+stop
+start BURROW_TEST_CONNECTION_LATE=1
+expect "control: taken off only as the parent is asked, it is kept as another's" \
+  "$(kept_as nh -H 'Foo: 1' -H 'Connection: Foo')" "nh:-:1 nh:-:1 nh:-:2"
+expect "control: and takes off what a rule sets" "$(by_rule ni -H 'Connection: X-Sent-By')" "ni:-:1"
+stop
+start
+
 # --- A memory cache split by size ---
 
 # A cache of 1 MB, a fifth of it for objects under 64 KiB: ten small ones
@@ -355,6 +414,7 @@ start
 expect "vary, after a restart: the first variant, from disk" "$(foo vd 1)" "vd:1:1"
 expect "vary, after a restart: the second" "$(foo vd 2)" "vd:2:2"
 expect "vary, after a restart: no fetch" "$(count vd)" 3
+connection_checks ", on disk" 2
 expect "vary, after a restart: a POST" "$(post vd)" "posted"
 stop
 start

@@ -98,6 +98,10 @@ pub var test_lax_head: bool = false;
 pub var test_no_resume: bool = false;
 pub var test_resume_any_validator: bool = false;
 pub var test_compress_no_vary: bool = false;
+/// Tests (the control of tools/check-cache.sh's `Connection`): the fields a
+/// client's `Connection` names are taken off as the parent is asked, not as
+/// the request comes.
+pub var test_connection_late: bool = false;
 pub var test_compress_ranges: bool = false;
 /// Another: a body the parent encoded is compressed again.
 pub var test_compress_encoded: bool = false;
@@ -567,30 +571,36 @@ pub const Handler = struct {
         }
         // Copy the request fields: the head's bytes are invalidated once a
         // response starts.
-        var fields: std.ArrayList(Field) = .empty;
+        var sent: std.ArrayList(Field) = .empty;
+        var it = ex.fields();
+        while (it.next()) |f| try sent.append(arena, .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) });
+        // What is for this hop only goes before anything is made of it: the
+        // parent won't have it, so it may choose no variant (RFC 9111 §4.1)
+        // and no rule's answer; and `Connection` itself, or it would take
+        // from the parent's request what burrow and its rules put there.
+        const received = if (test_connection_late) sent.items else try http.withoutConnection(arena, sent.items);
+        var fields: std.ArrayList(Field) = try .initCapacity(arena, received.len + 1);
         var host: []const u8 = "";
         var hosts: usize = 0;
         var passed_rules: std.ArrayList([]const u8) = .empty;
-        var it = ex.fields();
-        while (it.next()) |f| {
-            const copy: Field = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
+        for (received) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "Host")) {
                 hosts += 1;
-                host = copy.value;
+                host = f.value;
             }
             if (std.ascii.eqlIgnoreCase(f.name, "X-Request-Id")) {
                 // The client's first id, if it is one that can be
                 // logged and passed on; any other is dropped.
-                if (r.request_id.len == 0 and access_log.usableRequestId(copy.value)) r.request_id = copy.value;
+                if (r.request_id.len == 0 and access_log.usableRequestId(f.value)) r.request_id = f.value;
                 continue;
             }
             // Never passed on as it came: from a client, it would make
             // the tiers above take its word (`Request.run`).
             if (std.ascii.eqlIgnoreCase(f.name, revalidate.field)) {
-                try passed_rules.append(arena, copy.value);
+                try passed_rules.append(arena, f.value);
                 continue;
             }
-            try fields.append(arena, copy);
+            try fields.append(arena, f);
         }
         r.passed_rules = passed_rules.items;
         // One id for the request, given to its parents: the client's, or

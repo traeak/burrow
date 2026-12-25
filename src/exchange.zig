@@ -72,10 +72,19 @@ pub const Exchange = union(enum) {
         };
     }
 
-    /// Whether the client asked to keep the connection after this.
+    /// Whether the client asked to keep the connection after this. std
+    /// finds `close` only as all of the last `Connection`; it ends the
+    /// connection wherever it is listed (RFC 9112 §9.3, §9.6).
     pub fn clientKeepAlive(x: *const Exchange) bool {
         return switch (x.*) {
-            .h1 => |*e| e.request.head.keep_alive,
+            .h1 => |*e| keep: {
+                if (!e.request.head.keep_alive) break :keep false;
+                var it = e.request.iterateHeaders();
+                while (it.next()) |f| {
+                    if (http.listedInConnection(&.{.{ .name = f.name, .value = f.value }}, "close")) break :keep false;
+                }
+                break :keep true;
+            },
             .h2 => true,
         };
     }

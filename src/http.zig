@@ -80,6 +80,67 @@ pub fn listedInConnection(fields: []const Field, name: []const u8) bool {
     return false;
 }
 
+/// `fields` without `Connection` and those it names, which are for the next
+/// hop only: to do as a message comes in (RFC 9110 §7.6.1), so that nothing
+/// is made of them that the message passed on won't bear out. Not `Host`,
+/// which no sender may name there (it is for every recipient) and which has
+/// said where the request goes. In one pass, however many it names; `fields`
+/// itself if there is no `Connection`.
+pub fn withoutConnection(arena: std.mem.Allocator, fields: []const Field) ![]const Field {
+    if (!has(fields, "Connection")) return fields;
+    var named: std.HashMapUnmanaged([]const u8, void, NameContext, std.hash_map.default_max_load_percentage) = .empty;
+    var lines = values(fields, "Connection");
+    while (lines.next()) |v| {
+        var it = std.mem.tokenizeAny(u8, v, ", \t");
+        while (it.next()) |t| {
+            // What nearly all of them say, and no field but one of the
+            // hop's own is called.
+            if (std.ascii.eqlIgnoreCase(t, "close") or std.ascii.eqlIgnoreCase(t, "Host")) continue;
+            try named.put(arena, t, {});
+        }
+    }
+    var out: std.ArrayList(Field) = try .initCapacity(arena, fields.len);
+    for (fields) |f| {
+        if (std.ascii.eqlIgnoreCase(f.name, "Connection") or named.contains(f.name)) continue;
+        out.appendAssumeCapacity(f);
+    }
+    return out.items;
+}
+
+/// Field names, the same in any case (RFC 9110 §5.1).
+const NameContext = struct {
+    pub fn hash(_: NameContext, name: []const u8) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        for (name) |c| h.update(&.{std.ascii.toLower(c)});
+        return h.final();
+    }
+    pub fn eql(_: NameContext, a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
+test withoutConnection {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try withoutConnection(arena.allocator(), &.{
+        .{ .name = "X-Before", .value = "1" },
+        .{ .name = "Host", .value = "a" },
+        .{ .name = "connection", .value = "keep-alive, x-BEFORE,, host" },
+        .{ .name = "Keep-Alive", .value = "5" },
+        .{ .name = "X-After", .value = "2" },
+        .{ .name = "Connection", .value = "\tClose ,X-After, Not-There" },
+        .{ .name = "x-after", .value = "3" },
+        .{ .name = "X-Kept", .value = "4" },
+    });
+    try std.testing.expectEqual(2, got.len);
+    try std.testing.expectEqualStrings("Host", got[0].name);
+    try std.testing.expectEqualStrings("X-Kept", got[1].name);
+    // None, and none that names a field.
+    const plain: []const Field = &.{ .{ .name = "A", .value = "Connection" }, .{ .name = "B", .value = "A" } };
+    try std.testing.expectEqual(plain.ptr, (try withoutConnection(arena.allocator(), plain)).ptr);
+    try std.testing.expectEqual(1, (try withoutConnection(arena.allocator(), &.{ .{ .name = "Connection", .value = "" }, .{ .name = "A", .value = "1" } })).len);
+}
+
 test listedInConnection {
     const fields = [_]Field{
         .{ .name = "connection", .value = "keep-alive, X-Opt" },
