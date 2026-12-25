@@ -102,7 +102,9 @@ requests are not counted.
 - **`parents`**: per rule and parent (its `url`, and the `proxy` it is
   asked through): its `group` ([Groups of
   parents](connections.md#groups-of-parents), 0 the first), attempts (retries included),
-  responses with a 5xx status (not errors: the parent answered), whether it
+  responses with a 5xx status (not errors: the parent answered), downloads
+  another parent broke off that it went on with (`resumed`,
+  [Broken downloads](connections.md#broken-downloads)), whether it
   is marked down now and how often it was (`down`, `marked_down`: of its host
   and port, so the same in every rule;
   [Parents that are down](connections.md#parents-that-are-down)), its

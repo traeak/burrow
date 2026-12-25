@@ -92,6 +92,11 @@ pub var test_share_all_502: bool = false;
 /// Request heads are not checked (BURROW_TEST_LAX_HEAD): the control of
 /// tools/check-targets.sh.
 pub var test_lax_head: bool = false;
+/// A download a parent breaks off is not resumed (BURROW_TEST_NO_RESUME),
+/// or is from any version of the file (BURROW_TEST_RESUME_ANY_VALIDATOR):
+/// the controls of tools/check-resume.sh.
+pub var test_no_resume: bool = false;
+pub var test_resume_any_validator: bool = false;
 pub var test_compress_no_vary: bool = false;
 pub var test_compress_ranges: bool = false;
 /// Another: a body the parent encoded is compressed again.
@@ -1279,6 +1284,63 @@ const Request = struct {
         h.fills.concurrent(h.io, Revalidation.run, .{job}) catch job.destroy();
     }
 
+    /// A copy of the request in `a`, to ask the parents with after it is
+    /// gone. Its client is not there: nothing may be answered with it. The
+    /// caller holds its rules' version (`g`).
+    fn detached(r: *const Request, rule: *const remap.Rule, a: std.mem.Allocator, deadline: *Deadline, mark: *dscp.Mark, session_word: *u64) !Request {
+        // Not the client's range: with no client, a whole validation
+        // (and no run of a sliced object left open, docs/slicing.md).
+        var fields = try a.alloc(Field, r.fields.len);
+        var nf: usize = 0;
+        for (r.fields) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "Range") or std.ascii.eqlIgnoreCase(f.name, "If-Range")) continue;
+            fields[nf] = .{ .name = try a.dupe(u8, f.name), .value = try a.dupe(u8, f.value) };
+            nf += 1;
+        }
+        fields = fields[0..nf];
+        return .{
+            .h = r.h,
+            .g = r.g,
+            .arena = a,
+            // Never used: with no rules on the parent's request or
+            // response, fetching writes nothing to a client.
+            .ex = undefined,
+            .proto = r.proto,
+            .start = r.start,
+            .method = try a.dupe(u8, r.method),
+            .rule = rule,
+            .rule_set = r.rule_set,
+            .mapped = switch (r.mapped) {
+                .suffix => |v| .{ .suffix = try a.dupe(u8, v) },
+                .path => |v| .{ .path = try a.dupe(u8, v) },
+            },
+            .changed_target = if (r.changed_target) |t| try a.dupe(u8, t) else null,
+            .parent_key = if (r.parent_key) |k| try a.dupe(u8, k) else null,
+            .cache_url = try a.dupe(u8, r.cache_url),
+            .target = try a.dupe(u8, r.target),
+            .from_uri = try a.dupe(u8, r.from_uri),
+            .fields = fields,
+            .now = r.now,
+            .deadline = deadline,
+            .mark = mark,
+            .session_word = session_word,
+            .txn_id = r.txn_id,
+            .session_id = r.session_id,
+            .txn_count = r.txn_count,
+            .fingerprints = r.fingerprints,
+            .request_id = try a.dupe(u8, r.request_id),
+            .keep_alive = false,
+            .logging = false,
+            .no_store = r.no_store,
+            .origin_timeouts = r.origin_timeouts,
+            // Looked for now: what it is made of is the request's.
+            .due_rules = if (try @constCast(r).due()) |d| .{ .time = d.time, .passed = try a.dupe(u8, d.passed) } else @as(?revalidate.Due, null),
+        };
+    }
+
+    /// The deadline of a `detached` one: nothing it waits on is a client.
+    fn ignoreDeadline(_: *anyopaque, _: watchdog.Phase) void {}
+
     /// A stale response's validation in the background, for a request
     /// that may no longer have a client: a copy of it, in an arena of its
     /// own, holding its rules' version and the object.
@@ -1310,61 +1372,12 @@ const Request = struct {
             errdefer j.arena.deinit();
             const a = j.arena.allocator();
             j.key = try a.dupe(u8, key);
-            // Not the client's range: with no client, a whole validation
-            // (and no run of a sliced object left open, docs/slicing.md).
-            var fields = try a.alloc(Field, r.fields.len);
-            var nf: usize = 0;
-            for (r.fields) |f| {
-                if (std.ascii.eqlIgnoreCase(f.name, "Range") or std.ascii.eqlIgnoreCase(f.name, "If-Range")) continue;
-                fields[nf] = .{ .name = try a.dupe(u8, f.name), .value = try a.dupe(u8, f.value) };
-                nf += 1;
-            }
-            fields = fields[0..nf];
-            j.req = .{
-                .h = h,
-                .g = r.g,
-                .arena = a,
-                // Never used: with no rules on the parent's request or
-                // response, fetching writes nothing to a client.
-                .ex = undefined,
-                .proto = r.proto,
-                .start = r.start,
-                .method = try a.dupe(u8, r.method),
-                .rule = rule,
-                .rule_set = r.rule_set,
-                .mapped = switch (r.mapped) {
-                    .suffix => |v| .{ .suffix = try a.dupe(u8, v) },
-                    .path => |v| .{ .path = try a.dupe(u8, v) },
-                },
-                .changed_target = if (r.changed_target) |t| try a.dupe(u8, t) else null,
-                .parent_key = if (r.parent_key) |k| try a.dupe(u8, k) else null,
-                .cache_url = try a.dupe(u8, r.cache_url),
-                .target = try a.dupe(u8, r.target),
-                .from_uri = try a.dupe(u8, r.from_uri),
-                .fields = fields,
-                .now = r.now,
-                .deadline = &j.deadline,
-                .mark = &j.mark,
-                .session_word = &j.session_word,
-                .txn_id = r.txn_id,
-                .session_id = r.session_id,
-                .txn_count = r.txn_count,
-                .fingerprints = r.fingerprints,
-                .request_id = try a.dupe(u8, r.request_id),
-                .keep_alive = false,
-                .logging = false,
-                .no_store = r.no_store,
-                .origin_timeouts = r.origin_timeouts,
-                // Looked for now: what it is made of is the request's.
-                .due_rules = if (try @constCast(r).due()) |d| .{ .time = d.time, .passed = try a.dupe(u8, d.passed) } else @as(?revalidate.Due, null),
-            };
+            j.req = try r.detached(rule, a, &j.deadline, &j.mark, &j.session_word);
             // Held last: nothing above can fail after.
             _ = r.g.retain();
             _ = obj.retain();
             return j;
         }
-
-        fn ignoreDeadline(_: *anyopaque, _: watchdog.Phase) void {}
 
         fn run(j: *Revalidation) void {
             defer j.destroy();
@@ -1526,6 +1539,21 @@ const Request = struct {
         /// What makes the body in place of `stream`'s: a plugin, or the
         /// rule's compression (`readResponseHook`).
         transform: ?Transform = null,
+        /// How to go on with the body if the parent breaks it off; null:
+        /// it is then cut short.
+        resuming: ?*Resume = null,
+
+        /// Reads the body, as `parent.Body.read`; the rest of one a parent
+        /// breaks off, from another (`Resume`).
+        pub fn read(got: *Got, dest: []u8) parent.Error!usize {
+            if (got.resuming) |x| return x.read(got, dest);
+            return got.stream.?.read(dest);
+        }
+
+        pub fn ended(got: *const Got) bool {
+            if (got.resuming) |x| if (x.pos == x.end) return true;
+            return got.stream.?.ended();
+        }
 
         /// Closes the body (the connection is reused only if it was read
         /// to its end) and lets the rule's next request go.
@@ -1540,6 +1568,212 @@ const Request = struct {
         fn bodyFailed(got: *const Got, err: anyerror) void {
             if (got.counters) |c| _ = c.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
         }
+    };
+
+    /// How far a request has come down its rule's parents.
+    const Tries = struct {
+        parents: Parents,
+        /// Attempts made: up to `retry_num` and `extra`, after the first.
+        made: usize = 0,
+        /// One more try where the first was of a parent that had been down:
+        /// that it still is should cost the client nothing but time.
+        extra: usize = 0,
+        /// Its task was: no more is asked.
+        canceled: bool = false,
+    };
+
+    /// A parent's body that can be gone on with if the parent breaks it
+    /// off (docs/connections.md, "Broken downloads"): the next parent is
+    /// asked for the bytes still missing (RFC 9110 §14.2), as long as it
+    /// has the same representation (If-Range, §13.1.5), shown by its strong
+    /// entity tag; only such parts may be combined (§15.3.7.3). Each parent
+    /// asked is one of the request's `retry_num`.
+    const Resume = struct {
+        /// Who asks: the request, or its copy (`Detached`).
+        r: *Request,
+        rule: *const remap.Rule,
+        tries: Tries,
+        etag: []const u8,
+        /// Of the representation: the next byte to read, the end of what
+        /// was asked for, and its length.
+        pos: u64,
+        end: u64,
+        total: u64,
+        /// The body is no longer the first parent's.
+        resumed: bool = false,
+
+        /// For the answer `got` as its parent gave it: a 200 of known
+        /// length or a 206 of one range, with a strong entity tag, if
+        /// another parent may still be asked.
+        fn of(r: *Request, rule: *const remap.Rule, got: *const Got, tries: Tries) !?*Resume {
+            if (rule.retry_num + tries.extra < tries.made) return null;
+            if (!cacheableMethod(r.method) or r.body != null or r.unread) return null;
+            const length = (got.stream orelse return null).content_length orelse return null;
+            const etag = std.mem.trim(u8, http.get(got.fields, "ETag") orelse return null, " \t");
+            if ((rfc.ETag.parse(etag) orelse return null).weak) return null;
+            var pos: u64 = 0;
+            var total = length;
+            if (got.status == 206) {
+                const cr = parseContentRange(http.get(got.fields, "Content-Range") orelse return null) orelse return null;
+                if (cr.end + 1 - cr.start != length) return null;
+                pos = cr.start;
+                total = cr.total;
+            } else if (got.status != 200) return null;
+            const x = try r.arena.create(Resume);
+            x.* = .{ .r = r, .rule = rule, .tries = tries, .etag = etag, .pos = pos, .end = pos + length, .total = total };
+            return x;
+        }
+
+        fn read(x: *Resume, got: *Got, dest: []u8) parent.Error!usize {
+            if (dest.len == 0) return 0;
+            const body = got.stream.?;
+            // Broken off before, and not gone on with.
+            if (!body.open) return error.ParentFailed;
+            const left = x.end - x.pos;
+            // The first body ends by its own framing; one after it may go
+            // on past what is wanted (a 200).
+            if (x.resumed and left == 0) return 0;
+            const n = body.read(if (x.resumed) dest[0..cast(usize, @min(dest.len, left))] else dest) catch |err| switch (err) {
+                error.ParentFailed, error.Timeout => return if (left == 0) err else x.goOn(got, dest, err),
+                else => return err,
+            };
+            if (n == 0 and left != 0) return x.goOn(got, dest, error.ParentFailed);
+            x.pos += @min(n, left);
+            return n;
+        }
+
+        /// The parent broke the body off (`broke`, returned if no other
+        /// goes on with it).
+        fn goOn(x: *Resume, got: *Got, dest: []u8, broke: parent.Error) parent.Error!usize {
+            if (test_no_resume) return broke;
+            const r = x.r;
+            const io = r.h.io;
+            const old = got.stream.?;
+            // Within what a body read whole may take, each parent anew.
+            const whole = old.read_until_ms != null;
+            old.close();
+            const vals = [_]Field{
+                .{ .name = "Range", .value = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ x.pos, x.end - 1 }) },
+                .{ .name = "If-Range", .value = x.etag },
+            };
+            while (true) {
+                var next = r.fetchFromParents(x.rule, &vals, .{ .go_on = &x.tries });
+                // Still waiting on a parent, not the client.
+                r.deadline.disarm();
+                if (x.tries.canceled) {
+                    next.finish(io);
+                    return error.Canceled;
+                }
+                if (next.failed) return broke;
+                if (x.unfit(&next)) |why| {
+                    std.debug.print("burrow: {s}, broken off at byte {d}, not resumed from {s}: {s}\n", .{ r.from_uri, x.pos, r.log_parent orelse "", why });
+                    next.finish(io);
+                    continue;
+                }
+                const body = next.stream.?;
+                if (whole and next.whole_body_ms != 0) body.read_until_ms = watchdog.nowMs(io) + next.whole_body_ms;
+                const n = x.firstRead(body, dest, if (next.status == 200) x.pos else 0) catch |err| {
+                    if (err != error.Canceled) next.bodyFailed(err);
+                    next.finish(io);
+                    if (err == error.Canceled) return err;
+                    continue;
+                };
+                std.debug.print("burrow: parent body for {s}: {s} at byte {d}; resumed from {s}\n", .{ r.from_uri, @errorName(broke), x.pos, r.log_parent orelse "" });
+                got.bodyFailed(broke);
+                if (next.counters) |c| _ = c.resumed.fetchAdd(1, .monotonic);
+                old.destroy(got.pool.?);
+                got.stream = body;
+                got.counters = next.counters;
+                got.whole_body_ms = next.whole_body_ms;
+                x.resumed = true;
+                x.pos += n;
+                return n;
+            }
+        }
+
+        /// Past `skip` bytes had already, at least one more.
+        fn firstRead(x: *const Resume, body: *parent.Body, dest: []u8, skip: u64) parent.Error!usize {
+            var past = skip;
+            while (true) {
+                const most = if (past != 0) past else x.end - x.pos;
+                const n = try body.read(dest[0..cast(usize, @min(dest.len, most))]);
+                if (n == 0) return error.ParentFailed;
+                if (past == 0) return n;
+                past -= n;
+            }
+        }
+
+        /// Why the rest can't be taken from the answer `next`; null: it can.
+        fn unfit(x: *const Resume, next: *const Got) ?[]const u8 {
+            const body = next.stream orelse return "no body";
+            switch (next.status) {
+                206 => {
+                    const cr = parseContentRange(http.get(next.fields, "Content-Range") orelse return "no Content-Range") orelse return "a bad Content-Range";
+                    if (cr.start != x.pos or cr.end + 1 != x.end or cr.total != x.total) return "another Content-Range";
+                    if (body.content_length) |n| if (n != x.end - x.pos) return "another length";
+                },
+                // It ignores Range (§14.2), or has another representation.
+                200 => {
+                    if (body.content_length != x.total) return "another version";
+                    if (max_run_skip < x.pos) return "all of it, not the range asked for";
+                },
+                else => return "no such answer",
+            }
+            if (test_resume_any_validator) return null;
+            const have = rfc.ETag.parse(http.get(next.fields, "ETag") orelse return "no ETag") orelse return "a bad ETag";
+            return if (have.strongEql(rfc.ETag.parse(x.etag).?)) null else "another version (its ETag)";
+        }
+
+        /// One that outlives its request, in an arena of its own: for a
+        /// body read on another task (`FillJob`), which holds the rules'
+        /// version.
+        const Detached = struct {
+            arena: std.heap.ArenaAllocator,
+            req: Request,
+            deadline: Deadline,
+            mark: dscp.Mark = .{ .handle = null },
+            session_word: u64 = 0,
+            x: Resume,
+
+            /// Null where rules act on the parent's request: they need the
+            /// client's.
+            fn create(from: *const Resume) !?*Detached {
+                const r = from.r;
+                if (r.rule_set.has(.send_request)) return null;
+                const h = r.h;
+                const d = try h.gpa.create(Detached);
+                errdefer h.gpa.destroy(d);
+                d.* = .{
+                    .arena = .init(h.gpa),
+                    .req = undefined,
+                    .deadline = .initWake(h.io, .{ .context = d, .call = ignoreDeadline }),
+                    .x = from.*,
+                };
+                errdefer d.arena.deinit();
+                const a = d.arena.allocator();
+                d.req = try r.detached(from.rule, a, &d.deadline, &d.mark, &d.session_word);
+                d.req.compressing = r.compressing;
+                d.x.r = &d.req;
+                d.x.etag = try a.dupe(u8, from.etag);
+                // The parents asked, and in which order.
+                const had = &from.tries.parents;
+                const p = &d.x.tries.parents;
+                const sel = d.req.selection();
+                p.r = &d.req;
+                p.path = sel.path;
+                p.query = sel.query;
+                p.key = d.req.parent_key;
+                p.starts = try a.dupe(?usize, had.starts);
+                p.asking.asked = try a.dupe(bool, had.asking.asked);
+                return d;
+            }
+
+            fn destroy(d: *Detached) void {
+                const gpa = d.req.h.gpa;
+                d.arena.deinit();
+                gpa.destroy(d);
+            }
+        };
     };
 
     /// What `settle` made of a response.
@@ -1601,9 +1835,10 @@ const Request = struct {
         r.deadline.disarm();
         defer r.armWrite();
         if (got.whole_body_ms != 0) body.read_until_ms = watchdog.nowMs(io) + got.whole_body_ms;
-        const read = body.readUpTo(r.arena, @intCast(cap));
-        // Not after: the body may be passed on, or freed.
-        body.read_until_ms = null;
+        const read = parent.Body.readAll(got, body.content_length, r.arena, @intCast(cap));
+        // Not after: the body may be passed on, or freed. (Another's, if
+        // it was resumed.)
+        got.stream.?.read_until_ms = null;
         const part = read catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
@@ -1663,7 +1898,7 @@ const Request = struct {
             .plugin => |p| p.transform(&raw),
             .compress => |z| z.c.transform(r.h.gpa, z.coding, body.content_length, &raw, if (r.h.encoders) |e| .{ .encoders = e, .io = io } else null),
         };
-        body.read_until_ms = null;
+        got.stream.?.read_until_ms = null;
         r.armWrite();
         // Read to its end or not: the connection is reused only if so.
         got.finish(io);
@@ -1722,7 +1957,7 @@ const Request = struct {
             if (x.failure != null or x.answered) return .failed;
             // Waiting on the parent (its own deadline), not the client.
             x.r.deadline.disarm();
-            n.* = x.got.stream.?.read(buf[0..len]) catch |err| {
+            n.* = x.got.read(buf[0..len]) catch |err| {
                 x.failure = err;
                 x.read_failure = err;
                 return .failed;
@@ -1867,15 +2102,20 @@ const Request = struct {
             .h = h,
             .live = r.g.retain(),
             .obj = obj.retain(),
-            .body = got.stream.?,
-            .pool = got.pool.?,
-            .throttler = got.throttler,
-            .counters = got.counters,
+            .got = got.*,
             .cache = cache,
             .key = key_copy,
             .url = url_copy,
             .add = add,
             .hold = if (lease) |l| l.publish(obj) else null,
+        };
+        // What is the request's goes with it.
+        job.got.fields = &.{};
+        job.got.body = "";
+        job.got.resuming = null;
+        if (got.resuming) |x| if (Resume.Detached.create(x) catch null) |d| {
+            job.resuming = d;
+            job.got.resuming = &d.x;
         };
         if (slice_bytes) |bb| if (set) |d| if (replaces == .memory or cache.admit(key)) {
             // As a stream: what it supersedes, first.
@@ -1924,10 +2164,10 @@ const Request = struct {
         /// Holds the throttler's generation.
         live: *Live,
         obj: *CacheObj,
-        body: *parent.Body,
-        pool: *parent.Pool,
-        throttler: ?*thread.Throttler,
-        counters: ?*stats.Parent,
+        /// The parent's body, without the head's fields.
+        got: Got,
+        /// What its `resuming` is of.
+        resuming: ?*Resume.Detached = null,
         cache: *const NamedCache,
         key: []u8,
         url: []u8,
@@ -1978,7 +2218,7 @@ const Request = struct {
         fn finishBlock(j: *FillJob, s: *DiskSet.Slicer) void {
             var buf: [64 * 1024]u8 = undefined;
             while (0 < s.blockLeft()) {
-                const n = j.body.read(buf[0..cast(usize, @min(buf.len, s.blockLeft()))]) catch return;
+                const n = j.got.stream.?.read(buf[0..cast(usize, @min(buf.len, s.blockLeft()))]) catch return;
                 if (n == 0) return;
                 s.feed(buf[0..n]);
             }
@@ -1987,7 +2227,6 @@ const Request = struct {
         fn run(j: *FillJob) void {
             const io = j.h.io;
             const f = j.obj.fill.?;
-            const b = j.body;
             // Each read must make progress within the parent's
             // `timeout_ms` (`Body.watch`); there is no bound on the whole,
             // since clients are sent it as it comes.
@@ -2005,7 +2244,7 @@ const Request = struct {
                     j.hold = null;
                     if (j.slicer) |s| j.writeHead(s);
                 };
-                const n = b.read(dest) catch |err| {
+                const n = j.got.read(dest) catch |err| {
                     failure = err;
                     break;
                 };
@@ -2025,15 +2264,16 @@ const Request = struct {
             // Sliced, and given up for want of clients: the block under way
             // is finished first.
             if (j.slicer) |s| if (failure) |err| if (err == error.Abandoned and !test_slice_give_up) j.finishBlock(s);
-            b.destroy(j.pool);
-            if (j.throttler) |t| t.release(io);
+            j.got.finish(io);
+            if (j.resuming) |d| d.destroy();
+            j.got.resuming = null;
             if (failure) |err| {
                 if (err == error.Abandoned) {
                     // No reader was left, and none could come: any that
                     // does gets the body elsewhere.
                     f.stop();
                 } else {
-                    if (j.counters) |c| _ = c.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
+                    j.got.bodyFailed(err);
                     std.debug.print("burrow: parent body for {s}: {s}\n", .{ j.url, @errorName(err) });
                     f.end(false, if (err == error.Timeout) code_gateway_timeout else code_connect_failure);
                 }
@@ -2085,7 +2325,6 @@ const Request = struct {
         if (got.failed and got.stream == null) return r.sendGot(got.*, null);
         const length: ?u64 = if (got.stream) |b| b.content_length else null;
         var bw = (try r.relayHead(got, as_sent, length)) orelse return;
-        const stream = got.stream.?;
         if (bw.isEliding()) {
             // HEAD: the fields only (the writer still counts the length).
             // The parent connection is dropped.
@@ -2105,7 +2344,7 @@ const Request = struct {
             const dest = try bw.writer().writableSliceGreedy(1);
             // Waiting on the parent (its own deadline), not the client.
             r.deadline.disarm();
-            const n = stream.read(dest) catch |err| {
+            const n = got.read(dest) catch |err| {
                 got.bodyFailed(err);
                 std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
                 r.keep_alive = false;
@@ -2176,6 +2415,10 @@ const Request = struct {
         /// (`catchUp`): checked against what was sent as the parent sent
         /// it, so `read_response` does not run on it.
         catch_up: bool = false,
+        /// The rest of a body broken off (`Resume`): from the parent after
+        /// those asked. As `catch_up`; and the caller has the rule's
+        /// throttler already.
+        go_on: ?*Tries = null,
     };
 
     /// Tries the rule's parents in turn, up to `retry_num` retries, moving
@@ -2189,9 +2432,11 @@ const Request = struct {
         defer r.armWrite();
         const g = r.g;
         const ri = g.ruleIndex(rule);
-        g.throttlers[ri].acquire(h.io);
-        var held = false;
+        if (fo.go_on == null) g.throttlers[ri].acquire(h.io);
+        var held = fo.go_on != null;
         defer if (!held) g.throttlers[ri].release(h.io);
+        // Its `read_response` rules are for a response of its own.
+        const own = !fo.catch_up and fo.go_on == null;
 
         var fields = r.fields;
         // A compressing rule's parent is asked for the plain body, which
@@ -2217,20 +2462,20 @@ const Request = struct {
         };
         // Hashed on the client's path and query, or on those a rules file
         // set, or on the key it set.
-        const sel_target = r.changed_target orelse r.target;
-        const q = std.mem.indexOfScalar(u8, sel_target, '?');
-        const path = sel_target[0 .. q orelse sel_target.len];
-        const query = if (q) |i| sel_target[i + 1 ..] else "";
+        const sel = r.selection();
         const send_rules = r.rule_set.has(.send_request);
 
         const idempotent = rfc.idempotentMethod(r.method);
         var last: Got = r.failedGot();
-        var failures: usize = 0;
-        // One more try where the first was of a parent that had been down:
-        // that it still is should cost the client nothing but time.
-        var extra: usize = 0;
-        var parents = r.parentsOf(rule, path, query, r.parent_key) catch return last;
-        while (failures <= rule.retry_num + extra) : (failures += 1) {
+        var first: Tries = undefined;
+        const tries = fo.go_on orelse blk: {
+            first = .{ .parents = r.parentsOf(rule, sel.path, sel.query, r.parent_key) catch return last };
+            break :blk &first;
+        };
+        const parents = &tries.parents;
+        while (tries.made <= rule.retry_num + tries.extra) {
+            const failures = tries.made;
+            tries.made += 1;
             const chosen = parents.next(failures, idempotent) orelse break;
             const to = &rule.to[chosen.index];
             const uri = r.mappedUri(rule, to.url, rule.query_string.remap) catch return last;
@@ -2269,8 +2514,13 @@ const Request = struct {
                 }
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
                 std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
+                // Its task is to end: another request could not be stopped.
+                if (err == error.Canceled) {
+                    tries.canceled = true;
+                    break;
+                }
                 parents.failed(chosen, err, asked);
-                if (chosen.trying and parents.others()) extra = 1;
+                if (chosen.trying and parents.others()) tries.extra = 1;
                 // When every parent timed out, the client is told so.
                 if (last.failed) {
                     const timed_out = err == error.Timeout or err == error.ConnectTimeout or err == error.HeaderTimeout;
@@ -2284,7 +2534,7 @@ const Request = struct {
                 continue;
             };
             const down_code = parents.answered(chosen, resp.status, asked);
-            if (down_code and chosen.trying and parents.others()) extra = 1;
+            if (down_code and chosen.trying and parents.others()) tries.extra = 1;
             r.log_parent_status = resp.status;
             r.log_parent_us = @intCast(asked.durationTo(Io.Clock.awake.now(h.io)).toMicroseconds());
             if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
@@ -2304,7 +2554,9 @@ const Request = struct {
             };
             if (!idempotent or !(down_code or remap.Rule.isRetryCode(rule.retry_codes, resp.status))) break;
         }
-        if (!last.failed and !fo.catch_up and r.rule_set.has(.read_response)) {
+        // Of the answer as the parent gave it, before any rules.
+        if (fo.go_on == null and !last.failed) last.resuming = Resume.of(r, rule, &last, tries.*) catch null;
+        if (!last.failed and own and r.rule_set.has(.read_response)) {
             if (!(r.readResponseHook(&last, fo.as_sent) catch false)) {
                 if (last.stream) |b| b.destroy(h.pool);
                 return r.rulesFailedGot();
@@ -2312,13 +2564,13 @@ const Request = struct {
         }
         // After the rules, as a plugin's transform is chosen there: a body
         // a plugin makes is not compressed (docs/compress.md).
-        if (!last.failed and !fo.catch_up and !fo.as_sent and streamed and last.transform == null) if (r.compressing) |z| {
+        if (!last.failed and own and !fo.as_sent and streamed and last.transform == null) if (r.compressing) |z| {
             r.compressResponse(&last, z) catch {
                 if (last.stream) |b| b.destroy(h.pool);
                 return r.failedGot();
             };
         };
-        if (last.stream != null) {
+        if (last.stream != null and fo.go_on == null) {
             held = true;
             last.throttler = &g.throttlers[ri];
         }
@@ -2415,6 +2667,13 @@ const Request = struct {
             return health.name(p.r.arena, to.url, if (to.proxy) |x| x.name else "") catch "";
         }
     };
+
+    /// What its parents are chosen by, where no key was set.
+    fn selection(r: *const Request) struct { path: []const u8, query: []const u8 } {
+        const t = r.changed_target orelse r.target;
+        const q = std.mem.indexOfScalar(u8, t, '?');
+        return .{ .path = t[0 .. q orelse t.len], .query = if (q) |i| t[i + 1 ..] else "" };
+    }
 
     fn parentsOf(r: *Request, rule: *const remap.Rule, path: []const u8, query: []const u8, key: ?[]const u8) !Parents {
         const ri = r.g.ruleIndex(rule);
@@ -2791,6 +3050,7 @@ const Request = struct {
         // Not read to its end, so the connection is not reused.
         if (got.stream) |b| b.destroy(r.h.pool);
         got.stream = null;
+        got.resuming = null;
         if (got.origin_status == null) got.origin_status = got.status;
         if (got.status < 400 or 599 < got.status) got.status = 500;
         got.fields = out;
@@ -3328,10 +3588,9 @@ const Request = struct {
     fn runBlock(r: *Request, bw: *Body, sub: rfc.ByteRange) !void {
         const sr = &r.sliced_run.?;
         const sl_info = sr.writer.info;
-        const body = sr.got.stream.?;
         r.deadline.disarm();
         while (0 < sr.skip) {
-            const n = body.read(sr.buf[0..cast(usize, @min(sr.buf.len, sr.skip))]) catch |err| return r.runFailed(err);
+            const n = sr.got.read(sr.buf[0..cast(usize, @min(sr.buf.len, sr.skip))]) catch |err| return r.runFailed(err);
             if (n == 0) return r.runFailed(error.ParentFailed);
             sr.skip -= n;
         }
@@ -3340,7 +3599,7 @@ const Request = struct {
         var client_err: ?anyerror = null;
         while (at < len) {
             r.deadline.disarm();
-            const n = body.read(sr.buf[0..cast(usize, @min(sr.buf.len, len - at))]) catch |err| return r.runFailed(err);
+            const n = sr.got.read(sr.buf[0..cast(usize, @min(sr.buf.len, len - at))]) catch |err| return r.runFailed(err);
             if (n == 0) return r.runFailed(error.ParentFailed);
             sr.writer.feed(sr.buf[0..n]);
             const lo = @max(at, sub.start);
@@ -3742,7 +4001,7 @@ const Request = struct {
         if (skip > 0) {
             const scratch = try r.arena.alloc(u8, 64 * 1024);
             while (skip > 0) {
-                const n = body.read(scratch[0..@min(scratch.len, skip)]) catch |err| return r.catchUpFailed(&got, err);
+                const n = got.read(scratch[0..@min(scratch.len, skip)]) catch |err| return r.catchUpFailed(&got, err);
                 if (n == 0) return r.catchUpFailed(&got, error.ParentFailed);
                 skip -= n;
             }
@@ -3752,7 +4011,7 @@ const Request = struct {
             r.armWrite();
             const dest = try bw.writer().writableSliceGreedy(1);
             r.deadline.disarm();
-            const n = body.read(dest[0..@min(dest.len, left)]) catch |err| return r.catchUpFailed(&got, err);
+            const n = got.read(dest[0..@min(dest.len, left)]) catch |err| return r.catchUpFailed(&got, err);
             if (n == 0) return r.catchUpFailed(&got, error.ParentFailed);
             bw.writer().advance(n);
             left -= n;
@@ -4042,6 +4301,44 @@ fn parseContentRange(v: []const u8) ?struct { start: u64, end: u64, total: u64 }
     const total = std.fmt.parseInt(u64, spec[slash + 1 ..], 10) catch return null;
     if (end < start or total <= end) return null;
     return .{ .start = start, .end = end, .total = total };
+}
+
+test "what a broken download may go on with" {
+    const x: Request.Resume = .{ .r = undefined, .rule = undefined, .tries = undefined, .etag = "\"a\"", .pos = 100, .end = 200, .total = 1000 };
+    var body: parent.Body = .{ .content_length = 100, .via = undefined };
+    var got: Request.Got = .{ .status = 206, .fields = undefined, .body = "", .req_time = 0, .resp_time = 0, .stream = &body };
+    const tag: Field = .{ .name = "ETag", .value = "\"a\"" };
+    const range: Field = .{ .name = "Content-Range", .value = "bytes 100-199/1000" };
+    got.fields = &.{ tag, range };
+    try std.testing.expectEqual(null, x.unfit(&got));
+    for ([_][]const Field{
+        &.{range},
+        &.{ .{ .name = "ETag", .value = "\"b\"" }, range },
+        &.{ .{ .name = "ETag", .value = "W/\"a\"" }, range },
+        &.{tag},
+        &.{ tag, .{ .name = "Content-Range", .value = "bytes 101-200/1000" } },
+        &.{ tag, .{ .name = "Content-Range", .value = "bytes 100-150/1000" } },
+        &.{ tag, .{ .name = "Content-Range", .value = "bytes 100-199/1001" } },
+        &.{ tag, .{ .name = "Content-Range", .value = "bytes 100-199/*" } },
+    }) |bad| {
+        got.fields = bad;
+        try std.testing.expect(x.unfit(&got) != null);
+    }
+    got.fields = &.{ tag, range };
+    body.content_length = 99;
+    try std.testing.expect(x.unfit(&got) != null);
+    // All of it: of the same length, and not too far in.
+    got.status = 200;
+    try std.testing.expect(x.unfit(&got) != null);
+    body.content_length = 1000;
+    try std.testing.expectEqual(null, x.unfit(&got));
+    const far: Request.Resume = .{ .r = undefined, .rule = undefined, .tries = undefined, .etag = "\"a\"", .pos = Request.max_run_skip + 1, .end = 1 << 30, .total = 1 << 30 };
+    body.content_length = 1 << 30;
+    try std.testing.expect(far.unfit(&got) != null);
+    got.status = 404;
+    try std.testing.expect(x.unfit(&got) != null);
+    got.stream = null;
+    try std.testing.expect(x.unfit(&got) != null);
 }
 
 test "parseByteRange and parseContentRange" {

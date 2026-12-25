@@ -357,6 +357,8 @@ pub fn main(init: std.process.Init) !void {
     burrow.handler.test_freshen_unsliced = init.environ_map.get("BURROW_TEST_FRESHEN_UNSLICED") != null;
     burrow.handler.test_refetch_whole = init.environ_map.get("BURROW_TEST_REFETCH_WHOLE") != null;
     burrow.handler.test_run_any_validator = init.environ_map.get("BURROW_TEST_RUN_ANY_VALIDATOR") != null;
+    burrow.handler.test_no_resume = init.environ_map.get("BURROW_TEST_NO_RESUME") != null;
+    burrow.handler.test_resume_any_validator = init.environ_map.get("BURROW_TEST_RESUME_ANY_VALIDATOR") != null;
     burrow.handler.test_slice_give_up = init.environ_map.get("BURROW_TEST_SLICE_GIVE_UP") != null;
     burrow.handler.test_head_first = init.environ_map.get("BURROW_TEST_HEAD_FIRST") != null;
     burrow.handler.test_no_range_reval = init.environ_map.get("BURROW_TEST_NO_RANGE_REVAL") != null;

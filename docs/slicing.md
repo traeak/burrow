@@ -200,6 +200,8 @@ blocks a client needs is one request to the parent, with
   id, and a client response already begun is cut short (closed,
   never mixed), as a shared response that falls behind is now.
 - **Anything else** fails like a parent failure (retries as now).
+- **A run the parent breaks off** goes on from the next one ([Broken
+  downloads](connections.md#broken-downloads)).
 
 **The first request** for a key with no head:
 

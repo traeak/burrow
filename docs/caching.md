@@ -197,7 +197,9 @@ the response head (or when it grows past the limit) and each fetches
 for itself; so are those collapsed onto a response that may not be
 stored (`private`, say), and for a minute no others wait for that URL.
 
-If the parent fails partway through a body being sent, every client
+If the parent fails partway through a body, the rest is asked of the next
+parent where that can be done safely ([Broken
+downloads](connections.md#broken-downloads)). Where it cannot, every client
 being sent it has its connection closed with the response short (RFC
 9112 §8: a Content-Length not reached, or no last chunk), never ended
 as if complete, and nothing is stored; the next request fetches again.

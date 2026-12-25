@@ -399,6 +399,36 @@ burrow says when a parent goes down and is up again, and the
 `health_checks_failed`). At a start, or for a parent a reload adds, it is up
 until its checks fail. `tools/check-health.sh` checks it end to end.
 
+### Broken downloads
+
+A parent may fail partway through a file: its connection is lost, or it sends
+nothing for `timeout_ms`. burrow then asks the next parent for the bytes still
+missing and carries on, so the client sees a pause, not a broken download.
+What it stores is whole.
+
+- **Only the same file.** The first answer must have a strong `ETag`, and the
+  next parent's must have the same one (`Range` and `If-Range`, RFC 9110
+  §13.1.5, §15.3.7.3). A parent with another version is passed over. So the
+  parents must give a file the same `ETag`: servers that make it from local
+  file details, such as an inode number, do not.
+- **Each parent asked is one of the `retry_num`**, along with those tried
+  before the download began. They are asked in the usual order; one
+  parent on its own is asked again. With `retry_num = 0` nothing is resumed.
+- **A parent that ignores `Range`** is read from the start, up to 64 MiB, to get
+  to the missing part.
+- **Not resumed:** an answer without a `Content-Length`, one with only a weak
+  `ETag` or none, and, where a rule has a `send_request` hook, a response that
+  is sent to clients as it is fetched for the cache (those hooks need the
+  client's request, which may be gone).
+- **It does not count** towards [marking the parent
+  down](#parents-that-are-down): it had answered.
+
+When no parent can go on, the download ends as [Large
+responses](caching.md#large-responses) says: cut short, and not stored. burrow
+says on stderr where a download was resumed, or why not, and the
+[stats](stats.md) count those each parent went on with (`resumed`).
+`tools/check-resume.sh` checks it end to end.
+
 Client timeouts, all in burrow.zon (0 for none):
 
 | Key | Default | Description |

@@ -55,6 +55,8 @@ pub const Parent = struct {
     /// Responses with a 5xx status.
     responses_5xx: Counter = .init(0),
     errors: [n_errors]Counter = @splat(.init(0)),
+    /// Downloads another parent broke off that it went on with.
+    resumed: Counter = .init(0),
     /// Whether it is down: one for all the rules' entries of the same
     /// host and proxy.
     health: *health.State,
@@ -216,6 +218,7 @@ pub const Counters = struct {
                 .proxy = if (to.proxy) |x| x.name else "",
                 .attempts = p.attempts.load(.monotonic),
                 .responses_5xx = p.responses_5xx.load(.monotonic),
+                .resumed = p.resumed.load(.monotonic),
                 .down = p.health.isDown(),
                 .marked_down = p.health.marked.load(.monotonic),
                 .health_checks = p.health.checks.load(.monotonic),
@@ -287,6 +290,8 @@ pub const ParentReport = struct {
     proxy: []const u8,
     attempts: u64,
     responses_5xx: u64,
+    /// Downloads another parent broke off that this one went on with.
+    resumed: u64,
     /// Marked down now, and how often it was (`parent_down_failures`):
     /// the same for each rule that names its host.
     down: bool,

@@ -195,21 +195,30 @@ pub const Body = struct {
     /// Reads the rest of the body into `arena`, up to `max` bytes. `full`
     /// is false when the body goes on past `max`: what was read is
     /// returned, and the rest is still to read.
-    pub fn readUpTo(b: *Body, arena: std.mem.Allocator, max: usize) Error!struct { data: []u8, full: bool } {
+    pub fn readUpTo(b: *Body, arena: std.mem.Allocator, max: usize) Error!UpTo {
+        return readAll(b, b.content_length, arena, max);
+    }
+
+    pub const UpTo = struct { data: []u8, full: bool };
+
+    /// `readUpTo` of any `source` with this `read` and `ended`, of
+    /// `length` bytes if known.
+    pub fn readAll(source: anytype, length: ?u64, arena: std.mem.Allocator, max: usize) Error!UpTo {
         var out: std.ArrayList(u8) = .empty;
-        if (b.content_length) |n| if (n <= max) try out.ensureTotalCapacity(arena, @intCast(n));
+        if (length) |n| if (n <= max) try out.ensureTotalCapacity(arena, @intCast(n));
         while (true) {
-            if (out.items.len >= max) {
-                // Past the limit only if there is more.
-                if (b.complete) return .{ .data = out.items, .full = true };
-                return .{ .data = out.items, .full = false };
-            }
+            // Past the limit only if there is more.
+            if (max <= out.items.len) return .{ .data = out.items, .full = source.ended() };
             try out.ensureUnusedCapacity(arena, @min(64 * 1024, max - out.items.len));
             const room = out.unusedCapacitySlice();
-            const n = try b.read(room[0..@min(room.len, max - out.items.len)]);
+            const n = try source.read(room[0..@min(room.len, max - out.items.len)]);
             if (n == 0) return .{ .data = out.items, .full = true };
             out.items.len += n;
         }
+    }
+
+    pub fn ended(b: *const Body) bool {
+        return b.complete;
     }
 
     /// A body to give `open`, from the pool's allocator: it can outlive
@@ -968,10 +977,11 @@ fn run(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u
     sel.concurrent(.done, requestUntimed, .{ pool, arena, method, uri, fields, body, opts, &progress, mode, out }) catch
         return requestUntimed(pool, arena, method, uri, fields, body, opts, null, mode, out);
     sel.concurrent(.limit, watch, .{ io, &progress, opts }) catch {};
-    const first = sel.await() catch {
+    const first = sel.await() catch |err| {
         sel.cancelDiscard();
         out.close();
-        return error.ParentFailed;
+        // This task is to end: told so once, it must not ask again.
+        return err;
     };
     // The other task is canceled and waited for; the arena is not used by
     // two tasks at once.
