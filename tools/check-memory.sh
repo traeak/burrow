@@ -24,7 +24,7 @@ cleanup() {
 trap cleanup EXIT
 
 cat > "$tmp/origin.py" <<'PY'
-import http.server, sys
+import http.server, sys, time
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -32,6 +32,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         body = b"x" * int(self.path.split("/")[2])
+        # Every connection's at once: see load.py.
+        if self.path.startswith("/warm/"): time.sleep(0.25)
         self.send_response(200)
         self.send_header("Cache-Control", "max-age=600")
         if self.path.startswith("/vary/"): self.send_header("Vary", "X-Client")
@@ -61,7 +63,7 @@ cat > "$tmp/load.py" <<'PY'
 # What burrow's memory grew by, in percent of the limit, for COUNT objects
 # under PATH, with that much more key and request field; what it counted;
 # and whether one more, asked for twice, is a hit.
-import http.client, json, sys, threading, urllib.request
+import http.client, json, sys, threading, time, urllib.request
 port, pid, limit, path, count, key, field = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4], *map(int, sys.argv[5:8])
 threads = 48
 def anon():
@@ -84,14 +86,23 @@ def each(first, last, *under):
     for t in ts: t.start()
     for t in ts: t.join()
     if failed: raise failed[0]
-each(0, 4 * threads, "/warm/0")  # the connections' own memory, before
+# The connections' own memory, before. With BURROW_IO=threaded that is
+# mostly the stacks of its threads, about 350 KB each in a debug build and
+# up to three a connection, started as requests overlap: the origin holds
+# these answers so that all do, and none is started while objects are
+# counted.
+each(0, 4 * threads, "/warm/0")
 base = anon()
 each(0, count)
 grew = anon() - base
 s = stats()
 hits = s["requests"]["mem_hit"]
 for _ in range(2): ask(conns[0], count)
-print(grew * 100 // limit, s["caches"][0]["bytes"] * 100 // limit, stats()["requests"]["mem_hit"] - hits)
+# A request is counted once its answer is sent, so maybe just after it is
+# read here.
+until = time.monotonic() + 5
+while (hit := stats()["requests"]["mem_hit"] - hits) == 0 and time.monotonic() < until: time.sleep(0.05)
+print(grew * 100 // limit, s["caches"][0]["bytes"] * 100 // limit, hit)
 PY
 
 problems=0
@@ -110,9 +121,9 @@ measure() { # PATH COUNT KEY FIELD, with the burrow's environment
   bpid=
 }
 # At most this much, in percent of the limit: a debug build's allocator
-# keeps about 1 KB an object of its own, malloc some of what is freed, and
-# each thread some of its own. The control's is over the other.
-most=500
+# keeps about 1 KB an object of its own, malloc some of what is freed.
+# The control's is over the other.
+most=400
 least=900
 check() { # NAME CONTROL PATH COUNT KEY FIELD
   name=$1
