@@ -240,6 +240,14 @@ about a second of the next request finishing.
 `parent_request_max_idle_connections` (default 100) caps idle connections
 across all parents.
 
+`parent_response_header_bytes` (default 8192, 1024 to 65536) is the most a
+response head may take from a parent asked over plain HTTP/1.1. A longer
+one is a 502, logged as `HeadTooLong` and counted in the
+[stats](stats.md) as `head_too_long`; it does not count towards marking
+the parent down. Each such connection, idle ones included, holds a buffer
+of that size. Changing it takes a restart. From a parent asked over HTTPS
+or HTTP/2 the limit is always 65536.
+
 The header clock stops only at the final response head: 1xx interim
 responses do not stop it. If a GET or HEAD is re-sent because a pooled
 connection turned out dead, the clock keeps running from the first
@@ -261,6 +269,7 @@ when the rules load.
 | Answers with one of `down_codes` | yes | yes |
 | Answers with one of `retry_codes` | yes | no: the count starts again |
 | Answers with any other status | no | no: the count starts again |
+| Answers with a longer head than burrow takes | yes | no |
 
 `retry_num` is for all of them together. A request that must not be sent
 twice, such as a POST, is sent again only if the parent never got it, so never

@@ -185,6 +185,9 @@ pub fn main(init: std.process.Init) !void {
         else => fatal("config '{s}': {s}", .{ cfg_path.?, @errorName(err) }),
     };
 
+    if (cfg.parent_response_header_bytes < 1024 or burrow.parent.max_head < cfg.parent_response_header_bytes)
+        fatal("config: parent_response_header_bytes is {d}; give 1024 to {d}", .{ cfg.parent_response_header_bytes, burrow.parent.max_head });
+
     // The default memory cache. The caches are set up once: changing them
     // takes a restart.
     var caches: std.ArrayList(burrow.handler.NamedCache) = .empty;
@@ -292,6 +295,8 @@ pub fn main(init: std.process.Init) !void {
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     client.connection_pool.free_size = cfg.parent_request_max_idle_connections;
+    // Only here: std frees a connection by the size this has then.
+    client.read_buffer_size = cfg.parent_response_header_bytes;
     defer client.deinit();
     // TLS both ways: to clients (below) and to https parents.
     burrow.tls.init() catch fatal("cannot set up TLS", .{});

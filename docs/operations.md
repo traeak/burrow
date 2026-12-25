@@ -21,7 +21,8 @@ again), `request_cache_control`,
 `key_file` (with the certificates themselves). The management port's
 `POST /reload` does the same. Any other key that
 changed (the port, cache sizes,
-admission, `disk`, `max_connections`, `cat_replay_tokens`, the parent connection pool) is
+admission, `disk`, `max_connections`, `cat_replay_tokens`, the parent connection pool,
+`parent_response_header_bytes`) is
 named in the log as needing a restart, and keeps its running value. The
 caches are kept across a reload, and so are the stats: a parent's counts
 carry over while a rule of the same name still has it (the stats list

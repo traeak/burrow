@@ -23,6 +23,8 @@ pub const ParentError = enum {
     connect_timeout,
     header_timeout,
     timeout,
+    /// A response head longer than burrow takes.
+    head_too_long,
     body_too_long,
     bad_response,
     /// A parent configured for HTTP/2 does not speak it (`protocol`).
@@ -38,6 +40,7 @@ pub const ParentError = enum {
             error.ConnectTimeout => .connect_timeout,
             error.HeaderTimeout => .header_timeout,
             error.Timeout => .timeout,
+            error.HeadTooLong => .head_too_long,
             error.BodyTooLong => .body_too_long,
             error.BadResponse => .bad_response,
             error.ProtocolMismatch => .protocol_mismatch,
@@ -274,6 +277,7 @@ pub const ErrorCounts = struct {
     connect_timeout: u64,
     header_timeout: u64,
     timeout: u64,
+    head_too_long: u64,
     body_too_long: u64,
     bad_response: u64,
     protocol_mismatch: u64,

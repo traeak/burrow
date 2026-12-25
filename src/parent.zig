@@ -802,10 +802,13 @@ fn nowMs(io: Io) i64 {
     return Io.Clock.awake.now(io).toMilliseconds();
 }
 
+/// The most a response head may take, whatever the parent.
+pub const max_head = 64 * 1024;
+
 pub const Options = struct {
     /// Largest body accepted; a larger one fails the request.
     max_body: usize = 1024 * 1024 * 1024,
-    max_head: usize = 64 * 1024,
+    max_head: usize = max_head,
     /// Time to connect, TLS handshake included; 0 for no limit.
     connect_timeout_ms: u32 = 0,
     /// Time for the whole request, from connecting to the last body byte;
@@ -913,6 +916,9 @@ pub const Error = error{
     BadUri,
     UnsupportedUriScheme,
     BadResponse,
+    /// A response head longer than burrow takes (`max_head`, or the
+    /// connection's buffer: `parent_response_header_bytes`).
+    HeadTooLong,
     BodyTooLong,
     ParentFailed,
     /// No connection could be made: nothing was sent.
@@ -1166,26 +1172,33 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
 
     // The response head. 1xx responses before the final one are skipped.
     // The reader lives in `out`: an open body reads through it.
-    out.via = .{ .h1 = .{
-        .pool = pool,
-        .link = conn,
-        .reader = .{
-            .in = conn.reader(),
-            .interface = undefined,
-            .state = .ready,
-            .max_head_len = opts.max_head,
-            .side = .response,
+    out.via = .{
+        .h1 = .{
+            .pool = pool,
+            .link = conn,
+            .reader = .{
+                .in = conn.reader(),
+                .interface = undefined,
+                .state = .ready,
+                // No more than its buffer holds: std has nowhere to read on to.
+                .max_head_len = @min(opts.max_head, conn.reader().buffer.len),
+                .side = .response,
+            },
+            .transfer_buf = undefined,
+            .in = undefined,
+            .keep_alive = false,
         },
-        .transfer_buf = undefined,
-        .in = undefined,
-        .keep_alive = false,
-    } };
+    };
     const h1 = &out.via.h1;
     const reader = &h1.reader;
     var head: Head = undefined;
     var first = true;
     while (true) {
-        const bytes = reader.receiveHead() catch return failure(conn, if (first) error.NoResponse else error.ParentFailed);
+        const bytes = reader.receiveHead() catch |err| return switch (err) {
+            // An answer, and it would be the same again.
+            error.HttpHeadersOversize => error.HeadTooLong,
+            else => failure(conn, if (first) error.NoResponse else error.ParentFailed),
+        };
         first = false;
         head = try parseHead(arena, bytes);
         if (head.status >= 200 or head.status == 101) break;

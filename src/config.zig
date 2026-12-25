@@ -99,6 +99,11 @@ pub const Config = struct {
     parent_request_timeout_ms: u32 = 30 * 1000,
     /// Idle parent connections kept for reuse, across all parents.
     parent_request_max_idle_connections: u32 = 100,
+    /// The most a response head from a parent asked over plain HTTP/1.1
+    /// may take (1024 to 65536): each such connection, idle ones
+    /// included, holds a buffer of this size. Over TLS, and over HTTP/2,
+    /// it is 65536.
+    parent_response_header_bytes: u32 = 8192,
     /// How long an idle parent connection is kept for reuse (0 for no
     /// limit). Best below the parents' own keep-alive time; a connection
     /// a parent has already closed is noticed and not reused anyway.
@@ -380,6 +385,7 @@ test "a ZON config loads, with defaults" {
     try std.testing.expect(!cfg.ktls);
     try std.testing.expectEqual(cast(u64, 0), cfg.ram_small_object_bytes);
     try std.testing.expectEqual(cast(u8, 20), cfg.ram_small_share_pct);
+    try std.testing.expectEqual(cast(u32, 8192), cfg.parent_response_header_bytes);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     // No name: the store's label gives it.
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
@@ -496,6 +502,7 @@ test "a JSON config loads, with defaults, as ZON does" {
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
         \\   .cat_replay_tokens = 500, .ktls = true, .request_body_memory_bytes = 1048576,
         \\   .parent_down_failures = 3, .parent_down_ms = 5000,
+        \\   .parent_response_header_bytes = 32768,
         \\   .ram_small_object_bytes = 98304, .ram_small_share_pct = 25,
         \\   .remap_rules_file = "./remap.json",
         \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
@@ -504,6 +511,7 @@ test "a JSON config loads, with defaults, as ZON does" {
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
         \\  "cat_replay_tokens": 500, "ktls": true, "request_body_memory_bytes": 1048576,
         \\  "parent_down_failures": 3, "parent_down_ms": 5000,
+        \\  "parent_response_header_bytes": 32768,
         \\  "ram_small_object_bytes": 98304, "ram_small_share_pct": 25,
         \\  "remap_rules_file": "./remap.json",
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
@@ -513,6 +521,7 @@ test "a JSON config loads, with defaults, as ZON does" {
     try std.testing.expect(json.ktls);
     try std.testing.expectEqual(cast(u32, 3), json.parent_down_failures);
     try std.testing.expectEqual(cast(u32, 5000), json.parent_down_ms);
+    try std.testing.expectEqual(cast(u32, 32768), json.parent_response_header_bytes);
     try std.testing.expectEqual(cast(u64, 1048576), json.request_body_memory_bytes);
     try std.testing.expectEqual(cast(u64, 98304), json.ram_small_object_bytes);
     try std.testing.expectEqual(cast(u8, 25), json.ram_small_share_pct);

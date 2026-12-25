@@ -24,8 +24,8 @@ one:
   "hit_ratio": 0.25,
   "parent_errors": {
     "connect_failed": 1, "connect_timeout": 0, "header_timeout": 1,
-    "timeout": 0, "body_too_long": 0, "bad_response": 0,
-    "protocol_mismatch": 0, "unprocessed": 0, "failed": 0
+    "timeout": 0, "head_too_long": 0, "body_too_long": 0,
+    "bad_response": 0, "protocol_mismatch": 0, "unprocessed": 0, "failed": 0
   },
   "parents": [
     { "rule": "lab", "group": 0, "url": "http://127.0.0.1:18082",
