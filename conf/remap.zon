@@ -6,6 +6,7 @@
     // Defaults for every rule; a rule or a `to` can override each one.
     .retry_num = 2, // other parents to try after the first fails
     .retry_codes = .{ 500, 502, 503, 504 }, // parent statuses that count as failures
+    // .down_codes = .{503}, // those that also count towards marking the parent down
     .timeout_ms = 5000, // one parent request
     .header_timeout_ms = 2000, // connection in hand to the whole response head
     // .consistent_hash: by the URL, on ATS's ring (the parent ATS picks);

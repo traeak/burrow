@@ -42,7 +42,7 @@ pub const State = struct {
         return s.down_until.load(.monotonic) != 0;
     }
 
-    /// It answered, whatever the status. True if it was down until now.
+    /// It answered, not with one of `down_codes`. True if it was down until now.
     pub fn answered(s: *State, now: i64) bool {
         // Written only when they change: every miss comes here.
         if (s.answered_ms.load(.monotonic) < now) s.answered_ms.store(now, .monotonic);

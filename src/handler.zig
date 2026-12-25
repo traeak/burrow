@@ -2283,7 +2283,8 @@ const Request = struct {
                 if (!idempotent and !unsent) break;
                 continue;
             };
-            parents.answered(chosen);
+            const down_code = parents.answered(chosen, resp.status, asked);
+            if (down_code and chosen.trying and parents.others()) extra = 1;
             r.log_parent_status = resp.status;
             r.log_parent_us = @intCast(asked.durationTo(Io.Clock.awake.now(h.io)).toMicroseconds());
             if (resp.status >= 500) _ = counters.responses_5xx.fetchAdd(1, .monotonic);
@@ -2301,7 +2302,7 @@ const Request = struct {
                 if (last.stream) |b| b.destroy(h.pool);
                 return r.failedGot();
             };
-            if (!idempotent or !remap.Rule.isRetryCode(rule.retry_codes, resp.status)) break;
+            if (!idempotent or !(down_code or remap.Rule.isRetryCode(rule.retry_codes, resp.status))) break;
         }
         if (!last.failed and !fo.catch_up and r.rule_set.has(.read_response)) {
             if (!(r.readResponseHook(&last, fo.as_sent) catch false)) {
@@ -2385,17 +2386,27 @@ const Request = struct {
 
         /// A request sent to it at `asked` failed so.
         fn failed(p: *const Parents, c: health.Choice, err: anyerror, asked: Io.Timestamp) void {
-            const l = p.r.g.parent_down;
-            if (!l.on() or !health.counts(err)) return;
-            if (p.state(c.index).failed(l, asked.toMilliseconds(), p.nowMs()))
-                std.debug.print("burrow: parent {s} is down: {d} failures in a row, the last {s}\n", .{ p.nameOf(c), l.failures, @errorName(err) });
+            if (health.counts(err)) p.countFailure(c, asked, @errorName(err));
         }
 
-        /// Its response head came, whatever the status.
-        fn answered(p: *const Parents, c: health.Choice) void {
-            if (!p.r.g.parent_down.on()) return;
-            if (p.state(c.index).answered(p.nowMs()))
+        /// Its response head came, with `status`, for a request sent to it
+        /// at `asked`. True if that is one of `down_codes`: a failure.
+        fn answered(p: *const Parents, c: health.Choice, status: u16, asked: Io.Timestamp) bool {
+            if (remap.Rule.isRetryCode(p.rule.down_codes, status)) {
+                var buf: [16]u8 = undefined;
+                p.countFailure(c, asked, std.fmt.bufPrint(&buf, "status {d}", .{status}) catch "");
+                return true;
+            }
+            if (p.r.g.parent_down.on() and p.state(c.index).answered(p.nowMs()))
                 std.debug.print("burrow: parent {s} is up again\n", .{p.nameOf(c)});
+            return false;
+        }
+
+        /// Counts a failure towards marking it down.
+        fn countFailure(p: *const Parents, c: health.Choice, asked: Io.Timestamp, what: []const u8) void {
+            const l = p.r.g.parent_down;
+            if (l.on() and p.state(c.index).failed(l, asked.toMilliseconds(), p.nowMs()))
+                std.debug.print("burrow: parent {s} is down: {d} failures in a row, the last {s}\n", .{ p.nameOf(c), l.failures, what });
         }
 
         /// For a message: without the path or any password.
@@ -2815,7 +2826,7 @@ const Request = struct {
             std.debug.print("burrow: setBodyFrom fetch of {s}: {s}\n", .{ uri, @errorName(err) });
             return null;
         };
-        parents.answered(chosen);
+        _ = parents.answered(chosen, resp.status, sent);
         if (resp.status != 200 or resp.body.len == 0) return null;
         return resp;
     }

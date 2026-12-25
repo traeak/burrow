@@ -200,6 +200,8 @@ pub const Rule = struct {
     allow: []const Cidr = &.{},
     deny: []const Cidr = &.{},
     retry_codes: []const u16,
+    /// As `retry_codes`, and they count towards marking the parent down.
+    down_codes: []const u16 = &.{},
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
     range_miss: RangeMiss = .full,
@@ -453,6 +455,7 @@ const RuleFile = struct {
     allow: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
     retry_codes: ?[]const u16 = null,
+    down_codes: ?[]const u16 = null,
     cache_name: ?[]const u8 = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
@@ -479,6 +482,7 @@ pub const RulesFile = struct {
     retry_num: ?u32 = null,
     rules: []const RuleFile = &.{},
     retry_codes: ?[]const u16 = null,
+    down_codes: ?[]const u16 = null,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
@@ -528,6 +532,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
 
     if (j.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "retry code invalid: {d}", .{c});
 
+    if (j.down_codes) |codes| for (codes) |c| if (!validDownCode(c)) return fail(diag, arena, "down code invalid: {d}: 500 to 599", .{c});
+
     var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file), .plugins = j.plugins };
     out.stats_allow = try cidrs(arena, j.stats.allow, diag);
     out.stats_deny = try cidrs(arena, j.stats.deny, diag);
@@ -544,6 +550,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
         const retry_codes = jr.retry_codes orelse j.retry_codes orelse
             return fail(diag, arena, "rule {s}: no retry_codes - must be set at the top level or in the rule", .{jr.name});
         if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
+        if (jr.down_codes) |codes| for (codes) |c| if (!validDownCode(c)) return fail(diag, arena, "rule {s}: down code invalid: {d}: 500 to 599", .{ jr.name, c });
         const from = target.normalize(arena, jr.from) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return fail(diag, arena, "rule {s}: from must be http:// or https://, a host, and a port and path if any: {s}", .{ jr.name, jr.from }),
@@ -617,6 +624,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .allow = try cidrs(arena, jr.allow, diag),
             .deny = try cidrs(arena, jr.deny, diag),
             .retry_codes = retry_codes,
+            .down_codes = jr.down_codes orelse j.down_codes orelse &.{},
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
             .share_errors = jr.share_errors orelse j.share_errors orelse false,
@@ -681,6 +689,12 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 
 fn validCode(c: u16) bool {
     return c >= 100 and c <= 599;
+}
+
+/// A 4xx is about the request (RFC 9110 §15.5): were it one of these, any
+/// client could have a parent marked down.
+fn validDownCode(c: u16) bool {
+    return 500 <= c and c <= 599;
 }
 
 fn cidrs(arena: std.mem.Allocator, texts: []const []const u8, diag: *Diagnostic) ![]const Cidr {
@@ -1273,6 +1287,37 @@ test "groups: ZON and JSON alike, each with its own parents, selection and turns
     var next = zon.rules[0];
     next.retry_group = .next;
     try testing.expectEqual(cast(usize, 2), next.retriesForGroups());
+}
+
+test "down_codes: the rule's, else the top level's, else none; ZON and JSON; only 5xx" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var zon = try parseAs(testing.allocator, a.allocator(), .zon,
+        \\.{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{}, .down_codes = .{503}, .parent_selection = .round_robin, .rules = .{
+        \\    .{ .from = "http://a", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .from = "http://b", .down_codes = .{ 502, 504 }, .to = .{.{ .url = "http://p" }} },
+        \\    .{ .from = "http://c", .down_codes = .{}, .to = .{.{ .url = "http://p" }} },
+        \\} }
+    , &diag);
+    defer zon.deinit(testing.allocator);
+    var json = try parseAs(testing.allocator, a.allocator(), .json,
+        \\{ "retry_num": 1, "timeout_ms": 1, "retry_codes": [], "down_codes": [503], "parent_selection": "round_robin", "rules": [
+        \\    { "from": "http://a", "to": [{ "url": "http://p" }] },
+        \\    { "from": "http://b", "down_codes": [502, 504], "to": [{ "url": "http://p" }] },
+        \\    { "from": "http://c", "down_codes": [], "to": [{ "url": "http://p" }] }
+        \\] }
+    , &diag);
+    defer json.deinit(testing.allocator);
+    for ([_]*const Rules{ &zon, &json }) |rs| {
+        for (rs.rules, [_][]const u16{ &.{503}, &.{ 502, 504 }, &.{} }) |r, want| try testing.expectEqualSlices(u16, want, r.down_codes);
+    }
+    for ([_][2][]const u8{ .{ "404", "" }, .{ "", "499" }, .{ "600", "" } }) |c| {
+        var buf: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, ".{{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{{}}, .down_codes = .{{{s}}}, .parent_selection = .round_robin, .rules = .{{.{{ .from = \"http://a\", .down_codes = .{{{s}}}, .to = .{{.{{ .url = \"http://p\" }}}} }}}} }}", .{ c[0], c[1] });
+        try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(), src, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.message, "down code invalid") != null);
+    }
 }
 
 test "groups: what is refused" {

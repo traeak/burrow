@@ -206,7 +206,7 @@ A parent in `remap.zon` can be asked through a forward proxy:
   connection to it, fails that attempt like an unreachable parent: the
   retry goes to the next parent, and the client gets 502 when none answer. For an `http://` parent, any other status the proxy
   sends, such as its own 502 or 503, is the parent's answer, and
-  `retry_codes` applies to it.
+  `retry_codes` and `down_codes` apply to it.
 - **Limits.** The proxy is `http://`, with a name or an IPv4 address;
   anything else is refused when the rules load. `proxy_url` still also
   names the parent for `consistent_hash`, as in Go grove.
@@ -243,10 +243,21 @@ connection dropped, and the next parent is tried (up to `retry_num` retries). If
 timed out the client gets 504 (502 when they refused or failed), or a stale
 cached copy where RFC 9111 allows serving stale.
 
-`retry_num` and `retry_codes` are set at the top level of remap.zon or in
-a rule, the rule's winning. A retry moves on to another parent, so they
-belong to the rule, not to a parent: one set in a `to` is refused when
-the rules load.
+`retry_num`, `retry_codes` and `down_codes` are set at the top level of
+remap.zon or in a rule, the rule's winning. A retry moves on to another parent,
+so they belong to the rule, not to a parent: one set in a `to` is refused
+when the rules load.
+
+| What a parent does | Another is asked | It counts towards [marking it down](#parents-that-are-down) |
+| --- | --- | --- |
+| No connection, or no answer in time | yes | yes |
+| Answers with one of `down_codes` | yes | yes |
+| Answers with one of `retry_codes` | yes | no: the count starts again |
+| Answers with any other status | no | no: the count starts again |
+
+`retry_num` is for all of them together. A request that must not be sent
+twice, such as a POST, is sent again only if the parent never got it, so never
+for a status. With no parent left to ask, the client gets the last answer.
 
 ### Groups of parents
 
@@ -305,10 +316,16 @@ such a parent (burrow.zon; a reload takes both up):
 | `parent_down_ms` | 10000 | How long it is then left alone, before one request tries it. |
 
 - **What counts.** No connection (refused, timed out, or its TLS handshake
-  failed), no answer in time, or a connection lost before the answer. Any
-  answer starts the count again, whatever its status: `retry_codes` are for
-  those. A failed request that was sent before the parent's latest answer
+  failed), no answer in time, a connection lost before the answer, or an answer
+  with one of the rule's `down_codes`. Any other answer starts the count again.
+  A failed request that was sent before the parent's latest answer
   does not count, so slow URLs do not mark down a parent that answers others.
+- **`down_codes`** (`.{503}`, say; none by default, and only 5xx) are for what a
+  parent answers when it is itself in trouble. A status it also gives for one
+  bad URL lets whoever asks for that URL again and again mark it down. So does
+  one that a cache passes on from an origin of its own: for such parents leave
+  them to `retry_codes`. Set them alike in the rules that share a parent: in
+  one without them, the same 503 starts the count again.
 - **While it is down** its requests go to the parents they would have gone to
   after a failed attempt, by the same `parent_selection`, and that does not
   use up `retry_num`. The other parents' URLs stay where they are.
@@ -324,7 +341,8 @@ such a parent (burrow.zon; a reload takes both up):
 - **A parent is a scheme, host and port**, and the proxy it is asked through.
   Every rule that names it shares what is known, so a rule with a very short
   timeout can mark it down for the others. A forward proxy's own 502 or 504 for
-  an `http://` parent is an answer like any other, so it marks nothing down.
+  an `http://` parent is an answer like any other: it counts only where it is
+  one of `down_codes`.
 
 burrow says on stderr when a parent goes down and when it is up again, and the
 [stats](stats.md) have `down` and `marked_down` for each. A restart starts

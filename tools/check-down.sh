@@ -3,7 +3,8 @@
 # (parent_down_failures, docs/connections.md): after three failures in a
 # row it is asked no more, one request tries it when its time is up, it is
 # back in its place once it answers, every rule that names it knows, and
-# with all of them down they are asked all the same. Controls: with the
+# with all of them down they are asked all the same. A 503 counts only for
+# a rule with it in its down_codes. Controls: with the
 # setting off every request asks it; BURROW_TEST_DOWN_ALL_TRY lets every
 # request try it; BURROW_TEST_DOWN_NO_LAST_RESORT asks none that is down.
 #
@@ -36,6 +37,8 @@ cat > "$tmp/remap.zon" <<EOF
      $(rule hrw rendezvous 1 "")
      $(rule turn round_robin 1 "")
      $(rule once consistent_hash 0 "")
+     .{ .name = "codes", .from = "http://codes.test", .down_codes = .{503}, .to = .{ $to } },
+     .{ .name = "codes0", .from = "http://codes0.test", .parent_selection = .consistent_hash, .retry_num = 0, .down_codes = .{503}, .to = .{ $to } },
      .{ .name = "other", .from = "http://other.test", .retry_num = 0, .to = .{.{ .url = "http://127.0.0.1:$aport/other" }} },
    } }
 EOF
@@ -218,6 +221,38 @@ a.stop()
 a = Origin("a", aport, status=503)
 [ask(ON, "turn") for _ in range(12)]
 expect("503s do not mark it down", not parent(ON, "turn")["down"])
+
+# Unless the rule says so (down_codes): each goes on to the other parent.
+before = attempts(ON, "codes"), attempts(OFF, "codes")
+got = [ask(ON, "codes") for _ in range(12)]
+x = parent(ON, "codes")
+expect("down_codes: three 503s mark it down, and no client sees one", got == [(200, "b")] * 12 and x["down"] and x["attempts"] - before[0] == 3, (got, x))
+got = [ask(OFF, "codes") for _ in range(12)]
+x = parent(OFF, "codes")
+expect("control: with the setting off they are retried, and it is asked on", got == [(200, "b")] * 12 and not x["down"] and x["attempts"] - before[1] == 6, (got, x))
+got = [ask(OFF, "codes0")[0] for _ in range(40)]
+expect("control: without retries, some get the 503", 503 in got and 200 in got, got)
+time.sleep(4.2)
+before = attempts(ON, "codes0")
+got = at_once(ON, "codes0", 40)
+tried = attempts(ON, "codes0") - before
+expect("its time up, still 503: one tries it, all 40 are answered by the other", tried == 1 and got == [(200, "b")] * 40 and parent(ON, "codes0")["down"], (got, tried))
+a.stop()
+a = Origin("a", aport)
+time.sleep(4.2)
+[ask(ON, "codes") for _ in range(4)]
+expect("down_codes: up again once it answers otherwise", not parent(ON, "codes")["down"])
+a.stop()
+a = Origin("a", aport, status=503)
+got = [ask(ON, "codes", "POST", b"x")[0] for _ in range(12)]
+expect("a POST's 503 counts, and it is not sent again", got.count(503) == 3 and got.count(200) == 9 and parent(ON, "codes")["down"], got)
+text = open(log).read()
+expect("the log says which status", "failures in a row, the last status 503" in text, text[-2000:])
+a.stop()
+a = Origin("a", aport)
+time.sleep(4.2)
+[ask(ON, "codes") for _ in range(4)]
+expect("and up again", not parent(ON, "codes")["down"])
 a.stop()
 
 # Accepts, but never answers.
