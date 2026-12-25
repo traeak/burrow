@@ -69,8 +69,8 @@ pub fn isHopByHop(name: []const u8) bool {
 }
 
 /// Whether a `Connection` field in `fields` names `name`: the sender's
-/// connection options, which a proxy removes with `Connection` before it
-/// forwards a message (RFC 9110 §7.6.1).
+/// connection options (RFC 9110 §7.6.1). To take them all off,
+/// `withoutConnection`: this looks through `fields` for each name.
 pub fn listedInConnection(fields: []const Field, name: []const u8) bool {
     for (fields) |f| {
         if (!std.ascii.eqlIgnoreCase(f.name, "Connection")) continue;
@@ -80,44 +80,94 @@ pub fn listedInConnection(fields: []const Field, name: []const u8) bool {
     return false;
 }
 
+/// Field names to look others up in, the same in any case (RFC 9110 §5.1).
+/// Sorted: thousands of names cost little more each than a few, where to
+/// compare every one with every other takes ms of CPU for one message. (Not
+/// hashed: names made to collide would bring that back.)
+pub const NameSet = struct {
+    names: [][]const u8,
+
+    /// The names that `list` fields hold, separated by commas: `Vary`,
+    /// `Connection`.
+    pub fn listed(arena: std.mem.Allocator, fields: []const Field, list: []const u8) !NameSet {
+        var out: std.ArrayList([]const u8) = .empty;
+        var lines = values(fields, list);
+        while (lines.next()) |v| {
+            var it = std.mem.tokenizeAny(u8, v, ", \t");
+            while (it.next()) |t| try out.append(arena, t);
+        }
+        return .sorted(out.items);
+    }
+
+    /// The names of `fields` themselves.
+    pub fn of(arena: std.mem.Allocator, fields: []const Field) !NameSet {
+        const out = try arena.alloc([]const u8, fields.len);
+        for (fields, out) |f, *o| o.* = f.name;
+        return .sorted(out);
+    }
+
+    fn sorted(names: [][]const u8) NameSet {
+        std.mem.sortUnstable([]const u8, names, {}, before);
+        return .{ .names = names };
+    }
+
+    fn before(_: void, a: []const u8, b: []const u8) bool {
+        return std.ascii.orderIgnoreCase(a, b) == .lt;
+    }
+
+    pub fn has(s: NameSet, name: []const u8) bool {
+        if (test_pairwise) {
+            for (s.names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+            return false;
+        }
+        return std.sort.binarySearch([]const u8, s.names, name, std.ascii.orderIgnoreCase) != null;
+    }
+};
+
+/// Tests (the control of tools/check-many-fields.sh): a `NameSet` compares
+/// with every name, and `rfc.max_vary` is no limit.
+pub var test_pairwise: bool = false;
+
+test NameSet {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(0x4e53);
+    const rand = prng.random();
+    // Short names from a few letters, so that many are there twice, in
+    // another case, or the start of another; against comparing each.
+    for (0..200) |round| {
+        _ = arena.reset(.retain_capacity);
+        const fields = try a.alloc(Field, round);
+        for (fields) |*f| {
+            const name = try a.alloc(u8, rand.intRangeAtMost(usize, 1, 3));
+            for (name) |*c| c.* = "abAB-"[rand.uintLessThan(usize, 5)];
+            f.* = .{ .name = name, .value = "" };
+        }
+        const half = fields[0 .. fields.len / 2];
+        const set_of = try NameSet.of(a, half);
+        for (fields) |f| try std.testing.expectEqual(get(half, f.name) != null, set_of.has(f.name));
+    }
+    const l = try NameSet.listed(a, &.{ .{ .name = "vary", .value = " A,,b\t" }, .{ .name = "X", .value = "c" }, .{ .name = "Vary", .value = "D" } }, "Vary");
+    try std.testing.expect(l.has("a") and l.has("B") and l.has("d") and !l.has("c") and !l.has(""));
+}
+
 /// `fields` without `Connection` and those it names, which are for the next
 /// hop only: to do as a message comes in (RFC 9110 §7.6.1), so that nothing
 /// is made of them that the message passed on won't bear out. Not `Host`,
 /// which no sender may name there (it is for every recipient) and which has
-/// said where the request goes. In one pass, however many it names; `fields`
-/// itself if there is no `Connection`.
+/// said where the request goes. `fields` itself if there is no `Connection`.
 pub fn withoutConnection(arena: std.mem.Allocator, fields: []const Field) ![]const Field {
     if (!has(fields, "Connection")) return fields;
-    var named: std.HashMapUnmanaged([]const u8, void, NameContext, std.hash_map.default_max_load_percentage) = .empty;
-    var lines = values(fields, "Connection");
-    while (lines.next()) |v| {
-        var it = std.mem.tokenizeAny(u8, v, ", \t");
-        while (it.next()) |t| {
-            // What nearly all of them say, and no field but one of the
-            // hop's own is called.
-            if (std.ascii.eqlIgnoreCase(t, "close") or std.ascii.eqlIgnoreCase(t, "Host")) continue;
-            try named.put(arena, t, {});
-        }
-    }
+    const named: NameSet = try .listed(arena, fields, "Connection");
     var out: std.ArrayList(Field) = try .initCapacity(arena, fields.len);
     for (fields) |f| {
-        if (std.ascii.eqlIgnoreCase(f.name, "Connection") or named.contains(f.name)) continue;
+        if (std.ascii.eqlIgnoreCase(f.name, "Connection")) continue;
+        if (named.has(f.name) and !std.ascii.eqlIgnoreCase(f.name, "Host")) continue;
         out.appendAssumeCapacity(f);
     }
     return out.items;
 }
-
-/// Field names, the same in any case (RFC 9110 §5.1).
-const NameContext = struct {
-    pub fn hash(_: NameContext, name: []const u8) u64 {
-        var h: std.hash.Wyhash = .init(0);
-        for (name) |c| h.update(&.{std.ascii.toLower(c)});
-        return h.final();
-    }
-    pub fn eql(_: NameContext, a: []const u8, b: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(a, b);
-    }
-};
 
 test withoutConnection {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

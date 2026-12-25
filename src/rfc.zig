@@ -445,6 +445,7 @@ pub fn canStore(method: []const u8, req: []const Field, req_cc: ?CacheControl, c
     // sends both by mistake would have what it meant for one client shared.
     if (resp_cc.has("no-store")) return false;
     if (resp_cc.has("private")) return false;
+    if (tooVaried(resp)) return false;
     // §3.5: a request with Authorization only with an explicit allowance.
     if (http.has(req, "Authorization") and
         !(resp_cc.has("must-revalidate") or resp_cc.has("public") or resp_cc.has("s-maxage"))) return false;
@@ -610,11 +611,32 @@ pub fn reuse(req_cc: ?CacheControl, s: Stored, now: i64, h: Heuristic) Reuse {
 
 // Vary (§4.1).
 
+/// The most fields a response's Vary may name, one named twice counted so:
+/// each is looked for among a request's. A response with more is not stored,
+/// and matches no request, as with `Vary: *`; a cache may always do that
+/// (§3, §4).
+pub const max_vary = 32;
+
+fn tooVaried(resp: []const Field) bool {
+    if (http.test_pairwise) return false;
+    var n: usize = 0;
+    var vary = http.values(resp, "Vary");
+    while (vary.next()) |v| {
+        var names = std.mem.tokenizeAny(u8, v, ", \t");
+        while (names.next()) |_| {
+            n += 1;
+            if (max_vary < n) return true;
+        }
+    }
+    return false;
+}
+
 /// Whether a stored response may answer this request as far as Vary
 /// goes: each field it names must match the request that stored it, after
 /// combining field lines and ignoring whitespace around list members.
-/// `Vary: *` never matches.
+/// `Vary: *` never matches, nor one of more than `max_vary` fields.
 pub fn varyMatches(req: []const Field, stored_req: []const Field, stored_resp: []const Field) bool {
+    if (tooVaried(stored_resp)) return false;
     var vary = http.values(stored_resp, "Vary");
     while (vary.next()) |v| {
         var names = std.mem.tokenizeAny(u8, v, ", \t");
@@ -632,14 +654,18 @@ pub fn varyMatches(req: []const Field, stored_req: []const Field, stored_resp: [
 /// names (all a later request is matched on), and Authorization's presence
 /// (it decides whether the response may be stored, §3.5), with its value
 /// only if Vary names it. A client's cookies and credentials are kept
-/// neither in memory nor on disk, and take no room there.
-pub fn keptRequestFields(arena: std.mem.Allocator, req: []const Field, resp: []const Field) ![]const Field {
-    const auth = http.has(req, "Authorization") and !varies(resp, "Authorization");
+/// neither in memory nor on disk, and take no room there. In `arena`, the
+/// stored response's own, no more than them; `gpa` is for the work.
+pub fn keptRequestFields(arena: std.mem.Allocator, gpa: std.mem.Allocator, req: []const Field, resp: []const Field) ![]const Field {
+    var tmp: std.heap.ArenaAllocator = .init(gpa);
+    defer tmp.deinit();
+    const vary: http.NameSet = try .listed(tmp.allocator(), resp, "Vary");
+    const auth = http.has(req, "Authorization") and !vary.has("Authorization");
     var n: usize = @intFromBool(auth);
-    for (req) |f| n += @intFromBool(varies(resp, f.name));
+    for (req) |f| n += @intFromBool(vary.has(f.name));
     const out = try arena.alloc(Field, n);
     var i: usize = 0;
-    for (req) |f| if (varies(resp, f.name)) {
+    for (req) |f| if (vary.has(f.name)) {
         out[i] = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
         i += 1;
     };
@@ -652,30 +678,23 @@ pub fn keptRequestFields(arena: std.mem.Allocator, req: []const Field, resp: []c
 /// the new ones was not kept. The 304 says the stored response is the one
 /// for the request it answers, `req` (§4.3.4), so `req`'s are taken.
 pub fn freshenedRequestFields(arena: std.mem.Allocator, kept: []const Field, was: []const Field, req: []const Field, resp: []const Field) ![]const Field {
+    const before: http.NameSet = try .listed(arena, was, "Vary");
+    const after: http.NameSet = try .listed(arena, resp, "Vary");
     var out: std.ArrayList(Field) = .empty;
     for (kept) |f| {
-        if (varies(was, f.name) or !varies(resp, f.name)) try out.append(arena, f);
+        if (before.has(f.name) or !after.has(f.name)) try out.append(arena, f);
     }
     for (req) |f| {
-        if (varies(resp, f.name) and !varies(was, f.name)) try out.append(arena, f);
+        if (after.has(f.name) and !before.has(f.name)) try out.append(arena, f);
     }
     return out.items;
 }
 
-/// Whether a response's Vary names the field `name`.
-fn varies(resp: []const Field, name: []const u8) bool {
-    var vary = http.values(resp, "Vary");
-    while (vary.next()) |v| {
-        var names = std.mem.tokenizeAny(u8, v, ", \t");
-        while (names.next()) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
-    }
-    return false;
-}
-
 /// The field names a response's Vary lists, in lower case, joined by
 /// commas: what tells its variants apart (`varyKey`). Null for none, and
-/// for `Vary: *`, which no request matches.
+/// for `Vary: *` or more than `max_vary` names, which no request matches.
 pub fn varyNames(arena: std.mem.Allocator, resp: []const Field) !?[]const u8 {
+    if (tooVaried(resp)) return null;
     var out: std.ArrayList(u8) = .empty;
     var vary = http.values(resp, "Vary");
     while (vary.next()) |v| {
@@ -784,10 +803,11 @@ pub fn freshen(arena: std.mem.Allocator, stored: []const Field, not_modified: []
         const old = ETag.parse(http.get(stored, "ETag") orelse return null) orelse return null;
         if (if (new.weak) !new.weakEql(old) else !new.strongEql(old)) return null;
     }
+    const new: http.NameSet = try .of(arena, not_modified);
     var out: std.ArrayList(Field) = .empty;
     for (stored) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Date") or std.ascii.eqlIgnoreCase(f.name, "Age")) continue;
-        if (updated(f.name) and http.has(not_modified, f.name)) continue;
+        if (updated(f.name) and new.has(f.name)) continue;
         try out.append(arena, f);
     }
     for (not_modified) |f| if (updated(f.name)) try out.append(arena, f);
@@ -1403,6 +1423,20 @@ test "§4.1: vary" {
     // An empty field is not an absent one.
     try testing.expect(!varyMatches(&.{.{ .name = "Accept-Encoding", .value = "" }}, &.{}, resp));
     try testing.expect(!varyMatches(gz, gz, &.{.{ .name = "Vary", .value = "*" }}));
+}
+
+test "§4.1: a Vary of more fields than are looked for is as *" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cc = try responseCacheControl(arena.allocator(), &.{.{ .name = "Cache-Control", .value = "max-age=60" }});
+    inline for (.{ max_vary, max_vary + 1 }, .{ true, false }) |n, stored| {
+        const list: [n][2]u8 = @splat("a,".*);
+        // On two lines, counted together.
+        const resp: []const Field = &.{ .{ .name = "Vary", .value = "b" }, .{ .name = "vary", .value = std.mem.sliceAsBytes(list[1..]) } };
+        try testing.expectEqual(stored, varyMatches(&.{}, &.{}, resp));
+        try testing.expectEqual(stored, (try varyNames(arena.allocator(), resp)) != null);
+        try testing.expectEqual(stored, canStore("GET", &.{}, null, 200, resp, cc));
+    }
 }
 
 test "§4.1: a request's vary key, the same exactly when varyMatches" {

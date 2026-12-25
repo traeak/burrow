@@ -1754,7 +1754,7 @@ test "request fields kept: only what Vary names, and Authorization's presence" {
         .{ .name = "User-Agent", .value = "x" },
     };
     const resp = [_]Field{ .{ .name = "Vary", .value = "accept-encoding" }, .{ .name = "Cache-Control", .value = "public" } };
-    const kept = try rfc.keptRequestFields(a.allocator(), &req, &resp);
+    const kept = try rfc.keptRequestFields(a.allocator(), testing.allocator, &req, &resp);
     try testing.expectEqual(2, kept.len);
     try testing.expectEqualStrings("gzip", kept[0].value);
     try testing.expectEqualStrings("", kept[1].value);
@@ -1775,7 +1775,7 @@ test "request fields of a response whose 304 varies by more" {
     const now = [_]Field{.{ .name = "Vary", .value = "Accept-Encoding, X-Lang, Authorization" }};
     const first = [_]Field{ .{ .name = "Accept-Encoding", .value = "gzip" }, .{ .name = "X-Lang", .value = "en" }, .{ .name = "Authorization", .value = "a" } };
     const later = [_]Field{ .{ .name = "Accept-Encoding", .value = "gzip" }, .{ .name = "X-Lang", .value = "en" }, .{ .name = "Authorization", .value = "b" } };
-    const kept = try rfc.keptRequestFields(a.allocator(), &first, &was);
+    const kept = try rfc.keptRequestFields(a.allocator(), testing.allocator, &first, &was);
     const got = try rfc.freshenedRequestFields(a.allocator(), kept, &was, &later, &now);
     try testing.expect(rfc.varyMatches(&later, got, &now));
     try testing.expect(!rfc.varyMatches(&first, got, &now));

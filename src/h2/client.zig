@@ -831,11 +831,10 @@ fn requestFields(arena: std.mem.Allocator, req: Request) error{OutOfMemory}![]co
     list.appendAssumeCapacity(.{ .name = ":scheme", .value = req.scheme });
     list.appendAssumeCapacity(.{ .name = ":authority", .value = req.authority });
     list.appendAssumeCapacity(.{ .name = ":path", .value = req.path });
-    for (req.fields) |f| {
+    for (try http.withoutConnection(arena, req.fields)) |f| {
         const skip = for (dropped_fields) |n| {
             if (std.ascii.eqlIgnoreCase(f.name, n)) break true;
-        } else http.listedInConnection(req.fields, f.name) or
-            std.ascii.eqlIgnoreCase(f.name, "content-length") or
+        } else std.ascii.eqlIgnoreCase(f.name, "content-length") or
             (std.ascii.eqlIgnoreCase(f.name, "te") and !std.ascii.eqlIgnoreCase(f.value, "trailers"));
         if (skip) continue;
         const name = try arena.alloc(u8, f.name.len);

@@ -1158,6 +1158,8 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
         send_fields = edited.fields;
         host_field = edited.host_field;
     }
+    // Those for this hop only (RFC 9110 §7.6.1).
+    send_fields = try http.withoutConnection(arena, send_fields);
     writeHead(w, method, target, port, protocol, host_field, send_fields, req_body, forward_proxy) catch return failure(conn, error.NoResponse);
     if (req_body) |b| w.writeAll(b) catch return failure(conn, error.NoResponse);
     conn.flush() catch return failure(conn, error.NoResponse);
@@ -1262,13 +1264,13 @@ fn exchangeH2(pool: *Pool, l: *H2Link, arena: std.mem.Allocator, method: []const
         send_fields = edited.fields;
         host_field = edited.host_field;
     }
+    send_fields = try http.withoutConnection(arena, send_fields);
     // As for HTTP/1.1: the fields of this connection only, and the
     // framing, are not passed on; Host goes as :authority (RFC 9113
     // §8.3.1).
     var list: std.ArrayList(Field) = try .initCapacity(arena, send_fields.len);
     for (send_fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
-        if (http.listedInConnection(send_fields, f.name)) continue;
         if (!http.wellFormed(f)) continue;
         list.appendAssumeCapacity(f);
     }
@@ -1637,7 +1639,8 @@ fn splitUri(uri: []const u8) ?Target {
 }
 
 /// The request head; with `body`, its Content-Length (the client's
-/// framing fields are not passed on).
+/// framing fields are not passed on), and no `Connection` nor what it names
+/// (`http.withoutConnection`, before).
 /// Through a proxy, the target is in absolute form (RFC 9112 §3.2.2), Host
 /// is its authority (§3.2) whatever `host_field` says, and the proxy's
 /// credentials follow.
@@ -1655,8 +1658,6 @@ fn writeHead(w: *Io.Writer, method: []const u8, t: Target, port: u16, protocol: 
     if (proxy) |p| if (p.authorization) |a| try w.print("Proxy-Authorization: {s}\r\n", .{a});
     for (fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "Host") or std.ascii.eqlIgnoreCase(f.name, "Content-Length") or http.isHopByHop(f.name)) continue;
-        // The client's connection options (RFC 9110 §7.6.1).
-        if (http.listedInConnection(fields, f.name)) continue;
         if (!http.wellFormed(f)) continue;
         try w.print("{s}: {s}\r\n", .{ f.name, f.value });
     }
@@ -1734,11 +1735,7 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
     }
     // The parent's connection options go no further than burrow: not to
     // clients, not into the cache (RFC 9110 §7.6.1).
-    var kept: std.ArrayList(Field) = try .initCapacity(arena, fields.items.len);
-    for (fields.items) |f| {
-        if (!http.listedInConnection(fields.items, f.name)) kept.appendAssumeCapacity(f);
-    }
-    h.fields = kept.items;
+    h.fields = try http.withoutConnection(arena, fields.items);
     return h;
 }
 
@@ -1773,20 +1770,19 @@ test "parse head: whitespace before a colon, and a Content-Length of digits only
     }
 }
 
-test "a request's connection options are not sent on" {
+test "a request's framing and malformed fields are not sent on" {
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     const t = splitUri("http://p.example/x").?;
     try writeHead(&w, "GET", t, 80, .plain, null, &.{
-        .{ .name = "Connection", .value = "X-Hop" },
-        .{ .name = "X-Hop", .value = "1" },
+        .{ .name = "Connection", .value = "close" },
         .{ .name = "X-Kept", .value = "2" },
         // Not well formed: no name another reader may take for one.
         .{ .name = "Transfer-Encoding ", .value = "chunked" },
         .{ .name = "X-Nul", .value = "a\x00b" },
     }, null, null);
     const out = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "X-Hop") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Connection") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Transfer-Encoding") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "X-Nul") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "X-Kept: 2\r\n") != null);

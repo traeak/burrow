@@ -60,6 +60,8 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   alone: they are taken off, with `Connection`, as the request comes, so
   they choose no variant, and rules, plugins and the access log don't see
   them either.
+  A response whose Vary names more than 32 fields is not stored: each is
+  looked for among a request's fields, on every hit.
 - **Collapsed requests (§4):** concurrent misses for a URL make one parent
   request, but its response is shared only if it may be stored (so a
   `private` or authenticated response is never handed to another client).
