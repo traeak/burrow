@@ -177,6 +177,15 @@ wait_heads() { # COUNT
         sleep 0.1
     done
 }
+wait_written() { # until all that is queued for the stores is in them
+    i=0
+    zeros=0
+    # Twice in a row: a fill's last part is queued as its answer ends.
+    while [ $zeros -lt 2 ]; do
+        i=$((i + 1)); [ $i -lt 400 ] || { echo "FAIL: the stores' queue never emptied" >&2; exit 1; }
+        if [ "$(disk queued_bytes)" -eq 0 ]; then zeros=$((zeros + 1)); else zeros=0; sleep 0.05; fi
+    done
+}
 get() { # PATH [CURL ARGS...]: the body to $T/got, or fail
     p=$1; shift
     curl -sf --max-time 30 "$@" -o "$T/got" "http://127.0.0.1:$bport$p"
@@ -594,6 +603,8 @@ fi
 # One store; /p/11 sliced, then three laps of other sliced objects written
 # over it, /p/11 asked for after each two: its head and blocks are written
 # again as they near eviction, and the origin is never asked for it again.
+# The writer is waited for each time: on a slow disk it would fall behind
+# the requests, and write over blocks they had found in no danger.
 evict_check() { # [ENV]: answers wrong, the origin's whole GETs and 206s of /p/11 after the first, rewrites, blocks written again
     fresh_stores
     rules true
@@ -606,7 +617,9 @@ evict_check() { # [ENV]: answers wrong, the origin's whole GETs and 206s of /p/1
     while [ $n -lt 166 ]; do
         curl -s --max-time 30 -o /dev/null "http://127.0.0.1:$bport/l/$n"
         curl -s --max-time 30 -o /dev/null "http://127.0.0.1:$bport/l/$((n + 1))"
+        wait_written
         get /p/11 && same || bad=$((bad + 1))
+        wait_written
         n=$((n + 2))
     done
     sleep 1.5
