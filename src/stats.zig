@@ -218,6 +218,8 @@ pub const Counters = struct {
                 .responses_5xx = p.responses_5xx.load(.monotonic),
                 .down = p.health.isDown(),
                 .marked_down = p.health.marked.load(.monotonic),
+                .health_checks = p.health.checks.load(.monotonic),
+                .health_checks_failed = p.health.checks_failed.load(.monotonic),
                 .errors = errors,
             });
         };
@@ -289,6 +291,9 @@ pub const ParentReport = struct {
     /// the same for each rule that names its host.
     down: bool,
     marked_down: u64,
+    /// Its health checks, and how many of them failed: also the same.
+    health_checks: u64,
+    health_checks_failed: u64,
     errors: ErrorCounts,
 };
 

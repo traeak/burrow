@@ -288,14 +288,15 @@ say, then those of another, then the origin. `groups` takes the place of
 - **`retry_num` counts them all.** With `.same`, the origin above is asked
   after four failures, so `retry_num` must be at least 4 (with `.next`, 2).
   Where it is too low for the last group ever to be asked, the rules are
-  refused, unless `parent_down_failures` is on.
+  refused, unless `parent_down_failures` is on or the rule has a
+  `health_check`.
 - **Parents that are down** ([below](#parents-that-are-down)) are passed over,
   and that uses up no retries. A group with some up still has its requests,
   with `.next` too; one with none up is passed over whole, until one of its
   parents answers again. With `.same`, turn this on: each request otherwise
   goes through all of a dead group first. A parent of a later group that was
-  marked down stays so until a request comes to its group again: nothing else
-  tries it.
+  marked down stays so until a request comes to its group again, unless it has
+  [health checks](#health-checks).
 - **The cache key** has the first group's first parent, as it has the first
   of a plain `to`. An object is the same one whichever group it came from, so
   every group must serve the same content.
@@ -351,6 +352,52 @@ with all of them up.
 Finding out takes as long as the timeouts allow: with
 `parent_request_timeout_ms` at its default, 30 s for a host that is gone. A
 second or two is enough for most networks.
+
+### Health checks
+
+Marking parents down by what requests find costs some requests a wait, and says
+nothing of a parent none come to. burrow can ask them itself: with a
+`health_check`, a rule's or the top level's of remap.zon, it sends each parent a
+GET every few seconds.
+
+```zon
+.health_check = .{ .path = "/health", .interval_ms = 5000 },
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `path` | | The path, and query if any, to ask for: at the parent's root, whatever path its `url` has. `""` in a rule: none for it. |
+| `interval_ms` | 5000 | From one check of a parent to the next. |
+| `timeout_ms` | 2000 | For the whole answer. |
+| `failures` | 3 | Failed checks in a row that mark it down. |
+| `passes` | 2 | Passed checks in a row that have it up again. |
+| `codes` | 200 to 399 | The statuses that pass, as a list: `.{ 200, 204 }`. |
+
+- **A check fails** with any other status, with no whole answer in time, or with
+  one over 1 MiB. A redirect is not followed.
+- **A parent that fails them is down** as [above](#parents-that-are-down): asked
+  last, and with every one down asked all the same. No request is used to try
+  it: the checks go on, and bring it back.
+- **Only the checks bring it back.** It stays down though it answers requests, so
+  a parent can be taken out of service by having it answer its health URL
+  with a 503.
+- **They work with `parent_down_failures` or without.** With both on, a parent is
+  down while either says so. One that requests marked down is left alone for
+  `parent_down_ms`; then a check that passes brings it back, and the next
+  request that fails marks it down again. So use both: a parent can be fine at its
+  health URL and fail at the rest, and requests find a dead one sooner.
+- **A parent has one check**, however many rules name it, and all of them know
+  what it says. Rules that ask for different ones of the same parent are refused.
+- **It is asked as requests are**: by the first such rule's `protocol` and
+  `proxy_url`, on pooled connections, with `User-Agent: burrow-health-check`.
+  Rules files and plugins do not see it.
+- **Ask for something the parent answers itself.** A cache that has to pass it on
+  fails with its origin, and all of a site's caches with it.
+
+burrow says when a parent goes down and is up again, and the
+[stats](stats.md) count each one's checks (`health_checks`,
+`health_checks_failed`). At a start, or for a parent a reload adds, it is up
+until its checks fail. `tools/check-health.sh` checks it end to end.
 
 Client timeouts, all in burrow.zon (0 for none):
 

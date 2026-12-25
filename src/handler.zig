@@ -2417,12 +2417,13 @@ const Request = struct {
     };
 
     fn parentsOf(r: *Request, rule: *const remap.Rule, path: []const u8, query: []const u8, key: ?[]const u8) !Parents {
-        const by_rank = rule.groups.len == 1 and !r.g.parent_down.on();
+        const ri = r.g.ruleIndex(rule);
+        const by_rank = rule.groups.len == 1 and !r.g.parent_down.on() and !r.g.checked[ri];
         const asked: []bool = if (by_rank) &.{} else try r.arena.alloc(bool, rule.to.len);
         @memset(asked, false);
         const starts = try r.arena.alloc(?usize, rule.groups.len);
         @memset(starts, null);
-        return .{ .r = r, .rule = rule, .counters = r.g.parents[r.g.ruleIndex(rule)], .path = path, .query = query, .key = key, .starts = starts, .asking = .{ .asked = asked, .alternate = rule.retry_group == .next } };
+        return .{ .r = r, .rule = rule, .counters = r.g.parents[ri], .path = path, .query = query, .key = key, .starts = starts, .asking = .{ .asked = asked, .alternate = rule.retry_group == .next } };
     }
 
     fn armWrite(r: *Request) void {

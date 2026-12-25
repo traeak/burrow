@@ -17,6 +17,7 @@ const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const stats = @import("stats.zig");
 const health = @import("health.zig");
+const checks_mod = @import("checks.zig");
 const tls = @import("tls.zig");
 const rules_host = @import("rules_host.zig");
 const plugin = @import("plugin.zig");
@@ -66,6 +67,12 @@ pub const Live = struct {
     parent_options: parent.Options,
     /// When a parent is down (`health`).
     parent_down: health.Limits,
+    /// The health checks its rules ask for (`checks.Checker` makes them).
+    checks: []checks_mod.Check,
+    /// For each rule, whether any of its parents has them.
+    checked: []const bool,
+    /// Its own number, above every earlier one's.
+    serial: u64,
     stats_path: []const u8,
     client_timeouts: watchdog.Timeouts,
     max_object_bytes: u64,
@@ -170,8 +177,8 @@ pub const Live = struct {
             }
             // A group that is never asked is a backup that isn't there.
             const needed = r.retriesForGroups();
-            if (cfg.parent_down_failures == 0 and r.retry_num < needed) {
-                diag.set("rule {s}: its last group is never asked: with parent_down_failures 0, that takes a retry_num of at least {d}", .{ r.name, needed });
+            if (cfg.parent_down_failures == 0 and r.health_check == null and r.retry_num < needed) {
+                diag.set("rule {s}: its last group is never asked: with parent_down_failures 0 and no health_check, that takes a retry_num of at least {d}", .{ r.name, needed });
                 return error.InvalidRules;
             }
             // Blocks are kept on disk only.
@@ -184,6 +191,11 @@ pub const Live = struct {
                 }
             };
         }
+        var checks_why: []const u8 = "";
+        const checks = try checks_mod.collect(arena, rules.rules, &checks_why) orelse {
+            diag.set("{s}", .{checks_why});
+            return error.InvalidRules;
+        };
         const throttlers = try arena.alloc(thread.Throttler, rules.rules.len);
         for (rules.rules, throttlers) |r, *t| t.* = .init(if (r.concurrent_rule_requests != 0) r.concurrent_rule_requests else cfg.concurrent_rule_requests);
 
@@ -268,6 +280,16 @@ pub const Live = struct {
         errdefer if (log_sink) |*s| s.close();
 
         const parents = try counters.parentsFor(arena, io, rules.rules);
+        for (checks) |*k| k.state = parents[k.rule][k.index].health;
+        const checked = try arena.alloc(bool, rules.rules.len);
+        {
+            // Also by another rule's.
+            var with: std.AutoHashMapUnmanaged(*const health.State, void) = .empty;
+            for (checks) |*k| try with.put(arena, k.state, {});
+            for (parents, checked) |ps, *any| any.* = for (ps) |p| {
+                if (with.contains(p.health)) break true;
+            } else false;
+        }
         // Nothing more is allocated in the arena: its state can move into
         // the result.
         const arena_state = l.arena_state;
@@ -299,6 +321,9 @@ pub const Live = struct {
                 .header_timeout_ms = cfg.parent_response_header_timeout_ms,
             },
             .parent_down = .{ .failures = cfg.parent_down_failures, .ms = cfg.parent_down_ms },
+            .checks = checks,
+            .checked = checked,
+            .serial = serials.fetchAdd(1, .monotonic) + 1,
             .stats_path = cfg.stats_path,
             .max_object_bytes = cfg.max_object_bytes,
             .request_body_memory_bytes = cfg.request_body_memory_bytes,
@@ -315,6 +340,8 @@ pub const Live = struct {
         };
         return l;
     }
+
+    var serials: std.atomic.Value(u64) = .init(0);
 
     pub fn retain(l: *Live) *Live {
         _ = l.refs.fetchAdd(1, .monotonic);
@@ -643,7 +670,7 @@ test "a parent down for no time is refused" {
 test "a rule whose last group is never asked is refused" {
     var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
     defer counters.deinit();
-    const Case = struct { cfg: []const u8, retry_num: u32, retry_group: []const u8, ok: bool };
+    const Case = struct { cfg: []const u8, retry_num: u32, retry_group: []const u8, health_path: []const u8 = "", ok: bool };
     for ([_]Case{
         .{ .cfg = ".{}", .retry_num = 1, .retry_group = ".same", .ok = false },
         .{ .cfg = ".{}", .retry_num = 2, .retry_group = ".same", .ok = true },
@@ -651,13 +678,14 @@ test "a rule whose last group is never asked is refused" {
         .{ .cfg = ".{}", .retry_num = 1, .retry_group = ".next", .ok = true },
         // Once the first group's parents are down, it is asked.
         .{ .cfg = ".{ .parent_down_failures = 3 }", .retry_num = 0, .retry_group = ".same", .ok = true },
+        .{ .cfg = ".{}", .retry_num = 0, .retry_group = ".same", .health_path = "/up", .ok = true },
     }) |c| {
         var buf: [512]u8 = undefined;
         const rules = try std.fmt.bufPrint(&buf,
-            \\.{{ .retry_num = {d}, .retry_codes = .{{}}, .timeout_ms = 1, .parent_selection = .round_robin, .retry_group = {s}, .rules = .{{
+            \\.{{ .retry_num = {d}, .retry_codes = .{{}}, .timeout_ms = 1, .parent_selection = .round_robin, .retry_group = {s}, .health_check = .{{ .path = "{s}" }}, .rules = .{{
             \\    .{{ .name = "g", .from = "http://a", .groups = .{{ .{{ .to = .{{ .{{ .url = "http://p" }}, .{{ .url = "http://q" }} }} }}, .{{ .to = .{{.{{ .url = "http://b" }}}} }} }} }},
             \\}} }}
-        , .{ c.retry_num, c.retry_group });
+        , .{ c.retry_num, c.retry_group, c.health_path });
         var diag: Live.Diagnostic = .{};
         if (Live.loadFrom(std.testing.allocator, std.testing.io, .{ .cfg_path = "burrow.zon", .cfg_bytes = c.cfg, .remap_bytes = rules }, &.{""}, &counters, &diag)) |l| {
             defer l.release();

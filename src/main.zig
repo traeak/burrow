@@ -421,6 +421,12 @@ pub fn main(init: std.process.Init) !void {
     }
     server.start(io) catch |err| fatal("cannot start the client timeout watchdog: {s}", .{@errorName(err)});
 
+    // Asks parents how they are, where rules have a `health_check`; ends
+    // before what it uses does.
+    var checker: burrow.checks.Checker = .{ .handler = &handler };
+    var checking = io.concurrent(burrow.checks.Checker.run, .{&checker}) catch fatal("cannot start the parents' health checks", .{});
+    defer checking.cancel(io);
+
     // Reloads (SIGHUP) and the management port's changes, one at a time.
     var ctl: burrow.control.Control = .{
         .gpa = gpa,

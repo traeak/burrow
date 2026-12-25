@@ -2,6 +2,9 @@
 //! one that fails so many times in a row is asked last for
 //! `parent_down_ms`, then tried with one request. Nothing is ever ruled
 //! out: marking a parent down only changes the order.
+//!
+//! Health checks (`checks.zig`) have a say of their own: a parent is down
+//! while either says so.
 
 const std = @import("std");
 const cast = @import("cast").cast;
@@ -38,8 +41,83 @@ pub const State = struct {
     /// Times it was marked down.
     marked: std.atomic.Value(u64) = .init(0),
 
+    /// It has health checks: they try it when it is down, no request does.
+    checked: std.atomic.Value(bool) = .init(false),
+    /// They say it is down (if `checked`), whatever requests find.
+    check_down: std.atomic.Value(bool) = .init(false),
+    /// Checks in a row that failed, or that passed: one of them is 0.
+    check_failures: std.atomic.Value(u32) = .init(0),
+    check_passes: std.atomic.Value(u32) = .init(0),
+    /// One is under way.
+    checking: std.atomic.Value(bool) = .init(false),
+    /// When the next is due: the checker's alone.
+    next_check_ms: i64 = 0,
+    checks: std.atomic.Value(u64) = .init(0),
+    checks_failed: std.atomic.Value(u64) = .init(0),
+
     pub fn isDown(s: *const State) bool {
-        return s.down_until.load(.monotonic) != 0;
+        return s.checksSayDown() or s.down_until.load(.monotonic) != 0;
+    }
+
+    /// As `isDown`, but one that requests marked before a reload turned that
+    /// off is not.
+    fn isDownBy(s: *const State, l: Limits) bool {
+        return s.checksSayDown() or (l.on() and s.down_until.load(.monotonic) != 0);
+    }
+
+    fn checksSayDown(s: *const State) bool {
+        return s.check_down.load(.monotonic) and s.checked.load(.monotonic);
+    }
+
+    /// Checks start, as from a parent that is up.
+    pub fn startChecks(s: *State) void {
+        s.check_down.store(false, .monotonic);
+        s.check_failures.store(0, .monotonic);
+        s.check_passes.store(0, .monotonic);
+        s.checked.store(true, .monotonic);
+    }
+
+    /// No more checks: what they said no longer counts.
+    pub fn endChecks(s: *State) void {
+        s.checked.store(false, .monotonic);
+    }
+
+    /// A check failed. True if the parent was up until now, and with
+    /// `needed` in a row is down.
+    pub fn checkFailed(s: *State, l: Limits, needed: u32) bool {
+        s.check_passes.store(0, .monotonic);
+        const n = s.check_failures.load(.monotonic) +| 1;
+        s.check_failures.store(n, .monotonic);
+        if (n < needed) return false;
+        const was = s.isDownBy(l);
+        s.check_down.store(true, .monotonic);
+        if (was or !s.checked.load(.monotonic)) return false;
+        _ = s.marked.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    /// A check passed. True if the parent was down until now, and with
+    /// `needed` in a row is up.
+    ///
+    /// It says nothing of what requests find, so it leaves their failures
+    /// alone. One they marked down stays so until its time is up; then the
+    /// next that fails marks it again.
+    pub fn checkPassed(s: *State, l: Limits, needed: u32, now: i64) bool {
+        s.check_failures.store(0, .monotonic);
+        const n = s.check_passes.load(.monotonic) +| 1;
+        s.check_passes.store(n, .monotonic);
+        if (n < needed) return false;
+        const was = s.isDownBy(l);
+        s.check_down.store(false, .monotonic);
+        const until = s.down_until.load(.monotonic);
+        if (l.on() and until != 0 and until <= now) {
+            // Those sent before now that are still to fail are of the time
+            // it was down (`failed`).
+            if (s.answered_ms.load(.monotonic) < now) s.answered_ms.store(now, .monotonic);
+            s.failures.store(l.failures - 1, .monotonic);
+            _ = s.down_until.cmpxchgStrong(until, 0, .monotonic, .monotonic);
+        }
+        return was and !s.isDownBy(l);
     }
 
     /// It answered, not with one of `down_codes`. True if it was down until now.
@@ -48,7 +126,7 @@ pub const State = struct {
         if (s.answered_ms.load(.monotonic) < now) s.answered_ms.store(now, .monotonic);
         if (s.failures.load(.monotonic) != 0) s.failures.store(0, .monotonic);
         if (s.down_until.load(.monotonic) == 0) return false;
-        return s.down_until.swap(0, .monotonic) != 0;
+        return s.down_until.swap(0, .monotonic) != 0 and !s.checksSayDown();
     }
 
     /// A request sent at `asked` failed. True if that marked it down.
@@ -65,6 +143,7 @@ pub const State = struct {
         }
         if (n < l.failures) return false;
         if (s.down_until.cmpxchgStrong(0, until, .monotonic, .monotonic) != null) return false;
+        if (s.checksSayDown()) return false;
         _ = s.marked.fetchAdd(1, .monotonic);
         return true;
     }
@@ -74,7 +153,7 @@ pub const State = struct {
     /// period more for another request to do it.
     fn claim(s: *State, l: Limits, now: i64, patient: bool) bool {
         const until = s.down_until.load(.monotonic);
-        if (!due(until, l, now, patient)) return false;
+        if (s.checked.load(.monotonic) or !due(until, l, now, patient)) return false;
         if (test_all_try) return true;
         return s.down_until.cmpxchgStrong(until, @max(1, now + l.ms), .monotonic, .monotonic) == null;
     }
@@ -158,8 +237,7 @@ pub const Asking = struct {
                 const i = ranks.at(g, rank);
                 if (a.asked[i]) continue;
                 const s: *State = ranks.state(i);
-                // One marked before a reload turned this off is not down.
-                const down = !down_too and l.on() and s.isDown();
+                const down = !down_too and s.isDownBy(l);
                 const try_it = down and trying != .no and s.claim(l, now, trying == .patient);
                 if (down and !try_it) continue;
                 a.asked[i] = true;
@@ -174,21 +252,27 @@ pub const Asking = struct {
     fn any(a: *const Asking, l: Limits, now: i64, trying: Trying, ranks: anytype, down_too: bool, span: Span) bool {
         for (span.first..span.first + span.len) |i| {
             if (a.asked[i]) continue;
-            if (down_too or !l.on()) return true;
-            const until = ranks.state(i).down_until.load(.monotonic);
-            if (until == 0 or (trying != .no and due(until, l, now, trying == .patient))) return true;
+            if (down_too) return true;
+            const s: *const State = ranks.state(i);
+            if (!s.isDownBy(l)) return true;
+            if (trying != .no and !s.checked.load(.monotonic) and due(s.down_until.load(.monotonic), l, now, trying == .patient)) return true;
         }
         return false;
     }
 };
+
+/// A parent's URL without its path: scheme, host and port as written.
+pub fn origin(url: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, url, "://") orelse return url;
+    return url[0 .. std.mem.indexOfAnyPos(u8, url, sep + 3, "/?#") orelse url.len];
+}
 
 /// What a parent's state is kept under: its URL's scheme, host and port,
 /// and its proxy's `host:port` (`""` for none).
 pub fn name(arena: std.mem.Allocator, url: []const u8, proxy: []const u8) error{OutOfMemory}![]const u8 {
     const via = if (proxy.len == 0) "" else " via ";
     const sep = std.mem.indexOf(u8, url, "://") orelse return std.mem.concat(arena, u8, &.{ url, via, proxy });
-    var host = url[sep + 3 ..];
-    host = host[0 .. std.mem.indexOfAny(u8, host, "/?#") orelse host.len];
+    var host = origin(url)[sep + 3 ..];
     if (std.mem.lastIndexOfScalar(u8, host, '@')) |i| host = host[i + 1 ..];
     const scheme = url[0..sep];
     const own = if (std.ascii.eqlIgnoreCase(scheme, "https")) ":443" else ":80";
@@ -247,6 +331,75 @@ test "a request sent before the last answer counts for nothing" {
     // Control: sent since.
     for (0..2) |_| try testing.expect(!s.failed(limits, 100, 200));
     try testing.expect(s.failed(limits, 100, 200));
+}
+
+test "health checks: down after so many failed, up after so many passed" {
+    // With requests marking parents too, and without.
+    for ([_]Limits{ limits, .{} }) |l| {
+        var s: State = .{};
+        s.startChecks();
+        try testing.expect(!s.checkFailed(l, 2));
+        try testing.expect(!s.checkPassed(l, 2, 1));
+        // Not in a row.
+        try testing.expect(!s.checkFailed(l, 2));
+        try testing.expect(!s.isDownBy(l));
+        try testing.expect(s.checkFailed(l, 2));
+        try testing.expect(s.isDownBy(l) and s.isDown());
+        try testing.expect(!s.checkFailed(l, 2));
+        try testing.expectEqual(cast(u64, 1), s.marked.load(.monotonic));
+        // Whatever it answers requests; and none tries it, however long.
+        try testing.expect(!s.answered(5));
+        try testing.expect(s.isDownBy(l));
+        try testing.expect(!s.claim(l, 1 << 40, false));
+        try testing.expect(!s.checkPassed(l, 2, 6));
+        try testing.expect(s.checkPassed(l, 2, 7));
+        try testing.expect(!s.isDown());
+        try testing.expect(!s.checkPassed(l, 2, 8));
+
+        // Checks taken away by a reload: what they said goes with them, and
+        // one still under way then changes nothing.
+        try testing.expect(!s.checkFailed(l, 2) and s.checkFailed(l, 2));
+        s.endChecks();
+        try testing.expect(!s.isDown());
+        try testing.expect(!s.checkFailed(l, 2));
+        try testing.expect(!s.isDown());
+        s.startChecks();
+        try testing.expect(!s.isDown());
+    }
+}
+
+test "health checks that pass, of a parent requests fail on" {
+    var s: State = .{};
+    s.startChecks();
+    // They do not start the count of failures again...
+    for (0..2) |_| {
+        try testing.expect(!s.failed(limits, 10, 11));
+        try testing.expect(!s.checkPassed(limits, 1, 12));
+    }
+    try testing.expect(s.failed(limits, 10, 20));
+    // ...nor bring it back before its time is up. No request tries it then.
+    try testing.expect(!s.checkPassed(limits, 1, 1019));
+    try testing.expect(s.isDown());
+    try testing.expect(!s.claim(limits, 1020, false));
+    try testing.expect(s.checkPassed(limits, 1, 1020));
+    try testing.expect(!s.isDown());
+    // One sent before that says nothing new; one more after it is enough...
+    try testing.expect(!s.failed(limits, 1019, 1025));
+    try testing.expect(s.failed(limits, 1030, 1031));
+    try testing.expect(s.checkPassed(limits, 1, 2031));
+    // ...unless it answers a request.
+    try testing.expect(!s.answered(2040));
+    try testing.expect(!s.failed(limits, 2050, 2051));
+
+    // Down by both: said once, and up when neither says so.
+    var b: State = .{};
+    b.startChecks();
+    try testing.expect(b.checkFailed(limits, 1));
+    for (0..3) |_| try testing.expect(!b.failed(limits, 10, 20));
+    try testing.expectEqual(cast(u64, 1), b.marked.load(.monotonic));
+    try testing.expect(!b.checkPassed(limits, 1, 30));
+    try testing.expect(b.isDown());
+    try testing.expect(b.checkPassed(limits, 1, 1020));
 }
 
 /// Groups of parents, each group's `order` the indexes by rank.
@@ -350,6 +503,23 @@ test "groups: one used up first, or the next each time; those with none up passe
     const c = a.next(limits, 500, .yes, ranks).?;
     try testing.expect(c.trying and c.index == 1);
     try ranks.expect(&a, 500, .no, &.{ 3, 5, 4, 2, 0 });
+}
+
+test "the order with a parent its checks say is down" {
+    var states: [3]State = @splat(.{});
+    const ranks: TestRanks = .{ .order = &.{&.{ 2, 0, 1 }}, .spans = &.{.{ .first = 0, .len = 3, .reach = 3 }}, .states = &states };
+    states[2].startChecks();
+    _ = states[2].checkFailed(.{}, 1);
+    // Without `parent_down_failures` too; and last, not never.
+    for ([_]Limits{ limits, .{} }) |l| {
+        var asked: [3]bool = @splat(false);
+        var a: Asking = .{ .asked = &asked };
+        for ([_]usize{ 0, 1, 2, 0 }) |want| {
+            const c = a.next(l, 1 << 40, .yes, ranks).?;
+            try testing.expectEqual(want, c.index);
+            try testing.expect(!c.trying);
+        }
+    }
 }
 
 test "a parent no rank leads to (weight 0 on the ring) is never asked" {

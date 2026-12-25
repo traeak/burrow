@@ -105,8 +105,9 @@ requests are not counted.
   responses with a 5xx status (not errors: the parent answered), whether it
   is marked down now and how often it was (`down`, `marked_down`: of its host
   and port, so the same in every rule;
-  [Parents that are down](connections.md#parents-that-are-down)), and
-  errors by kind.
+  [Parents that are down](connections.md#parents-that-are-down)), its
+  [health checks](connections.md#health-checks) and those that failed
+  (`health_checks`, `health_checks_failed`: the same), and errors by kind.
 - **`counters`**: the counters rules files declare, by name
   ([docs/rules.md](rules.md#counters)).
 - **`access_log`**: for an access log sent to a socket, lines sent and

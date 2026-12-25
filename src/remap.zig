@@ -28,6 +28,46 @@ pub const RetryGroup = enum {
     next,
 };
 
+/// How burrow asks a parent whether it is well, whatever requests it gets
+/// (`checks.zig`): `health_check`, a rule's or the top level's.
+pub const HealthCheck = struct {
+    /// Asked for with GET, at the parent's root: not under its `to`'s own
+    /// path. "" for no checks.
+    path: []const u8,
+    /// From one check to the next.
+    interval_ms: u32 = 5000,
+    /// For the whole answer.
+    timeout_ms: u32 = 2000,
+    /// Failed in a row that mark it down.
+    failures: u32 = 3,
+    /// Passed in a row that have it up again.
+    passes: u32 = 2,
+    /// The statuses that pass; none given: 200 to 399, as only 4xx and 5xx
+    /// say that something is wrong (RFC 9110 §15).
+    codes: []const u16 = &.{},
+
+    pub fn accepts(h: *const HealthCheck, status: u16) bool {
+        if (h.codes.len == 0) return 200 <= status and status < 400;
+        return std.mem.indexOfScalar(u16, h.codes, status) != null;
+    }
+
+    pub fn eql(a: *const HealthCheck, b: *const HealthCheck) bool {
+        return std.mem.eql(u8, a.path, b.path) and a.interval_ms == b.interval_ms and a.timeout_ms == b.timeout_ms and
+            a.failures == b.failures and a.passes == b.passes and std.mem.eql(u16, a.codes, b.codes);
+    }
+
+    /// What is wrong with it; null: nothing.
+    fn wrong(h: *const HealthCheck) ?[]const u8 {
+        if (h.path.len == 0) return null;
+        if (h.path[0] != '/') return "path must start with /";
+        for (h.path) |c| if (c <= ' ' or 0x7f <= c or c == '#') return "path has a character no request target may have (RFC 9112 3.2)";
+        if (h.interval_ms == 0 or h.timeout_ms == 0 or h.failures == 0 or h.passes == 0)
+            return "interval_ms, timeout_ms, failures and passes must be above 0";
+        for (h.codes) |c| if (c < 200 or 599 < c) return "codes must be 200 to 599";
+        return null;
+    }
+};
+
 /// What a Range request does when nothing is stored for it.
 pub const RangeMiss = enum {
     /// Fetch the whole representation (to store it, if it may be and
@@ -202,6 +242,8 @@ pub const Rule = struct {
     retry_codes: []const u16,
     /// As `retry_codes`, and they count towards marking the parent down.
     down_codes: []const u16 = &.{},
+    /// How its parents are checked; null: they are not, for this rule.
+    health_check: ?HealthCheck = null,
     /// Which cache stores this rule's objects; "" is the default.
     cache_name: []const u8 = "",
     range_miss: RangeMiss = .full,
@@ -456,6 +498,7 @@ const RuleFile = struct {
     deny: []const []const u8 = &.{},
     retry_codes: ?[]const u16 = null,
     down_codes: ?[]const u16 = null,
+    health_check: ?HealthCheck = null,
     cache_name: ?[]const u8 = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
@@ -483,6 +526,7 @@ pub const RulesFile = struct {
     rules: []const RuleFile = &.{},
     retry_codes: ?[]const u16 = null,
     down_codes: ?[]const u16 = null,
+    health_check: ?HealthCheck = null,
     timeout_ms: ?u32 = null,
     header_timeout_ms: ?u32 = null,
     parent_selection: ?ParentSelection = null,
@@ -533,6 +577,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
     if (j.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "retry code invalid: {d}", .{c});
 
     if (j.down_codes) |codes| for (codes) |c| if (!validDownCode(c)) return fail(diag, arena, "down code invalid: {d}: 500 to 599", .{c});
+    if (j.health_check) |*h| if (h.wrong()) |why| return fail(diag, arena, "health_check: {s}", .{why});
 
     var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file), .plugins = j.plugins };
     out.stats_allow = try cidrs(arena, j.stats.allow, diag);
@@ -551,6 +596,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             return fail(diag, arena, "rule {s}: no retry_codes - must be set at the top level or in the rule", .{jr.name});
         if (jr.retry_codes) |codes| for (codes) |c| if (!validCode(c)) return fail(diag, arena, "rule {s}: retry code invalid: {d}", .{ jr.name, c });
         if (jr.down_codes) |codes| for (codes) |c| if (!validDownCode(c)) return fail(diag, arena, "rule {s}: down code invalid: {d}: 500 to 599", .{ jr.name, c });
+        if (jr.health_check) |*h| if (h.wrong()) |why| return fail(diag, arena, "rule {s}: health_check: {s}", .{ jr.name, why });
+        const health_check = jr.health_check orelse j.health_check;
         const from = target.normalize(arena, jr.from) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return fail(diag, arena, "rule {s}: from must be http:// or https://, a host, and a port and path if any: {s}", .{ jr.name, jr.from }),
@@ -625,6 +672,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .deny = try cidrs(arena, jr.deny, diag),
             .retry_codes = retry_codes,
             .down_codes = jr.down_codes orelse j.down_codes orelse &.{},
+            .health_check = if (health_check) |h| (if (h.path.len == 0) null else h) else null,
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
             .share_errors = jr.share_errors orelse j.share_errors orelse false,
@@ -1287,6 +1335,56 @@ test "groups: ZON and JSON alike, each with its own parents, selection and turns
     var next = zon.rules[0];
     next.retry_group = .next;
     try testing.expectEqual(cast(usize, 2), next.retriesForGroups());
+}
+
+test "health_check: the rule's, else the top level's, else none; ZON and JSON; bad ones refused" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var diag: Diagnostic = .{};
+    var zon = try parseAs(testing.allocator, a.allocator(), .zon,
+        \\.{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{}, .health_check = .{ .path = "/up" }, .parent_selection = .round_robin, .rules = .{
+        \\    .{ .from = "http://a", .to = .{.{ .url = "http://p" }} },
+        \\    .{ .from = "http://b", .health_check = .{ .path = "/x?y", .interval_ms = 1000, .timeout_ms = 500, .failures = 1, .passes = 4, .codes = .{ 200, 204 } }, .to = .{.{ .url = "http://q" }} },
+        \\    .{ .from = "http://c", .health_check = .{ .path = "" }, .to = .{.{ .url = "http://p" }} },
+        \\} }
+    , &diag);
+    defer zon.deinit(testing.allocator);
+    var json = try parseAs(testing.allocator, a.allocator(), .json,
+        \\{ "retry_num": 1, "timeout_ms": 1, "retry_codes": [], "health_check": { "path": "/up" }, "parent_selection": "round_robin", "rules": [
+        \\    { "from": "http://a", "to": [{ "url": "http://p" }] },
+        \\    { "from": "http://b", "health_check": { "path": "/x?y", "interval_ms": 1000, "timeout_ms": 500, "failures": 1, "passes": 4, "codes": [200, 204] }, "to": [{ "url": "http://q" }] },
+        \\    { "from": "http://c", "health_check": { "path": "" }, "to": [{ "url": "http://p" }] }
+        \\] }
+    , &diag);
+    defer json.deinit(testing.allocator);
+    const second: HealthCheck = .{ .path = "/x?y", .interval_ms = 1000, .timeout_ms = 500, .failures = 1, .passes = 4, .codes = &.{ 200, 204 } };
+    for ([_]*const Rules{ &zon, &json }) |rs| {
+        try testing.expect(rs.rules[0].health_check.?.eql(&.{ .path = "/up" }));
+        try testing.expect(rs.rules[1].health_check.?.eql(&second));
+        try testing.expect(!rs.rules[1].health_check.?.eql(&.{ .path = "/up" }));
+        try testing.expectEqual(null, rs.rules[2].health_check);
+    }
+    const first: HealthCheck = .{ .path = "/up" };
+    try testing.expect(first.accepts(200) and first.accepts(399) and !first.accepts(400) and !first.accepts(503));
+    try testing.expect(second.accepts(204) and !second.accepts(301));
+
+    for ([_][2][]const u8{
+        .{ ".path = \"up\"", "start with /" },
+        .{ ".path = \"/a b\"", "a character" },
+        .{ ".path = \"/a\\r\\nX: y\"", "a character" },
+        .{ ".path = \"/\", .interval_ms = 0", "above 0" },
+        .{ ".path = \"/\", .passes = 0", "above 0" },
+        .{ ".path = \"/\", .codes = .{100}", "200 to 599" },
+        // Settings without a path would check nothing, and say nothing.
+        .{ ".interval_ms = 1000", "" },
+    }) |c| for ([_]bool{ false, true }) |in_rule| {
+        var buf: [512]u8 = undefined;
+        var hbuf: [128]u8 = undefined;
+        const h = try std.fmt.bufPrint(&hbuf, ".health_check = .{{ {s} }},", .{c[0]});
+        const src = try std.fmt.bufPrint(&buf, ".{{ .retry_num = 1, .timeout_ms = 1, .retry_codes = .{{}}, {s} .parent_selection = .round_robin, .rules = .{{.{{ .from = \"http://a\", {s} .to = .{{.{{ .url = \"http://p\" }}}} }}}} }}", .{ if (in_rule) "" else h, if (in_rule) h else "" });
+        try testing.expectError(error.InvalidRules, parse(testing.allocator, a.allocator(), src, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.message, c[1]) != null);
+    };
 }
 
 test "down_codes: the rule's, else the top level's, else none; ZON and JSON; only 5xx" {
