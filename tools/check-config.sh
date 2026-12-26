@@ -236,6 +236,9 @@ start() { # CONFIG: "up", "hung" or its exit status, and in $tmp/out/start what 
   # A tier opens after the ports, and may end burrow then.
   ready="burrow: listening on"
   if grep -q disk "$1"; then ready=": open after"; fi
+  # Emptied before the fork: else what the last one said may be taken for
+  # this one's, and a kill before the exec is lost (the shell's own trap).
+  : > "$tmp/out/start"
   "$burrow" -cfg "$1" > "$tmp/out/start" 2>&1 &
   bpid=$!
   n=0
