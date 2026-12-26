@@ -234,6 +234,22 @@ start "$tmp/burrow.json"
 r=$(m PATCH /remap -H 'Content-Type: application/merge-patch+json' -d '{"parent_selection": "round_robin"}')
 expect "a JSON rules file changes" "$(echo "$r" | status)" 200
 expect "and is still JSON" "$(json 'd["parent_selection"]' < "$tmp/remap.json")" round_robin
+
+# JSON nested a million deep: refused, and burrow is still there. Control:
+# without the limit, it runs out of stack.
+python3 -I -c "n = 1000000; print('{\"a\":' * n + '1' + '}' * n)" > "$tmp/deep"
+deep() { m PATCH /config -m 60 -H 'Content-Type: application/json' --data-binary "@$tmp/deep"; }
+r=$(deep)
+expect "JSON nested too deep is 400" "$(echo "$r" | status)" 400
+contains "and says so" "$(echo "$r" | body)" "nested more than 32 deep"
+expect "and burrow goes on" "$(m GET /config | status)" 200
 stop
+export BURROW_TEST_ANY_DEPTH=1
+start "$tmp/burrow.json"
+unset BURROW_TEST_ANY_DEPTH
+deep > /dev/null 2>&1 || true
+for _ in $(seq 300); do kill -0 "$bpid" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$bpid" 2>/dev/null; then problem "control: without the limit, burrow still runs"; stop
+else ok "control: without the limit, it ends burrow"; wait "$bpid" 2>/dev/null || true; bpid=; fi
 
 if [ $problems -eq 0 ]; then echo "check-management: all passed"; else echo "check-management: $problems problem(s)"; exit 1; fi

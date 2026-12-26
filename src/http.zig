@@ -258,8 +258,10 @@ pub fn checkRequestHead(bytes: []const u8, http10: bool) error{BadHead}!void {
             coding = true;
         }
     }
-    // A HEAD's body has no meaning (RFC 9110 §9.3.2); one with a length is
-    // refused as it is read.
+    // A HEAD's body has no meaning (RFC 9110 §9.3.2), but one with a length
+    // is taken off the connection as any other: "Request message framing is
+    // independent of method semantics" (RFC 9112 §6). Were it left there, it
+    // would be read as the next request.
     if (coding and (length or http10 or std.mem.startsWith(u8, bytes, "HEAD "))) return error.BadHead;
 }
 

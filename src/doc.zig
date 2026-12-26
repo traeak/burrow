@@ -24,11 +24,43 @@ fn fail(diag: *Diagnostic, arena: std.mem.Allocator, comptime fmt: []const u8, a
     return error.InvalidDocument;
 }
 
+/// The deepest JSON may be nested: far more than any config needs. What
+/// walks a document calls itself for each level (`mergePatch`), and a body
+/// of a few hundred kilobytes can have enough of them to use up the stack.
+const max_depth = 32;
+
+/// A negative control: no limit.
+pub var test_any_depth: bool = false;
+
+/// Whether `json` nests deeper than `max_depth`. A bracket too many or
+/// too few is the parser's to find.
+fn tooDeep(json: []const u8) bool {
+    if (test_any_depth) return false;
+    var depth: usize = 0;
+    var quoted = false;
+    var i: usize = 0;
+    while (i < json.len) : (i += 1) switch (json[i]) {
+        '"' => quoted = !quoted,
+        '\\' => if (quoted) {
+            i += 1;
+        },
+        '[', '{' => if (!quoted) {
+            depth += 1;
+            if (max_depth < depth) return true;
+        },
+        ']', '}' => if (!quoted) {
+            depth -|= 1;
+        },
+        else => {},
+    };
+    return false;
+}
+
 /// Reads `bytes`, in `format`, as a document. Its strings may point into
 /// `bytes`.
 pub fn read(arena: std.mem.Allocator, format: Format, bytes: []const u8, diag: *Diagnostic) Error!Value {
     switch (format) {
-        .json => return std.json.parseFromSliceLeaky(Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+        .json => if (tooDeep(bytes)) return fail(diag, arena, "JSON nested more than {d} deep", .{max_depth}) else return std.json.parseFromSliceLeaky(Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return fail(diag, arena, "not valid JSON ({s})", .{@errorName(err)}),
         },
@@ -415,6 +447,22 @@ test "what std.json reads leniently is written back plainly" {
     const out = try write(Sample, a.allocator(), .zon, try read(a.allocator(), .json, json, &diag), &diag);
     try testing.expectEqualStrings(".{\n    .port = 8080,\n    .ratio = 0.5,\n    .mode = .slow,\n}\n", out);
     try testing.expectEqualDeep(loaded, try config.parseAs(Sample, .zon, a.allocator(), out, &cd));
+}
+
+test "JSON nested too deep is refused, brackets in strings aside" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    var diag: Diagnostic = .{};
+    const open: [max_depth + 1]u8 = @splat('[');
+    const close: [max_depth + 1]u8 = @splat(']');
+    _ = try read(ar, .json, open[1..] ++ close[1..], &diag);
+    try testing.expectError(error.InvalidDocument, read(ar, .json, &(open ++ close), &diag));
+    try testing.expectEqualStrings("JSON nested more than 32 deep", diag.message);
+    _ = try read(ar, .json, "{\"a\": \"\\\"" ++ open ++ "\"}", &diag);
+    // Side by side is not deep.
+    const close_open = "{}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], {}, [], ";
+    _ = try read(ar, .json, "[" ++ close_open ++ "{}]", &diag);
 }
 
 test "bad input is refused when read" {

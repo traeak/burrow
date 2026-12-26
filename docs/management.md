@@ -108,7 +108,7 @@ Each change applied, or refused, is logged on stderr, as a reload is.
 
 Every answer is JSON, with `Cache-Control: no-store`. A refusal is
 `{"error": "..."}` with its status: 400 for a change that is not valid,
-404 for no such rule or endpoint, 405 for a method a path doesn't take
+or JSON nested more than 32 deep, 404 for no such rule or endpoint, 405 for a method a path doesn't take
 (with `Allow`), 409 for a rule name used twice, 413 for a body over
 16 MiB, 403 for a change asked by a web page of another origin (its
 `Origin` field), 415 for a body not marked JSON, 421 for a Host that
