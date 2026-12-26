@@ -292,6 +292,9 @@ pub const Pool = struct {
     /// The HTTP/2 connections' readers and keepers.
     h2_tasks: Io.Group = .init,
     h2_options: h2.Options = .{},
+    /// The most a response head may take over HTTP/1.1; over HTTP/2 it is
+    /// `h2_options.max_header_list_size`.
+    max_response_head: usize = max_head,
     /// How often a keeper looks at its connection.
     h2_tick_ms: u32 = 1000,
     /// Nothing heard from the parent for this long: a PING asks.
@@ -802,13 +805,12 @@ fn nowMs(io: Io) i64 {
     return Io.Clock.awake.now(io).toMilliseconds();
 }
 
-/// The most a response head may take, whatever the parent.
+/// The most `Pool.max_response_head` may be: a TLS connection's buffer.
 pub const max_head = 64 * 1024;
 
 pub const Options = struct {
     /// Largest body accepted; a larger one fails the request.
     max_body: usize = 1024 * 1024 * 1024,
-    max_head: usize = max_head,
     /// Time to connect, TLS handshake included; 0 for no limit.
     connect_timeout_ms: u32 = 0,
     /// Time for the whole request, from connecting to the last body byte;
@@ -916,8 +918,7 @@ pub const Error = error{
     BadUri,
     UnsupportedUriScheme,
     BadResponse,
-    /// A response head longer than burrow takes (`max_head`, or the
-    /// connection's buffer: `parent_response_header_bytes`).
+    /// A response head longer than `parent_response_header_bytes`.
     HeadTooLong,
     BodyTooLong,
     ParentFailed,
@@ -1181,7 +1182,7 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
                 .interface = undefined,
                 .state = .ready,
                 // No more than its buffer holds: std has nowhere to read on to.
-                .max_head_len = @min(opts.max_head, conn.reader().buffer.len),
+                .max_head_len = @min(pool.max_response_head, conn.reader().buffer.len),
                 .side = .response,
             },
             .transfer_buf = undefined,
@@ -1199,6 +1200,8 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
             error.HttpHeadersOversize => error.HeadTooLong,
             else => failure(conn, if (first) error.NoResponse else error.ParentFailed),
         };
+        // std looks only before it reads on: a buffer may hold more.
+        if (pool.max_response_head < bytes.len) return error.HeadTooLong;
         first = false;
         head = try parseHead(arena, bytes);
         if (head.status >= 200 or head.status == 101) break;
@@ -1329,6 +1332,7 @@ fn h2Failure(err: h2.Error) (Error || error{NoResponse}) {
         // Before the head: as an HTTP/1.1 connection that closed.
         error.Closed => error.NoResponse,
         error.Malformed => error.BadResponse,
+        error.HeadTooLong => error.HeadTooLong,
         error.Reset, error.Timeout => error.ParentFailed,
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
@@ -1410,7 +1414,7 @@ const TlsLink = struct {
     // A TLS record whole; the response head; the request head.
     sock_rbuf: [17 * 1024]u8 = undefined,
     sock_wbuf: [17 * 1024]u8 = undefined,
-    rbuf: [64 * 1024]u8 = undefined,
+    rbuf: [max_head]u8 = undefined,
     wbuf: [4096]u8 = undefined,
 
     fn canceled(t: *const TlsLink) bool {

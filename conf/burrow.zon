@@ -33,7 +33,7 @@
     // .parent_request_timeout_ms = 30000, // connecting to a parent
     // .parent_request_idle_connection_timeout_ms = 30000, // reusing an idle parent connection
     // .parent_response_header_timeout_ms = 0, // connection in hand to response head (0: none)
-    // The most a response head from a plain HTTP parent may take, in bytes
+    // The most a response head from a parent may take, in bytes
     // (up to 65536); a longer one is a 502.
     // .parent_response_header_bytes = 8192,
     // .client_idle_timeout_ms = 60000, // between requests on a connection

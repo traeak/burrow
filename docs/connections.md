@@ -241,12 +241,13 @@ about a second of the next request finishing.
 across all parents.
 
 `parent_response_header_bytes` (default 8192, 1024 to 65536) is the most a
-response head may take from a parent asked over plain HTTP/1.1. A longer
-one is a 502, logged as `HeadTooLong` and counted in the
-[stats](stats.md) as `head_too_long`; it does not count towards marking
-the parent down. Each such connection, idle ones included, holds a buffer
-of that size. Changing it takes a restart. From a parent asked over HTTPS
-or HTTP/2 the limit is always 65536.
+response head from a parent may take, over HTTP, HTTPS and HTTP/2 alike.
+Over HTTP/2 parents are told it, and each field counts 32 bytes more than
+its name and value (RFC 9113 §6.5.2). A longer head is a 502, logged as
+`HeadTooLong` and counted in the [stats](stats.md) as `head_too_long`; it
+does not count towards marking the parent down. Each plain HTTP/1.1
+connection, idle ones included, holds a buffer of that size. Changing it
+takes a restart.
 
 The header clock stops only at the final response head: 1xx interim
 responses do not stop it. If a GET or HEAD is re-sent because a pooled

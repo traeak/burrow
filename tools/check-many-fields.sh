@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 burrow=${BURROW:-$here/../zig-out/bin/burrow}
 tmp=$(mktemp -d)
 port=19041  # burrow
-oport=19042 # parent, HTTPS: burrow takes 64 KiB of fields from one
+oport=19042 # parent, HTTPS
 problems=0
 bpid=
 opid=
@@ -159,7 +159,7 @@ cat > remap.zon <<ZON
 }
 ZON
 cat > burrow.zon <<ZON
-.{ .port = $port, .management_port = 0, .remap_rules_file = "remap.zon", .parent_ca_file = "cert.pem" }
+.{ .port = $port, .management_port = 0, .remap_rules_file = "remap.zon", .parent_ca_file = "cert.pem", .parent_response_header_bytes = 65536 }
 ZON
 up() { # PORT: until it takes connections
   python3 -I - "$1" <<'PY'

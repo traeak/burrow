@@ -311,7 +311,8 @@ pub fn main(init: std.process.Init) !void {
             cfg_path.?, live.rules.rules.len, live.rule_files.len, disk_cfgs.len, if (https_port != 0) "on" else "off",
         }));
     }
-    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls };
+    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls, .max_response_head = cfg.parent_response_header_bytes };
+    pool.h2_options.max_header_list_size = cfg.parent_response_header_bytes;
     defer pool.deinit();
 
     var handler: burrow.handler.Handler = .{

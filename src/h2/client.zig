@@ -82,6 +82,8 @@ pub const Error = error{
     Reset,
     /// The response broke HTTP/2's rules (§8.1.1, §8.3.2).
     Malformed,
+    /// The response head is larger than `max_header_list_size`.
+    HeadTooLong,
     /// The stream's deadline passed.
     Timeout,
     Canceled,
@@ -207,7 +209,9 @@ pub const Conn = struct {
             .options = options,
             .payload = payload,
             .decoder = try .init(gpa, 4096),
-            .field_block = .{ .max_bytes = 2 * cast(usize, options.max_header_list_size), .max_frames = 128 },
+            // Past this the connection ends, with all its streams: far
+            // over what fails one stream, however little that is.
+            .field_block = .{ .max_bytes = 2 * @max(64 * 1024, cast(usize, options.max_header_list_size)), .max_frames = 128 },
             .scratch = .init(gpa),
         };
     }
@@ -633,6 +637,7 @@ pub const Conn = struct {
         }
         var malformed = r.too_large;
         if (!st.head_ready) {
+            st.head_too_long = r.too_large;
             if (!malformed) if (parseHead(r.fields)) |head| {
                 if (head.status < 200) {
                     // §8.1: an informational response does not end the
@@ -667,7 +672,8 @@ pub const Conn = struct {
         if (malformed) c.markMalformed(st);
         st.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
-        if (malformed) try c.writeFrame(frame.writeRstStream, .{ id, .protocol_error });
+        // Too large is no fault of the parent's: burrow wants no more of it.
+        if (malformed) try c.writeFrame(frame.writeRstStream, .{ id, if (r.too_large) frame.ErrorCode.cancel else frame.ErrorCode.protocol_error });
     }
 
     /// Under `mutex`: the response on `s` broke the rules; nothing more of
@@ -911,6 +917,8 @@ pub const Stream = struct {
     /// Above a GOAWAY's last stream: never processed.
     refused: bool = false,
     malformed: bool = false,
+    /// Then with `malformed` too: that is what was wrong.
+    head_too_long: bool = false,
 
     // The owner's.
     /// Body bytes read but not yet given back to the window.
@@ -946,6 +954,7 @@ pub const Stream = struct {
     /// if it cannot.
     fn failed(s: *const Stream) ?Error {
         const c = s.conn;
+        if (s.head_too_long) return error.HeadTooLong;
         if (s.malformed) return error.Malformed;
         if (s.refused) return error.Refused;
         if (s.reset) return if (s.peer_code == .refused_stream) error.Refused else error.Reset;

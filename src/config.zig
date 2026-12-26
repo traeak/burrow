@@ -99,10 +99,10 @@ pub const Config = struct {
     parent_request_timeout_ms: u32 = 30 * 1000,
     /// Idle parent connections kept for reuse, across all parents.
     parent_request_max_idle_connections: u32 = 100,
-    /// The most a response head from a parent asked over plain HTTP/1.1
-    /// may take (1024 to 65536): each such connection, idle ones
-    /// included, holds a buffer of this size. Over TLS, and over HTTP/2,
-    /// it is 65536.
+    /// The most a response head from a parent may take (1024 to 65536).
+    /// Over HTTP/2 each field counts 32 bytes more than its name and value
+    /// (RFC 9113 §6.5.2). Each plain HTTP/1.1 connection, idle ones
+    /// included, holds a buffer of this size.
     parent_response_header_bytes: u32 = 8192,
     /// How long an idle parent connection is kept for reuse (0 for no
     /// limit). Best below the parents' own keep-alive time; a connection

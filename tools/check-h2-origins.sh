@@ -94,7 +94,7 @@ cat > cremap.zon <<EOF
    } }
 EOF
 cat > child.zon <<EOF
-.{ .port = $cport, .management_port = 0, .remap_rules_file = "cremap.zon", .parent_ca_file = "cert.pem",
+.{ .port = $cport, .management_port = 0, .remap_rules_file = "cremap.zon", .parent_ca_file = "cert.pem", .parent_response_header_bytes = 65536,
    .max_object_bytes = 1048576 }
 EOF
 
