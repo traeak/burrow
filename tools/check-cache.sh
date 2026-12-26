@@ -16,6 +16,9 @@
 #    taken off as the parent is asked).
 #  - a malformed Cache-Control ("private; max-age=60"): not stored for all
 #    when it seems to say so (control: passed over, it is).
+#  - a response that sets a cookie is not stored, whole, streamed or by a
+#    304, and nobody waits for the next (control: store_set_cookie, and all
+#    get the first client's); without the cookie, taken off by a rule, it is.
 #  - a memory cache split by size (ram_small_object_bytes): small objects
 #    keep their part while large ones pass through; in one list
 #    (control) they are pushed out. A share out of range is refused, and
@@ -70,6 +73,9 @@ cd "$tmp"
 # /err/NAME: a 503 not to be stored.
 # GET /cc/NAME/VALUE: "NAME:N", old enough to be kept for hours by its
 # Last-Modified, with Cache-Control: VALUE.
+# GET /cookie/NAME[/BYTES]: a second later, kept for an hour, with the
+# cookie id=N; GET /later/NAME: kept for a second, with no cookie until it
+# is validated: the 304 has one.
 # GET /size/NAME/BYTES: BYTES bytes, kept for an hour. GET /count/NAME:
 # how many fetches of NAME there were.
 cat > origin.py <<'PY'
@@ -102,6 +108,15 @@ class H(http.server.BaseHTTPRequestHandler):
         time.sleep(delay)
         if p[0] == "nostore" or (p[0] == "turns" and n == 1):
             return self.out([("Cache-Control", "no-store")], b"%s:%d" % (p[1].encode(), n))
+        if p[0] == "cookie":
+            size = int(p[2]) if len(p) == 3 else 2
+            return self.out([("Cache-Control", "max-age=3600"), ("ETag", '"%d"' % n), ("Set-Cookie", "id=%d" % n)], b"x" * size)
+        if p[0] == "later":
+            if self.headers.get("If-None-Match"):
+                self.send_response(304); self.send_header("ETag", '"e"'); self.send_header("Set-Cookie", "id=%d" % n)
+                self.send_header("Cache-Control", "max-age=3600")
+                return self.end_headers()
+            return self.out([("Cache-Control", "max-age=1"), ("ETag", '"e"')], b"%s:%d" % (p[1].encode(), n))
         if p[0] == "err":
             self.send_response(503); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", "0")
             return self.end_headers()
@@ -137,6 +152,13 @@ pub fn send_request(sreq: burrow.ServerRequest) void {
     sreq.setHeader("X-Sent-By", "rules");
 }
 RULES
+cat > strip.zig <<'RULES'
+const burrow = @import("burrow");
+
+pub fn read_response(resp: burrow.ServerResponse) void {
+    resp.rmHeader("Set-Cookie");
+}
+RULES
 cat > remap.zon <<ZON
 .{
     .retry_num = 0,
@@ -150,6 +172,9 @@ cat > remap.zon <<ZON
         .{ .name = "r", .from = "http://r.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }},
            .rules_file = "$tmp/send.zig" },
         .{ .name = "e", .from = "http://e.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }}, .share_errors = true },
+        .{ .name = "k", .from = "http://k.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }}, .store_set_cookie = true },
+        .{ .name = "s", .from = "http://s.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }},
+           .rules_file = "$tmp/strip.zig" },
     },
 }
 ZON
@@ -255,6 +280,36 @@ expect "uncacheable: the first burst waits for one response" "$(burst /nostore/n
 expect "uncacheable: the next goes to the parent at once" "$(burst /nostore/n)" 0
 expect "uncacheable: and the next" "$(burst /nostore/n)" 0
 expect "uncacheable: a fetch for each request" "$(count n)" 24
+
+# --- Set-Cookie ---
+
+cookie() { # HOST PATH: the cookie that came, or "-"
+  curl -s -m 10 -D - -o /dev/null -H "Host: $1" "http://127.0.0.1:$port$2" | tr -d '\r' |
+    awk -F= 'tolower($1) == "set-cookie: id" { v = $2 } END { print (v == "" ? "-" : v) }'
+}
+cookies() { # HOST PATH: how many different ones eight at once get
+  rm -f ck.*
+  pids=
+  for i in $(seq 8); do cookie "$1" "$2" > ck.$i & pids="$pids $!"; done
+  wait $pids
+  cat ck.* | sort -u | wc -l
+}
+expect "cookie: each client gets its own" "$(cookie c.test /cookie/ka) $(cookie c.test /cookie/ka)" "1 2"
+expect "cookie, control: with store_set_cookie, the first one's" "$(cookie k.test /cookie/kb) $(cookie k.test /cookie/kb)" "1 1"
+expect "cookie: eight at once, each its own" "$(cookies c.test /cookie/kc)" 8
+expect "cookie, control: with store_set_cookie, one for all" "$(cookies k.test /cookie/kd)" 1
+expect "cookie: a body sent as it arrives, each its own" "$(cookies c.test /cookie/ke/400000)" 8
+expect "cookie, control: with store_set_cookie, one for all" "$(cookies k.test /cookie/kf/400000)" 1
+expect "cookie: the next do not wait for each other" "$(burst /cookie/kc)" 0
+expect "cookie: taken off by a rule, the response is stored" \
+  "$(cookie s.test /cookie/kg) $(cookie s.test /cookie/kg) $(count kg)" "- - 1"
+cookie c.test /later/kh > /dev/null
+cookie k.test /later/ki > /dev/null
+sleep 2
+expect "cookie: a 304's is for who asked alone" "$(cookie c.test /later/kh) $(cookie c.test /later/kh)" "2 -"
+expect "cookie, control: with store_set_cookie, it is stored" "$(cookie k.test /later/ki) $(cookie k.test /later/ki)" "2 2"
+
+# --- one that may be stored later ---
 get c.test /turns/t > /dev/null
 get c.test /turns/t > /dev/null
 sleep 2
@@ -291,6 +346,8 @@ stop
 start BURROW_TEST_ALWAYS_COLLAPSE=1
 burst /nostore/cn > /dev/null
 expect "control: uncacheable: the next burst waits too" "$(burst /nostore/cn)" 7
+burst /cookie/cc > /dev/null
+expect "control: cookie: the next burst waits too" "$(burst /cookie/cc)" 7
 expect "control: no-store requests: a burst waits" "$(burst /swr/cq "$ns")" 7
 get c.test /swr/cm "$ns" > /dev/null &
 first=$!

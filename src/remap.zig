@@ -251,6 +251,9 @@ pub const Rule = struct {
     /// waiting for it, instead of each asking the parent
     /// (`rfc.mayShareError`).
     share_errors: bool = false,
+    /// Responses that set a cookie are stored as any other, and every
+    /// client gets the same one (`Request.cookieForbids`).
+    store_set_cookie: bool = false,
     /// Responses longer than one block (`slice_bytes`) are kept as blocks
     /// spread over the stores of the cache's disk tier (docs/slicing.md),
     /// not whole; the cache must have one.
@@ -502,6 +505,7 @@ const RuleFile = struct {
     cache_name: ?[]const u8 = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
+    store_set_cookie: ?bool = null,
     slice: ?bool = null,
     slice_bytes: ?u32 = null,
     rules_file: ?[]const u8 = null,
@@ -533,6 +537,7 @@ pub const RulesFile = struct {
     retry_group: ?RetryGroup = null,
     range_miss: ?RangeMiss = null,
     share_errors: ?bool = null,
+    store_set_cookie: ?bool = null,
     slice: ?bool = null,
     slice_bytes: ?u32 = null,
     rules_file: ?[]const u8 = null,
@@ -676,6 +681,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .cache_name = jr.cache_name orelse "",
             .range_miss = range_miss,
             .share_errors = jr.share_errors orelse j.share_errors orelse false,
+            .store_set_cookie = jr.store_set_cookie orelse j.store_set_cookie orelse false,
             .slice = jr.slice orelse j.slice orelse false,
             .slice_bytes = slice_bytes,
             .rules_file = nonEmpty(jr.rules_file),
@@ -960,6 +966,7 @@ test "the example rules read the same in ZON and JSON" {
         \\    .parent_selection = .consistent_hash,
         \\    .range_miss = .full,
         \\    .share_errors = false,
+        \\    .store_set_cookie = false,
         \\    .rules_file = "conf/rules/edge.zig",
         \\    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
         \\    .rules = .{
@@ -986,6 +993,7 @@ test "the example rules read the same in ZON and JSON" {
         \\            .mark = 0x1f00,
         \\            .range_miss = .forward,
         \\            .share_errors = true,
+        \\            .store_set_cookie = true,
         \\            .concurrent_rule_requests = 500,
         \\            .retry_group = .same,
         \\            .groups = .{
@@ -1018,6 +1026,7 @@ test "the example rules read the same in ZON and JSON" {
         \\  "parent_selection": "consistent_hash",
         \\  "range_miss": "full",
         \\  "share_errors": false,
+        \\  "store_set_cookie": false,
         \\  "rules_file": "conf/rules/edge.zig",
         \\  "stats": { "allow": ["127.0.0.1/32", "10.0.0.0/8"] },
         \\  "rules": [
@@ -1044,6 +1053,7 @@ test "the example rules read the same in ZON and JSON" {
         \\      "mark": 7936,
         \\      "range_miss": "forward",
         \\      "share_errors": true,
+        \\      "store_set_cookie": true,
         \\      "concurrent_rule_requests": 500,
         \\      "retry_group": "same",
         \\      "groups": [
@@ -1071,6 +1081,7 @@ test "the example rules read the same in ZON and JSON" {
     try testing.expectEqual(cast(u32, 0x1f00), zon.rules[1].mark);
     try testing.expectEqualStrings("conf/www-compress.zon", json.rules[0].compress.?);
     try testing.expectEqual(@as(?bool, true), json.rules[1].share_errors);
+    try testing.expectEqual(@as(?bool, true), json.rules[1].store_set_cookie);
 }
 
 test "a misspelt key or value in JSON says where" {
@@ -1531,6 +1542,26 @@ test "share_errors: the rule's, else the top level's, else off" {
         try testing.expectEqual(top[1], rs.rules[0].share_errors);
         try testing.expect(!rs.rules[1].share_errors);
         try testing.expect(rs.rules[2].share_errors);
+    }
+}
+
+test "store_set_cookie: the rule's, else the top level's, else off" {
+    inline for (.{ .{ "", false }, .{ ".store_set_cookie = true,", true } }) |top| {
+        var a: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer a.deinit();
+        var diag: Diagnostic = .{};
+        var rs = try parse(testing.allocator, a.allocator(), ".{ .retry_num = 0, .timeout_ms = 1, .retry_codes = .{}, .parent_selection = .round_robin, " ++ top[0] ++
+            \\    .rules = .{
+            \\        .{ .from = "http://a", .to = .{.{ .url = "http://p" }} },
+            \\        .{ .from = "http://b", .store_set_cookie = false, .to = .{.{ .url = "http://p" }} },
+            \\        .{ .from = "http://c", .store_set_cookie = true, .to = .{.{ .url = "http://p" }} },
+            \\    },
+            \\}
+        , &diag);
+        defer rs.deinit(testing.allocator);
+        try testing.expectEqual(top[1], rs.rules[0].store_set_cookie);
+        try testing.expect(!rs.rules[1].store_set_cookie);
+        try testing.expect(rs.rules[2].store_set_cookie);
     }
 }
 

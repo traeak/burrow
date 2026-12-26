@@ -17,6 +17,14 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   and what allows (`public`) does not. One that names `max-age` or
   `s-maxage` makes the response stale at once (§4.2.1), so it is validated
   on each use.
+- **Cookies:** a response with `Set-Cookie` is not stored, though RFC 9111
+  §7.3 allows it: everyone after the first client would get that client's
+  cookie. `store_set_cookie = true` (remap.zon, the top level or a rule;
+  default false) stores it all the same, for a cookie that is the same for
+  all. Or a rules file can take the cookie off
+  (`resp.rmHeader("Set-Cookie")` in `read_response`), and the response is
+  stored without it. Turned off again, what was stored with a cookie is
+  still served until it is stale.
 - **Freshness (§4.2):** `s-maxage`, then `max-age`, then `Expires` (an
   invalid one, such as `0`, is already expired). Otherwise a heuristic:
   `heuristic_lm_factor` (10%) of the time since Last-Modified, at most
@@ -72,7 +80,7 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   request, but its response is shared only if it may be stored (so a
   `private` or authenticated response is never handed to another client).
   A URL whose response said it may not be stored (`no-store`, `private`;
-  not an error, which may pass, as a 404 for a live segment not yet there)
+  or a cookie, as above; not an error, which may pass, as a 404 for a live segment not yet there)
   is remembered for a minute after the last such response: requests for
   it go to the parent at once, each its own, rather than wait for one
   another first. The first response that may be stored ends that. Nor

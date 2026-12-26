@@ -1820,7 +1820,7 @@ const Request = struct {
         errdefer got.finish(io);
         const fields = try storedFields(r.arena, got.fields);
         const cc = try rfc.responseCacheControl(r.arena, fields);
-        const storable = !r.no_store and rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, cc);
+        const storable = r.mayStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, cc);
         // Collapsed requests can use only what may be stored, or an error
         // that is shared (`Fetch.canUse`).
         if (storable) {
@@ -1829,7 +1829,7 @@ const Request = struct {
             if (lease) |l| l.release();
             // Nor is the next one waited for, if it was the response's own
             // doing: a wait for nothing.
-            if (rfc.neverStored(got.status, fields, cc) and !test_always_collapse) r.h.getter.unshared.note(io, key);
+            if ((rfc.neverStored(got.status, fields, cc) or (got.status < 400 and r.cookieForbids(fields))) and !test_always_collapse) r.h.getter.unshared.note(io, key);
         }
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.maxObject());
         if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
@@ -2722,6 +2722,20 @@ const Request = struct {
         return .{ .status = code_connect_failure, .fields = &.{}, .body = "Bad Gateway", .req_time = r.now, .resp_time = r.now, .failed = true };
     }
 
+    /// Whether a response may be stored: as RFC 9111 §3 allows
+    /// (`rfc.canStore`), unless its rules or its cookie forbid it.
+    fn mayStore(r: *const Request, method: []const u8, req: []const Field, req_cc: ?rfc.CacheControl, code: u16, fields: []const Field, cc: rfc.CacheControl) bool {
+        return !r.no_store and !r.cookieForbids(fields) and rfc.canStore(method, req, req_cc, code, fields, cc);
+    }
+
+    /// Whether a response sets a cookie its rule does not have stored
+    /// (`store_set_cookie`). RFC 9111 §7.3: Set-Cookie "does not inhibit
+    /// caching", but a cookie is most often one client's own, and a cache
+    /// need not store what it may.
+    fn cookieForbids(r: *const Request, fields: []const Field) bool {
+        return http.has(fields, "Set-Cookie") and !(if (r.rule) |rule| rule.store_set_cookie else false);
+    }
+
     /// Makes the object for a parent response, and stores it in memory if
     /// RFC 9111 §3 allows and the cache admits it. While revalidating, a
     /// 5xx does not replace the stored response (§4.3.3). A response that
@@ -2729,8 +2743,8 @@ const Request = struct {
     fn store(r: *Request, cache: *const NamedCache, key: []const u8, got: Got, revalidating: bool, replaces: Replaces) !*CacheObj {
         const h = r.h;
         const fields = try storedFields(r.arena, got.fields);
-        const storable = !got.failed and !got.generated and !r.no_store and
-            rfc.canStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.responseCacheControl(r.arena, fields));
+        const storable = !got.failed and !got.generated and
+            r.mayStore(if (cacheableMethod(r.method)) "GET" else r.method, r.fields, r.req_cc, got.status, fields, try rfc.responseCacheControl(r.arena, fields));
         const obj = try CacheObj.create(h.gpa, .{
             .body = got.body,
             .req_fields = r.fields,
@@ -2758,7 +2772,7 @@ const Request = struct {
     /// as that 304.
     fn storeFreshened(r: *Request, cache: *const NamedCache, key: []const u8, old: *CacheObj, got: Got, fields: []const Field) !*CacheObj {
         const cc = try rfc.responseCacheControl(r.arena, fields);
-        const storable = !r.no_store and rfc.canStore("GET", old.req_fields, null, old.code, fields, cc);
+        const storable = r.mayStore("GET", old.req_fields, null, old.code, fields, cc);
         const obj = try CacheObj.create(r.h.gpa, .{
             .body = old.body,
             .req_fields = try rfc.freshenedRequestFields(r.arena, old.req_fields, old.resp_fields, r.fields, fields),
@@ -3797,7 +3811,7 @@ const Request = struct {
         fields = try http.set(r.arena, fields, "Content-Length", try std.fmt.allocPrint(r.arena, "{d}", .{cr.total}));
         if (http.get(fields, "Vary") != null) return null;
         const cc = try rfc.responseCacheControl(r.arena, fields);
-        if (r.no_store or !rfc.canStore("GET", r.fields, r.req_cc, 200, fields, cc)) return null;
+        if (!r.mayStore("GET", r.fields, r.req_cc, 200, fields, cc)) return null;
         const s: rfc.Stored = .{ .code = 200, .fields = fields, .cc = cc, .request_time = got.req_time, .response_time = got.resp_time };
         if (rfc.ifRangeValue(s) == null) return null;
         // One block or less: not sliced.

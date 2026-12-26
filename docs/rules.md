@@ -1270,7 +1270,7 @@ pub fn remap(req: burrow.ClientRequest) void {
 }
 
 pub fn read_response(resp: burrow.ServerResponse) void {
-    if (resp.header("Set-Cookie").exists()) {
+    if (resp.header("X-Debug").exists()) {
         burrow.setHttpCntl(.server_no_store, true);
     }
 }
