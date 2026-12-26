@@ -1009,7 +1009,7 @@ test "the example rules read the same in ZON and JSON" {
         \\            .from = "http://api.example.com/v1",
         \\            .allow = .{"10.0.0.0/8"},
         \\            .deny = .{"10.9.0.0/16"},
-        \\            .query_string = .{ .remap = true, .cache = false },
+        \\            .query_string = .{ .remap = true, .cache = true },
         \\            .retry_codes = .{ 500, 502, 504 },
         \\            .parent_selection = .round_robin,
         \\            .to = .{.{ .url = "http://10.0.2.5:9000/api/v1" }},
@@ -1069,7 +1069,7 @@ test "the example rules read the same in ZON and JSON" {
         \\      "from": "http://api.example.com/v1",
         \\      "allow": ["10.0.0.0/8"],
         \\      "deny": ["10.9.0.0/16"],
-        \\      "query_string": { "remap": true, "cache": false },
+        \\      "query_string": { "remap": true, "cache": true },
         \\      "retry_codes": [500, 502, 504],
         \\      "parent_selection": "round_robin",
         \\      "to": [{ "url": "http://10.0.2.5:9000/api/v1" }]

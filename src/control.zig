@@ -213,6 +213,7 @@ pub const Control = struct {
         live_mod.restartOnlyChanges(c.running, &new.cfg, Add{ .list = &keys, .arena = arena }, Add.f);
         if (!c.serving_https and new.certs != null) keys.append(arena, "cert_file") catch {};
         const n = new.rules.rules.len;
+        new.logWarnings();
         c.handler.swap(new);
         return .{
             .changed = true,

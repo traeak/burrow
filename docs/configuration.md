@@ -43,6 +43,16 @@ cd /etc/burrow && runuser -u burrow -- burrow -check -cfg burrow.zon
 With stores on block devices, add `-G burrow -G disk` to `runuser` for
 the group the unit gives burrow.
 
+A line starting `burrow: warning:` is of something that loads but is
+likely a mistake, and leaves the exit status as it is. A start logs the
+same lines, and so does a reload for the rules. They are of:
+
+- a rule whose parent sees a query the cache key leaves out
+  ([caching.md](caching.md#the-cache-key));
+- a `BURROW_TEST_` environment variable, which is for burrow's own checks
+  and may turn a protection off. Checking a config sees those of the shell
+  it runs in, not the service's.
+
 ## Disk stores
 
 burrow's own disk tier is the `disk` field, on a store made by

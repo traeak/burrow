@@ -85,6 +85,8 @@ pub const Live = struct {
     /// every reload, which takes up a rotated file, and closed when the
     /// last request using this version ends.
     access_log: ?access_log.Sink,
+    /// What loaded but is likely a mistake, a line each (`logWarnings`).
+    warnings: []const []const u8,
     /// Limits on each client address; null for none. `Handler.swap` has a
     /// new one take over what the old one remembers.
     shield: ?shield.Shield,
@@ -290,6 +292,12 @@ pub const Live = struct {
                 if (with.contains(p.health)) break true;
             } else false;
         }
+        var warnings: std.ArrayList([]const u8) = .empty;
+        for (rules.rules, rule_sets) |r, set| if (mixesQueries(&r, set)) try warnings.append(arena, try std.fmt.allocPrint(
+            arena,
+            "rule {s}: query_string.remap without query_string.cache: the parent is asked with the query, but the cache key has none, so the answer to one query is served for every other; set cache = true, or a key of its own in a rules file (setCacheKey)",
+            .{r.name},
+        ));
         // Nothing more is allocated in the arena: its state can move into
         // the result.
         const arena_state = l.arena_state;
@@ -330,6 +338,7 @@ pub const Live = struct {
             .share_window_bytes = cfg.share_window_bytes,
             .certs = certs,
             .access_log = log_sink,
+            .warnings = warnings.items,
             .shield = limits,
             .client_timeouts = .{
                 .idle_ms = cfg.client_idle_timeout_ms,
@@ -339,6 +348,30 @@ pub const Live = struct {
             },
         };
         return l;
+    }
+
+    /// Whether `r`'s parent sees a query its cache key leaves out, with
+    /// nothing in `set` that may give the request another key: neither a
+    /// rules file's `setCacheKey`, though it may be for some requests only,
+    /// nor a plugin that runs before the lookup.
+    fn mixesQueries(r: *const remap.Rule, set: rules_host.Set) bool {
+        if (!r.query_string.remap or r.query_string.cache) return false;
+        for (set.steps) |step| switch (step) {
+            .file => |f| {
+                // Plugins it runs itself (`burrow.plugin`): all in remap.
+                if (f.plugins.len != 0) return false;
+                const p = f.rules.planFor(.remap) orelse continue;
+                for (p.ops) |op| if (op == .set_cache_key) return false;
+            },
+            .plugin => |p| if (p.has(.remap)) return false,
+        };
+        return true;
+    }
+
+    /// Says what `warnings` has: once these rules are to take effect, or
+    /// for `burrow -check`.
+    pub fn logWarnings(l: *const Live) void {
+        for (l.warnings) |w| std.debug.print("burrow: warning: {s}\n", .{w});
     }
 
     var serials: std.atomic.Value(u64) = .init(0);
@@ -695,6 +728,32 @@ test "a rule whose last group is never asked is refused" {
             try std.testing.expect(!c.ok);
             try std.testing.expect(std.mem.indexOf(u8, diag.message, "never asked") != null);
         }
+    }
+}
+
+test "a rule whose parent sees a query its cache key leaves out is warned of" {
+    var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
+    defer counters.deinit();
+    const Case = struct { flags: []const u8, warned: bool };
+    for ([_]Case{
+        .{ .flags = ".remap = true, .cache = false", .warned = true },
+        .{ .flags = ".remap = true", .warned = true },
+        .{ .flags = ".remap = true, .cache = true", .warned = false },
+        .{ .flags = ".remap = false, .cache = true", .warned = false },
+        .{ .flags = "", .warned = false },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        const rules = try std.fmt.bufPrint(&buf,
+            \\.{{ .retry_num = 0, .retry_codes = .{{}}, .timeout_ms = 1, .parent_selection = .round_robin, .rules = .{{
+            \\    .{{ .name = "plain", .from = "http://a", .to = .{{.{{ .url = "http://p" }}}} }},
+            \\    .{{ .name = "api", .from = "http://b", .query_string = .{{ {s} }}, .to = .{{.{{ .url = "http://p" }}}} }},
+            \\}} }}
+        , .{c.flags});
+        var diag: Live.Diagnostic = .{};
+        const l = try Live.loadFrom(std.testing.allocator, std.testing.io, .{ .cfg_path = "burrow.zon", .cfg_bytes = ".{}", .remap_bytes = rules }, &.{""}, &counters, &diag);
+        defer l.release();
+        try std.testing.expectEqual(cast(usize, @intFromBool(c.warned)), l.warnings.len);
+        if (c.warned) try std.testing.expect(std.mem.startsWith(u8, l.warnings[0], "rule api: "));
     }
 }
 

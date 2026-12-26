@@ -698,7 +698,8 @@ req.setPath(.{ "v3/", req.path() });
 - **The query flags still apply.** With `.query_string = .{ .remap = false }`,
   the default, no query goes to a parent, even one the rules set; with
   `cache = false`, the default, the cache key has none. Set them to `true`
-  for a rule whose rules change the query.
+  for a rule whose rules change the query. With `remap` alone,
+  [one query's answer is served for another](caching.md#the-cache-key).
 - **The cache key** follows the changed URL, unless the rules set one
   ([Cache key](#cache-key)). Consistent-hash parent selection hashes the
   changed path and query.

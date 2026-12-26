@@ -371,3 +371,12 @@ leaves glibc's own choices.
 The cache key is the remapped URL (the first parent's URL plus the request
 path, with the query string if `query_string.cache` is set), as ATS keys
 on the URL after its own remap.
+
+A rule with `query_string.remap = true` and `cache = false` asks the parent
+with the query but stores the answer without it, so the answer to
+`?user=1` is served for `?user=2`. burrow logs a warning for each such rule
+when the rules load. It doesn't for a rule with a rules file that calls
+[`setCacheKey`](rules.md#cache-key), even if only for some requests, nor
+with a plugin that has a `remap` hook, which may set the key too. Where the
+parent's answer doesn't depend on the query, a key without it set there
+says so.

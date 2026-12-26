@@ -103,6 +103,14 @@ fn tuneMalloc(env: *const std.process.Environ.Map) void {
 
 const fatal = burrow.cli.fatal;
 
+/// Names every BURROW_TEST_ variable set: many turn a protection off, as
+/// the controls of burrow's own checks need, and one left set would do so
+/// unseen.
+fn warnOfTestSwitches(env: *const std.process.Environ.Map) void {
+    for (env.keys()) |name| if (std.mem.startsWith(u8, name, "BURROW_TEST_"))
+        std.debug.print("burrow: warning: {s} is set: it is for burrow's own checks, and may turn a protection off; unset it to serve\n", .{name});
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     tuneMalloc(init.environ_map);
@@ -176,6 +184,7 @@ pub fn main(init: std.process.Init) !void {
             fatal("unknown argument '{s}'\n\n{s}", .{ a, usage });
         }
     }
+    warnOfTestSwitches(init.environ_map);
     var cdiag: burrow.config.Diagnostic = .{};
     const cfg = burrow.config.load(arena, io, cfg_path orelse fatal("no -cfg given\n\n{s}", .{usage}), &cdiag) catch |err| switch (err) {
         error.InvalidConfig => if (cdiag.line != 0)
@@ -272,6 +281,7 @@ pub fn main(init: std.process.Init) !void {
         error.OutOfMemory => return err,
         else => fatal("{s}", .{ldiag.message}),
     };
+    live.logWarnings();
 
     const https_port = if (live.certs != null) cfg.https_port else 0;
     if (cfg.port != 0 and cfg.port == https_port) fatal("config: port and https_port are both {d}", .{cfg.port});

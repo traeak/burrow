@@ -263,6 +263,28 @@ fn stamps(arena: std.mem.Allocator, l: *Live, rule: usize) ![]const []const u8 {
     return out.items;
 }
 
+test "a rule whose plugin may set the cache key is not warned of" {
+    const a = testing.allocator;
+    var counters: burrow.stats.Counters = .init(a, testing.io);
+    defer counters.deinit();
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    // Control: the rule without the plugin is.
+    const l = try loadLive(a, &counters, dir.path,
+        \\.{
+        \\    .retry_num = 0, .timeout_ms = 1000, .retry_codes = .{}, .parent_selection = .round_robin,
+        \\    .rules = .{
+        \\        .{ .name = "r", .from = "http://x/", .to = .{ .{ .url = "http://o/" } }, .query_string = .{ .remap = true },
+        \\           .plugins = .{ .{ .file = "stamp.so", .config = "own" } } },
+        \\        .{ .name = "s", .from = "http://y/", .to = .{ .{ .url = "http://o/" } }, .query_string = .{ .remap = true } },
+        \\    },
+        \\}
+    );
+    defer l.release();
+    try testing.expectEqual(cast(usize, 1), l.warnings.len);
+    try testing.expect(std.mem.startsWith(u8, l.warnings[0], "rule s: "));
+}
+
 test "a reload runs the rebuilt plugin; the old copy unloads when its last request ends" {
     const a = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(a);

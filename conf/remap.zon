@@ -62,14 +62,14 @@
             },
         },
 
-        // An internal API: only internal clients, query passed on but kept
-        // out of the cache key, no retries on 503.
+        // An internal API: only internal clients, query passed on and in
+        // the cache key, no retries on 503.
         .{
             .name = "api",
             .from = "http://api.example.com/v1",
             .allow = .{"10.0.0.0/8"},
             .deny = .{"10.9.0.0/16"},
-            .query_string = .{ .remap = true, .cache = false },
+            .query_string = .{ .remap = true, .cache = true },
             .retry_codes = .{ 500, 502, 504 },
             .parent_selection = .round_robin,
             .to = .{

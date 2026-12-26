@@ -6,6 +6,7 @@
 #  - It writes nothing: the directory is as it was, the access log not
 #    created and a tier's noted keys untouched. Control: a start does create
 #    the log.
+#  - What loads but is likely a mistake is warned of, by both.
 #  - Beside a burrow serving from the same config and store: good, and that
 #    one goes on.
 #
@@ -37,6 +38,9 @@ problem() {
 expect() { # NAME GOT WANT
   if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$3'"; fi
 }
+
+# Those meant for other checks (BURROW_TEST_DEVICE) would be warned of.
+for v in $(env | grep -o '^BURROW_TEST_[A-Z_]*' || true); do unset "$v"; done
 
 set -- $(python3 -I -c '
 import socket
@@ -294,6 +298,41 @@ for f in bad-*.zon; do
     problem "$f (want: $(cat "${f%.zon}.why")): -check: $got, $said; a start: $up, $(tail -n 1 "$tmp/out/start")"
   fi
 done
+
+# --- warnings: said by -check and a start alike, and no more than that ---
+cat > key.zig <<'ZIG'
+const burrow = @import("burrow");
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().startsWith("static/")) {
+        req.setCacheKey(.{ "http://a.test/", req.path() });
+    }
+}
+ZIG
+warned() { # NAME WANT KEYS: whether each warns of a rule with KEYS too
+  echo ".{ .rules = .{ .{ $rule, $3 } } }" > "warn-remap.zon"
+  config warn <<ZON
+  .remap_rules_file = "warn-remap.zon",
+ZON
+  got=$(check warn.zon)
+  start warn.zon
+  stop
+  for f in check start; do
+    got="$got $(grep -c "^burrow: warning: rule r: query_string.remap without" "$tmp/out/$f" || true)"
+  done
+  expect "$1" "$got $up" "0 $2 $2 up"
+}
+warned "a query the key leaves out: warned of" 1 '.query_string = .{ .remap = true }'
+warned "control: in the key: not" 0 '.query_string = .{ .remap = true, .cache = true }'
+warned "with a rules file that sets no key: warned of" 1 '.query_string = .{ .remap = true }, .rules_file = "rules.zig"'
+warned "control: with one that sets a key: not" 0 '.query_string = .{ .remap = true }, .rules_file = "key.zig"'
+switches() { grep -o "^burrow: warning: BURROW_TEST_[A-Z_]* is set" "$tmp/out/$1" | cut -d' ' -f3 | sort | tr '\n' ' '; }
+expect "control: no test switch, no warning" "$(switches check)$(switches start)" ""
+export BURROW_TEST_NONE=1 BURROW_TEST_OTHER=
+got=$(check warn.zon)
+start warn.zon
+unset BURROW_TEST_NONE BURROW_TEST_OTHER
+stop
+expect "each test switch set is named" "$got $(switches check)$(switches start)$up" "0 BURROW_TEST_NONE BURROW_TEST_OTHER BURROW_TEST_NONE BURROW_TEST_OTHER up"
 
 # --- beside a burrow that serves ---
 start full.zon

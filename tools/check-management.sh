@@ -161,6 +161,11 @@ r=$(m PUT /remap/rules/new -H 'Content-Type: application/json' -d "{\"from\": \"
 expect "PUT a rule" "$(echo "$r" | body | json 'd["rules"]')" 3
 expect "the new rule serves" "$(host new.test)" 200
 expect "the new rule is last" "$(m GET /remap | body | json '[r["name"] for r in d["rules"]]')" "['site', 'mgmt', 'new']"
+warnings() { grep -c "^burrow: warning: rule new: query_string.remap without" "$tmp/log" || true; }
+expect "no warning of it" "$(warnings)" 0
+r=$(m PUT /remap/rules/new -H 'Content-Type: application/json' -d "{\"from\": \"http://new.test:$port\", \"to\": [{\"url\": \"http://127.0.0.1:$oport\"}], \"query_string\": {\"remap\": true}}")
+expect "its parent sees a query the key leaves out: taken" "$(echo "$r" | status)" 200
+expect "and warned of in the log" "$(warnings)" 1
 expect "DELETE the rule" "$(m DELETE /remap/rules/new | body | json 'd["rules"]')" 2
 expect "and it no longer serves" "$(host new.test)" 404
 expect "deleting it again is 404" "$(m DELETE /remap/rules/new | status)" 404
