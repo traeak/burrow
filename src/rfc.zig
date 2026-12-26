@@ -64,8 +64,15 @@ pub const CacheControl = struct {
     /// From a targeted field (`responseCacheControl`): the response's
     /// Cache-Control and Expires do not apply (RFC 9213 §2.2).
     targeted: bool = false,
+    /// A malformed member names max-age or s-maxage (`salvage`).
+    unclear_lifetime: bool = false,
 
-    pub const Entry = struct { name: []const u8, value: ?[]const u8 };
+    pub const Entry = struct {
+        name: []const u8,
+        value: ?[]const u8,
+        /// From a malformed member (`salvage`): another cache may not see it.
+        salvaged: bool = false,
+    };
 
     /// Whether the directive is present, with or without an argument. A
     /// qualified `no-cache="..."` or `private="..."` counts as the
@@ -113,8 +120,10 @@ pub fn parseDelta(s: []const u8) ?i64 {
 
 /// Parses every Cache-Control field line (`#cache-directive`,
 /// `cache-directive = token [ "=" ( token / quoted-string ) ]`). A
-/// malformed member is skipped up to the next comma; the rest still count.
+/// malformed member ("private; max-age=60") ends at the next comma; the
+/// rest still count, and so does what it seems to forbid (`salvage`).
 pub fn parseCacheControl(arena: std.mem.Allocator, fields: []const Field) !CacheControl {
+    var cc: CacheControl = .{};
     var list: std.ArrayList(CacheControl.Entry) = .empty;
     var it = http.values(fields, "Cache-Control");
     while (it.next()) |line| {
@@ -123,38 +132,74 @@ pub fn parseCacheControl(arena: std.mem.Allocator, fields: []const Field) !Cache
             // Empty members and whitespace (RFC 9110 §5.6.1).
             while (i < line.len and (line[i] == ',' or isOws(line[i]))) i += 1;
             const start = i;
-            while (i < line.len and isTchar(line[i])) i += 1;
-            if (i == start) {
+            if (try directive(arena, line, &i)) |e| {
+                try list.append(arena, e);
+            } else {
+                i = start;
                 skipMember(line, &i);
-                continue;
+                try salvage(arena, line[start..@min(i, line.len)], &list, &cc);
             }
-            const name = try std.ascii.allocLowerString(arena, line[start..i]);
-            while (i < line.len and isOws(line[i])) i += 1;
-            var value: ?[]const u8 = null;
-            if (i < line.len and line[i] == '=') {
-                i += 1;
-                while (i < line.len and isOws(line[i])) i += 1;
-                if (i < line.len and line[i] == '"') {
-                    value = (try quotedString(arena, line, &i)) orelse {
-                        skipMember(line, &i);
-                        continue;
-                    };
-                } else {
-                    const vs = i;
-                    while (i < line.len and isTchar(line[i])) i += 1;
-                    value = line[vs..i];
-                }
-                while (i < line.len and isOws(line[i])) i += 1;
-            }
-            if (i < line.len and line[i] != ',') {
-                skipMember(line, &i);
-                continue;
-            }
-            try list.append(arena, .{ .name = name, .value = value });
         }
     }
-    return .{ .entries = list.items };
+    cc.entries = list.items;
+    return cc;
 }
+
+/// The directive at `line[i.*]`, up to its comma or the end; null if it is
+/// malformed.
+fn directive(arena: std.mem.Allocator, line: []const u8, i: *usize) !?CacheControl.Entry {
+    const start = i.*;
+    while (i.* < line.len and isTchar(line[i.*])) i.* += 1;
+    if (i.* == start) return null;
+    const name = try std.ascii.allocLowerString(arena, line[start..i.*]);
+    while (i.* < line.len and isOws(line[i.*])) i.* += 1;
+    var value: ?[]const u8 = null;
+    if (i.* < line.len and line[i.*] == '=') {
+        i.* += 1;
+        while (i.* < line.len and isOws(line[i.*])) i.* += 1;
+        if (i.* < line.len and line[i.*] == '"') {
+            value = (try quotedString(arena, line, i)) orelse return null;
+        } else {
+            const vs = i.*;
+            while (i.* < line.len and isTchar(line[i.*])) i.* += 1;
+            value = line[vs..i.*];
+        }
+        while (i.* < line.len and isOws(line[i.*])) i.* += 1;
+    }
+    if (i.* < line.len and line[i.*] != ',') return null;
+    return .{ .name = name, .value = value };
+}
+
+/// Takes from a malformed member what forbids or limits, by the directives'
+/// names wherever they are in it, and nothing that allows: a sender that
+/// wrote "private; max-age=60" did not mean the response for everyone.
+/// §4.2.1: of directives that conflict "the most restrictive directive
+/// should be honored", and invalid freshness information is best taken as
+/// stale.
+fn salvage(arena: std.mem.Allocator, text: []const u8, list: *std.ArrayList(CacheControl.Entry), cc: *CacheControl) !void {
+    if (test_no_salvage) return;
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        while (i < text.len and isTchar(text[i])) i += 1;
+        const word = text[start..i];
+        if (i == start) i += 1;
+        for ([_][]const u8{ "no-store", "private", "no-cache", "no-transform", "proxy-revalidate" }) |n| {
+            if (std.ascii.eqlIgnoreCase(word, n)) try list.append(arena, .{ .name = n, .value = null, .salvaged = true });
+        }
+        // These two also allow storing what a request with Authorization
+        // got (§3.5); proxy-revalidate asks the same of a shared cache,
+        // and does not.
+        const s_maxage = std.ascii.eqlIgnoreCase(word, "s-maxage");
+        if (s_maxage or std.ascii.eqlIgnoreCase(word, "must-revalidate"))
+            try list.append(arena, .{ .name = "proxy-revalidate", .value = null, .salvaged = true });
+        if (s_maxage or std.ascii.eqlIgnoreCase(word, "max-age")) cc.unclear_lifetime = true;
+    }
+}
+
+/// A negative control: a malformed member of Cache-Control is passed over,
+/// whatever is in it.
+pub var test_no_salvage: bool = false;
 
 fn skipMember(line: []const u8, i: *usize) void {
     var quoted = false;
@@ -520,6 +565,7 @@ pub const Stored = struct {
 /// §4.2.1, for a shared cache. An invalid max-age or s-maxage, or an
 /// invalid Expires (§5.3), makes the response already stale.
 pub fn freshnessLifetime(s: Stored, h: Heuristic) i64 {
+    if (s.cc.unclear_lifetime) return 0;
     switch (s.cc.delta("s-maxage")) {
         .value => |v| return v,
         .invalid => return 0,
@@ -1234,6 +1280,31 @@ test "§5.2: cache-control syntax" {
     });
     try testing.expect(two.has("public") and two.has("no-store"));
     try testing.expectEqual(CacheControl.Delta.invalid, two.delta("max-age"));
+
+    // A malformed member: what forbids in it counts, and what allows does
+    // not; a lifetime in it makes the response stale.
+    const long_ago: Field = .{ .name = "Last-Modified", .value = try date(ar, t0 - 100 * day) };
+    const auth: []const Field = &.{.{ .name = "Authorization", .value = "Basic x" }};
+    for ([_][]const u8{ "private; max-age=60", "max-age=60; private", "private max-age=60", "max-age=60 No-Store, public", "\"private, max-age=60\"", "private=\"Set-Cookie, max-age=60", "public;no-store", "=private, max-age=60" }) |v| {
+        const bad = try ccOf(ar, v);
+        try testing.expect(!canStore("GET", &.{}, null, 200, &.{}, bad));
+    }
+    for ([_][]const u8{ "max-age=60; must-revalidate", "s-maxage=60; x", "public; max-age=60" }) |v| {
+        const f = try ar.dupe(Field, &.{ .{ .name = "Cache-Control", .value = v }, long_ago });
+        const s = try storedAt(ar, f);
+        try testing.expect(canStore("GET", &.{}, null, 200, f, s.cc));
+        try testing.expect(!canStore("GET", auth, null, 200, f, s.cc));
+        try testing.expect(!canStore("GET", &.{}, null, 302, f, s.cc));
+        try testing.expectEqual(0, freshnessLifetime(s, .{}));
+    }
+    try testing.expectEqual(Reuse.must_revalidate, reuse(null, try storedAt(ar, &.{ .{ .name = "Cache-Control", .value = "max-age=0; must-revalidate" }, long_ago }), t0 + 1, .{}));
+    try testing.expectEqual(Reuse.must_revalidate, reuse(null, try storedAt(ar, &.{ .{ .name = "Cache-Control", .value = "no-cache; x, max-age=60" }, long_ago }), t0 + 1, .{}));
+    // Names must be whole; and one well formed is an argument, no more.
+    for ([_][]const u8{ "privately; x, max-age=60", "ext=\"private, no-store\", max-age=60", "ext=private, max-age=60", "; , max-age=60" }) |v| {
+        const s = try storedAt(ar, try ar.dupe(Field, &.{.{ .name = "Cache-Control", .value = v }}));
+        try testing.expect(canStore("GET", &.{}, null, 200, s.fields, s.cc));
+        try testing.expectEqual(60, freshnessLifetime(s, .{}));
+    }
 
     // §4.2.1: the first occurrence is used.
     try testing.expectEqual(CacheControl.Delta{ .value = 1 }, (try ccOf(ar, "max-age=1, max-age=99")).delta("max-age"));

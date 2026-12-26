@@ -402,7 +402,7 @@ pub fn markPrivate(arena: std.mem.Allocator, headers: []const std.http.Header) e
             if (first == null) first = h;
             const cc = try rfc.parseCacheControl(arena, &.{.{ .name = "Cache-Control", .value = h.value }});
             // `private="field"` is of that field alone (RFC 9111 §5.2.2.7).
-            for (cc.entries) |e| if (std.ascii.eqlIgnoreCase(e.name, "private") and e.value == null) {
+            for (cc.entries) |e| if (std.ascii.eqlIgnoreCase(e.name, "private") and e.value == null and !e.salvaged) {
                 is = true;
             };
         };
@@ -792,6 +792,8 @@ test markPrivate {
         .{ &.{.{ .name = "cache-control", .value = "max-age=60" }}, &.{.{ .name = "cache-control", .value = "max-age=60, private" }} },
         .{ &.{.{ .name = "Cache-Control", .value = "Private, max-age=60" }}, &.{.{ .name = "Cache-Control", .value = "Private, max-age=60" }} },
         .{ &.{.{ .name = "Cache-Control", .value = "" }}, &.{.{ .name = "Cache-Control", .value = "private" }} },
+        // Malformed: another cache may not take it for private.
+        .{ &.{.{ .name = "Cache-Control", .value = "private; x" }}, &.{.{ .name = "Cache-Control", .value = "private; x, private" }} },
         // Of one field alone, and the word in another's argument.
         .{ &.{.{ .name = "Cache-Control", .value = "private=\"x, private\"" }}, &.{.{ .name = "Cache-Control", .value = "private=\"x, private\", private" }} },
         .{ &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Cache-Control", .value = "private" } }, &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Cache-Control", .value = "private" } } },

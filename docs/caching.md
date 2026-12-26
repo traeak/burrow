@@ -11,6 +11,12 @@ requests. Each rule in `src/rfc.zig` cites its section, and is tested.
   429, 431 and 511 are never stored (RFC 6585). Without explicit
   freshness, only the heuristically cacheable statuses are stored (200, 203,
   204, 206, 300, 301, 308, 404, 405, 410, 414, 501), or `public` ones.
+- **Malformed `Cache-Control`:** in a part between commas that does not
+  parse, such as `private; max-age=60`, what forbids or limits still counts
+  (`no-store`, `private`, `no-cache`, `no-transform`, the `-revalidate`s),
+  and what allows (`public`) does not. One that names `max-age` or
+  `s-maxage` makes the response stale at once (§4.2.1), so it is validated
+  on each use.
 - **Freshness (§4.2):** `s-maxage`, then `max-age`, then `Expires` (an
   invalid one, such as `0`, is already expired). Otherwise a heuristic:
   `heuristic_lm_factor` (10%) of the time since Last-Modified, at most

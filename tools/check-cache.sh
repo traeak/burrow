@@ -14,6 +14,8 @@
 #    request comes, so that the response made without them is not kept as
 #    the variant for them, and what burrow and its rules send stays (control:
 #    taken off as the parent is asked).
+#  - a malformed Cache-Control ("private; max-age=60"): not stored for all
+#    when it seems to say so (control: passed over, it is).
 #  - a memory cache split by size (ram_small_object_bytes): small objects
 #    keep their part while large ones pass through; in one list
 #    (control) they are pushed out. A share out of range is refused, and
@@ -66,6 +68,8 @@ cd "$tmp"
 # not to be stored, the next kept for a second; GET /early/NAME: the same,
 # the first a 404. GET /etag/NAME: kept for a second, then a 304; GET
 # /err/NAME: a 503 not to be stored.
+# GET /cc/NAME/VALUE: "NAME:N", old enough to be kept for hours by its
+# Last-Modified, with Cache-Control: VALUE.
 # GET /size/NAME/BYTES: BYTES bytes, kept for an hour. GET /count/NAME:
 # how many fetches of NAME there were.
 cat > origin.py <<'PY'
@@ -93,6 +97,8 @@ class H(http.server.BaseHTTPRequestHandler):
             by = self.headers.get("X-By", "Foo")
             v = self.headers.get(by, "-")
             return self.out([("Cache-Control", "max-age=3600"), ("Vary", by)], b"%s:%s:%d" % (p[1].encode(), v.encode(), n))
+        if p[0] == "cc":
+            return self.out([("Cache-Control", urllib.parse.unquote(p[2])), ("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")], b"%s:%d" % (p[1].encode(), n))
         time.sleep(delay)
         if p[0] == "nostore" or (p[0] == "turns" and n == 1):
             return self.out([("Cache-Control", "no-store")], b"%s:%d" % (p[1].encode(), n))
@@ -216,6 +222,23 @@ expect "swr: and validated once" "$(count a)" 3
 expect "swr, rules on the parent's request: a miss" "$(fast "$(get r.test /swr/b)")" "b:1 slow"
 sleep 5
 expect "swr, rules on the parent's request: stale is validated first" "$(fast "$(get r.test /swr/b)")" "b:2 slow"
+
+# --- a malformed Cache-Control ---
+
+twice() { # NAME VALUE: the bodies of two requests
+  for _ in 1 2; do curl -s -m 10 -H "Host: c.test" "http://127.0.0.1:$port/cc/$1/$2"; echo; done | tr '\n' ' '
+}
+expect "malformed: 'private; max-age=60' is not kept" "$(twice cc1 'private;%20max-age=60')" "cc1:1 cc1:2 "
+expect "malformed: nor 'max-age=60; no-store'" "$(twice cc2 'max-age=60;%20no-store')" "cc2:1 cc2:2 "
+expect "malformed: nor 'private max-age=60'" "$(twice cc3 'private%20max-age=60')" "cc3:1 cc3:2 "
+expect "malformed: 'max-age=0; x' is not served as fresh" "$(twice cc4 'max-age=0;%20x')" "cc4:1 cc4:2 "
+expect "malformed: 'x; y, max-age=60' is kept, for what is well formed" "$(twice cc5 'x;%20y,%20max-age=60')" "cc5:1 cc5:1 "
+expect "well formed: 'private, max-age=60' is not kept" "$(twice cc6 'private,%20max-age=60')" "cc6:1 cc6:2 "
+stop
+start BURROW_TEST_NO_SALVAGE=1
+expect "malformed, control: passed over, one client's page is another's" "$(twice cc7 'private;%20max-age=60')" "cc7:1 cc7:1 "
+stop
+start
 
 # --- a URL whose response may not be stored ---
 burst() { # PATH [FIELD [HOST]]: eight at once; how many took over one of the parent's 1 s
