@@ -44,7 +44,8 @@ one:
     "rules": [ { "name": "requests", "matched": 12 } ],
     "requests": { "slots": 50000, "used": 310, "events": 9000,
                   "untracked": 0, "no_candidate": 0, "evicted": 0 },
-    "connections": null, "h2_errors": null
+    "connections": null, "h2_errors": null,
+    "open": { "connections": 52, "addresses": 9, "most": 12 }
   },
   "caches": [
     { "name": "", "bytes": 148, "objects": 1,

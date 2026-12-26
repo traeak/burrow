@@ -438,12 +438,25 @@ pub const Handler = struct {
         old.release();
     }
 
-    /// Whether the abuse shield refuses a connection from `address`, just
-    /// accepted.
-    pub fn refuses(h: *Handler, address: Io.net.IpAddress) bool {
+    /// Counts a connection from `address`, just accepted, among those open,
+    /// and puts it to the abuse shield: null if that refuses it. Otherwise
+    /// `left` is told once it is closed, with what this returned.
+    pub fn admits(h: *Handler, address: Io.net.IpAddress) ?Admitted {
         const g = h.acquire();
         defer g.release();
-        return if (g.shield) |*s| s.connection(.fromAddress(address)) == .close else false;
+        const ip: remap.Ip = .fromAddress(address);
+        const a: Admitted = .{ .ip = ip, .counted = h.counters.shield.open.add(h.io, ip.bytes) };
+        if (g.shield) |*s| if (s.connection(ip) == .close) {
+            h.left(a);
+            return null;
+        };
+        return a;
+    }
+
+    pub const Admitted = struct { ip: remap.Ip, counted: bool };
+
+    pub fn left(h: *Handler, a: Admitted) void {
+        if (a.counted) h.counters.shield.open.remove(h.io, a.ip.bytes);
     }
 
     /// An HTTP/2 error that is the fault of the client `c` (`h2.Conn`):

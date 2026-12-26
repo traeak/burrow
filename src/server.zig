@@ -251,23 +251,24 @@ pub const Server = struct {
             }
             // The abuse shield: before a task, a buffer or TLS is spent
             // on it.
-            if (s.handler.refuses(stream.socket.address)) {
+            const admitted = s.handler.admits(stream.socket.address) orelse {
                 stream.close(io);
                 continue;
-            }
+            };
             _ = s.active.fetchAdd(1, .acq_rel);
             const gen = s.gen.?;
             _ = gen.active.fetchAdd(1, .acq_rel);
             // When no task can start, serve on this one: accepting waits
             // meanwhile.
-            if (s.conns.concurrent(io, serveCounted, .{ s, gen, io, stream, secure })) continue else |_| {}
-            serveCounted(s, gen, io, stream, secure);
+            if (s.conns.concurrent(io, serveCounted, .{ s, gen, io, stream, secure, admitted })) continue else |_| {}
+            serveCounted(s, gen, io, stream, secure, admitted);
         }
     }
 
-    fn serveCounted(s: *Server, gen: *Generation, io: Io, stream: net.Stream, secure: bool) void {
+    fn serveCounted(s: *Server, gen: *Generation, io: Io, stream: net.Stream, secure: bool, admitted: Handler.Admitted) void {
         defer _ = s.active.fetchSub(1, .acq_rel);
         defer _ = gen.active.fetchSub(1, .acq_rel);
+        defer s.handler.left(admitted);
         defer stream.close(io);
         // Responses are written as their bodies arrive: what is written
         // goes at once, not held for an ACK (Nagle's algorithm) that a

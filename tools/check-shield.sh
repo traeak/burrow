@@ -1,11 +1,12 @@
 #!/bin/sh
 # End-to-end check of the abuse shield (docs/abuse-shield.md): requests over
 # a rate answered 429 with Retry-After, or their connection closed; an
-# address blocked, for its time; too many connections; HTTP/2 errors, while
-# a flood runs, but not those burrow makes; clients refused by fingerprint;
-# trusted addresses; reloads, which keep what is counted; the counts in the
-# stats, and the blocked addresses listed and unblocked. Clients come from
-# several loopback addresses. Each section has its control.
+# address blocked, for its time; too many connections, at once or held
+# open; HTTP/2 errors, while a flood runs, but not those burrow makes;
+# clients refused by fingerprint; trusted addresses; reloads, which keep
+# what is counted; the counts in the stats, and the blocked addresses listed
+# and unblocked. Clients come from several loopback addresses. Each section
+# has its control.
 #
 # usage: tools/check-shield.sh   (after zig build; needs python3 with hpack,
 # curl and openssl. BURROW=path picks another binary; BURROW_IO the
@@ -225,6 +226,88 @@ r=
 for _ in 1 2 3 4 5 6 7 8; do r=$r$(one 127.0.0.2 1); done
 case "$r" in 200200200*000*) ok "past three at once, connections are refused" ;; *) problem "eight connections at once: $r" ;; esac
 is "$(codes 127.0.0.3 6)" "200 200 200 200 200 200 " "control: one connection may ask as often as it likes"
+
+# --- connections held open ---
+
+cat > "$tmp/hold.py" <<'PY'
+"""hold.py PORT FROM N [FILE]: N connections from FROM, one after another, a
+request on each; prints how many were served. Then, one of them closed,
+whether another is; or, with FILE, holds them until FILE is gone."""
+import http.client, os, ssl, sys, time
+port, src, n = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+def one():
+    if port == int(os.environ["SPORT"]): c = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, source_address=(src, 0), context=ssl._create_unverified_context())
+    else: c = http.client.HTTPConnection("127.0.0.1", port, timeout=10, source_address=(src, 0))
+    try:
+        c.request("GET", "/ok", headers={"Host": "s.test:%d" % port})
+        if c.getresponse().read() == b"ok": return c
+    except (OSError, http.client.HTTPException): pass
+    c.close()
+held = [c for c in (one() for _ in range(n)) if c]
+if len(sys.argv) == 5:
+    print(len(held), flush=True)
+    while os.path.exists(sys.argv[4]): time.sleep(0.05)
+else:
+    held.pop().close()
+    end = time.time() + 5
+    again = None
+    while not again and time.time() < end: again = one() or time.sleep(0.05)
+    print(len(held) + 1, "again" if again else "never again")
+PY
+hold() { SPORT=$sport python3 -I "$tmp/hold.py" "$@" 2>&1; }
+hold_on() { # ADDRESS N: in the background, until let_go
+    : > "$tmp/holding"
+    : > "$tmp/held" # not the last one's, until this one writes
+    hold $port "$1" "$2" "$tmp/holding" > "$tmp/held" &
+    hpid=$!
+    i=0
+    until [ -s "$tmp/held" ] || [ 300 -lt $i ]; do i=$((i + 1)); sleep 0.1; done
+}
+let_go() { rm -f "$tmp/holding"; wait $hpid || true; }
+served_soon() { # ADDRESS
+    i=0
+    while [ "$(one "$1" 1)" != 200 ]; do i=$((i + 1)); if [ 50 -lt $i ]; then return 1; fi; sleep 0.1; done
+}
+cat > "$tmp/held.zon" <<'EOF'
+.{ .trusted = .{"127.0.0.99"}, .rules = .{
+    .{ .name = "held", .max_connections = 5, .actions = .{ .log, .close } },
+    .{ .name = "partner", .max_connections = 8, .addresses = .{"127.0.0.32/28"}, .actions = .{.close} },
+} }
+EOF
+restart "$tmp/held.zon"
+is "$(hold $port 127.0.0.2 12)" "5 again" "five held at once, no more; one closed makes room for one"
+is "$(hold $sport 127.0.0.3 12)" "5 again" "over HTTPS the same"
+is "$(hold $port 127.0.0.33 12)" "8 again" "an address with a limit of its own"
+is "$(hold $port 127.0.0.99 12)" "12 again" "control: a trusted one has none"
+if grep -q "shield: client=127.0.0.2 actions=log,close rule=held" "$tmp/log"; then ok "logged"; else problem "not logged: $(tail -2 "$tmp/log")"; fi
+hold_on 127.0.0.4 5
+is "$(one 127.0.0.4 1)$(one 127.0.0.5 1)" 000200 "past its limit an address is refused, and another is served"
+is "$(m GET /stats | json 'd["shield"]["open"]["most"]')" 5 "the stats have the most one holds"
+let_go
+if served_soon 127.0.0.4; then ok "served again once they are closed"; else problem "still refused after they are closed"; fi
+# A reload that brings the rule knows of those open before it.
+restart ""
+hold_on 127.0.0.2 7
+is "$(cat "$tmp/held")$(one 127.0.0.2 1)" 7200 "control: without a shield, seven are held and one more served"
+config "$tmp/held.zon"
+reload
+is "$(one 127.0.0.2 1)$(one 127.0.0.3 1)" 000200 "a reload brings the limit: those seven count"
+let_go
+if served_soon 127.0.0.2; then ok "and are taken off as they end"; else problem "still refused after the seven ended"; fi
+# What it is for: one address with all the connections there are.
+extra='.max_connections = 40'
+restart "$tmp/held.zon"
+hold_on 127.0.0.2 60
+is "$(cat "$tmp/held")$(one 127.0.0.3 1 -m 3)" 5200 "one address cannot take all of burrow's connections"
+let_go
+cat > "$tmp/rate.zon" <<'EOF'
+.{ .trusted = .{"127.0.0.99"}, .rules = .{ .{ .name = "connections", .max_conn_rate = 100, .actions = .{.close} } } }
+EOF
+restart "$tmp/rate.zon"
+hold_on 127.0.0.2 40
+is "$(cat "$tmp/held")$(one 127.0.0.3 1 -m 3)" 40000 "control: with a limit on their rate alone it does, and another client waits"
+let_go
+extra=
 
 # --- HTTP/2 errors ---
 

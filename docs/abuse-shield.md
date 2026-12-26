@@ -1,11 +1,17 @@
 # Abuse shield and TLS fingerprints
 
 Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
-NOTICE). Built, and measured ([Steps](#steps)).
+NOTICE). Built into burrow (src/shield.zig, src/shield_table.zig,
+src/tls_fingerprint.zig), as its other ports of ATS plugins are. A plugin
+it loads ([plugins.md](plugins.md)) could not do this: it is first called
+for a request, and these act as a connection is accepted and in the TLS
+handshake. Measured ([Steps](#steps)).
 
 - **abuse_shield** (plugins/experimental/abuse_shield): limits each client
   address's rate of requests, connections and HTTP/2 errors, and logs,
-  closes or blocks those over it.
+  closes or blocks those over it. Here it also limits the connections an
+  address holds open, which ATS does outside the plugin
+  (`proxy.config.net.per_client.max_connections_in`).
 - **jax_fingerprint** (plugins/experimental/jax_fingerprint): names the
   client's TLS software by its ClientHello, as JA3 and JA4. abuse_shield
   matches these against lists.
@@ -48,6 +54,7 @@ and blocks are kept.
     .rules = .{
         .{ .name = "requests", .max_req_rate = 100, .req_burst = 2, .actions = .{ .log, .reject } },
         .{ .name = "connections", .max_conn_rate = 20, .actions = .{ .log, .close } },
+        .{ .name = "held", .max_connections = 100, .actions = .{ .log, .close } },
         .{ .name = "h2-errors", .max_h2_error_rate = 10, .actions = .{ .log, .block, .close } },
         .{ .name = "bad-tls", .ja4 = .{"t13d1516h2_8daaf6152771_02713d6af862"}, .actions = .{ .log, .close } },
         .{ .name = "partner", .max_req_rate = 1000, .addresses = .{"192.0.2.0/24"}, .actions = .{.reject} },
@@ -69,13 +76,14 @@ Each rule has a `name` of its own, `actions`, and at least one of:
 |---|---|
 | `max_req_rate`, `max_conn_rate`, `max_h2_error_rate` | requests, connections and HTTP/2 errors a second |
 | `req_burst`, `conn_burst`, `h2_error_burst` | how many seconds' worth may come at once: 1 unless given, never less |
+| `max_connections` | connections open at once. One more is refused; those open go on, and one that ends makes room. |
 | `ja3`, `ja4` | TLS fingerprints: a client with any of them |
-| `addresses` | the addresses and ranges it is for, instead of all. Other rules on the same rate then leave those alone: "partner" above has 1000 requests a second, not 100. |
+| `addresses` | the addresses and ranges it is for, instead of all. Other rules on the same limit then leave those alone: "partner" above has 1000 requests a second, not 100. |
 
 | action | |
 |---|---|
 | `log` | a line on stderr: `burrow: shield: client=192.0.2.1 actions=log,reject rule=requests` |
-| `reject` | requests get a 429 with Retry-After, the seconds until one would be served. Not with `close`, nor in a rule with fingerprints, which are looked at before there is a request. |
+| `reject` | requests get a 429 with Retry-After, the seconds until one would be served. Not with `close`, nor in a rule with fingerprints or with `max_connections` alone, which are looked at before there is a request. |
 | `close` | the connection is reset, without an answer; at accept or in the TLS handshake, before it began. Such requests are not in the access log, but in the shield's counts. |
 | `block` | connections from the address are refused at accept for `block_s`. Those it has go on, so mostly with `close`. |
 
@@ -94,7 +102,7 @@ Where each is decided:
 
 | | when |
 |---|---|
-| a blocked address; connection rate | at accept, before TLS |
+| a blocked address; connection rate; connections open | at accept, before TLS |
 | fingerprints | on the ClientHello, before burrow answers it |
 | request rate | when a request's head is read, before the cache |
 | HTTP/2 errors | as each is received, or sent for a fault of the client's (ATS counts at the stream's or connection's end), so a flood of resets ends while it runs |
@@ -145,6 +153,7 @@ The stats have a `shield` object, null without a shield:
 | `logged`, `log_dropped` | lines written, and left out as more than 100 a second |
 | `blocked_now` | addresses blocked at this moment |
 | `requests`, `connections`, `h2_errors` | the table of each rate, null if no rule limits it: its `slots`, those `used`, the `events` counted, those `untracked` because their address got no slot (`no_candidate` of them with every slot looked at in debt), and addresses `evicted` for others |
+| `open` | the `connections` open now, from how many `addresses`, and the `most` one has; null if no rule has `max_connections` |
 
 To try a rule before it refuses anyone, give it `.log` alone and watch its
 `matched`. Many `untracked` or `evicted`: more `slots` would help.
@@ -182,6 +191,13 @@ before is blocked again; if it should not be, put it in `trusted`.
   all of burrow back, and `reject` almost nothing. Reject at a limit good
   clients may meet, and block at one, several times higher, that they won't:
   put the `block` rule first, as the first rule that matches wins.
+- **A rate of connections does not limit how many are held.** At 20 a
+  second an address has all of burrow's `max_connections` (1024 by default)
+  within a minute, and keeps them by asking for something now and then; no
+  other client is then served. `max_connections` in a rule is for that.
+  Many clients behind one NAT share it, and an HTTP/1.1 browser opens about
+  six: look at `most` in the stats, or start with `log` alone. During a
+  [fast restart](fast-restart.md) the new burrow counts from none.
 - **The address is the connection's.** Behind another tier, every client
   has that tier's address: list the tiers in `trusted`, and run the shield
   at the edge. The same for many clients behind one NAT: choose rates with

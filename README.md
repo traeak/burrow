@@ -107,7 +107,7 @@ anything on the machine can change the config there
 | [Rules files](docs/rules.md) | headers, paths, cache keys, redirects |
 | [Plugins](docs/plugins.md) | the same, in compiled Zig |
 | [Signed URLs](docs/url-sig.md), [access tokens](docs/cat.md) | who may fetch what |
-| [Abuse shield](docs/abuse-shield.md) | rate limits, TLS fingerprints |
+| [Abuse shield](docs/abuse-shield.md) | limits on each client address, TLS fingerprints |
 
 | How it works | |
 | --- | --- |

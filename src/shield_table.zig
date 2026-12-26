@@ -112,6 +112,95 @@ const Bucket = struct {
     }
 };
 
+/// The connections open now, by the address they came from: every one,
+/// whether or not a rule limits them, so that a rule a reload brings knows
+/// of those before it. No more entries than connections, so no slots to
+/// contest.
+pub const Open = struct {
+    gpa: std.mem.Allocator,
+    mutex: Io.Mutex = .init,
+    /// By whole address, and as they are counted: IPv6 cut to `v6_bits`.
+    whole: Map = .empty,
+    cut: Map = .empty,
+    v6_bits: u8 = 64,
+
+    /// (Not std's HashMap, which slows as entries come and go.)
+    const Map = std.AutoArrayHashMapUnmanaged(Key, u32);
+
+    pub fn deinit(o: *Open) void {
+        o.whole.deinit(o.gpa);
+        o.cut.deinit(o.gpa);
+    }
+
+    /// One more from `address`. False without the memory for it: it is not
+    /// counted, and must not be taken off.
+    pub fn add(o: *Open, io: Io, address: Key) bool {
+        o.mutex.lockUncancelable(io);
+        defer o.mutex.unlock(io);
+        o.whole.ensureUnusedCapacity(o.gpa, 1) catch return false;
+        o.cut.ensureUnusedCapacity(o.gpa, 1) catch return false;
+        plus(&o.whole, address, 1);
+        plus(&o.cut, keyOf(address, o.v6_bits), 1);
+        return true;
+    }
+
+    /// One that `add` counted has ended.
+    pub fn remove(o: *Open, io: Io, address: Key) void {
+        o.mutex.lockUncancelable(io);
+        defer o.mutex.unlock(io);
+        minus(&o.whole, address);
+        minus(&o.cut, keyOf(address, o.v6_bits));
+    }
+
+    /// How many are open from `address`, or from its range of `v6_bits`.
+    pub fn held(o: *Open, io: Io, address: Key, v6_bits: u8) u32 {
+        o.mutex.lockUncancelable(io);
+        defer o.mutex.unlock(io);
+        o.cutTo(v6_bits);
+        return o.cut.get(keyOf(address, o.v6_bits)) orelse 0;
+    }
+
+    pub const Stats = struct {
+        connections: u64,
+        addresses: u64,
+        /// From the address with the most.
+        most: u64,
+    };
+
+    pub fn stats(o: *Open, io: Io, v6_bits: u8) Stats {
+        o.mutex.lockUncancelable(io);
+        defer o.mutex.unlock(io);
+        o.cutTo(v6_bits);
+        var st: Stats = .{ .connections = 0, .addresses = o.cut.count(), .most = 0 };
+        for (o.cut.values()) |n| {
+            st.connections += n;
+            st.most = @max(st.most, n);
+        }
+        return st;
+    }
+
+    /// A reload changed the prefix: counted again. Without the memory, it
+    /// stays as it was until the next one asks.
+    fn cutTo(o: *Open, v6_bits: u8) void {
+        if (v6_bits == o.v6_bits) return;
+        o.cut.ensureTotalCapacity(o.gpa, o.whole.count()) catch return;
+        o.cut.clearRetainingCapacity();
+        o.v6_bits = v6_bits;
+        for (o.whole.keys(), o.whole.values()) |k, n| plus(&o.cut, keyOf(k, v6_bits), n);
+    }
+
+    fn plus(m: *Map, key: Key, n: u32) void {
+        const e = m.getOrPutAssumeCapacity(key);
+        e.value_ptr.* = if (e.found_existing) e.value_ptr.* + n else n;
+    }
+
+    fn minus(m: *Map, key: Key) void {
+        const n = m.getPtr(key).?;
+        n.* -= 1;
+        if (n.* == 0) _ = m.swapRemove(key);
+    }
+};
+
 /// Shards a table is split into, each with this many slots at least: a
 /// small table has fewer.
 const max_shards = 64;
@@ -939,4 +1028,38 @@ test "an address forgotten starts afresh, and the others don't; or all do" {
     try testing.expectEqual(9, t.stats().events);
     try testing.expectEqual(0, t.count(v4(2), 1, 0).over);
     try testing.expectEqual(1, t.stats().used);
+}
+
+test "connections open: by address, IPv6 by its prefix, and by another after a reload" {
+    const io = testing.io;
+    var o: Open = .{ .gpa = testing.allocator };
+    defer o.deinit();
+    var four = v4_prefix ++ [_]u8{ 192, 0, 2, 1 };
+    const a = [_]u8{ 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var b = a;
+    b[15] = 2;
+    for ([_]Key{ four, four, a, b, b }) |k| try testing.expect(o.add(io, k));
+    four[15] = 9;
+    try testing.expectEqual(0, o.held(io, four, 64));
+    four[15] = 1;
+    try testing.expectEqual(2, o.held(io, four, 64));
+    try testing.expectEqual(3, o.held(io, a, 64));
+    try testing.expectEqual(Open.Stats{ .connections = 5, .addresses = 2, .most = 3 }, o.stats(io, 64));
+    try testing.expectEqual(1, o.held(io, a, 128));
+    try testing.expectEqual(2, o.held(io, b, 128));
+    try testing.expectEqual(2, o.held(io, four, 128));
+    o.remove(io, b);
+    try testing.expectEqual(2, o.held(io, a, 64));
+    for ([_]Key{ four, four, a, b }) |k| o.remove(io, k);
+    try testing.expectEqual(Open.Stats{ .connections = 0, .addresses = 0, .most = 0 }, o.stats(io, 64));
+    try testing.expectEqual(0, o.whole.count());
+}
+
+test "connections open: one there is no memory for is not counted" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
+    var o: Open = .{ .gpa = failing.allocator() };
+    defer o.deinit();
+    const a: Key = @splat(1);
+    try testing.expect(!o.add(testing.io, a));
+    try testing.expectEqual(0, o.held(testing.io, a, 64));
 }

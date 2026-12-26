@@ -1,8 +1,8 @@
 //! The abuse shield (docs/abuse-shield.md): limits each client address's
-//! rate of requests, connections and HTTP/2 errors, and refuses TLS
-//! clients by their fingerprint. Ported from the abuse_shield plugin of
-//! Apache Traffic Server (abuse_shield.cc, config.cc). What it remembers
-//! is in shield_table.zig.
+//! rate of requests, connections and HTTP/2 errors, and the connections it
+//! holds open, and refuses TLS clients by their fingerprint. Ported from
+//! the abuse_shield plugin of Apache Traffic Server (abuse_shield.cc,
+//! config.cc). What it remembers is in shield_table.zig.
 //!
 //! Four events are put to it: a connection accepted (`connection`), a TLS
 //! ClientHello (`hello`), a request (`request`) and an HTTP/2 error that is
@@ -59,6 +59,9 @@ pub const File = struct {
         conn_burst: f64 = 1,
         max_h2_error_rate: u32 = 0,
         h2_error_burst: f64 = 1,
+        /// Open at once; 0 for no limit. Not in the plugin: ATS has it as
+        /// proxy.config.net.per_client.max_connections_in.
+        max_connections: u32 = 0,
         ja3: []const []const u8 = &.{},
         ja4: []const []const u8 = &.{},
         /// The addresses it is for; none: all but those another rule on
@@ -95,17 +98,20 @@ pub const Counters = struct {
     /// Lines left out because there were too many (`Gate.per_second`).
     log_dropped: Count = .init(0),
     gate: Gate = .{},
+    /// The connections open now, counted without a shield too.
+    open: table.Open,
     /// `matched`, for each rule by name.
     rules: stats.RuleCounters,
 
     const Count = std.atomic.Value(u64);
 
     pub fn init(gpa: std.mem.Allocator) Counters {
-        return .{ .rules = .init(gpa) };
+        return .{ .open = .{ .gpa = gpa }, .rules = .init(gpa) };
     }
 
     pub fn deinit(c: *Counters) void {
         c.rules.deinit();
+        c.open.deinit();
     }
 
     fn add(c: *Count) void {
@@ -149,6 +155,8 @@ const Rule = struct {
     /// Empty: for every address (but see `Shield.applies`).
     addresses: []const remap.Cidr,
     actions: std.EnumSet(Action),
+    /// 0: no limit.
+    max_connections: u32,
     ja3: Set,
     ja4: Set,
     matched: *Counters.Count,
@@ -169,6 +177,10 @@ pub const Shield = struct {
     rules: []const Rule,
     /// The rules that limit each rate.
     limited: [n_kinds]Rules,
+    /// Those that limit the connections open; and that alone, which are
+    /// looked at only as one is accepted.
+    opened: Rules,
+    opened_only: Rules,
     /// Those with fingerprints, and with addresses.
     printed: Rules,
     addressed: Rules,
@@ -215,6 +227,8 @@ pub const Shield = struct {
             .trusted = try ranges(arena, "trusted", f.trusted, why),
             .rules = &.{},
             .limited = @splat(0),
+            .opened = 0,
+            .opened_only = 0,
             .printed = 0,
             .addressed = 0,
             .wanted = .empty,
@@ -232,6 +246,7 @@ pub const Shield = struct {
                 .name = r.name,
                 .addresses = try ranges(arena, r.name, r.addresses, why),
                 .actions = .initMany(r.actions),
+                .max_connections = r.max_connections,
                 .ja3 = try prints(arena, .ja3, r, why),
                 .ja4 = try prints(arena, .ja4, r, why),
                 .matched = undefined,
@@ -253,11 +268,16 @@ pub const Shield = struct {
                 try limits[k].append(arena, .{ .rule = i, .name = r.name, .rate = rate, .burst = cast(u32, @trunc(burst)) });
                 s.limited[k] |= table.ruleBit(i);
             }
-            if (!printed and r.max_req_rate == 0 and r.max_conn_rate == 0 and r.max_h2_error_rate == 0)
-                return fail(arena, why, "rule {s}: no rate and no fingerprint: it would never match", .{r.name});
+            const no_rate = r.max_req_rate == 0 and r.max_conn_rate == 0 and r.max_h2_error_rate == 0;
+            if (r.max_connections != 0) {
+                s.opened |= table.ruleBit(i);
+                if (no_rate and !printed) s.opened_only |= table.ruleBit(i);
+            } else if (!printed and no_rate)
+                return fail(arena, why, "rule {s}: no limit and no fingerprint: it would never match", .{r.name});
             if (r.actions.len == 0) return fail(arena, why, "rule {s}: no actions", .{r.name});
             if (out.actions.contains(.reject)) {
                 if (out.actions.contains(.close)) return fail(arena, why, "rule {s}: reject answers and close does not: one of them", .{r.name});
+                if (s.opened_only & table.ruleBit(i) != 0) return fail(arena, why, "rule {s}: reject answers requests, and max_connections is looked at before any: use close", .{r.name});
                 if (printed) return fail(arena, why, "rule {s}: reject answers requests, and fingerprints are looked at before any: use close (or burrow.ja4() in a rules file)", .{r.name});
             }
         }
@@ -319,6 +339,8 @@ pub const Shield = struct {
         requests: ?Table.Stats,
         connections: ?Table.Stats,
         h2_errors: ?Table.Stats,
+        /// The connections open now; null if no rule limits them.
+        open: ?table.Open.Stats,
 
         pub const RuleReport = struct { name: []const u8, matched: u64 };
     };
@@ -334,6 +356,7 @@ pub const Shield = struct {
         r.rules = rules;
         inline for (.{ Kind.request, Kind.connection, Kind.h2_error }, .{ "requests", "connections", "h2_errors" }) |kind, name|
             @field(r, name) = if (s.tables[@backingInt(kind)]) |t| t.stats() else null;
+        r.open = if (s.opened != 0) s.counters.open.stats(s.io, s.v6_bits) else null;
         return r;
     }
 
@@ -388,8 +411,9 @@ pub const Shield = struct {
         return s.blocks.clear(watchdog.nowMs(s.io));
     }
 
-    /// A connection accepted from `ip`: refused if it is blocked, or too
-    /// many come. Never `reject`: there is no request to answer.
+    /// A connection accepted from `ip`, counted among those open: refused
+    /// if it is blocked, or too many come or are open. Never `reject`:
+    /// there is no request to answer.
     pub fn connection(s: *Shield, ip: remap.Ip) Verdict {
         if (s.isTrusted(ip)) return .serve;
         const now = watchdog.nowMs(s.io);
@@ -431,7 +455,7 @@ pub const Shield = struct {
             const bit = table.ruleBit(i);
             const over = for (s.tables, s.limited) |t, l| {
                 if (l & bit != 0 and t.?.over(s.keyOf(ip), now) & bit == 0) break false;
-            } else true;
+            } else s.opened & bit == 0 or s.tooManyOpen(ip, bit) != 0;
             if (over) return s.act(i, ip, .{ .kind = which, .text = fps.text(which).? }, now);
         }
         return .serve;
@@ -443,6 +467,8 @@ pub const Shield = struct {
         // The rules not ruled out: those that limit no rate the address is
         // within.
         var left = mine & ~s.printed;
+        // About new connections: those the address has open go on.
+        if (kind != .connection) left &= ~s.opened_only;
         for (s.tables, s.limited, 0..) |t, l, k| {
             const over = if (k == @backingInt(kind) and l & mine != 0) t.?.count(key, l & mine, now).over else over: {
                 // Not looked up when it can't matter.
@@ -451,8 +477,22 @@ pub const Shield = struct {
             };
             left &= over | ~l;
         }
+        if (left & s.opened != 0) left &= s.tooManyOpen(ip, left & s.opened) | ~s.opened;
         if (left == 0) return .serve;
         return s.act(cast(u6, @ctz(left)), ip, null, now);
+    }
+
+    /// Those of `rules`, which limit it, that allow `ip` fewer connections
+    /// than it has open.
+    fn tooManyOpen(s: *const Shield, ip: remap.Ip, rules: Rules) Rules {
+        const n = s.counters.open.held(s.io, ip.bytes, s.v6_bits);
+        var over: Rules = 0;
+        var left = rules;
+        while (left != 0) : (left &= left - 1) {
+            const i = cast(u6, @ctz(left));
+            if (s.rules[i].max_connections < n) over |= table.ruleBit(i);
+        }
+        return over;
     }
 
     const Print = struct { kind: fingerprint.Kind, text: []const u8 };
@@ -520,7 +560,7 @@ pub const Shield = struct {
     }
 
     /// The rules for `ip`: those that name it; and those that name none,
-    /// unless another on a rate they limit names it (as ATS), so that
+    /// unless another on what they limit names it (as ATS), so that
     /// some addresses can have a limit of their own.
     fn applies(s: *const Shield, ip: remap.Ip) Rules {
         const all: Rules = @as(Rules, std.math.maxInt(Rules)) >> cast(u6, table.max_rules - s.rules.len);
@@ -531,7 +571,7 @@ pub const Shield = struct {
             const bit = table.ruleBit(i);
             if (!anyHas(s.rules[i].addresses, ip)) continue;
             mine |= bit;
-            for (s.limited) |l| if (l & bit != 0) {
+            for (s.limited ++ [_]Rules{s.opened}) |l| if (l & bit != 0) {
                 mine &= ~(l & ~s.addressed);
             };
         }
@@ -638,7 +678,7 @@ test "a shield file, in ZON and in JSON, with defaults" {
         \\    .rules = .{
         \\        .{ .name = "requests", .max_req_rate = 100, .req_burst = 2.5, .actions = .{ .log, .block, .close } },
         \\        .{ .name = "tls", .ja3 = .{"0123456789ABCDEF0123456789abcdef"}, .ja4 = .{"t13d1516h2_8daaf6152771_02713d6af862"}, .actions = .{.close} },
-        \\        .{ .name = "some", .max_conn_rate = 1, .addresses = .{"192.0.2.0/24"}, .actions = .{.reject} },
+        \\        .{ .name = "some", .max_conn_rate = 1, .max_connections = 7, .addresses = .{"192.0.2.0/24"}, .actions = .{.reject} },
         \\    },
         \\}
     ;
@@ -646,7 +686,7 @@ test "a shield file, in ZON and in JSON, with defaults" {
         \\{ "slots": 100, "trusted": ["10.0.0.0/8", "2001:db8::1"], "rules": [
         \\    { "name": "requests", "max_req_rate": 100, "req_burst": 2.5, "actions": ["log", "block", "close"] },
         \\    { "name": "tls", "ja3": ["0123456789ABCDEF0123456789abcdef"], "ja4": ["t13d1516h2_8daaf6152771_02713d6af862"], "actions": ["close"] },
-        \\    { "name": "some", "max_conn_rate": 1, "addresses": ["192.0.2.0/24"], "actions": ["reject"] } ] }
+        \\    { "name": "some", "max_conn_rate": 1, "max_connections": 7, "addresses": ["192.0.2.0/24"], "actions": ["reject"] } ] }
     ;
     for ([_]config.Format{ .zon, .json }, [_][]const u8{ zon, json }) |format, text| {
         var t: TestShield = undefined;
@@ -662,6 +702,8 @@ test "a shield file, in ZON and in JSON, with defaults" {
         try testing.expectEqual(250, s.tables[0].?.limits[0].burst);
         try testing.expectEqual(1, s.tables[1].?.limits[0].burst);
         try testing.expect(s.tables[2] == null);
+        try testing.expectEqual(7, s.rules[2].max_connections);
+        try testing.expectEqual(table.ruleBit(2), s.opened);
         try testing.expect(s.wanted.contains(.ja3) and s.wanted.contains(.ja4));
         try testing.expect(s.rules[1].ja3.contains("0123456789abcdef0123456789abcdef"));
         try testing.expect(s.rules[0].actions.eql(.initMany(&.{ .log, .block, .close })));
@@ -678,7 +720,8 @@ test "shield files refused, with why" {
         .{ ".{ .trusted = .{\"10.0.0.0/33\"}, .rules = .{ .{} } }", "trusted: '10.0.0.0/33' is not an address or a range" },
         .{ ".{ .rules = .{ .{ .max_req_rate = 1 } } }", "rule 1 has no name" },
         .{ r ++ ".max_req_rate = 1, .actions = .{.log} }, .{ .name = \"a\" } } }", "two rules named 'a'" },
-        .{ r ++ ".actions = .{.log} } } }", "rule a: no rate and no fingerprint: it would never match" },
+        .{ r ++ ".actions = .{.log} } } }", "rule a: no limit and no fingerprint: it would never match" },
+        .{ r ++ ".max_connections = 1, .actions = .{.reject} } } }", "rule a: reject answers requests, and max_connections is looked at before any: use close" },
         .{ r ++ ".max_req_rate = 1 } } }", "rule a: no actions" },
         .{ r ++ ".max_req_rate = 1, .req_burst = 0.5, .actions = .{.log} } } }", "rule a: req_burst: at least 1" },
         .{ r ++ ".max_req_rate = 1000000, .req_burst = 3, .actions = .{.log} } } }", "rule a: a burst of more than 2147483" },
@@ -909,4 +952,62 @@ test "blocked addresses: listed, undone by any address of their range, with what
     try testing.expectEqual(Verdict.close, s.connection(ips[1])); // control
     try testing.expectEqual(1, s.clear());
     try testing.expectEqual(Verdict.serve, s.connection(ips[1]));
+}
+
+test "connections open: refused past the limit, IPv6 by /64; some addresses have their own; with a rate, both" {
+    var t: TestShield = undefined;
+    try t.init(.zon,
+        \\.{ .trusted = .{"10.0.0.0/8"}, .rules = .{
+        \\    .{ .name = "both", .max_req_rate = 1, .max_connections = 1, .actions = .{.reject} },
+        \\    .{ .name = "all", .max_connections = 2, .actions = .{.close} },
+        \\    .{ .name = "partner", .max_connections = 4, .addresses = .{"192.0.2.0/24"}, .actions = .{.close} },
+        \\} }
+    );
+    defer t.deinit();
+    const s = &t.s;
+    // As the server does: counted, and taken off again if refused.
+    const allowed = struct {
+        fn f(sh: *Shield, n: usize, first: remap.Ip) usize {
+            var ip = first;
+            var got: usize = 0;
+            for (0..n) |_| {
+                std.debug.assert(sh.counters.open.add(sh.io, ip.bytes));
+                if (sh.connection(ip) == .close) sh.counters.open.remove(sh.io, ip.bytes) else got += 1;
+                if (!table.isV4(ip.bytes)) ip.bytes[15] += 1;
+            }
+            return got;
+        }
+    }.f;
+    try testing.expectEqual(2, allowed(s, 5, addr("198.51.100.1")));
+    try testing.expectEqual(2, allowed(s, 5, addr("2001:db8::1")));
+    try testing.expectEqual(4, allowed(s, 9, addr("192.0.2.1")));
+    try testing.expectEqual(9, allowed(s, 9, addr("10.0.0.1")));
+    // One that ends makes room for one.
+    s.counters.open.remove(s.io, addr("198.51.100.1").bytes);
+    try testing.expectEqual(1, allowed(s, 5, addr("198.51.100.1")));
+    // Requests on those open are no concern of the limit's alone.
+    try testing.expectEqual(Verdict.serve, s.event(.request, addr("198.51.100.1"), 0));
+    // The rate's turn: over both; and over the rate with one open.
+    try testing.expectEqual(Verdict{ .reject = 2 }, s.event(.request, addr("198.51.100.1"), 0));
+    try testing.expectEqual(1, allowed(s, 1, addr("198.51.100.2")));
+    for (0..5) |_| try testing.expectEqual(Verdict.serve, s.event(.request, addr("198.51.100.2"), 0));
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(table.Open.Stats{ .connections = 18, .addresses = 5, .most = 9 }, (try s.report(arena.allocator())).open.?);
+}
+
+test "a fingerprint with a limit on connections open: both" {
+    var t: TestShield = undefined;
+    try t.init(.zon, ".{ .rules = .{ .{ .name = \"r\", .ja4 = .{\"t13d1516h2_8daaf6152771_02713d6af862\"}, .max_connections = 1, .actions = .{.close} } } }");
+    defer t.deinit();
+    const s = &t.s;
+    const ip = addr("192.0.2.1");
+    const print: fingerprint.Fingerprints = .{ .ja4 = "t13d1516h2_8daaf6152771_02713d6af862".* };
+    for ([_]Verdict{ .serve, .close }) |want| {
+        try testing.expect(s.counters.open.add(s.io, ip.bytes));
+        try testing.expectEqual(Verdict.serve, s.connection(ip));
+        try testing.expectEqual(want, s.hello(ip, &print));
+    }
+    try testing.expectEqual(Verdict.serve, s.hello(ip, &.{}));
 }
