@@ -9,7 +9,7 @@
 //! message back as burrow sends it.
 
 const std = @import("std");
-const tls_fingerprint = @import("tls_fingerprint.zig");
+const tls_fingerprint = @import("plugins/jax_fingerprint/jax_fingerprint.zig");
 const cast = @import("cast").cast;
 const engine = @import("rules");
 const http = @import("http.zig");

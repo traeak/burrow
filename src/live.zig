@@ -26,7 +26,7 @@ const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
 const compress = @import("plugins/compress/compress.zig");
 const access_log = @import("access_log.zig");
-const shield = @import("shield.zig");
+const shield = @import("plugins/abuse_shield/abuse_shield.zig");
 
 pub const Live = struct {
     gpa: std.mem.Allocator,

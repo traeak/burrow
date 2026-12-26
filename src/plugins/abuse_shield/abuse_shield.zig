@@ -2,7 +2,7 @@
 //! rate of requests, connections and HTTP/2 errors, and the connections it
 //! holds open, and refuses TLS clients by their fingerprint. Ported from
 //! the abuse_shield plugin of Apache Traffic Server (abuse_shield.cc,
-//! config.cc). What it remembers is in shield_table.zig.
+//! config.cc). What it remembers is in table.zig.
 //!
 //! Four events are put to it: a connection accepted (`connection`), a TLS
 //! ClientHello (`hello`), a request (`request`) and an HTTP/2 error that is
@@ -14,13 +14,13 @@
 const std = @import("std");
 const cast = @import("cast").cast;
 const Io = std.Io;
-const config = @import("config.zig");
-const remap = @import("remap.zig");
-const access_log = @import("access_log.zig");
-const stats = @import("stats.zig");
-const watchdog = @import("watchdog.zig");
-const fingerprint = @import("tls_fingerprint.zig");
-const table = @import("shield_table.zig");
+const config = @import("../../config.zig");
+const remap = @import("../../remap.zig");
+const access_log = @import("../../access_log.zig");
+const stats = @import("../../stats.zig");
+const watchdog = @import("../../watchdog.zig");
+const fingerprint = @import("../jax_fingerprint/jax_fingerprint.zig");
+const table = @import("table.zig");
 const Rules = table.Rules;
 const Table = table.Table;
 const Blocks = table.Blocks;

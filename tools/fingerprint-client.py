@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TLS client for tools/check-fingerprints.sh, and an implementation of JA3
-and JA4 apart from burrow's (src/tls_fingerprint.zig) to compare it with.
+and JA4 apart from burrow's (src/plugins/jax_fingerprint) to compare it with.
 
 Makes an HTTPS request, and prints the JA3 and the JA4 of the ClientHello it
 sent, worked out from its bytes, then the response's body.

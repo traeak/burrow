@@ -1,8 +1,8 @@
 # Abuse shield and TLS fingerprints
 
 Ports of two Apache Traffic Server plugins (Apache License 2.0, credited in
-NOTICE). Built into burrow (src/shield.zig, src/shield_table.zig,
-src/tls_fingerprint.zig), as its other ports of ATS plugins are. A plugin
+NOTICE). Built into burrow (src/plugins/abuse_shield,
+src/plugins/jax_fingerprint), as its other ports of ATS plugins are. A plugin
 it loads ([plugins.md](plugins.md)) could not do this: it is first called
 for a request, and these act as a connection is accepted and in the TLS
 handshake. Measured ([Steps](#steps)).
@@ -25,7 +25,7 @@ handshake. Measured ([Steps](#steps)).
 | JA4H | of the HTTP request, not the hello | no: patent-pending, under the FoxIO License 1.1, which does not permit monetization. JA4 is BSD 3-Clause. |
 
 - **Computed once a connection**, during the handshake, from the hello's
-  own bytes (src/tls_fingerprint.zig), in about 1.5 µs for both. Not from
+  own bytes (src/plugins/jax_fingerprint), in about 1.5 µs for both. Not from
   OpenSSL's list of its extensions, which leaves out those OpenSSL does not
   know (Chrome's ALPS, for one) and would give fingerprints no other tool
   agrees with; ATS parses the bytes too. Tested against the JA4 Wireshark
@@ -221,9 +221,9 @@ before is blocked again; if it should not be, put it in `trusted`.
    ones; the config key, the access log, rules files and plugins. Done:
    tools/check-fingerprints.sh.
 2. **The tables**: buckets, contests, debt, blocks; unit tests with a
-   given clock. Done: src/shield_table.zig.
+   given clock. Done: src/plugins/abuse_shield/table.zig.
 3. **The shield**: the file (ZON and JSON), the four places above, reload.
-   Done: src/shield.zig, tools/check-shield.sh.
+   Done: src/plugins/abuse_shield, tools/check-shield.sh.
 4. **Seeing it**: counts in the stats; on the management port, the blocked
    addresses, and a way to unblock one or clear all. Done.
 5. **Measured**: hits with the shield off, on, and under a flood. Done:

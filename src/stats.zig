@@ -126,7 +126,7 @@ pub const Counters = struct {
     /// The access log's socket sinks (`access_log.path` a socket).
     access_log: log_socket.Counters = .{},
     /// The abuse shield's.
-    shield: @import("shield.zig").Counters,
+    shield: @import("plugins/abuse_shield/abuse_shield.zig").Counters,
     /// Per parent, by rule (name and `from`), URL and proxy, kept across
     /// config reloads so they count since start. Never freed before `deinit`: a parent
     /// dropped by a reload costs its counters until exit.

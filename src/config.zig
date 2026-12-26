@@ -75,7 +75,7 @@ pub const Config = struct {
     http2: bool = false,
     /// Fingerprints made of each HTTPS client's TLS ClientHello, to log
     /// and for rules and plugins (docs/abuse-shield.md): `.ja3`, `.ja4`.
-    tls_fingerprints: []const @import("tls_fingerprint.zig").Kind = &.{},
+    tls_fingerprints: []const @import("plugins/jax_fingerprint/jax_fingerprint.zig").Kind = &.{},
     /// The most streams an HTTP/2 client may have open at once on one
     /// connection (SETTINGS_MAX_CONCURRENT_STREAMS, RFC 9113 §6.5.2);
     /// more are refused, for the client to send again. 0 is taken as 1.

@@ -508,7 +508,7 @@ fn cacheStatus(txn: *abi.Handle, out: *abi.Str) callconv(.c) abi.Rc {
 
 fn tlsFingerprint(txn: *abi.Handle, kind: abi.Str, out: *abi.Str) callconv(.c) abi.Rc {
     const f = hostOf(txn).fingerprints orelse return .absent;
-    const k = std.meta.stringToEnum(@import("tls_fingerprint.zig").Kind, kind.slice()) orelse return .absent;
+    const k = std.meta.stringToEnum(@import("plugins/jax_fingerprint/jax_fingerprint.zig").Kind, kind.slice()) orelse return .absent;
     out.* = .of(f.text(k) orelse return .absent);
     return .ok;
 }

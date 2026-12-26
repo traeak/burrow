@@ -21,7 +21,7 @@
 const std = @import("std");
 const cast = @import("cast").cast;
 const io_uring = @import("io_uring.zig");
-pub const fingerprint = @import("tls_fingerprint.zig");
+pub const fingerprint = @import("plugins/jax_fingerprint/jax_fingerprint.zig");
 const Io = std.Io;
 
 // The few OpenSSL calls burrow makes, declared by hand: several are
