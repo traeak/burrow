@@ -7,7 +7,8 @@
 # keys are reported; bad changes, bodies not marked JSON and foreign Host
 # names are refused, the file untouched and no access log made; every
 # answer is no-store; and
-# it can be reached through burrow itself, by a remap rule.
+# it can be reached through burrow itself, by a remap rule. It outlives
+# running out of file descriptors.
 #
 # usage: tools/check-management.sh   (after `zig build`; needs python3,
 # curl, openssl and ss. BURROW=path picks another binary.)
@@ -299,6 +300,48 @@ unwritten refused > /dev/null
 expect "control: made as the change is loaded, it is left by both" "$(there ending) $(there refused)" "yes yes"
 stop
 cp "$tmp/before-log" "$tmp/burrow.json"
+start "$tmp/burrow.json"
+
+# Out of file descriptors, and then not: the port answers again. Control:
+# with one failed accept ending it, it does not.
+descriptors() { # LIMIT: burrow's soft limit from now on; those open stay
+  python3 -I -c '
+import resource, sys
+pid, n = int(sys.argv[1]), int(sys.argv[2])
+hard = resource.prlimit(pid, resource.RLIMIT_NOFILE)[1]
+resource.prlimit(pid, resource.RLIMIT_NOFILE, (n, hard))' "$bpid" "$1"
+}
+failures() { grep -c "management: accept: ProcessFdQuotaExceeded" "$tmp/log" || true; }
+run_out() { # until an accept has failed; then descriptors again
+  before=$(failures)
+  descriptors 3
+  for _ in $(seq 100); do
+    curl -s -m 0.1 -o /dev/null "http://127.0.0.1:$mport/" || true
+    [ "$before" -lt "$(failures)" ] && break
+  done
+  sleep 0.5 # some more tries
+  failed=$(($(failures) - before))
+  descriptors 1024
+}
+answers() { # yes, once the port does (5 s at most); else no
+  for _ in $(seq 10); do
+    [ "$(curl -s -m 0.5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$mport/")" = 200 ] && { echo yes; return; }
+    sleep 0.1
+  done
+  echo no
+}
+run_out
+expect "out of descriptors: said once" "$failed" 1
+expect "with some again, the port answers" "$(answers)" yes
+contains "and burrow says so" "$(tail -n 3 "$tmp/log")" "management: accepting again"
+stop
+export BURROW_TEST_ACCEPT_ONCE=1
+start "$tmp/burrow.json"
+unset BURROW_TEST_ACCEPT_ONCE
+run_out
+expect "control: ended by the first failure ($failed), it does not" "$(answers)" no
+expect "while the other port does" "$(host site.test)" 200
+stop
 start "$tmp/burrow.json"
 
 # JSON nested a million deep: refused, and burrow is still there. Control:

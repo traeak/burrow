@@ -54,6 +54,10 @@ const timeout_ms = 30_000;
 /// idle connection by default (30 s), so a proxy in front closes first.
 const idle_ms = 120_000;
 
+/// A failed accept ends the port (BURROW_TEST_ACCEPT_ONCE): the control of
+/// tools/check-management.sh.
+pub var test_accept_once = false;
+
 pub const Management = struct {
     control: *Control,
     listener: net.Server,
@@ -90,12 +94,23 @@ pub const Management = struct {
 
     fn acceptLoop(m: *Management, io: Io) void {
         io_uring.placeChildrenInTurn(); // on io_uring, connections in turn
+        var failing = false;
         while (true) {
             const stream = m.listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return,
                 error.ConnectionAborted => continue,
-                else => return,
+                // Out of descriptors, say: tried again until there are
+                // some, as the port is what shows why. Said once.
+                else => {
+                    if (!failing) std.debug.print("burrow: management: accept: {s}; trying again until it works\n", .{@errorName(err)});
+                    failing = true;
+                    if (test_accept_once) return;
+                    io.sleep(.fromMilliseconds(100), .awake) catch return;
+                    continue;
+                },
             };
+            if (failing) std.debug.print("burrow: management: accepting again\n", .{});
+            failing = false;
             if (m.active.load(.acquire) >= max_connections) {
                 // Busy: answered at once, not queued.
                 var wb: [256]u8 = undefined;
