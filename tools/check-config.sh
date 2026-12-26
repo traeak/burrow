@@ -39,6 +39,8 @@ expect() { # NAME GOT WANT
   if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$3'"; fi
 }
 
+# A shell's usual limit on open files, 1024, would be warned of.
+ulimit -S -n 4096
 # Those meant for other checks (BURROW_TEST_DEVICE) would be warned of.
 for v in $(env | grep -o '^BURROW_TEST_[A-Z_]*' || true); do unset "$v"; done
 
@@ -336,6 +338,30 @@ start warn.zon
 unset BURROW_TEST_NONE BURROW_TEST_OTHER
 stop
 expect "each test switch set is named" "$got $(switches check)$(switches start)$up" "0 BURROW_TEST_NONE BURROW_TEST_OTHER BURROW_TEST_NONE BURROW_TEST_OTHER up"
+
+# Fewer files allowed than max_connections may need: at the default, and at
+# one set. Control: just enough.
+descriptors() { # NAME CONFIG LIMIT WANT
+  ulimit -S -n "$3"
+  got=$(check "$2")
+  start "$2"
+  stop
+  ulimit -S -n 4096
+  for f in check start; do
+    got="$got $(sed -n 's/^burrow: warning: it may open \([0-9]*\) files.* its limit is \([0-9]*\),.*/\1>\2/p' "$tmp/out/$f")"
+  done
+  expect "$1" "$got $up" "0 $4 $4 up"
+}
+config usual <<ZON
+  $plain
+ZON
+config few <<ZON
+  $plain .max_connections = 100,
+ZON
+descriptors "a limit too low for the default: warned of" usual.zon 2111 "2112>2111"
+descriptors "control: just enough: not" usual.zon 2112 ""
+descriptors "a limit too low for max_connections = 100: warned of" few.zon 263 "264>263"
+descriptors "control: just enough for it: not" few.zon 264 ""
 
 # --- beside a burrow that serves ---
 start full.zon

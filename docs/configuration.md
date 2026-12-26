@@ -50,8 +50,15 @@ same lines, and so does a reload for the rules. They are of:
 - a rule whose parent sees a query the cache key leaves out
   ([caching.md](caching.md#the-cache-key));
 - a `BURROW_TEST_` environment variable, which is for burrow's own checks
-  and may turn a protection off. Checking a config sees those of the shell
-  it runs in, not the service's.
+  and may turn a protection off;
+- a limit on open files (`ulimit -n`, systemd's `LimitNOFILE`) lower than
+  burrow may need: twice `max_connections`, as each client's connection
+  can take one to a parent, and 64 of its own. That is 2112 by default,
+  where a shell's limit is often 1024. Over HTTP/2 a client can have
+  several requests at once, and need more.
+
+Checking a config sees the variables and the limit of the shell it runs
+in, not the service's.
 
 ## Disk stores
 

@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const burrow = @import("burrow");
+const cast = @import("cast").cast;
 
 const usage =
     \\usage: burrow -cfg FILE
@@ -111,6 +112,19 @@ fn warnOfTestSwitches(env: *const std.process.Environ.Map) void {
         std.debug.print("burrow: warning: {s} is set: it is for burrow's own checks, and may turn a protection off; unset it to serve\n", .{name});
 }
 
+/// Descriptors burrow has open besides connections: stores, listeners,
+/// rings, logs, the management port's connections, and some to spare.
+const own_descriptors = 64;
+
+/// Warns of a descriptor limit that `max_connections` clients, each with a
+/// connection to a parent, would run into.
+fn warnOfDescriptors(max_connections: u32) void {
+    const limit = (std.posix.getrlimit(.NOFILE) catch return).cur;
+    const need = 2 * cast(u64, max_connections) + own_descriptors;
+    if (need <= limit) return;
+    std.debug.print("burrow: warning: it may open {d} files and connections (max_connections = {d}, as many to parents, and {d} of its own) but its limit is {d}, past which connections fail; raise the limit (ulimit -n, or systemd's LimitNOFILE) or lower max_connections\n", .{ need, max_connections, own_descriptors, limit });
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     tuneMalloc(init.environ_map);
@@ -196,6 +210,8 @@ pub fn main(init: std.process.Init) !void {
 
     if (cfg.parent_response_header_bytes < 1024 or burrow.parent.max_head < cfg.parent_response_header_bytes)
         fatal("config: parent_response_header_bytes is {d}; give 1024 to {d}", .{ cfg.parent_response_header_bytes, burrow.parent.max_head });
+
+    warnOfDescriptors(cfg.max_connections);
 
     // The default memory cache. The caches are set up once: changing them
     // takes a restart.
