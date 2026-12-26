@@ -5,11 +5,12 @@
 # FILE.prev), takes effect at once, and survives a restart; a change that
 # changes nothing leaves the file (and its comments) alone; restart-only
 # keys are reported; bad changes, bodies not marked JSON and foreign Host
-# names are refused, the file untouched; every answer is no-store; and
+# names are refused, the file untouched and no access log made; every
+# answer is no-store; and
 # it can be reached through burrow itself, by a remap rule.
 #
 # usage: tools/check-management.sh   (after `zig build`; needs python3,
-# curl and ss. BURROW=path picks another binary.)
+# curl, openssl and ss. BURROW=path picks another binary.)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,6 +19,7 @@ tmp=$(mktemp -d)
 port=18930
 mport=18931
 oport=18932
+sport=18933 # HTTPS
 problems=0
 bpid=
 opid=
@@ -239,6 +241,65 @@ start "$tmp/burrow.json"
 r=$(m PATCH /remap -H 'Content-Type: application/merge-patch+json' -d '{"parent_selection": "round_robin"}')
 expect "a JSON rules file changes" "$(echo "$r" | status)" 200
 expect "and is still JSON" "$(json 'd["parent_selection"]' < "$tmp/remap.json")" round_robin
+
+# An access log not there yet is made by the change that names it, and by
+# none refused: neither one that cannot be written (FILE.prev is in the
+# way) nor, below, one that would end HTTPS. Control: with the log made as
+# the change is loaded, the refused ones leave it.
+log_to() { m PATCH /config -H 'Content-Type: application/json' -d "{\"access_log\": {\"path\": \"$tmp/$1.log\"}$2}"; }
+there() { if [ -e "$tmp/$1.log" ]; then echo yes; else echo no; fi; }
+unwritten() { # NAME: a change to log to NAME.log that cannot be written
+  rm -rf "$tmp/burrow.json.prev"
+  mkdir "$tmp/burrow.json.prev"
+  log_to "$1" "" | status
+  rmdir "$tmp/burrow.json.prev"
+}
+lines() { # NAME: the lines for the request in NAME.log, once there are any (10 s at most)
+  for _ in $(seq 100); do
+    grep -q ' path=/obj/10/x ' "$tmp/$1.log" 2>/dev/null && break
+    sleep 0.1
+  done
+  grep -c ' path=/obj/10/x ' "$tmp/$1.log" 2>/dev/null || true
+}
+cp "$tmp/burrow.json" "$tmp/before-log"
+expect "a change that cannot be written is 500" "$(unwritten refused)" 500
+expect "and leaves no access log" "$(there refused)" no
+if cmp -s "$tmp/before-log" "$tmp/burrow.json"; then ok "nor changes the file"; else problem "a change not written changed the file"; fi
+expect "nor leaves another beside it" "$(find "$tmp" -maxdepth 1 -newer "$tmp/before-log" -type f ! -name log | wc -l | tr -d ' ')" 0
+expect "the same change, once it can be" "$(log_to taken "" | status)" 200
+host site.test > /dev/null
+expect "has its access log, and the request in it" "$(lines taken)" 1
+# Rotated: a reload makes the file again.
+mv "$tmp/taken.log" "$tmp/taken.log.1"
+expect "a reload after the log is renamed" "$(m POST /reload | status)" 200
+host site.test > /dev/null
+expect "logs to a new file" "$(lines taken)" 1
+stop
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+  -subj /CN=site.test -keyout "$tmp/s.key" -out "$tmp/s.pem" 2> /dev/null
+cp "$tmp/before-log" "$tmp/burrow.json"
+python3 -I -c '
+import json, sys
+f = sys.argv[1] + "/burrow.json"
+d = json.load(open(f))
+d.update(https_port=int(sys.argv[2]), cert_file=sys.argv[1] + "/s.pem", key_file=sys.argv[1] + "/s.key")
+json.dump(d, open(f, "w"))' "$tmp" $sport
+start "$tmp/burrow.json"
+no_https=', "cert_file": null, "key_file": null'
+r=$(log_to ending "$no_https")
+expect "a change that would end HTTPS is 400" "$(echo "$r" | status)" 400
+contains "and says so" "$(echo "$r" | body)" "HTTPS is being served"
+expect "and leaves no access log" "$(there ending)" no
+stop
+export BURROW_TEST_LOG_EARLY=1
+start "$tmp/burrow.json"
+unset BURROW_TEST_LOG_EARLY
+log_to ending "$no_https" > /dev/null
+unwritten refused > /dev/null
+expect "control: made as the change is loaded, it is left by both" "$(there ending) $(there refused)" "yes yes"
+stop
+cp "$tmp/before-log" "$tmp/burrow.json"
+start "$tmp/burrow.json"
 
 # JSON nested a million deep: refused, and burrow is still there. Control:
 # without the limit, it runs out of stack.

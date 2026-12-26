@@ -277,7 +277,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The rules and the settings a reload can change.
     var ldiag: burrow.live.Live.Diagnostic = .{};
-    const live = burrow.live.Live.loadFrom(gpa, io, .{ .cfg_path = cfg_path.?, .disk_caches = disk_caches.items, .check_only = check_only }, cache_names, &counters, &ldiag) catch |err| switch (err) {
+    const live = burrow.live.Live.loadFrom(gpa, io, .{ .cfg_path = cfg_path.?, .disk_caches = disk_caches.items }, cache_names, &counters, &ldiag) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => fatal("{s}", .{ldiag.message}),
     };
@@ -354,6 +354,7 @@ pub fn main(init: std.process.Init) !void {
     // Tests (the control of tools/check-disk.sh's streamed revalidation).
     burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
     burrow.server.test_no_idle_goaway = init.environ_map.get("BURROW_TEST_NO_IDLE_GOAWAY") != null;
+    burrow.control.test_log_early = init.environ_map.get("BURROW_TEST_LOG_EARLY") != null;
     burrow.doc.test_any_depth = init.environ_map.get("BURROW_TEST_ANY_DEPTH") != null;
     burrow.rfc.test_no_salvage = init.environ_map.get("BURROW_TEST_NO_SALVAGE") != null;
     burrow.http.test_pairwise = init.environ_map.get("BURROW_TEST_PAIRWISE") != null;
@@ -405,6 +406,8 @@ pub fn main(init: std.process.Init) !void {
         tls_listener = l.server;
         if (l.passed) std.debug.print("burrow: port {d}: the listening socket passed in\n", .{cfg.https_port});
     }
+    // Not before the ports are had: a second start must leave no file.
+    live.openLog(cfg_path.?, &counters, &ldiag) catch fatal("{s}", .{ldiag.message});
     if (tls_listener != null) {
         std.debug.print("burrow: listening on port {d} and {d} (HTTPS), {d} remap rule(s)\n", .{ cfg.port, cfg.https_port, live.rules.rules.len });
     } else {

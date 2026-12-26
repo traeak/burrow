@@ -5,7 +5,8 @@
 //! loads the result in full exactly as it will be written, writes it in
 //! place of the file (atomically, the old one kept as FILE.prev), and
 //! only then makes it current. Nothing changes if any step fails, or if
-//! the change leaves the document as it was.
+//! the change leaves the document as it was; the access log it names is
+//! not made until only the rename is left.
 
 const std = @import("std");
 const cast = @import("cast").cast;
@@ -18,6 +19,10 @@ const live_mod = @import("live.zig");
 const Live = live_mod.Live;
 const stats = @import("stats.zig");
 const Handler = @import("handler.zig").Handler;
+
+/// The access log is made before the change can still be refused
+/// (BURROW_TEST_LOG_EARLY): the control of tools/check-management.sh.
+pub var test_log_early = false;
 
 pub const Control = struct {
     gpa: std.mem.Allocator,
@@ -185,8 +190,9 @@ pub const Control = struct {
 
     const Write = struct { path: []const u8, bytes: []const u8 };
 
-    /// Loads `sources` in full; if that works, writes `write` (if any),
-    /// then makes the result current.
+    /// Loads `sources` in full; if that works, writes `write` (if any)
+    /// beside its file, opens the access log, puts what it wrote in the
+    /// file's place, then makes the result current.
     fn install(c: *Control, arena: std.mem.Allocator, sources: Live.Sources, write: ?Write) Outcome {
         var ldiag: Live.Diagnostic = .{};
         var from = sources;
@@ -194,13 +200,23 @@ pub const Control = struct {
         from.disk_caches = c.disk_caches;
         const new = Live.loadFrom(c.gpa, c.io, from, c.cache_names, c.counters, &ldiag) catch |err|
             return failed(arena, if (err == error.OutOfMemory) 500 else 400, "{s}", .{if (err == error.OutOfMemory) "out of memory" else ldiag.message});
+        if (test_log_early) new.openLog(c.cfg_path, c.counters, &ldiag) catch {};
         if (c.serving_https and new.certs == null) {
             new.release();
             return .{ .status = 400, .message = "HTTPS is being served, so cert_file and key_file are needed (a restart turns HTTPS off)" };
         }
-        if (write) |w| writeAtomic(c.io, arena, w.path, w.bytes) catch |err| {
+        var staged: ?Staged = if (write) |w| Staged.init(c.io, arena, w.path, w.bytes) catch |err| {
             new.release();
             return failed(arena, 500, "writing {s}: {s}", .{ w.path, @errorName(err) });
+        } else null;
+        defer if (staged) |*s| s.deinit(c.io);
+        new.openLog(c.cfg_path, c.counters, &ldiag) catch {
+            new.release();
+            return failed(arena, 500, "{s}", .{ldiag.message});
+        };
+        if (staged) |*s| s.replace(c.io) catch |err| {
+            new.release();
+            return failed(arena, 500, "writing {s}: {s}", .{ write.?.path, @errorName(err) });
         };
         var keys: std.ArrayList([]const u8) = .empty;
         const Add = struct {
@@ -307,28 +323,49 @@ pub fn showRule(arena: std.mem.Allocator, rules_json: []const u8, name: []const 
     return .{ .ok = out.written() };
 }
 
-/// Replaces the file at `path` (through a symlink, the file it names)
-/// with `bytes`, keeping its permissions, and its old contents as
-/// PATH.prev: a reader sees the old file or the new, never part of one.
-pub fn writeAtomic(io: Io, arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
-    const cwd = Io.Dir.cwd();
-    const real: []const u8 = cwd.realPathFileAlloc(io, path, arena) catch |err| switch (err) {
-        error.FileNotFound => path,
-        else => |e| return e,
-    };
-    const st: ?Io.File.Stat = cwd.statFile(io, real, .{}) catch null;
-    if (st != null) try cwd.copyFile(real, cwd, try std.fmt.allocPrint(arena, "{s}.prev", .{real}), io, .{});
-    var af = try cwd.createFileAtomic(io, real, .{
-        .permissions = if (st) |s| s.permissions else .default_file,
-        .replace = true,
-    });
-    defer af.deinit(io);
-    try af.file.writeStreamingAll(io, bytes);
-    try af.file.sync(io);
-    try af.replace(io);
+/// What is to replace the file at `path` (through a symlink, the file it
+/// names), written beside it, with its permissions, and its old contents
+/// kept as PATH.prev. `replace` renames it into place: a reader sees the
+/// old file or the new, never part of one.
+const Staged = struct {
+    af: Io.File.Atomic,
+
+    fn init(io: Io, arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !Staged {
+        const cwd = Io.Dir.cwd();
+        const real: []const u8 = cwd.realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+            error.FileNotFound => path,
+            else => |e| return e,
+        };
+        const st: ?Io.File.Stat = cwd.statFile(io, real, .{}) catch null;
+        if (st != null) try cwd.copyFile(real, cwd, try std.fmt.allocPrint(arena, "{s}.prev", .{real}), io, .{});
+        var af = try cwd.createFileAtomic(io, real, .{
+            .permissions = if (st) |s| s.permissions else .default_file,
+            .replace = true,
+        });
+        errdefer af.deinit(io);
+        try af.file.writeStreamingAll(io, bytes);
+        try af.file.sync(io);
+        return .{ .af = af };
+    }
+
+    fn replace(s: *Staged, io: Io) !void {
+        return s.af.replace(io);
+    }
+
+    /// Removes what was written, unless it was put in place.
+    fn deinit(s: *Staged, io: Io) void {
+        s.af.deinit(io);
+    }
+};
+
+/// For the test below.
+fn writeAtomic(io: Io, arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    var s: Staged = try .init(io, arena, path, bytes);
+    defer s.deinit(io);
+    try s.replace(io);
 }
 
-test writeAtomic {
+test "a staged file replaces the old one, which is kept; dropped, nothing is left of it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -346,6 +383,16 @@ test writeAtomic {
     try std.testing.expectEqualStrings("three\n", try tmp.dir.readFileAlloc(io, "c.zon", a.allocator(), .limited(100)));
     const st = try tmp.dir.statFile(io, "link.zon", .{ .follow_symlinks = false });
     try std.testing.expectEqual(Io.File.Kind.sym_link, st.kind);
+    // Not put in place: the file is as it was, and no other is there.
+    var s: Staged = try .init(io, a.allocator(), path, "four\n");
+    s.deinit(io);
+    try std.testing.expectEqualStrings("three\n", try tmp.dir.readFileAlloc(io, "c.zon", a.allocator(), .limited(100)));
+    var n: usize = 0;
+    var list = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer list.close(io);
+    var it = list.iterate();
+    while (try it.next(io)) |_| n += 1;
+    try std.testing.expectEqual(cast(usize, 3), n); // c.zon, c.zon.prev, link.zon
 }
 
 test "rules are put and deleted by name, in place or after the others" {

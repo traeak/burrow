@@ -86,7 +86,9 @@ too. For each:
    keeping its permissions, with the old contents kept as `FILE.prev`.
    So burrow must be able to write in that directory, or the change is a
    500 and nothing changes: with conf/systemd's units it can't, until
-   allowed ([systemd](operations.md#under-systemd)).
+   allowed ([systemd](operations.md#under-systemd)). An `access_log` file
+   that isn't there is made just before the rename, so a refused change
+   leaves none behind (unless it is the rename that fails).
 7. Only then does the new config take effect, for new requests; requests
    in progress finish with the old one.
 

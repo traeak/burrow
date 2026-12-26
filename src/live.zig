@@ -105,7 +105,7 @@ pub const Live = struct {
 
     /// Reads the config file at `cfg_path` and the remap rules it names.
     /// Every rule's cache must be one of `cache_names`. The result has one
-    /// reference, the caller's.
+    /// reference, the caller's, and can log requests after `openLog`.
     pub fn load(gpa: std.mem.Allocator, io: Io, cfg_path: []const u8, cache_names: []const []const u8, counters: *stats.Counters, diag: *Diagnostic) !*Live {
         return loadFrom(gpa, io, .{ .cfg_path = cfg_path }, cache_names, counters, diag);
     }
@@ -123,9 +123,6 @@ pub const Live = struct {
         /// The caches with a disk tier, which a rule that slices needs
         /// (docs/slicing.md); null: not checked.
         disk_caches: ?[]const []const u8 = null,
-        /// Only to see whether it loads (`burrow -check`): the access log
-        /// is checked but not opened, which would create it.
-        check_only: bool = false,
     };
 
     /// `load`, from `sources`.
@@ -270,9 +267,7 @@ pub const Live = struct {
         errdefer if (certs) |c| c.deinit();
 
         var why: []const u8 = "";
-        const log_env: access_log.Sink.Sockets = .{ .gpa = gpa, .counters = &counters.access_log };
-        const log_or = if (sources.check_only) access_log.Sink.check(arena, cfg.access_log, &why) else access_log.Sink.open(arena, cfg.access_log, log_env, &why);
-        var log_sink = log_or catch |err| switch (err) {
+        var log_sink = access_log.Sink.open(arena, cfg.access_log, &why) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.set("config '{s}': {s}", .{ cfg_path, why });
@@ -348,6 +343,17 @@ pub const Live = struct {
             },
         };
         return l;
+    }
+
+    /// Creates the access log's file, or starts on its socket: once
+    /// nothing else can refuse `l`, and before a request has it.
+    pub fn openLog(l: *Live, cfg_path: []const u8, counters: *stats.Counters, diag: *Diagnostic) error{InvalidConfig}!void {
+        const s = if (l.access_log) |*x| x else return;
+        var why: []const u8 = "";
+        s.ready(l.arena_state.allocator(), .{ .gpa = l.gpa, .counters = &counters.access_log }, &why) catch {
+            diag.set("config '{s}': {s}", .{ cfg_path, why });
+            return error.InvalidConfig;
+        };
     }
 
     /// Whether `r`'s parent sees a query its cache key leaves out, with

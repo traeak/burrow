@@ -60,6 +60,8 @@ pub const Sink = struct {
     owned: bool,
     /// A socket's.
     remote: ?*socket.Remote = null,
+    /// What `ready` still has to do.
+    pending: union(enum) { none, create: [:0]const u8, connect: socket.Target } = .none,
     options: Options,
     /// Log keys for `options.headers`, in their order.
     header_keys: []const []const u8,
@@ -111,61 +113,63 @@ pub const Sink = struct {
     };
 
     /// Null for no access log. `arena` holds the header keys, and must
-    /// outlive the sink. A socket target needs `sockets`. A socket no one
-    /// listens on yet is no error: the sink connects when it can.
-    pub fn open(arena: std.mem.Allocator, options: Options, sockets: ?Sockets, why: *[]const u8) OpenError!?Sink {
+    /// outlive the sink. This makes nothing and connects to nothing, as
+    /// the config that asks may yet be refused: a file already there is
+    /// opened, and one that is not needs a directory it can be made in.
+    /// `ready` does the rest, before the first line.
+    pub fn open(arena: std.mem.Allocator, options: Options, why: *[]const u8) OpenError!?Sink {
         const asked = try Asked.of(arena, options, why) orelse return null;
         var sink: Sink = .{ .fd = -1, .owned = false, .options = options, .header_keys = asked.header_keys, .response_keys = asked.response_keys };
         switch (asked.to) {
             .fd => |fd| sink.fd = fd,
-            .socket => |target| {
-                const env = sockets orelse {
-                    why.* = "access_log: a socket is not possible here";
-                    return error.OpenFailed;
-                };
-                sink.remote = socket.Remote.start(env.gpa, target, options.buffer_bytes, env.counters) catch |err| {
-                    why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ options.path, @errorName(err) }) catch "access_log: cannot start the socket's thread";
-                    return error.OpenFailed;
-                };
-            },
-            .file => |path| {
-                // Not waited for: a FIFO no one reads would hold the start
-                // for good (open(2): ENXIO instead).
-                const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0o640);
-                if (linux.errno(rc) != .SUCCESS) return cannotOpen(arena, path, linux.errno(rc), why);
-                sink.fd = cast(linux.fd_t, rc);
-                // Writes wait, as they do to a file.
-                const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true };
-                _ = linux.fcntl(sink.fd, linux.F.SETFL, @as(u32, @bitCast(flags)));
-                sink.owned = true;
+            .socket => |target| sink.pending = .{ .connect = target },
+            .file => |path| switch (sink.openFile(path, false)) {
+                .SUCCESS => {},
+                .NOENT => {
+                    const dir = try arena.dupeSentinel(u8, std.fs.path.dirname(try linkedTo(arena, path)) orelse ".", 0);
+                    const e = linux.errno(linux.access(dir, linux.W_OK | linux.X_OK));
+                    if (e != .SUCCESS) return cannotOpen(arena, path, e, why);
+                    sink.pending = .{ .create = path };
+                },
+                else => |e| return cannotOpen(arena, path, e, why),
             },
         }
         return sink;
     }
 
-    /// Whether `open` would do, creating and connecting nothing: null, no
-    /// sink, if so. A file not there yet needs a directory it can be
-    /// created in.
-    pub fn check(arena: std.mem.Allocator, options: Options, why: *[]const u8) OpenError!?Sink {
-        const asked = try Asked.of(arena, options, why) orelse return null;
-        const path = switch (asked.to) {
-            .file => |p| p,
-            .fd, .socket => return null,
-        };
-        const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => _ = linux.close(cast(linux.fd_t, rc)),
-            .NOENT => {
-                const dir = try arena.dupeSentinel(u8, std.fs.path.dirname(try linkedTo(arena, path)) orelse ".", 0);
-                const e = linux.errno(linux.access(dir, linux.W_OK | linux.X_OK));
+    /// Creates the file `open` found missing, or starts on the socket. One
+    /// that no one listens on yet is no error: the sink connects when it
+    /// can. `arena` is for `why`.
+    pub fn ready(s: *Sink, arena: std.mem.Allocator, sockets: Sockets, why: *[]const u8) error{OpenFailed}!void {
+        switch (s.pending) {
+            .none => {},
+            .create => |path| {
+                const e = s.openFile(path, true);
                 if (e != .SUCCESS) return cannotOpen(arena, path, e, why);
             },
-            else => |e| return cannotOpen(arena, path, e, why),
+            .connect => |target| s.remote = socket.Remote.start(sockets.gpa, target, s.options.buffer_bytes, sockets.counters) catch |err| {
+                why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ s.options.path, @errorName(err) }) catch "access_log: cannot start the socket's thread";
+                return error.OpenFailed;
+            },
         }
-        return null;
+        s.pending = .none;
     }
 
-    /// The file `open` would create at `path`, which is not there: where
+    /// Opens `path` for appending as the sink's file, if it can.
+    fn openFile(s: *Sink, path: [:0]const u8, create: bool) linux.E {
+        // Not waited for: a FIFO no one reads would hold the start for
+        // good (open(2): ENXIO instead).
+        const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = create, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0o640);
+        if (linux.errno(rc) != .SUCCESS) return linux.errno(rc);
+        s.fd = cast(linux.fd_t, rc);
+        // Writes wait, as they do to a file.
+        const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true };
+        _ = linux.fcntl(s.fd, linux.F.SETFL, @as(u32, @bitCast(flags)));
+        s.owned = true;
+        return .SUCCESS;
+    }
+
+    /// The file `ready` would create at `path`, which is not there: where
     /// it leads, if it is a symlink.
     fn linkedTo(arena: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}![:0]const u8 {
         var at = path;
@@ -183,7 +187,7 @@ pub const Sink = struct {
         return at;
     }
 
-    fn cannotOpen(arena: std.mem.Allocator, path: []const u8, e: linux.E, why: *[]const u8) OpenError {
+    fn cannotOpen(arena: std.mem.Allocator, path: []const u8, e: linux.E, why: *[]const u8) error{OpenFailed} {
         why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ path, @tagName(e) }) catch "access_log: cannot open the file";
         return error.OpenFailed;
     }
@@ -513,29 +517,46 @@ fn testSink(arena: std.mem.Allocator, options: Options) !Sink {
     var why: []const u8 = "";
     var opts = options;
     if (opts.path.len == 0) opts.path = "stdout";
-    return (try Sink.open(arena, opts, null, &why)).?;
+    return (try Sink.open(arena, opts, &why)).?;
 }
 
-test "check: says what open would, and creates no file" {
+/// For sinks that are not sockets.
+const no_sockets: Sink.Sockets = .{ .gpa = testing.failing_allocator, .counters = undefined };
+
+test "open creates no file; ready does" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
+    const ar = a.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var why: []const u8 = "";
-    const path = try std.fmt.allocPrint(a.allocator(), ".zig-cache/tmp/{s}/access.log", .{tmp.sub_path});
-    try testing.expectEqual(null, try Sink.check(a.allocator(), .{ .path = path }, &why));
+    const path = try std.fmt.allocPrint(ar, ".zig-cache/tmp/{s}/access.log", .{tmp.sub_path});
+    var refused = (try Sink.open(ar, .{ .path = path }, &why)).?;
+    refused.close();
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "access.log", .{}));
-    // Control: open creates it. Then it can be opened again.
-    var sink = (try Sink.open(a.allocator(), .{ .path = path }, null, &why)).?;
+    var sink = (try Sink.open(ar, .{ .path = path }, &why)).?;
+    try sink.ready(ar, no_sockets, &why);
+    sink.write("one\n");
     sink.close();
-    _ = try tmp.dir.statFile(testing.io, "access.log", .{});
-    try testing.expectEqual(null, try Sink.check(a.allocator(), .{ .path = path }, &why));
-    const in_none = try std.fmt.allocPrint(a.allocator(), "{s}.d/access.log", .{path});
-    try testing.expectError(error.OpenFailed, Sink.check(a.allocator(), .{ .path = in_none }, &why));
-    try testing.expectError(error.InvalidSample, Sink.check(a.allocator(), .{ .path = path, .sample = 0 }, &why));
+    // One there is appended to, with nothing left for `ready`.
+    var again = (try Sink.open(ar, .{ .path = path }, &why)).?;
+    try testing.expect(again.pending == .none);
+    try again.ready(ar, no_sockets, &why);
+    again.write("two\n");
+    again.close();
+    try testing.expectEqualStrings("one\ntwo\n", try tmp.dir.readFileAlloc(testing.io, "access.log", ar, .limited(100)));
+    const in_none = try std.fmt.allocPrint(ar, "{s}.d/access.log", .{path});
+    try testing.expectError(error.OpenFailed, Sink.open(ar, .{ .path = in_none }, &why));
+    // A directory gone since: `ready` says so.
+    try tmp.dir.createDir(testing.io, "gone", .default_dir);
+    var late = (try Sink.open(ar, .{ .path = try std.fmt.allocPrint(ar, ".zig-cache/tmp/{s}/gone/a.log", .{tmp.sub_path}) }, &why)).?;
+    defer late.close();
+    try tmp.dir.deleteDir(testing.io, "gone");
+    try testing.expectError(error.OpenFailed, late.ready(ar, no_sockets, &why));
+    try testing.expect(std.mem.endsWith(u8, why, "/gone/a.log': NOENT"));
 }
 
-test "check and open agree on links and FIFOs, and open does not wait for a reader" {
+test "links and FIFOs: what cannot be made is refused by open, which waits for no reader" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
@@ -550,23 +571,20 @@ test "check and open agree on links and FIFOs, and open does not wait for a read
     try tmp.dir.symLink(io, "nowhere/x.log", "dangling", .{});
     const fifo = try std.fmt.allocPrintSentinel(ar, "{s}/fifo", .{dir}, 0);
     try testing.expectEqual(.SUCCESS, linux.errno(linux.mknod(fifo, linux.S.IFIFO | 0o600, 0)));
+    var why: []const u8 = "";
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "good", null },
         .{ "dangling", "NOENT" },
         .{ "fifo", "NXIO" },
     }) |case| {
         const opts: Options = .{ .path = try std.fmt.allocPrint(ar, "{s}/{s}", .{ dir, case[0] }) };
-        var checked: []const u8 = "";
-        var opened: []const u8 = "";
         if (case[1]) |e| {
-            try testing.expectError(error.OpenFailed, Sink.check(ar, opts, &checked));
-            try testing.expectError(error.OpenFailed, Sink.open(ar, opts, null, &opened));
-            try testing.expectEqualStrings(opened, checked);
-            try testing.expect(std.mem.endsWith(u8, checked, e));
+            try testing.expectError(error.OpenFailed, Sink.open(ar, opts, &why));
+            try testing.expect(std.mem.endsWith(u8, why, e));
         } else {
-            try testing.expectEqual(null, try Sink.check(ar, opts, &checked));
-            var sink = (try Sink.open(ar, opts, null, &opened)).?;
-            sink.close();
+            var sink = (try Sink.open(ar, opts, &why)).?;
+            defer sink.close();
+            try sink.ready(ar, no_sockets, &why);
         }
     }
     _ = try tmp.dir.statFile(io, "made.log", .{});
@@ -574,8 +592,7 @@ test "check and open agree on links and FIFOs, and open does not wait for a read
     const rc = linux.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
     try testing.expectEqual(.SUCCESS, linux.errno(rc));
     defer _ = linux.close(cast(linux.fd_t, rc));
-    var why: []const u8 = "";
-    var sink = (try Sink.open(ar, .{ .path = fifo }, null, &why)).?;
+    var sink = (try Sink.open(ar, .{ .path = fifo }, &why)).?;
     defer sink.close();
     const flags: linux.O = @bitCast(cast(u32, linux.fcntl(sink.fd, linux.F.GETFL, 0)));
     try testing.expect(!flags.NONBLOCK and flags.APPEND);
@@ -653,11 +670,11 @@ test "header keys" {
     for ([_][]const u8{ "Content-Length", "Connection", "Transfer-Encoding" }) |n|
         try testing.expectError(error.NotSeen, headerKey(al, .response, n, &.{}, &.{}));
     var why: []const u8 = "";
-    try testing.expectError(error.InvalidHeaderName, Sink.open(a.allocator(), .{ .path = "stdout", .headers = &.{"Path"} }, null, &why));
+    try testing.expectError(error.InvalidHeaderName, Sink.open(a.allocator(), .{ .path = "stdout", .headers = &.{"Path"} }, &why));
     try testing.expect(std.mem.indexOf(u8, why, "Path") != null);
     // Asked for twice, and a request field whose key is a response's.
-    try testing.expectError(error.InvalidHeaderName, Sink.open(al, .{ .path = "stdout", .headers = &.{ "Referer", "referer" } }, null, &why));
-    try testing.expectError(error.InvalidHeaderName, Sink.open(al, .{ .path = "stdout", .headers = &.{"Resp-Age"}, .response_headers = &.{"Age"} }, null, &why));
+    try testing.expectError(error.InvalidHeaderName, Sink.open(al, .{ .path = "stdout", .headers = &.{ "Referer", "referer" } }, &why));
+    try testing.expectError(error.InvalidHeaderName, Sink.open(al, .{ .path = "stdout", .headers = &.{"Resp-Age"}, .response_headers = &.{"Age"} }, &why));
     try testing.expect(std.mem.indexOf(u8, why, "response header 'Age'") != null);
 }
 
@@ -665,7 +682,7 @@ test "sampling keeps one in N, and every request that went wrong" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
     defer a.deinit();
     var why: []const u8 = "";
-    try testing.expectError(error.InvalidSample, Sink.open(a.allocator(), .{ .path = "stdout", .sample = 0 }, null, &why));
+    try testing.expectError(error.InvalidSample, Sink.open(a.allocator(), .{ .path = "stdout", .sample = 0 }, &why));
     const all = try testSink(a.allocator(), .{});
     const some = try testSink(a.allocator(), .{ .sample = 10 });
     var kept: usize = 0;
@@ -727,11 +744,13 @@ test "a file sink appends whole lines" {
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(a.allocator(), ".zig-cache/tmp/{s}/access.log", .{tmp.sub_path});
     var why: []const u8 = "";
-    var sink = (try Sink.open(a.allocator(), .{ .path = dir }, null, &why)).?;
+    var sink = (try Sink.open(a.allocator(), .{ .path = dir }, &why)).?;
+    try sink.ready(a.allocator(), no_sockets, &why);
     sink.write("one\n");
     sink.write("two\n");
     sink.close();
-    var again = (try Sink.open(a.allocator(), .{ .path = dir }, null, &why)).?;
+    var again = (try Sink.open(a.allocator(), .{ .path = dir }, &why)).?;
+    try again.ready(a.allocator(), no_sockets, &why);
     again.write("three\n");
     again.close();
     const got = try tmp.dir.readFileAlloc(testing.io, "access.log", a.allocator(), .limited(1024));
