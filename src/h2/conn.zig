@@ -36,7 +36,8 @@ const cast = @import("cast").cast;
 const Io = std.Io;
 const frame = @import("frame.zig");
 const hpack = @import("hpack.zig");
-const Field = @import("../http.zig").Field;
+const http = @import("../http.zig");
+const Field = http.Field;
 const Header = std.http.Header;
 const watchdog = @import("../watchdog.zig");
 const Deadline = watchdog.Deadline;
@@ -1063,8 +1064,7 @@ pub const Stream = struct {
                 // token (RFC 9110 §9.1), the others without spaces or
                 // controls (they go into a parent's request line).
                 if (slot == &method) {
-                    if (f.value.len == 0) return error.Malformed;
-                    for (f.value) |ch| if (!isTchar(ch)) return error.Malformed;
+                    if (!http.isToken(f.value)) return error.Malformed;
                 } else for (f.value) |ch| if (ch <= 0x20 or ch == 0x7f) return error.Malformed;
                 slot.* = f.value;
                 continue;
@@ -1417,27 +1417,18 @@ pub const BodyWriter = struct {
     }
 };
 
-/// §8.2.1's checks: a name of lower-case visible characters, without a
-/// colon but a pseudo-header's leading one; a value without NUL, CR or
-/// LF, nor whitespace at either end.
+/// §8.2.1's checks: a name that is a token (RFC 9110 §5.1) without upper
+/// case, after a pseudo-header's colon; a value without NUL, CR or LF, nor
+/// whitespace at either end.
 fn validField(name: []const u8, value: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name, 0..) |ch, i| {
-        if (ch <= 0x20 or (ch >= 0x41 and ch <= 0x5a) or ch >= 0x7f) return false;
-        if (ch == ':' and i != 0) return false;
-    }
-    if (name[0] == ':' and name.len == 1) return false;
+    if (!http.isToken(if (std.mem.startsWith(u8, name, ":")) name[1..] else name)) return false;
+    for (name) |ch| if (std.ascii.isUpper(ch)) return false;
     for (value) |ch| if (ch == 0 or ch == '\r' or ch == '\n') return false;
     if (value.len > 0) {
         const ws = " \t";
         if (std.mem.indexOfScalar(u8, ws, value[0]) != null or std.mem.indexOfScalar(u8, ws, value[value.len - 1]) != null) return false;
     }
     return true;
-}
-
-/// RFC 9110 §5.6.2's tchar.
-fn isTchar(ch: u8) bool {
-    return std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", ch) != null;
 }
 
 test validField {
@@ -1454,6 +1445,9 @@ test validField {
     try std.testing.expect(!validField("x", "a\r\nb: c"));
     try std.testing.expect(!validField("x", "a\x00"));
     try std.testing.expect(!validField("x\x80", "a"));
+    // Every character a token may have, and those none may.
+    try std.testing.expect(validField("x!#$%&'*+-.^_`|~09az", "a"));
+    for ("\"(),/;<=>?@[\\]{}") |ch| try std.testing.expect(!validField(&.{ 'x', ch, 'a' }, "a"));
 }
 
 // Tests: a connection over a loopback socket, a test client made of

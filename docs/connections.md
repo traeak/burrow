@@ -76,8 +76,8 @@ into one field (§8.2.3). Parents can be asked over HTTP/2 too: see
 Each request (stream) is served on a task of its own, at most
 `http2_max_concurrent_streams` (default 100) at once per connection
 (more are refused, `REFUSED_STREAM`, for the client to retry; a reload
-takes up a change for new connections). Malformed requests (§8.1.1: upper-case names, connection
-fields, a body unlike its `content-length` and the rest) are reset, and
+takes up a change for new connections). Malformed requests (§8.1.1: names in upper
+case or with characters HTTP does not allow, connection fields, a body unlike its `content-length` and the rest) are reset, and
 broken frames end the connection with RFC 9113's error codes. Header
 lists over 24 KiB are answered 431: HTTP/1.1's 16 KiB of head, and room for
 the 32 bytes that §6.5.2 counts for each field. So are requests that repeat

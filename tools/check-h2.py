@@ -227,6 +227,7 @@ def cases():
     # §8.1.1, §8.2, §8.3: malformed requests are stream errors
     mal = [
         ("upper-case name", [("X-Foo", "a")]),
+        ("name that is no token", [("x(a", "b")]),
         ("connection field", [("connection", "keep-alive")]),
         ("te other than trailers", [("te", "gzip")]),
         ("value with CR LF", [("x-a", "b\r\nx-b: c")]),
