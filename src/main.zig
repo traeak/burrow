@@ -116,13 +116,22 @@ fn warnOfTestSwitches(env: *const std.process.Environ.Map) void {
 /// rings, logs, the management port's connections, and some to spare.
 const own_descriptors = 64;
 
-/// Warns of a descriptor limit that `max_connections` clients, each with a
-/// connection to a parent, would run into.
-fn warnOfDescriptors(max_connections: u32) void {
-    const limit = (std.posix.getrlimit(.NOFILE) catch return).cur;
+/// The descriptors burrow may have open: as many as the hard limit allows,
+/// which the soft one, often 1024, is raised to.
+fn raiseDescriptorLimit() !u64 {
+    const lim = try std.posix.getrlimit(.NOFILE);
+    if (lim.max <= lim.cur or test_keep_limit) return lim.cur;
+    std.posix.setrlimit(.NOFILE, .{ .cur = lim.max, .max = lim.max }) catch return lim.cur;
+    return lim.max;
+}
+
+/// Raises the descriptor limit, and warns of one that `max_connections`
+/// clients, each with a connection to a parent, would still run into.
+fn allowDescriptors(max_connections: u32) void {
+    const limit = raiseDescriptorLimit() catch return;
     const need = 2 * cast(u64, max_connections) + own_descriptors;
     if (need <= limit) return;
-    std.debug.print("burrow: warning: it may open {d} files and connections (max_connections = {d}, as many to parents, and {d} of its own) but its limit is {d}, past which connections fail; raise the limit (ulimit -n, or systemd's LimitNOFILE) or lower max_connections\n", .{ need, max_connections, own_descriptors, limit });
+    std.debug.print("burrow: warning: it may open {d} files and connections (max_connections = {d}, as many to parents, and {d} of its own) but its limit is {d}, past which connections fail; raise the hard limit (systemd's LimitNOFILE, or ulimit -n as root) or lower max_connections\n", .{ need, max_connections, own_descriptors, limit });
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -134,6 +143,7 @@ pub fn main(init: std.process.Init) !void {
     test_blocks_with_head = init.environ_map.get("BURROW_TEST_BLOCKS_WITH_HEAD") != null;
     test_no_slice_rewrite = init.environ_map.get("BURROW_TEST_NO_SLICE_REWRITE") != null;
     test_no_stream_cancel = init.environ_map.get("BURROW_TEST_NO_STREAM_CANCEL") != null;
+    test_keep_limit = init.environ_map.get("BURROW_TEST_KEEP_LIMIT") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where
@@ -211,7 +221,7 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.parent_response_header_bytes < 1024 or burrow.parent.max_head < cfg.parent_response_header_bytes)
         fatal("config: parent_response_header_bytes is {d}; give 1024 to {d}", .{ cfg.parent_response_header_bytes, burrow.parent.max_head });
 
-    warnOfDescriptors(cfg.max_connections);
+    allowDescriptors(cfg.max_connections);
 
     // The default memory cache. The caches are set up once: changing them
     // takes a restart.
@@ -909,6 +919,10 @@ var test_no_remanifest = false;
 var test_blocks_with_head = false;
 var test_no_slice_rewrite = false;
 var test_no_stream_cancel = false;
+
+/// Tests (tools/check-config.sh): a negative control, the soft limit on
+/// open files not raised.
+var test_keep_limit = false;
 
 /// Tests (tools/check-disk.sh): a negative control, the mark of an open
 /// that wrote no checkpoint not read (`disk.store.Hooks.ignore_mark`).

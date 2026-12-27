@@ -7,6 +7,7 @@
 #    created and a tier's noted keys untouched. Control: a start does create
 #    the log.
 #  - What loads but is likely a mistake is warned of, by both.
+#  - The limit on open files is raised as far as it goes, by both.
 #  - Beside a burrow serving from the same config and store: good, and that
 #    one goes on.
 #
@@ -39,8 +40,6 @@ expect() { # NAME GOT WANT
   if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$3'"; fi
 }
 
-# A shell's usual limit on open files, 1024, would be warned of.
-ulimit -S -n 4096
 # Those meant for other checks (BURROW_TEST_DEVICE) would be warned of.
 for v in $(env | grep -o '^BURROW_TEST_[A-Z_]*' || true); do unset "$v"; done
 
@@ -339,18 +338,30 @@ unset BURROW_TEST_NONE BURROW_TEST_OTHER
 stop
 expect "each test switch set is named" "$got $(switches check)$(switches start)$up" "0 BURROW_TEST_NONE BURROW_TEST_OTHER BURROW_TEST_NONE BURROW_TEST_OTHER up"
 
-# Fewer files allowed than max_connections may need: at the default, and at
-# one set. Control: just enough.
-descriptors() { # NAME CONFIG LIMIT WANT
-  ulimit -S -n "$3"
+# --- the limit on open files ---
+# The soft one is raised to the hard one; a hard one lower than
+# max_connections may need, at the default and at one set, is warned of.
+# Controls: a hard one just enough; and the soft one left as it is.
+cat > "$tmp/limited" <<'SH'
+#!/bin/sh
+ulimit -S -n "$SOFT"
+ulimit -H -n "$HARD"
+exec "$BURROW_LIMITED" "$@"
+SH
+chmod +x "$tmp/limited"
+descriptors() { # NAME CONFIG SOFT HARD WARNING LIMIT: as it is once burrow serves
+  unlimited=$burrow
+  export SOFT="$3" HARD="$4" BURROW_LIMITED="$burrow"
+  burrow=$tmp/limited
   got=$(check "$2")
   start "$2"
+  now=$(sed -n 's/^Max open files *\([0-9]*\) .*/\1/p' "/proc/$bpid/limits")
   stop
-  ulimit -S -n 4096
+  burrow=$unlimited
   for f in check start; do
     got="$got $(sed -n 's/^burrow: warning: it may open \([0-9]*\) files.* its limit is \([0-9]*\),.*/\1>\2/p' "$tmp/out/$f")"
   done
-  expect "$1" "$got $up" "0 $4 $4 up"
+  expect "$1" "$got $up $now" "0 $5 $5 up $6"
 }
 config usual <<ZON
   $plain
@@ -358,10 +369,13 @@ ZON
 config few <<ZON
   $plain .max_connections = 100,
 ZON
-descriptors "a limit too low for the default: warned of" usual.zon 2111 "2112>2111"
-descriptors "control: just enough: not" usual.zon 2112 ""
-descriptors "a limit too low for max_connections = 100: warned of" few.zon 263 "264>263"
-descriptors "control: just enough for it: not" few.zon 264 ""
+descriptors "a hard limit just enough for the default: the soft one is raised to it" usual.zon 1024 2112 "" 2112
+export BURROW_TEST_KEEP_LIMIT=1
+descriptors "control: not raised, it is too low" usual.zon 1024 2112 "2112>1024" 1024
+unset BURROW_TEST_KEEP_LIMIT
+descriptors "a hard limit too low for the default: warned of" usual.zon 1024 2111 "2112>2111" 2111
+descriptors "too low for max_connections = 100: warned of" few.zon 200 263 "264>263" 263
+descriptors "control: just enough for it: not" few.zon 200 264 "" 264
 
 # --- beside a burrow that serves ---
 start full.zon
