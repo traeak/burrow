@@ -135,7 +135,8 @@ rule), deflate.
 - **A body of unknown length** (chunked) is compressed whatever its size;
   `min_bytes` and `max_object_bytes` cannot be applied beforehand. If
   what is made is past `max_object_bytes` it is sent as it is
-  compressed, not stored, and so compressed again for the next request.
+  compressed, not stored, and so compressed again for the next request; so is
+  one there is no room for (`response_body_memory_bytes`, [caching.md](caching.md#memory-for-responses-being-sent)).
 
 ## Measured
 

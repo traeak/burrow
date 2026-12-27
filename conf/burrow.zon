@@ -21,6 +21,7 @@
     // .max_object_bytes = 33554432, // larger responses are streamed, not stored
     // .share_window_bytes = 4194304, // held for requests sharing a larger one
     // .request_body_memory_bytes = 268435456, // all request bodies together; past it, 503
+    // .response_body_memory_bytes = 1073741824, // those being sent, outside the cache (default: a quarter of the cache, at least this); past it, passed on as they come
     .remap_rules_file = "conf/remap.zon", // relative to where burrow runs
     // Where remap.zon's plugins load from (docs/plugins.md); taken up only
     // at a restart. "" (the default): no plugins.

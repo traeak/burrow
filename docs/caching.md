@@ -228,6 +228,35 @@ longer than `timeout_ms`; a client sent nothing yet of a body sent as it
 arrives gets the same if the parent stops sending for `timeout_ms`. Without a Content-Length, an
 HTTP/1.0 client gets the body delimited by the connection's close.
 
+### Memory for responses being sent
+
+A response held for a client stays in memory until the client has it,
+however slowly it reads. What such bodies take outside the memory caches
+(those that may not be stored, are not stored yet, or were evicted while
+being sent) is limited to `response_body_memory_bytes` (burrow.zon; default a
+quarter of `cache_size_bytes`, and at least 1 GiB; 0 for no limit; a reload
+takes up a change).
+
+- **Past it**, a response is passed on as it arrives, as one larger than
+  `max_object_bytes` is: burrow holds a buffer of it, not the whole. It is
+  not stored, requests collapsed onto its fetch each fetch their own, and
+  the parent connection is busy for as long as the client reads.
+- **Responses that may not be stored** get half of it, so that clients
+  stalled on those never keep burrow from storing others.
+- **The first 64 KiB** of each are held whatever the limit.
+- **Not limited:** objects read from disk into memory, which are counted,
+  so clients stalled on many of them take more than this and leave no room
+  for others; and answers to methods other than GET and HEAD, not counted.
+- **The stats** have the bytes held now and the responses passed on for
+  want of room (`response_bodies`). If the second grows in normal traffic,
+  raise the limit. A burst of misses counts whole from its start: 1,000 at
+  once of 1 MiB are 1 GiB.
+
+A client that takes a byte now and then keeps its response, since
+`client_write_timeout_ms` is for no progress at all. The [abuse
+shield](abuse-shield.md)'s `max_connections` limits how many connections one
+address may have.
+
 ## Sliced objects
 
 A rule with `slice = true` (remap.zon, at the top level or in a rule;

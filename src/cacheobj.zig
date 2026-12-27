@@ -15,6 +15,37 @@ const OnDisk = @import("disk_tier.zig").OnDisk;
 const Sliced = @import("disk_tier.zig").Sliced;
 const Stored = @import("disk_tier.zig").Stored;
 
+/// The memory response bodies take outside the memory caches: every
+/// object's (`CacheObj.size`) but for those a cache holds, which count
+/// there, and what is held of a body still being read whole
+/// (`config.Config.response_body_memory_bytes`).
+pub const Outside = struct {
+    /// Signed: an object in two caches is taken off twice.
+    bytes: std.atomic.Value(i64) = .init(0),
+
+    pub fn add(o: *Outside, n: u64) void {
+        _ = o.bytes.fetchAdd(cast(i64, n), .monotonic);
+    }
+
+    pub fn sub(o: *Outside, n: u64) void {
+        _ = o.bytes.fetchSub(cast(i64, n), .monotonic);
+    }
+
+    /// Adds `n`, unless that passes `limit` (0: none).
+    pub fn take(o: *Outside, n: u64, limit: u64) bool {
+        const now = o.bytes.fetchAdd(cast(i64, n), .monotonic) + cast(i64, n);
+        if (limit == 0 or now <= @min(limit, std.math.maxInt(i64))) return true;
+        o.sub(n);
+        return false;
+    }
+
+    pub fn held(o: *const Outside) u64 {
+        return cast(u64, @max(0, o.bytes.load(.monotonic)));
+    }
+};
+
+pub var outside: Outside = .{};
+
 pub const CacheObj = struct {
     arena: std.heap.ArenaAllocator,
     refs: std.atomic.Value(u32) = .init(1),
@@ -425,8 +456,15 @@ pub const CacheObj = struct {
             .on_disk = if (in.on_disk) |od| try od.dupe(a) else null,
             .sliced = if (in.sliced) |sl| try sl.dupe(a) else null,
         };
-        obj.size = obj.footprint();
+        obj.measure();
         return obj;
+    }
+
+    /// Sets `size`, and counts it as `outside` until a cache has it.
+    fn measure(obj: *CacheObj) void {
+        outside.sub(obj.size);
+        obj.size = obj.footprint();
+        outside.add(obj.size);
     }
 
     /// The memory the object holds, as the allocator has it, not what was
@@ -447,7 +485,7 @@ pub const CacheObj = struct {
         const body = try gpa.alloc(u8, len);
         obj.body = body;
         obj.body_buf = body;
-        obj.size = obj.footprint();
+        obj.measure();
         return .{ .obj = obj, .body = body };
     }
 
@@ -466,7 +504,7 @@ pub const CacheObj = struct {
         const f = try obj.arena.allocator().create(Fill);
         f.* = .{ .io = io, .buf = buf, .total = len, .ring = window != null, .ahead = @max(1, buf.len / 8) };
         obj.body = if (f.windowed()) "" else buf;
-        obj.size = obj.footprint();
+        obj.measure();
         obj.fill = f;
         return obj;
     }
@@ -500,6 +538,7 @@ pub const CacheObj = struct {
     pub fn release(obj: *CacheObj) void {
         if (obj.refs.fetchSub(1, .acq_rel) != 1) return;
         const gpa = obj.arena.child_allocator;
+        outside.sub(obj.size);
         gpa.free(obj.body_buf);
         obj.arena.deinit();
         gpa.destroy(obj);

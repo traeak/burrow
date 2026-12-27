@@ -115,6 +115,7 @@ pub const MemCache = struct {
         p.lru.prepend(&e.node);
         p.bytes += e.cost;
         p.objects += 1;
+        cacheobj.outside.sub(e.obj.size);
     }
 
     fn unlink(c: *MemCache, e: *Entry) void {
@@ -122,10 +123,14 @@ pub const MemCache = struct {
         p.lru.remove(&e.node);
         p.bytes -= e.cost;
         p.objects -= 1;
+        cacheobj.outside.add(e.obj.size);
     }
 
     pub fn deinit(c: *MemCache) void {
-        for (c.map.values()) |e| c.freeEntry(e);
+        for (c.map.values()) |e| {
+            c.unlink(e);
+            c.freeEntry(e);
+        }
         c.map.deinit(c.gpa);
     }
 
@@ -207,13 +212,11 @@ pub const MemCache = struct {
     pub fn clear(c: *MemCache) void {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        for (c.map.values()) |e| c.freeEntry(e);
-        c.map.clearRetainingCapacity();
-        for (&c.parts) |*p| {
-            p.lru = .{};
-            p.bytes = 0;
-            p.objects = 0;
+        for (c.map.values()) |e| {
+            c.unlink(e);
+            c.freeEntry(e);
         }
+        c.map.clearRetainingCapacity();
     }
 
     fn freeEntry(c: *MemCache, e: *Entry) void {
@@ -550,4 +553,32 @@ test "clear drops every object, and the cache goes on" {
         c.clear();
         try testing.expect(c.get("a") == null and c.count() == 0 and c.size() == 0);
     }
+}
+
+test "what is held outside the cache: an object not in it yet, or evicted while in use" {
+    const outside = &cacheobj.outside;
+    const before = outside.bytes.load(.monotonic);
+    var c: MemCache = .init(std.testing.allocator, std.testing.io, try testCost(1, 1000));
+    const a = try testObj(1000);
+    const size = cast(i64, a.size);
+    try std.testing.expectEqual(before + size, outside.bytes.load(.monotonic));
+    try c.add("a", a);
+    try std.testing.expectEqual(before, outside.bytes.load(.monotonic));
+    // Evicted, though `a` is still being sent.
+    const b = try testObj(1000);
+    try c.add("b", b);
+    b.release();
+    try std.testing.expectEqual(before + size, outside.bytes.load(.monotonic));
+    a.release();
+    try std.testing.expectEqual(before, outside.bytes.load(.monotonic));
+    c.clear();
+    try std.testing.expectEqual(before, outside.bytes.load(.monotonic));
+    c.deinit();
+
+    var o: cacheobj.Outside = .{};
+    try std.testing.expect(o.take(60, 100));
+    try std.testing.expect(!o.take(41, 100));
+    try std.testing.expect(o.take(40, 100));
+    try std.testing.expect(o.take(1000, 0));
+    try std.testing.expectEqual(1100, o.held());
 }

@@ -18,7 +18,8 @@ const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
 const compress = @import("plugins/compress/compress.zig");
 const parent = @import("parent.zig");
-const CacheObj = @import("cacheobj.zig").CacheObj;
+const cacheobj = @import("cacheobj.zig");
+const CacheObj = cacheobj.CacheObj;
 const MemCache = @import("memcache.zig").MemCache;
 const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
@@ -373,6 +374,9 @@ pub const Handler = struct {
     /// The request bodies in memory now, small ones apart, and those there
     /// was no room for (`config.Config.request_body_memory_bytes`).
     bodies: struct { bytes: std.atomic.Value(u64) = .init(0), refused: std.atomic.Value(u64) = .init(0) } = .{},
+    /// Responses passed on as they came, for want of room to hold them
+    /// (`config.Config.response_body_memory_bytes`).
+    passed_on: std.atomic.Value(u64) = .init(0),
     counters: *stats.Counters,
     /// Request ids, for the access log and `X-Request-Id`.
     ids: access_log.Ids = .{ .prefix = 0 },
@@ -1147,7 +1151,7 @@ const Request = struct {
                     // §4.2.4: a failing parent's large answer gives way
                     // to the stale response, where that is allowed.
                     if (reuse == .must_revalidate_can_stale and rl.got.status >= 500) {
-                        rl.got.finish(h.io);
+                        rl.drop(h);
                         r.result = if (from_disk) .disk_stale else .mem_stale;
                         return r.sendStale(obj);
                     }
@@ -1409,8 +1413,8 @@ const Request = struct {
             switch (r.fetch(j.rule, j.cache, j.key, j.obj)) {
                 .obj => |o| o.release(),
                 .relay => |rl| {
-                    var got = rl.got;
-                    got.finish(r.h.io);
+                    var left = rl;
+                    left.drop(r.h);
                 },
                 .sent => {},
             }
@@ -1440,7 +1444,78 @@ const Request = struct {
     const Relay = struct {
         got: Got,
         prefix: []const u8 = "",
+        /// What `prefix` is in.
+        held: Held = .{},
+
+        fn drop(rl: *Relay, h: *Handler) void {
+            rl.got.finish(h.io);
+            rl.prefix = "";
+            rl.held.free(h.gpa);
+        }
     };
+
+    /// A body read into memory, counted as it grows (`cacheobj.outside`).
+    const Held = struct {
+        list: std.ArrayList(u8) = .empty,
+
+        /// Makes room for `more` bytes, up to `most` in all. False: there
+        /// is none for them (`response_body_memory_bytes`).
+        fn room(b: *Held, h: *Handler, limit: u64, more: usize, most: usize) error{OutOfMemory}!bool {
+            const need = b.list.items.len + more;
+            const has = b.list.capacity;
+            if (need <= has) return true;
+            const grown = @max(need, @min(most, @max(held_min_bytes, 2 * has)));
+            if (!cacheobj.outside.take(grown - has, if (grown <= held_min_bytes) 0 else limit)) return false;
+            errdefer cacheobj.outside.sub(grown - has);
+            try b.list.ensureTotalCapacityPrecise(h.gpa, grown);
+            return true;
+        }
+
+        fn free(b: *Held, gpa: std.mem.Allocator) void {
+            cacheobj.outside.sub(b.list.capacity);
+            b.list.deinit(gpa);
+            b.list = .empty;
+        }
+    };
+
+    /// Bodies up to this size are held whatever others take: passing one on
+    /// takes a buffer as large.
+    const held_min_bytes = 64 * 1024;
+
+    /// Reads `got`'s body, up to `cap` bytes and as long as there is room.
+    /// False: it goes on, and the rest is still to read.
+    fn readHeld(r: *Request, got: *Got, length: ?u64, cap: usize, limit: u64, b: *Held) !bool {
+        if (length) |n| if (n <= cap) if (!try b.room(r.h, limit, cast(usize, n), cast(usize, n))) return false;
+        while (true) {
+            // Past the limit only if there is more.
+            if (cap <= b.list.items.len) return got.ended();
+            if (b.list.items.len == b.list.capacity) {
+                if (got.ended()) return true;
+                if (!try b.room(r.h, limit, 1, cap)) return false;
+            }
+            const spare = b.list.unusedCapacitySlice();
+            const n = try got.read(spare[0..@min(spare.len, cap - b.list.items.len)]);
+            if (n == 0) return true;
+            b.list.items.len += n;
+        }
+    }
+
+    /// What bodies outside the caches may take when one more is to be held
+    /// (0: no limit). Half for one that may not be stored: those alone,
+    /// which any number of stalled clients may hold, never keep what may
+    /// be from the cache.
+    fn heldLimit(r: *const Request, storable: bool) u64 {
+        const all = r.g.response_body_memory_bytes;
+        return if (storable or all == 0) all else @max(1, all / 2);
+    }
+
+    /// No room to hold it: collapsed requests go to fetch their own, and
+    /// this client gets it as it comes.
+    fn passOnAsItComes(r: *Request, got: *Got, lease: ?*thread.Getter.Lease) Settled {
+        _ = r.h.passed_on.fetchAdd(1, .monotonic);
+        if (lease) |l| l.release();
+        return .{ .relay = .{ .got = got.* } };
+    }
 
     const Fetch = struct {
         r: *Request,
@@ -1832,17 +1907,28 @@ const Request = struct {
             if ((rfc.neverStored(got.status, fields, cc) or (got.status < 400 and r.cookieForbids(fields))) and !test_always_collapse) r.h.getter.unshared.note(io, key);
         }
         const cap: u64 = @min(r.g.max_object_bytes, cache.mem.maxObject());
-        if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap));
+        const limit = r.heldLimit(storable);
+        if (got.transform != null) return r.settleTransformed(cache, key, got, revalidating, replaces, lease, @intCast(cap), limit);
         // A sliced rule's response longer than one block, whatever its
         // size: kept as blocks on disk (docs/slicing.md), shared through a
         // window as it arrives.
-        if (body.content_length) |n| if (try r.sliceable(cache, got, fields, storable, n, lease)) |block_bytes|
-            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(r.g.share_window_bytes), block_bytes) };
+        const window = r.g.share_window_bytes;
+        if (body.content_length) |n| if (try r.sliceable(cache, got, fields, storable, n, lease)) |block_bytes| {
+            // Taken until the object is there, and counts itself.
+            const need = @min(n, window);
+            if (!cacheobj.outside.take(need, limit)) return r.passOnAsItComes(got, lease);
+            defer cacheobj.outside.sub(need);
+            return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(window), block_bytes) };
+        };
         if (body.content_length) |n| if (n > cap) {
             // Too large to keep, but shared with requests collapsed onto
             // this one, and those that come while it arrives.
-            if (try r.shareable(got, fields, storable, lease))
-                return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(r.g.share_window_bytes), null) };
+            if (try r.shareable(got, fields, storable, lease)) {
+                const need = @min(n, window);
+                if (!cacheobj.outside.take(need, limit)) return r.passOnAsItComes(got, lease);
+                defer cacheobj.outside.sub(need);
+                return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, @intCast(window), null) };
+            }
             if (lease) |l| l.release();
             return .{ .relay = .{ .got = got.* } };
         };
@@ -1850,6 +1936,8 @@ const Request = struct {
         // (and to collapsed requests) as it arrives, while it is read and
         // then stored.
         if (storable and got.status == 200) if (body.content_length) |n| if (n > fill_min_bytes) {
+            if (!cacheobj.outside.take(n, limit)) return r.passOnAsItComes(got, lease);
+            defer cacheobj.outside.sub(n);
             return .{ .obj = try r.startFill(cache, key, got, @intCast(n), replaces, lease, null, null) };
         };
         // Read the body as it comes, with no client deadline; all of it
@@ -1858,11 +1946,13 @@ const Request = struct {
         r.deadline.disarm();
         defer r.armWrite();
         if (got.whole_body_ms != 0) body.read_until_ms = watchdog.nowMs(io) + got.whole_body_ms;
-        const read = parent.Body.readAll(got, body.content_length, r.arena, @intCast(cap));
+        var held: Held = .{};
+        defer held.free(r.h.gpa);
+        const read = r.readHeld(got, body.content_length, @intCast(cap), limit, &held);
         // Not after: the body may be passed on, or freed. (Another's, if
         // it was resumed.)
         got.stream.?.read_until_ms = null;
-        const part = read catch |err| switch (err) {
+        const whole = read catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 got.bodyFailed(err);
@@ -1873,11 +1963,15 @@ const Request = struct {
                 return .{ .obj = try r.store(cache, key, failed, revalidating, replaces) };
             },
         };
-        if (!part.full) {
+        if (!whole) {
+            if (held.list.items.len < cap) _ = r.h.passed_on.fetchAdd(1, .monotonic);
             if (lease) |l| l.release();
-            return .{ .relay = .{ .got = got.*, .prefix = part.data } };
+            // The relay's now, to free.
+            defer held = .{};
+            return .{ .relay = .{ .got = got.*, .prefix = held.list.items, .held = held } };
         }
-        got.body = part.data;
+        got.body = held.list.items;
+        defer got.body = "";
         got.finish(io);
         return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
     }
@@ -1902,10 +1996,11 @@ const Request = struct {
     /// Its length is known only at its end, so it is never shared through
     /// a fill while it is made: collapsed requests wait for it, or, past
     /// the cap, are let go to fetch their own.
-    fn settleTransformed(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, revalidating: bool, replaces: Replaces, lease: ?*thread.Getter.Lease, cap: usize) !Settled {
+    fn settleTransformed(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, revalidating: bool, replaces: Replaces, lease: ?*thread.Getter.Lease, cap: usize, limit: u64) !Settled {
         const io = r.h.io;
         const body = got.stream.?;
-        var x: Transforming = .{ .r = r, .got = got, .cap = cap, .lease = lease };
+        var x: Transforming = .{ .r = r, .got = got, .cap = cap, .limit = limit, .lease = lease };
+        defer x.out.free(r.h.gpa);
         const raw: plugin.abi.BodyIo = .{
             .handle = &x,
             .read = Transforming.read,
@@ -1947,7 +2042,8 @@ const Request = struct {
             };
             return .{ .obj = try r.store(cache, key, failed, revalidating, replaces) };
         }
-        got.body = x.out.items;
+        got.body = x.out.list.items;
+        defer got.body = "";
         return .{ .obj = try r.store(cache, key, got.*, revalidating, replaces) };
     }
 
@@ -1956,10 +2052,13 @@ const Request = struct {
         r: *Request,
         got: *Got,
         cap: usize,
+        /// `heldLimit`.
+        limit: u64,
         lease: ?*thread.Getter.Lease,
         /// The body so far, while it is within `cap`.
-        out: std.ArrayList(u8) = .empty,
-        /// Past `cap`: the client's response, being sent.
+        out: Held = .{},
+        /// Past `cap`, or what there is room for: the client's response,
+        /// being sent.
         bw: ?Body = null,
         /// The client had its answer without the body (a 304 to its
         /// conditional, a rules failure, ...).
@@ -1993,13 +2092,16 @@ const Request = struct {
             if (x.failure != null or x.answered) return .failed;
             const data = bytes.slice();
             if (x.bw == null) {
-                if (x.out.items.len + data.len <= x.cap) {
-                    x.out.appendSlice(x.r.arena, data) catch |err| {
-                        x.failure = err;
-                        return .failed;
-                    };
+                const h = x.r.h;
+                const fits = x.out.list.items.len + data.len <= x.cap;
+                if (fits and (x.out.room(h, x.limit, data.len, x.cap) catch |err| {
+                    x.failure = err;
+                    return .failed;
+                })) {
+                    x.out.list.appendSliceAssumeCapacity(data);
                     return .ok;
                 }
+                if (fits) _ = h.passed_on.fetchAdd(1, .monotonic);
                 x.startSending() catch |err| {
                     // Partway into the answer, perhaps: nothing more may
                     // be sent on the connection.
@@ -2011,7 +2113,8 @@ const Request = struct {
                     x.answered = true;
                     return .failed;
                 }
-                x.send(x.out.items) catch return .failed;
+                x.send(x.out.list.items) catch return .failed;
+                x.out.free(h.gpa);
             }
             x.send(data) catch return .failed;
             return .ok;
@@ -2337,7 +2440,7 @@ const Request = struct {
     fn sendRelay(r: *Request, rule: *const remap.Rule, rl_in: Relay, as_sent: bool) anyerror!void {
         var rl = rl_in;
         const io = r.h.io;
-        defer rl.got.finish(io);
+        defer rl.drop(r.h);
         const got = &rl.got;
         // Ranges of a representation too large to store, whose length is
         // known: ask the parent for them rather than pass all of it.
@@ -2362,6 +2465,8 @@ const Request = struct {
             try bw.writer().writeAll(rest[0..n]);
             rest = rest[n..];
         }
+        rl.prefix = "";
+        rl.held.free(r.h.gpa);
         while (true) {
             r.armWrite();
             const dest = try bw.writer().writableSliceGreedy(1);
@@ -4140,6 +4245,9 @@ const Stats = struct {
     waiting: u32,
     /// Request bodies in memory now, and those refused for want of it.
     request_bodies: struct { bytes: u64, refused: u64 },
+    /// Response bodies in memory now outside the caches, and those passed
+    /// on as they came for want of room.
+    response_bodies: struct { bytes: u64, passed_on: u64 },
     /// Common Access Tokens good for one request.
     cat_replay: cat.replay.Table.Stats,
     /// Revalidation rules.
@@ -4190,6 +4298,7 @@ const Stats = struct {
             .access_log = rep.access_log,
             .waiting = h.getter.waitingNow(),
             .request_bodies = .{ .bytes = h.bodies.bytes.load(.monotonic), .refused = h.bodies.refused.load(.monotonic) },
+            .response_bodies = .{ .bytes = cacheobj.outside.held(), .passed_on = h.passed_on.load(.monotonic) },
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),
             .shield = if (g.shield) |*s| try s.report(arena) else null,

@@ -143,6 +143,14 @@ pub const Config = struct {
     /// than 64 MiB (413). 0: no limit for all together.
     request_body_memory_bytes: u64 = 256 * mib,
 
+    /// The memory response bodies may take outside the memory caches, all
+    /// together: those on their way to clients that are not cached, not
+    /// cached yet, or not any more (those up to 64 KiB are not limited).
+    /// One there is no room for is passed on as it arrives, and not stored
+    /// (docs/caching.md). Those that may not be stored get half of it. 0:
+    /// no limit; null: `responseBodyMemory`.
+    response_body_memory_bytes: ?u64 = null,
+
     /// The memory in front of each named disk cache.
     file_mem_bytes: u64 = 100 * mib,
 
@@ -177,6 +185,12 @@ pub const Config = struct {
     /// On SIGTERM or SIGINT, how long requests in progress may take to
     /// finish before burrow exits anyway (0: no limit).
     shutdown_timeout_ms: u32 = 60_000,
+
+    /// `response_body_memory_bytes`, or its default: a quarter of the
+    /// memory cache's size, and at least 1 GiB.
+    pub fn responseBodyMemory(cfg: *const Config) u64 {
+        return cfg.response_body_memory_bytes orelse @max(gib, cfg.cache_size_bytes / 4);
+    }
 };
 
 /// The disk tiers `cfg` asks for: `disks`, or `disk` alone; an error
@@ -501,6 +515,7 @@ test "a JSON config loads, with defaults, as ZON does" {
     const zon = try parse(Config, a.allocator(),
         \\.{ .request_cache_control = false, .port = 8080, .cache_size_bytes = 50000,
         \\   .cat_replay_tokens = 500, .ktls = true, .request_body_memory_bytes = 1048576,
+        \\   .response_body_memory_bytes = 2097152,
         \\   .parent_down_failures = 3, .parent_down_ms = 5000,
         \\   .parent_response_header_bytes = 32768,
         \\   .ram_small_object_bytes = 98304, .ram_small_share_pct = 25,
@@ -510,6 +525,7 @@ test "a JSON config loads, with defaults, as ZON does" {
     const json = try parseAs(Config, .json, a.allocator(),
         \\{ "request_cache_control": false, "port": 8080, "cache_size_bytes": 50000,
         \\  "cat_replay_tokens": 500, "ktls": true, "request_body_memory_bytes": 1048576,
+        \\  "response_body_memory_bytes": 2097152,
         \\  "parent_down_failures": 3, "parent_down_ms": 5000,
         \\  "parent_response_header_bytes": 32768,
         \\  "ram_small_object_bytes": 98304, "ram_small_share_pct": 25,
@@ -523,6 +539,11 @@ test "a JSON config loads, with defaults, as ZON does" {
     try std.testing.expectEqual(cast(u32, 5000), json.parent_down_ms);
     try std.testing.expectEqual(cast(u32, 32768), json.parent_response_header_bytes);
     try std.testing.expectEqual(cast(u64, 1048576), json.request_body_memory_bytes);
+    try std.testing.expectEqual(2097152, json.responseBodyMemory());
+    // Left out: a quarter of the memory cache's, and at least 1 GiB.
+    try std.testing.expectEqual(gib, (Config{ .cache_size_bytes = 2 * gib, .remap_rules_file = "" }).responseBodyMemory());
+    try std.testing.expectEqual(16 * gib, (Config{ .cache_size_bytes = 64 * gib, .remap_rules_file = "" }).responseBodyMemory());
+    try std.testing.expectEqual(0, (Config{ .response_body_memory_bytes = 0, .remap_rules_file = "" }).responseBodyMemory());
     try std.testing.expectEqual(cast(u64, 98304), json.ram_small_object_bytes);
     try std.testing.expectEqual(cast(u8, 25), json.ram_small_share_pct);
     try std.testing.expectEqual(cast(u32, 30000), json.parent_request_timeout_ms);

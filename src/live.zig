@@ -77,6 +77,7 @@ pub const Live = struct {
     client_timeouts: watchdog.Timeouts,
     max_object_bytes: u64,
     request_body_memory_bytes: u64,
+    response_body_memory_bytes: u64,
     share_window_bytes: u64,
     /// The certificates for HTTPS: set when burrow.zon has `cert_file`
     /// and `key_file`. Read again on every reload.
@@ -330,6 +331,7 @@ pub const Live = struct {
             .stats_path = cfg.stats_path,
             .max_object_bytes = cfg.max_object_bytes,
             .request_body_memory_bytes = cfg.request_body_memory_bytes,
+            .response_body_memory_bytes = cfg.responseBodyMemory(),
             .share_window_bytes = cfg.share_window_bytes,
             .certs = certs,
             .access_log = log_sink,
@@ -567,6 +569,7 @@ const reloadable = [_][]const u8{
     "shutdown_timeout_ms",
     "max_object_bytes",
     "request_body_memory_bytes",
+    "response_body_memory_bytes",
     "share_window_bytes",
     "cert_file",
     "key_file",

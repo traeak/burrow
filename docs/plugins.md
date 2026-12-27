@@ -248,7 +248,8 @@ What burrow then does with the changed body:
 - **Up to `max_object_bytes`**, it is kept whole, then stored and served
   as a parent's response is, with its new length; ranges are of it.
   Requests collapsed onto the fetch wait for it, and get it too.
-- **Past `max_object_bytes`**, it goes to this client as it is made,
+- **Past `max_object_bytes`**, or `response_body_memory_bytes` for all
+  together ([caching.md](caching.md#memory-for-responses-being-sent)), it goes to this client as it is made,
   chunked, and is not stored; collapsed requests fetch their own.
 - **Revalidating** a stored changed body sends its weak ETag; the
   parent's 304 to it freshens the stored response, which stays as
