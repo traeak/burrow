@@ -662,8 +662,8 @@ and the end-to-end checks run with `BURROW_IO=uring` and
      hit being sent when the writer reaches its first fragment is cut
      there (every fragment's read checks that one, and such hits are not
      written again); and each large hit being sent holds one fragment's
-     buffer (1 MiB), a small range included. On the target hardware,
-     10 000 large downloads at once take 10 GB: under 2% of the RAM.
+     buffer (1 MiB), a small range included, while there is room under
+     `response_body_memory_bytes`, and 64 KiB past it (docs/caching.md).
      Tests, in `disk_tier.zig`, each with its control: a stream read
      back after a restart is a hit read a fragment at a time, byte for
      byte (control: streams off, none begins), not promoted to memory,

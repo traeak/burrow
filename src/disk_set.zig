@@ -879,6 +879,11 @@ pub const DiskSet = struct {
         return set.of(key).find(key);
     }
 
+    /// `DiskTier.findWithin`.
+    pub fn findWithin(set: *DiskSet, key: []const u8, limit: u64) error{OutOfMemory}!?Hit {
+        return set.of(key).findWithin(key, limit);
+    }
+
     /// `DiskTier.renew`, for `obj` served from memory: in the store it was
     /// read from or written to, which is the key's.
     pub fn renew(set: *DiskSet, key: []const u8, obj: *CacheObj) void {

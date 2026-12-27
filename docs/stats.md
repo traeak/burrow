@@ -36,7 +36,7 @@ one:
   "access_log": { "sent": 0, "dropped": 0, "connects": 0 },
   "waiting": 0,
   "request_bodies": { "bytes": 0, "refused": 0 },
-  "response_bodies": { "bytes": 0, "passed_on": 0 },
+  "response_bodies": { "bytes": 0, "passed_on": 0, "in_pieces": 0 },
   "cat_replay": { "used": 0, "refused": 0, "forgotten": 0 },
   "shield": {
     "matched": 12, "refused": 40, "blocked": 1, "block_failed": 0,
@@ -120,7 +120,8 @@ requests are not counted.
 - **`waiting`**: requests waiting, now, for another's fetch of the same
   URL.
 - **`response_bodies`**: the memory response bodies take now outside the
-  caches, and the responses passed on as they came because there was no room
+  caches, and, because there was no room, the responses passed on as they
+  came and the hits sent from disk in pieces
   ([caching.md](caching.md#memory-for-responses-being-sent)).
 - **`request_bodies`**: the memory request bodies take now, and those that
   got 503 for want of it ([Request bodies](connections.md#request-bodies)).

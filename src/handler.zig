@@ -25,6 +25,7 @@ const DiskTier = @import("disk_tier.zig").DiskTier;
 const DiskSet = @import("disk_set.zig").DiskSet;
 const DiskSlot = @import("disk_slot.zig").DiskSlot;
 const OnDisk = @import("disk_tier.zig").OnDisk;
+const BodyReader = @import("disk/disk.zig").store.BodyReader;
 const Sliced = @import("disk_tier.zig").Sliced;
 const handover = @import("handover.zig");
 
@@ -41,6 +42,9 @@ pub var test_always_collapse: bool = false;
 /// Tests (tools/check-disk.sh): a negative control, a hit in fragments is
 /// answered without reading the first one it needs (`Request.readFirst`).
 pub var test_no_first_read: bool = false;
+/// Tests (a control of tools/check-disk.sh): a range sent in pieces does
+/// not have the whole part's CRC checked first.
+pub var test_range_unchecked: bool = false;
 /// Tests (the control of tools/check-slice.sh's objects kept whole): a
 /// sliced rule slices a response of one block or less too.
 pub var test_slice_small: bool = false;
@@ -245,7 +249,8 @@ pub const NamedCache = struct {
     fn peekAt(c: *const NamedCache, key: []const u8) !?*CacheObj {
         if (c.mem.peek(key)) |obj| return obj;
         const d = (c.disk orelse return null).get() orelse return null;
-        const hit = try d.find(key) orelse return null;
+        // Its body is not wanted: left in the store.
+        const hit = try d.findWithin(key, 1) orelse return null;
         return hit.obj;
     }
 
@@ -317,18 +322,20 @@ pub const NamedCache = struct {
     /// The object stored for a request for `key` with fields `req`: the
     /// key's own, or the variant its record has for `req` (which may
     /// still not match it: `rfc.varyMatches` decides). With a reference
-    /// the caller releases.
-    fn lookup(c: *const NamedCache, arena: std.mem.Allocator, key: []const u8, req: []const Field, from_disk: *bool) !?*CacheObj {
-        const obj = try c.lookupAt(key, from_disk) orelse return null;
+    /// the caller releases. `limit`: as `lookupAt`'s.
+    fn lookup(c: *const NamedCache, arena: std.mem.Allocator, key: []const u8, req: []const Field, limit: u64, from_disk: *bool) !?*CacheObj {
+        const obj = try c.lookupAt(key, limit, from_disk) orelse return null;
         if (!isRecord(obj)) return obj;
         defer obj.release();
         const at = try variantAt(arena, key, http.get(obj.resp_fields, variants_field).?, http.get(obj.resp_fields, "Vary") orelse "", req);
-        return c.lookupAt(at, from_disk);
+        return c.lookupAt(at, limit, from_disk);
     }
 
     /// `key`'s object from memory, or else from the disk tier (and then
     /// kept in memory if admitted). With a reference the caller releases.
-    fn lookupAt(c: *const NamedCache, key: []const u8, from_disk: *bool) !?*CacheObj {
+    /// On disk, and too large to hold within `limit` (`heldLimit`), its
+    /// body stays there (`DiskTier.findWithin`).
+    fn lookupAt(c: *const NamedCache, key: []const u8, limit: u64, from_disk: *bool) !?*CacheObj {
         from_disk.* = false;
         if (c.mem.get(key)) |obj| {
             // Its copy on disk may be about to be written over.
@@ -336,7 +343,7 @@ pub const NamedCache = struct {
             return obj;
         }
         const d = (c.disk orelse return null).get() orelse return null;
-        const hit = try d.find(key) orelse return null;
+        const hit = try d.findWithin(key, limit) orelse return null;
         from_disk.* = true;
         // Into memory only (the disk has it), unless the key changed
         // while it was read (or the tier did: memory was emptied).
@@ -377,6 +384,8 @@ pub const Handler = struct {
     /// Responses passed on as they came, for want of room to hold them
     /// (`config.Config.response_body_memory_bytes`).
     passed_on: std.atomic.Value(u64) = .init(0),
+    /// Hits sent from the disk tier in small pieces, for want of room.
+    in_pieces: std.atomic.Value(u64) = .init(0),
     counters: *stats.Counters,
     /// Request ids, for the access log and `X-Request-Id`.
     ids: access_log.Ids = .{ .prefix = 0 },
@@ -834,9 +843,33 @@ const Request = struct {
     sliced_run: ?SlicedRun = null,
 
     const DiskPiece = struct {
+        /// For a whole fragment, counted as held (`pieceRoom`).
         buf: []u8 = &.{},
         /// What `buf` holds, checked; null: nothing.
-        held: ?struct { tier: *const anyopaque, pos: u64, seq: u64, bytes: []const u8 } = null,
+        held: ?struct { at: Part, bytes: []const u8 } = null,
+        // Where there is no room for that, the part in small pieces:
+        small: []u8 = &.{},
+        /// The part begun before the head was sent: its first bytes, in
+        /// `small`, and the reader after them.
+        begun: ?struct { at: Part, reader: BodyReader, bytes: []const u8 } = null,
+        /// The part last read through and found whole (`checkPart`).
+        checked: ?Part = null,
+        /// This request is in `Handler.in_pieces`.
+        counted: bool = false,
+
+        /// Which part of which object: no two records have a position.
+        const Part = struct {
+            tier: *const anyopaque,
+            pos: u64,
+
+            fn of(od: *const OnDisk, i: usize) Part {
+                return .{ .tier = od.tier, .pos = od.partPos(i) };
+            }
+        };
+
+        fn begunAt(p: *const DiskPiece, at: Part) bool {
+            return if (p.begun) |b| std.meta.eql(b.at, at) else false;
+        }
     };
 
     /// Whether the connection stays open after the response being sent:
@@ -1100,7 +1133,7 @@ const Request = struct {
         // variant stored for this request's values of the fields Vary
         // names, if there is one.
         var from_disk = false;
-        if (try cache.lookup(r.arena, key, r.fields, &from_disk)) |obj| mem: {
+        if (try cache.lookup(r.arena, key, r.fields, r.heldLimit(false), &from_disk)) |obj| mem: {
             defer obj.release();
             if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) break :mem;
             // In fragments, and the first one needed cannot be read: a
@@ -3385,7 +3418,7 @@ const Request = struct {
         memory: []const u8,
         /// A body still arriving (`CacheObj.Fill`).
         filling: *CacheObj,
-        /// A body in the disk tier's store, in fragments (`OnDisk`).
+        /// A body in the disk tier's store (`OnDisk`).
         disk: *const OnDisk,
         /// A sliced object's, in its blocks (docs/slicing.md): the head's
         /// object.
@@ -3576,7 +3609,8 @@ const Request = struct {
             r.endRun();
             _ = scratch.reset(.retain_capacity);
             if (try set.block(scratch.allocator(), sl, i)) |od| {
-                if (try set.blockDue(scratch.allocator(), sl, i, &od)) if (set.beginRewrite(sl, i)) |w| {
+                // (Not while there is no room to read it whole.)
+                if (try set.blockDue(scratch.allocator(), sl, i, &od) and try r.pieceRoom(&od)) if (set.beginRewrite(sl, i)) |w| {
                     try r.rewriteBlock(bw, &od, sub, w);
                     continue;
                 };
@@ -3815,9 +3849,10 @@ const Request = struct {
             const at = first.start - i * bb;
             var end: u64 = 0;
             for (od.frags, 0..) |f, fi| {
+                const from = end;
                 end += f.len;
                 if (end <= at) continue;
-                _ = r.diskPiece(&od, fi) catch |err| switch (err) {
+                r.readyPart(&od, fi, at - from, @min(first.end - i * bb, end) - from) catch |err| switch (err) {
                     // Damaged (and dropped by the store): fetched below.
                     error.DiskReadFailed => {
                         r.freeDiskPiece();
@@ -3988,24 +4023,106 @@ const Request = struct {
     /// Bytes `range` of a body in the disk tier's store, in fragments
     /// (docs/index-size.md, step 7C): each fragment the range touches read
     /// whole and checked before any of it is sent, the first before the
-    /// head was (`readFirst`). A read that fails after that cuts the
+    /// head was (`readFirst`); in smaller pieces with no room for that
+    /// (`writeInPieces`). A read that fails after that cuts the
     /// response short and closes the connection (RFC 9112 §8); in h2 the
     /// stream is reset (RFC 9113 §8.1).
     fn writeFromDisk(r: *Request, bw: *Body, od: *const OnDisk, range: rfc.ByteRange) !void {
         if (range.end <= range.start) return;
         var start: u64 = 0;
-        for (od.frags, 0..) |f, i| {
-            const end = start + f.len;
+        for (0..od.parts()) |i| {
+            const end = start + od.partLen(i);
             const from = start;
             start = end;
             if (end <= range.start) continue;
             if (range.end <= from) break;
+            const lo = @max(from, range.start) - from;
+            const hi = @min(end, range.end) - from;
+            if (!try r.pieceRoom(od)) {
+                try r.writeInPieces(bw, od, i, lo, hi);
+                continue;
+            }
             const piece = r.diskPiece(od, i) catch return r.diskCut();
-            const lo: usize = @intCast(@max(from, range.start) - from);
-            const hi: usize = @intCast(@min(end, range.end) - from);
             r.armWrite();
-            try passOn(bw.writer(), piece[lo..hi]);
+            try passOn(bw.writer(), piece[cast(usize, lo)..cast(usize, hi)]);
         }
+    }
+
+    /// Bytes `lo` to `hi` of part `i` of `od`, for which there is no room:
+    /// a small piece at a time. Its CRC is the whole part's, so all of it
+    /// is sent as it is read, but for the last piece, which waits for the
+    /// CRC: damaged, the response never looks complete. Some of it is sent
+    /// once the part was read through and found whole (`checkPart`).
+    fn writeInPieces(r: *Request, bw: *Body, od: *const OnDisk, i: usize, lo: u64, hi: u64) !void {
+        const p = &r.disk_piece;
+        const at: DiskPiece.Part = .of(od, i);
+        const whole = lo == 0 and hi == od.partLen(i);
+        if (!whole) r.checkPart(od, i) catch |err| switch (err) {
+            error.DiskReadFailed => return r.diskCut(),
+            error.OutOfMemory => return err,
+        };
+        const buf = try r.smallPiece();
+        var reader = od.partReader(i, lo);
+        var bytes: []const u8 = "";
+        if (whole and p.begunAt(at)) {
+            const b = p.begun.?;
+            // The object it was begun for may be gone (`od` has the same
+            // fragment).
+            const frags = reader.frags;
+            reader = b.reader;
+            reader.frags = frags;
+            bytes = b.bytes;
+        }
+        p.begun = null;
+        var left = hi - lo;
+        while (0 < left) {
+            if (bytes.len == 0) bytes = od.readPart(&reader, buf[0..cast(usize, @min(left, buf.len))]) catch return r.diskCut();
+            r.armWrite();
+            try passOn(bw.writer(), bytes);
+            left -= bytes.len;
+            bytes = "";
+        }
+    }
+
+    /// Reads part `i` of `od` through, a small piece at a time, unless
+    /// that was done: fails if its CRC does not match.
+    fn checkPart(r: *Request, od: *const OnDisk, i: usize) error{ OutOfMemory, DiskReadFailed }!void {
+        const at: DiskPiece.Part = .of(od, i);
+        const p = &r.disk_piece;
+        if (p.checked) |c| if (std.meta.eql(c, at)) return;
+        if (test_range_unchecked) return;
+        const buf = try r.smallPiece();
+        p.begun = null;
+        var reader = od.partReader(i, 0);
+        while (0 < reader.remaining()) _ = try od.readPart(&reader, buf);
+        p.checked = at;
+    }
+
+    /// The buffer for small pieces, and the request counted as one that
+    /// needed it.
+    fn smallPiece(r: *Request) error{OutOfMemory}![]u8 {
+        const p = &r.disk_piece;
+        if (p.small.len == 0) {
+            p.small = try r.h.gpa.alloc(u8, held_min_bytes);
+            cacheobj.outside.add(p.small.len);
+        }
+        if (!p.counted) _ = r.h.in_pieces.fetchAdd(1, .monotonic);
+        p.counted = true;
+        return p.small;
+    }
+
+    /// Before the head is sent: bytes `lo` to `hi` of part `i` can be read.
+    fn readyPart(r: *Request, od: *const OnDisk, i: usize, lo: u64, hi: u64) error{ OutOfMemory, DiskReadFailed }!void {
+        if (try r.pieceRoom(od)) {
+            _ = try r.diskPiece(od, i);
+            return;
+        }
+        if (lo != 0 or hi != od.partLen(i)) return r.checkPart(od, i);
+        const buf = try r.smallPiece();
+        r.disk_piece.begun = null;
+        var reader = od.partReader(i, 0);
+        const bytes = try od.readPart(&reader, buf);
+        r.disk_piece.begun = .{ .at = .of(od, i), .reader = reader, .bytes = bytes };
     }
 
     /// Reads the first fragment the answer to this request needs of `obj`,
@@ -4016,16 +4133,17 @@ const Request = struct {
         if (test_no_first_read or !std.mem.eql(u8, r.method, "GET")) return true;
         const s = obj.stored();
         if (rfc.notModified(r.method, r.fields, s)) return true;
-        const at = switch (try rfc.rangePlan(r.arena, r.method, r.fields, s, od.len)) {
-            .full => 0,
+        const first: rfc.ByteRange = switch (try rfc.rangePlan(r.arena, r.method, r.fields, s, od.len)) {
+            .full => .{ .start = 0, .end = od.len },
             .unsatisfiable => return true,
-            .partial => |ranges| ranges[0].start,
+            .partial => |ranges| ranges[0],
         };
         var end: u64 = 0;
-        for (od.frags, 0..) |f, i| {
-            end += f.len;
-            if (end <= at) continue;
-            _ = r.diskPiece(od, i) catch |err| switch (err) {
+        for (0..od.parts()) |i| {
+            const from = end;
+            end += od.partLen(i);
+            if (end <= first.start) continue;
+            r.readyPart(od, i, first.start - from, @min(first.end, end) - from) catch |err| switch (err) {
                 error.DiskReadFailed => {
                     r.freeDiskPiece();
                     return false;
@@ -4037,27 +4155,43 @@ const Request = struct {
         return true;
     }
 
-    /// Fragment `i` of `od`, read whole and checked: the one held, if it
-    /// is that one (by its position and seq, which no other has: a 304's
-    /// object has the fragments of the one it freshened).
-    fn diskPiece(r: *Request, od: *const OnDisk, i: usize) error{ OutOfMemory, DiskReadFailed }![]const u8 {
+    /// Whether there is room for `od`'s fragments, one at a time: the
+    /// buffer for them, counted as held until the request ends. Never for
+    /// a record's body, for which there was none (`DiskTier.findWithin`).
+    fn pieceRoom(r: *Request, od: *const OnDisk) error{OutOfMemory}!bool {
+        if (od.record != null) return false;
         const p = &r.disk_piece;
-        const f = od.frags[i];
-        if (p.held) |h| if (h.tier == @as(*const anyopaque, od.tier) and h.pos == f.pos and h.seq == f.seq) return h.bytes;
-        p.held = null;
         const need = od.longestFragment();
-        if (p.buf.len < need) {
-            r.freeDiskPiece();
-            p.buf = try r.h.gpa.alloc(u8, need);
-        }
+        if (need <= p.buf.len) return true;
+        if (!cacheobj.outside.take(need, if (need <= held_min_bytes) 0 else r.heldLimit(false))) return false;
+        errdefer cacheobj.outside.sub(need);
+        const buf = try r.h.gpa.alloc(u8, need);
+        cacheobj.outside.sub(p.buf.len);
+        r.h.gpa.free(p.buf);
+        p.buf = buf;
+        p.held = null;
+        return true;
+    }
+
+    /// Fragment `i` of `od`, for which there is room (`pieceRoom`), read
+    /// whole and checked: the one held, if it is that one (a 304's object
+    /// has the fragments of the one it freshened).
+    fn diskPiece(r: *Request, od: *const OnDisk, i: usize) error{DiskReadFailed}![]const u8 {
+        const p = &r.disk_piece;
+        const at: DiskPiece.Part = .of(od, i);
+        if (p.held) |h| if (std.meta.eql(h.at, at)) return h.bytes;
+        p.held = null;
         const bytes = try od.readFragment(i, p.buf);
-        p.held = .{ .tier = od.tier, .pos = f.pos, .seq = f.seq, .bytes = bytes };
+        p.held = .{ .at = at, .bytes = bytes };
         return bytes;
     }
 
     fn freeDiskPiece(r: *Request) void {
-        r.h.gpa.free(r.disk_piece.buf);
-        r.disk_piece = .{};
+        const p = &r.disk_piece;
+        cacheobj.outside.sub(p.buf.len + p.small.len);
+        r.h.gpa.free(p.buf);
+        r.h.gpa.free(p.small);
+        p.* = .{ .counted = p.counted };
     }
 
     /// Bytes `range` of a shared body (`CacheObj.Fill.windowed`): from
@@ -4247,7 +4381,7 @@ const Stats = struct {
     request_bodies: struct { bytes: u64, refused: u64 },
     /// Response bodies in memory now outside the caches, and those passed
     /// on as they came for want of room.
-    response_bodies: struct { bytes: u64, passed_on: u64 },
+    response_bodies: struct { bytes: u64, passed_on: u64, in_pieces: u64 },
     /// Common Access Tokens good for one request.
     cat_replay: cat.replay.Table.Stats,
     /// Revalidation rules.
@@ -4298,7 +4432,7 @@ const Stats = struct {
             .access_log = rep.access_log,
             .waiting = h.getter.waitingNow(),
             .request_bodies = .{ .bytes = h.bodies.bytes.load(.monotonic), .refused = h.bodies.refused.load(.monotonic) },
-            .response_bodies = .{ .bytes = cacheobj.outside.held(), .passed_on = h.passed_on.load(.monotonic) },
+            .response_bodies = .{ .bytes = cacheobj.outside.held(), .passed_on = h.passed_on.load(.monotonic), .in_pieces = h.in_pieces.load(.monotonic) },
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),
             .shield = if (g.shield) |*s| try s.report(arena) else null,

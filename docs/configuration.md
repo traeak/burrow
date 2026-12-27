@@ -133,7 +133,8 @@ file named by two tiers. See
 
 Lookups go to memory, then this tier, then the parents; a hit here is
 read whole and checked before it is sent, and kept in memory if
-admission allows; one stored in fragments (`max_streamed_bytes`) is
+admission allows (sent in pieces if there is [no room for
+it](caching.md#memory-for-responses-being-sent)); one stored in fragments (`max_streamed_bytes`) is
 sent a fragment (1 MiB) at a time, each read whole and checked first,
 and a fragment that fails its check cuts the response short (the
 connection closed, or the h2 stream reset), unless it is the first one

@@ -244,11 +244,17 @@ takes up a change).
 - **Responses that may not be stored** get half of it, so that clients
   stalled on those never keep burrow from storing others.
 - **The first 64 KiB** of each are held whatever the limit.
-- **Not limited:** objects read from disk into memory, which are counted,
-  so clients stalled on many of them take more than this and leave no room
-  for others; and answers to methods other than GET and HEAD, not counted.
-- **The stats** have the bytes held now and the responses passed on for
-  want of room (`response_bodies`). If the second grows in normal traffic,
+- **Objects on disk** are read into memory while at most half of it is
+  taken. Past that a hit is sent from the store in pieces of 64 KiB, and not
+  kept in memory. Its checksum is known at its end, so the last piece is sent
+  only once it matches: a damaged object is cut short, never ended as if
+  complete. For a range, all it is part of is read and checked first. An
+  object written over while a slow client is still reading it is cut short
+  too.
+- **Not limited or counted:** answers to methods other than GET and HEAD.
+- **The stats** have the bytes held now, the responses passed on for want
+  of room, and the hits sent from disk in pieces (`response_bodies`). If the
+  last two grow in normal traffic,
   raise the limit. A burst of misses counts whole from its start: 1,000 at
   once of 1 MiB are 1 GiB.
 
@@ -283,7 +289,7 @@ cache must have a disk tier, or burrow refuses the rules.
   rule that does not slice.
 - **Hits:** a request finds the head and is answered from the blocks,
   ranges included, a 1 MiB fragment at a time, each checked before it is
-  sent. Missing blocks (their store left out, written over, not written
+  sent (in smaller pieces with [no room](#memory-for-responses-being-sent)). Missing blocks (their store left out, written over, not written
   yet) are fetched from the parent, up to four at a time, with Range and
   If-Range, and stored as they pass. If the parent has another
   representation now, the head is dropped: the request is a miss, or, if

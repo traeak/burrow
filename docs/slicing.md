@@ -102,7 +102,8 @@ block   a manifest (step 7A) under the block's key, its body written as
   place: no cache key, and no other block's key, is equal to it.
 - **A block in fragments** keeps reads as they are for streamed objects:
   each 1 MiB fragment is read whole and its CRC checked before any of it
-  is sent, so a request holds a 1 MiB buffer, not 4 MiB. A block's
+  is sent, so a request holds a 1 MiB buffer, not 4 MiB (64 KiB with no
+  room for that: docs/caching.md). A block's
   index entry is its manifest's: one entry a block. The writer path is
   7B's `Stream`, one a block.
 - **Index:** a head under the key's hash, as an object (a key has a head

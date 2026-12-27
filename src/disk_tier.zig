@@ -34,10 +34,15 @@ const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
 const Field = http.Field;
-const CacheObj = @import("cacheobj.zig").CacheObj;
+const cacheobj = @import("cacheobj.zig");
+const CacheObj = cacheobj.CacheObj;
 const disk = @import("disk/disk.zig");
 const Store = disk.Store;
 const KeyHash = disk.store.KeyHash;
+
+/// Bodies up to this size are read whole whatever is held already: sending
+/// one in pieces takes a buffer as large.
+pub const pieces_min_bytes = 64 * 1024;
 
 pub const Options = struct {
     /// The Io a set's stores are opened on, each on a thread of its own
@@ -238,7 +243,11 @@ pub const Stored = struct {
 
 /// A hit on an object in fragments (docs/index-size.md, step 7C): not read
 /// into memory, but sent from the store a fragment at a time, each read
-/// whole and checked before any of it is sent (`readFragment`). Held by
+/// whole and checked before any of it is sent (`readFragment`). Or on one
+/// in a single record that there was no room to hold (`findWithin`). Where
+/// there is no room for a part (a fragment, or the record's body) it is
+/// read in small pieces (`partReader`), the last sent once the CRC, which
+/// is the whole part's, has matched. Held by
 /// its object (`CacheObj.on_disk`, in the object's arena): the tier it
 /// names is used only while a request serves it or a 304 freshens it,
 /// before the tier stops.
@@ -249,7 +258,44 @@ pub const OnDisk = struct {
     body_pos: u64,
     hash: KeyHash,
     len: u64,
+    /// Empty: in one record.
     frags: []const disk.store.Frag,
+    record: ?Record = null,
+
+    /// Where a record's body starts in the store, and its CRC.
+    pub const Record = struct { off: u64, crc: u32 };
+
+    pub fn parts(od: *const OnDisk) usize {
+        return if (od.record != null) 1 else od.frags.len;
+    }
+
+    pub fn partLen(od: *const OnDisk, i: usize) u64 {
+        return if (od.record != null) od.len else od.frags[i].len;
+    }
+
+    /// The position of the record part `i` is in: no other part has it.
+    pub fn partPos(od: *const OnDisk, i: usize) u64 {
+        return if (od.record != null) od.body_pos else od.frags[i].pos;
+    }
+
+    /// Reads part `i` from `start` on; from 0, its last read fails if its
+    /// CRC does not match. `od` stays while the reader is used.
+    pub fn partReader(od: *const OnDisk, i: usize, start: u64) disk.store.BodyReader {
+        const s = &od.tier.store;
+        if (od.record) |rec| return .{ .store = s, .pos = od.pos, .body_pos = od.body_pos, .hash = od.hash, .at = rec.off + start, .end = rec.off + od.len, .want_crc = rec.crc, .unchecked = start != 0 };
+        var r = s.fragmentReader(od.pos, od.body_pos, od.hash, &od.frags[i]);
+        r.at = start;
+        r.in = start;
+        r.unchecked = start != 0;
+        return r;
+    }
+
+    /// The next bytes of a part, into `buf`: at least one.
+    pub fn readPart(od: *const OnDisk, r: *disk.store.BodyReader, buf: []u8) error{DiskReadFailed}![]const u8 {
+        const n = r.read(buf) catch |err| return od.tier.fragmentFailed(err);
+        if (n == 0) return od.tier.fragmentFailed(error.Truncated);
+        return buf[0..n];
+    }
 
     pub fn dupe(od: *const OnDisk, a: std.mem.Allocator) error{OutOfMemory}!*const OnDisk {
         const out = try a.create(OnDisk);
@@ -812,6 +858,13 @@ pub const DiskTier = struct {
         // and replay would file it, and refuse the update over another
         // body (the object is written whole instead).
         const base = if (freshened and (!was.job or t.opts.update_over_canceled)) was.entry else null;
+        // Its body is only in the store (`OnDisk.record`): no update, no
+        // object.
+        const in_record = if (obj.on_disk) |od| od.record != null else false;
+        if (in_record and base == null) {
+            if (was.any()) _ = t.queueTombstone(hash, key);
+            return;
+        }
         const job = t.gpa.create(Job) catch return t.dropOnOom(hash, key, was);
         job.* = .{
             .key = t.gpa.dupe(u8, key) catch {
@@ -821,7 +874,7 @@ pub const DiskTier = struct {
             .hash = hash,
             // By what the object is, whoever queues it: a head's record
             // is never an object's (`Kind`).
-            .kind = if (obj.sliced != null and !t.opts.heads_queued_as_objects) .head else if (obj.on_disk != null) .remanifest else if (base != null) .update else .object,
+            .kind = if (obj.sliced != null and !t.opts.heads_queued_as_objects) .head else if (obj.on_disk != null and !in_record) .remanifest else if (base != null) .update else .object,
             .obj = obj.retain(),
             .base = base,
             .bytes = bytes,
@@ -1072,6 +1125,13 @@ pub const DiskTier = struct {
     /// and checked (its body's CRC included) before it is returned. A
     /// store that cannot be read is a miss (counted), not an error.
     pub fn find(t: *DiskTier, key: []const u8) error{OutOfMemory}!?Hit {
+        return t.findWithin(key, 0);
+    }
+
+    /// As `find`, but a body over `pieces_min_bytes` that would take what
+    /// is held outside the caches past `limit` (0: none) is left in the
+    /// store, to be sent in pieces (`OnDisk.record`).
+    pub fn findWithin(t: *DiskTier, key: []const u8, limit: u64) error{OutOfMemory}!?Hit {
         const hash = disk.store.keyHash(key);
         {
             t.mutex.lockUncancelable(t.io);
@@ -1081,7 +1141,7 @@ pub const DiskTier = struct {
                 return .{ .obj = job.obj.?.retain(), .from = .{ .job = .{ .seq = job.seq, .job = job } } };
             }
         }
-        const hit = t.read(key) catch |err| switch (err) {
+        const hit = t.read(key, limit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 _ = t.counters.read_failures.fetchAdd(1, .monotonic);
@@ -1253,7 +1313,7 @@ pub const DiskTier = struct {
         mem.add(key, hit.obj) catch {};
     }
 
-    fn read(t: *DiskTier, key: []const u8) !?Hit {
+    fn read(t: *DiskTier, key: []const u8, limit: u64) !?Hit {
         var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1281,9 +1341,12 @@ pub const DiskTier = struct {
             _ = t.counters.sliced_hits.fetchAdd(1, .monotonic);
             return .{ .obj = obj, .from = .{ .pos = .{ .pos = f.pos, .body_pos = f.body_pos } } };
         };
-        if (f.frags.len != 0) {
+        if (f.frags.len == 0 and t.opts.max_body < f.body_len) return t.readFailed();
+        const counted = f.frags.len == 0 and pieces_min_bytes < f.body_len;
+        if (f.frags.len != 0 or (counted and !cacheobj.outside.take(f.body_len, limit))) {
             // Not read whole into memory: sent from the store a fragment at
-            // a time (`OnDisk`; docs/index-size.md, step 7C).
+            // a time (`OnDisk`; docs/index-size.md, step 7C), or, with no
+            // room for it, in pieces.
             const obj = try CacheObj.create(t.gpa, .{
                 .body = "",
                 .req_fields = m.req_fields,
@@ -1294,25 +1357,28 @@ pub const DiskTier = struct {
                 .request_time = m.request_time,
                 .response_time = m.response_time,
                 .storable = m.storable,
-                .on_disk = &.{ .tier = t, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .len = f.body_len, .frags = f.frags },
+                .on_disk = &.{ .tier = t, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .len = f.body_len, .frags = f.frags, .record = if (f.frags.len == 0) .{ .off = f.body_off, .crc = f.body_crc } else null },
             });
             _ = t.counters.hits.fetchAdd(1, .monotonic);
-            _ = t.counters.fragmented_hits.fetchAdd(1, .monotonic);
+            if (f.frags.len != 0) _ = t.counters.fragmented_hits.fetchAdd(1, .monotonic);
             return .{ .obj = obj, .from = .{ .pos = .{ .pos = f.pos, .body_pos = f.body_pos } } };
         }
-        if (f.body_len > t.opts.max_body) return t.readFailed();
         // The body is read into the object itself: no copy after.
-        const made = try CacheObj.createUnfilled(t.gpa, .{
-            .body = "",
-            .req_fields = m.req_fields,
-            .resp_fields = m.resp_fields,
-            .code = m.code,
-            .origin_code = m.origin_code,
-            .proxy = m.proxy,
-            .request_time = m.request_time,
-            .response_time = m.response_time,
-            .storable = m.storable,
-        }, @intCast(f.body_len));
+        const made = made: {
+            // The object counts it itself from here.
+            defer if (counted) cacheobj.outside.sub(f.body_len);
+            break :made try CacheObj.createUnfilled(t.gpa, .{
+                .body = "",
+                .req_fields = m.req_fields,
+                .resp_fields = m.resp_fields,
+                .code = m.code,
+                .origin_code = m.origin_code,
+                .proxy = m.proxy,
+                .request_time = m.request_time,
+                .response_time = m.response_time,
+                .storable = m.storable,
+            }, @intCast(f.body_len));
+        };
         const obj = made.obj;
         errdefer obj.release();
         const body = made.body;
@@ -1570,7 +1636,8 @@ pub const DiskTier = struct {
             // The body the update refers to must still be the key's, and
             // the object's (else written whole).
             const ref = (t.store.refOf(job.key, job.base.?) catch null) orelse break :update;
-            if (!t.opts.skip_body_check and (ref.len != obj.body.len or ref.crc != disk.format.Crc.hash(obj.body))) break :update;
+            const len, const crc = if (obj.on_disk) |od| .{ od.len, od.record.?.crc } else .{ obj.body.len, disk.format.Crc.hash(obj.body) };
+            if (!t.opts.skip_body_check and (ref.len != len or ref.crc != crc)) break :update;
             const filed = t.store.putUpdate(job.key, meta, ref, &job.cancel) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
                 std.debug.print("burrow: disk: updating {s}: {s}\n", .{ job.key, @errorName(err) });
@@ -1581,6 +1648,8 @@ pub const DiskTier = struct {
             _ = t.counters.updates.fetchAdd(1, .monotonic);
             return .{ .pos = pos, .body_pos = ref.pos };
         }
+        // Its body was in the store alone, and is gone: a miss.
+        if (obj.on_disk != null) return null;
         if (job.kind == .update) _ = t.counters.updates_whole.fetchAdd(1, .monotonic);
         const filed = t.store.putUnless(job.key, meta, obj.body, &job.cancel) catch |err| {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
@@ -2101,6 +2170,153 @@ test "a damaged fragment of a hit fails its read, the fragments before it whole,
             try testing.expectEqual(null, try t.lookup("GET:http://big/1"));
         }
     }
+}
+
+/// A hit's body read as the handler does without room: part by part, in
+/// small pieces, from `start` in each.
+fn readPieces(od: *const OnDisk, start: u64, out: []u8) ![]u8 {
+    var buf: [10_000]u8 = undefined;
+    var n: usize = 0;
+    for (0..od.parts()) |i| {
+        var r = od.partReader(i, start);
+        while (0 < r.remaining()) {
+            const b = try od.readPart(&r, &buf);
+            @memcpy(out[n..][0..b.len], b);
+            n += b.len;
+        }
+    }
+    return out[0..n];
+}
+
+test "a hit there is no room for stays in the store: sent in pieces, freshened by a 304 over the same body" {
+    var tt = try TestTier.init();
+    defer tt.deinit();
+    const body = streamBody();
+    var out: [body.len]u8 = undefined;
+    const key = "GET:http://whole/1";
+    {
+        var o = streamOpts();
+        o.no_stop_checkpoint = true;
+        const t = try tt.open(o);
+        defer t.stop();
+        const obj = try testObj(&body, 200);
+        defer obj.release();
+        t.keep(key, obj);
+        try waitWritten(t, 1);
+        const small = try testObj("small", 200);
+        defer small.release();
+        t.keep("GET:http://small/1", small);
+        try waitWritten(t, 2);
+        // Control: with no limit, whole.
+        const had = cacheobj.outside.held();
+        {
+            const hit = (try t.findWithin(key, 0)).?;
+            defer hit.obj.release();
+            try testing.expectEqual(null, hit.obj.on_disk);
+            try testing.expectEqualSlices(u8, &body, hit.obj.body);
+            // Counted once.
+            try testing.expectEqual(had + hit.obj.size, cacheobj.outside.held());
+        }
+        try testing.expectEqual(had, cacheobj.outside.held());
+        // A small one is read whole all the same.
+        const s = (try t.findWithin("GET:http://small/1", 1)).?;
+        defer s.obj.release();
+        try testing.expectEqualStrings("small", s.obj.body);
+        const hit = (try t.findWithin(key, 1)).?;
+        defer hit.obj.release();
+        const od = hit.obj.on_disk.?;
+        try testing.expectEqualStrings("", hit.obj.body);
+        try testing.expectEqual(1, od.parts());
+        try testing.expectEqualSlices(u8, &body, try readPieces(od, 0, &out));
+        try testing.expectEqualSlices(u8, body[70_001..], try readPieces(od, 70_001, &out));
+        const fresh = try CacheObj.create(testing.allocator, .{
+            .body = "",
+            .req_fields = hit.obj.req_fields,
+            .resp_fields = &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "X-Freshened", .value = "1" } },
+            .code = 200,
+            .origin_code = 304,
+            .request_time = 200,
+            .response_time = 201,
+            .storable = true,
+            .on_disk = od,
+        });
+        defer fresh.release();
+        t.freshen(key, fresh);
+        try waitWritten(t, 3);
+        try testing.expectEqual(1, t.counters.updates.load(.monotonic));
+        // Dropped meanwhile, there is no body to write: never an empty one.
+        t.awaitTombstone(t.drop(key));
+        t.freshen(key, fresh);
+        try testing.expectEqual(null, try t.find(key));
+        t.keep(key, obj);
+        try waitWritten(t, 4);
+        const again = (try t.findWithin(key, 1)).?;
+        defer again.obj.release();
+        const fresh2 = try CacheObj.create(testing.allocator, .{
+            .body = "",
+            .req_fields = hit.obj.req_fields,
+            .resp_fields = fresh.resp_fields,
+            .code = 200,
+            .origin_code = 304,
+            .request_time = 200,
+            .response_time = 201,
+            .storable = true,
+            .on_disk = again.obj.on_disk,
+        });
+        defer fresh2.release();
+        t.freshen(key, fresh2);
+        try waitWritten(t, 5);
+    }
+    // After a crash.
+    const t = try tt.open(streamOpts());
+    defer t.stop();
+    const whole = (try t.find(key)).?;
+    defer whole.obj.release();
+    try testing.expectEqualStrings("1", http.get(whole.obj.resp_fields, "X-Freshened").?);
+    try testing.expectEqualSlices(u8, &body, whole.obj.body);
+    const hit = (try t.findWithin(key, 1)).?;
+    defer hit.obj.release();
+    try testing.expectEqualSlices(u8, &body, try readPieces(hit.obj.on_disk.?, 0, &out));
+}
+
+test "a damaged part read in pieces fails at its last one, and the object is dropped: in a record, and in fragments" {
+    // Control: bodies not checked: read to the end, the damage in it.
+    for ([_]bool{ false, true }) |control| for ([_]bool{ false, true }) |streamed| {
+        var tt = try TestTier.init();
+        defer tt.deinit();
+        const body = streamBody();
+        const key = "GET:http://big/1";
+        var o = streamOpts();
+        o.verify_bodies = !control;
+        const t = try tt.open(o);
+        defer t.stop();
+        if (streamed) try writeStreamed(t, key, &body, 1) else {
+            const obj = try testObj(&body, 200);
+            defer obj.release();
+            t.keep(key, obj);
+            try waitWritten(t, 1);
+        }
+        const hit = (try t.findWithin(key, 1)).?;
+        defer hit.obj.release();
+        const od = hit.obj.on_disk.?;
+        const at = if (streamed) od.frags[0].off + disk.format.header_len + 5 else od.record.?.off + 5;
+        var b: [1]u8 = undefined;
+        _ = try t.store.file.readPositionalAll(testing.io, &b, at);
+        b[0] ^= 0xff;
+        try t.store.file.writePositionalAll(testing.io, &b, at);
+        var out: [body.len]u8 = undefined;
+        if (control) {
+            const got = try readPieces(od, 0, &out);
+            try testing.expectEqual(body.len, got.len);
+            try testing.expectEqual(b[0], got[5]);
+            continue;
+        }
+        var buf: [10_000]u8 = undefined;
+        var r = od.partReader(0, 0);
+        while (buf.len < r.remaining()) _ = try od.readPart(&r, &buf);
+        try testing.expectError(error.DiskReadFailed, od.readPart(&r, &buf));
+        try testing.expectEqual(null, try t.find(key));
+    };
 }
 
 test "a hit in fragments freshened by a 304, then dropped: gone after a crash" {

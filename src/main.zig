@@ -401,6 +401,7 @@ pub fn main(init: std.process.Init) !void {
     burrow.cacheobj.test_count_body = init.environ_map.get("BURROW_TEST_COUNT_BODY") != null;
     burrow.handler.test_lax_head = init.environ_map.get("BURROW_TEST_LAX_HEAD") != null;
     burrow.handler.test_always_collapse = init.environ_map.get("BURROW_TEST_ALWAYS_COLLAPSE") != null;
+    burrow.handler.test_range_unchecked = init.environ_map.get("BURROW_TEST_RANGE_UNCHECKED") != null;
     burrow.handler.test_no_first_read = init.environ_map.get("BURROW_TEST_NO_FIRST_READ") != null;
     burrow.handler.test_slice_small = init.environ_map.get("BURROW_TEST_SLICE_SMALL") != null;
     burrow.handler.test_freshen_unsliced = init.environ_map.get("BURROW_TEST_FRESHEN_UNSLICED") != null;

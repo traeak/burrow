@@ -2137,6 +2137,8 @@ pub const BodyReader = struct {
     end: u64,
     crc: format.Crc = .init(),
     want_crc: u32,
+    /// Begun past the piece's start: its CRC can't be checked.
+    unchecked: bool = false,
     /// An object in fragments (`Found.frags`): `at` and `end` count the
     /// object's bytes, and `in` is how far into fragment `fi` the read
     /// has got. Each fragment's header is checked before its body is
@@ -2194,7 +2196,7 @@ pub const BodyReader = struct {
         const got = try s.file.readPositionalAll(s.io, dest[0..n], f.off + format.header_len + r.in);
         if (!s.stillValid(r.body_pos)) return error.Overwritten;
         if (got != n) return error.Truncated;
-        const verify = s.verify_bodies and check;
+        const verify = s.verify_bodies and check and !r.unchecked;
         if (verify) r.crc.update(dest[0..n]);
         r.in += n;
         r.at += n;
@@ -2214,7 +2216,7 @@ pub const BodyReader = struct {
         const got = try r.store.file.readPositionalAll(r.store.io, dest[0..n], r.at);
         if (!r.store.stillValid(r.body_pos)) return error.Overwritten;
         if (got != n) return error.Truncated;
-        const verify = r.store.verify_bodies and !r.store.hooks.skip_header_check;
+        const verify = r.store.verify_bodies and !r.store.hooks.skip_header_check and !r.unchecked;
         if (verify) r.crc.update(dest[0..n]);
         r.at += n;
         if (verify and r.at == r.end and r.crc.final() != r.want_crc) {

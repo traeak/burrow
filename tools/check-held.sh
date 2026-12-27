@@ -5,7 +5,8 @@
 # passes for progress; and over HTTP/1.1, reading as little. For responses
 # that may be stored, that may not, and of unknown length. Meanwhile others
 # get theirs whole, passed on as they come; those stalled get theirs whole
-# once they read; and then burrow caches again. The control has no limit.
+# once they read; and then burrow caches again. The same for objects stored
+# on disk, sent from there in pieces. The control has no limit.
 #
 # usage: tools/check-held.sh   (after zig build; needs python3 and curl.
 # BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -271,6 +272,54 @@ for proto in h2 h1; do
     expect "control: $proto, $kind: all come whole" "$whole" $count
   done
 done
+
+# Stored on disk, each more than once over what memory keeps: burrow and the
+# control again, each with a store.
+kill $bpid $cpid
+wait $bpid $cpid 2>/dev/null || true
+for c in burrow control; do
+  "$burrow" -format-disk "$tmp/$c.store" 1G -avg-object 128K > "$tmp/null"
+  sed "s|, .remap_rules_file|, .disk = .{ .path = \"$tmp/$c.store\" }&|" "$tmp/$c.zon" > "$tmp/$c-disk.zon"
+done
+"$burrow" -cfg "$tmp/burrow-disk.zon" >> "$tmp/burrow.log" 2>&1 &
+bpid=$!
+"$burrow" -cfg "$tmp/control-disk.zon" >> "$tmp/control.log" 2>&1 &
+cpid=$!
+dstat() { # PORT FIELD, of the disk tier (nothing until it is open)
+  curl -s "http://127.0.0.1:$1/_stats" | python3 -I -c 'import json, sys; print((json.load(sys.stdin)["caches"][0]["disk"] or {}).get(sys.argv[1], ""))' "$2" 2>/dev/null || true
+}
+names() { # each PATH hold.py asks for
+  for i in $(seq 0 59); do echo "store/2097152/h2-$((1 + 2 * i))"; done
+  for i in $(seq 0 19); do echo "store/6291456/h1-$i"; done
+}
+for p in $port $cport; do
+  i=0
+  while [ -z "$(dstat $p written)" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  for f in $(names); do get -o "$tmp/null" "http://127.0.0.1:$p/$f"; done
+  i=0
+  while [ "$(dstat $p written)" != 80 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+  expect "port $p: 80 objects on disk" "$(dstat $p written)" 80
+done
+for proto in h2 h1; do
+  before=$(stat in_pieces) misses=$(dstat $port misses)
+  hold $port $bpid $proto store
+  held=$(stat bytes)
+  n=$(($(stat in_pieces) - before))
+  if [ "${grew:-999}" -le $most ]; then ok "$proto, on disk: burrow grew by $grew MiB"; else problem "$proto, on disk: burrow grew by $grew MiB"; fi
+  # Half the limit, and a buffer of 64 KiB each.
+  if [ "$held" -le $((limit / 2 + 64 * 65536)) ] && [ $((count * 2 / 3)) -le $n ]; then ok "$proto, on disk: $held bytes held, $n in pieces"; else problem "$proto, on disk: $held bytes held, $n in pieces"; fi
+  expect "$proto, on disk: and what is new is stored" "$(stores "disk-$proto")" "0 1"
+  let_go
+  expect "$proto, on disk: then all come whole" "$whole" $count
+  expect "$proto, on disk: the parent asked for the new one only" "$(($(dstat $port misses) - misses))" 1
+  hold $cport $cpid $proto store
+  let_go
+  if [ $most -lt "$grew" ]; then ok "control: $proto, on disk: with no limit it grew by $grew MiB"; else problem "control: $proto, on disk: grew by $grew MiB only"; fi
+  expect "control: $proto, on disk: all come whole" "$whole" $count
+done
+i=0
+while [ 1048576 -lt "$(stat bytes)" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+if [ "$(stat bytes)" -le 1048576 ]; then ok "on disk: none are held after"; else problem "on disk: $(stat bytes) bytes held after"; fi
 
 if grep -E 'panic|reached unreachable|Segmentation' "$tmp/burrow.log" "$tmp/control.log"; then problem "burrow's log has a crash"; fi
 if [ $problems -ne 0 ]; then echo "$problems problem(s)"; exit 1; fi

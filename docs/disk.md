@@ -40,7 +40,10 @@ each piece written as a `fragment` record, then a `manifest`. A hit on
 such an object is not read into memory: it is sent from the store a
 fragment at a time, each read whole and checked before any of it goes
 out (step 7C), and a 304 for it writes its manifest again over the same
-fragments. A response not
+fragments. With no room for a body, or for a fragment
+(`response_body_memory_bytes`), it is sent in pieces of 64 KiB, the last
+once the CRC has matched ([caching.md](caching.md#memory-for-responses-being-sent));
+a 304 for a whole object so sent is written as an update. A response not
 shared through a window (no strong validator, or a range) is passed on
 and not stored. Otherwise a record's length is known before its first
 byte is written, and one writer writes one record at a time.

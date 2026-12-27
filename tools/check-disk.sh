@@ -67,8 +67,9 @@ write_config() { # store [checkpoint interval] [disk name]
     .port = $bport,
     .https_port = 0,
     .management_port = 0,
-    .cache_size_bytes = 2097152,
-    .max_object_bytes = 1048576,
+    .cache_size_bytes = ${memory:-2097152},
+    .max_object_bytes = ${largest:-1048576},
+    .response_body_memory_bytes = ${held:-0},
     .stats_path = "/_stats",
     .remap_rules_file = "$T/remap.zon",
     .http2 = true,
@@ -523,6 +524,85 @@ first_check() { # checked | control
 slice() { # file, from, to (exclusive): those bytes of it
     python3 -c 'import sys; sys.stdout.buffer.write(open(sys.argv[1], "rb").read()[int(sys.argv[2]):int(sys.argv[3])])' "$1" "$2" "$3"
 }
+# Objects stored whole, with no room to hold one (response_body_memory_bytes
+# 1): sent from the store in small pieces, their one CRC known at the end.
+# And objects in fragments, each with its own.
+# /l/1 and /l/2 (over h2) damaged: cut short before their last piece. A
+# range of /l/3 that does not touch its damage: the CRC is checked before
+# the head, so a miss, fetched (passed on, there being no room: asked for
+# whole, then with the range, which this origin ignores). Control (BURROW_TEST_RANGE_UNCHECKED): it is
+# served from disk. /l/4, whole: itself, ranges of it, HEAD and a 304, all
+# from disk. /r/5, stale: a 304 for it written over the body it has.
+pieces_check() { # checked | control, whole | fragments
+    if [ "$2" = whole ]; then memory=16777216 largest=4194304; else streamed=8388608; fi
+    "$burrow" -format-disk "$T/pieces-$1-$2" 64M -avg-object 16K > /dev/null
+    write_config "$T/pieces-$1-$2"
+    start
+    for p in l/1 l/2 l/3 l/4 r/5; do curl -sf -o /dev/null "http://127.0.0.1:$bport/$p"; done
+    wait_written 5
+    if [ "$2" = whole ]; then want_streams=0; else want_streams=5; fi
+    [ "$(stat streams_written)" -eq $want_streams ] || { echo "FAIL: $2: $(stat streams_written) objects in fragments, not $want_streams" >&2; exit 1; }
+    stop
+    for k in 1 2 3; do python3 "$here/disk-origin.py" damage "$T/pieces-$1-$2" $k; done
+    for k in 1 2 3 4 5; do python3 "$here/disk-origin.py" large $k > "$T/want$k"; done
+    held=1
+    write_config "$T/pieces-$1-$2"
+    sleep 1.5 # /r/5 stale
+    if [ "$1" = control ]; then BURROW_TEST_RANGE_UNCHECKED=1 start; else start; fi
+    : > "$T/origin.log"
+    code=$(curl -s -r 1048576-1048675 -o "$T/got3" -w '%{http_code}' "http://127.0.0.1:$bport/l/3")
+    if [ "$1" = control ]; then
+        [ "$code" = 206 ] && [ ! -s "$T/origin.log" ] || { echo "FAIL: control: a range of damaged /l/3 was answered $code, or fetched" >&2; exit 1; }
+    else
+        [ "$code" = 200 ] && cmp -s "$T/got3" "$T/want3" && grep -q '^GET /l/3$' "$T/origin.log" || { cat "$T/origin.log" >&2; echo "FAIL: a range of damaged /l/3 was answered $code, or not fetched" >&2; exit 1; }
+        : > "$T/origin.log"
+        c1=0; curl -s -o "$T/got1" "http://127.0.0.1:$bport/l/1" || c1=$?
+        c2=0; curl -s --http2-prior-knowledge -o "$T/got2" "http://127.0.0.1:$bport/l/2" || c2=$?
+        [ "$c1 $c2" = "18 92" ] || { echo "FAIL: damaged, in pieces: curl ended with $c1 $c2, not 18 92" >&2; exit 1; }
+        for k in 1 2; do
+            [ "$(wc -c < "$T/got$k")" -lt "$(wc -c < "$T/want$k")" ] || { echo "FAIL: damaged /l/$k was sent whole" >&2; exit 1; }
+        done
+        [ "$(stat read_failures)" -eq 3 ] || { echo "FAIL: $(stat read_failures) read failure(s), not 3" >&2; exit 1; }
+        for o in --http1.1 --http2-prior-knowledge; do
+            curl -sf $o -o "$T/got" "http://127.0.0.1:$bport/l/4"
+            cmp -s "$T/got" "$T/want4" || { echo "FAIL: $o: /l/4 in pieces differs" >&2; exit 1; }
+            curl -sf $o -r 1000000-2999999 -o "$T/got" "http://127.0.0.1:$bport/l/4"
+            slice "$T/want4" 1000000 3000000 > "$T/want-r"
+            cmp -s "$T/got" "$T/want-r" || { echo "FAIL: $o: a range of /l/4 in pieces differs" >&2; exit 1; }
+        done
+        curl -sf -r 3000000-3000099,5-14 -o "$T/got" "http://127.0.0.1:$bport/l/4"
+        python3 - "$T/got" "$T/want4" <<'PY' || { echo "FAIL: two ranges of /l/4 in pieces differ" >&2; exit 1; }
+import sys
+got, want = (open(p, "rb").read() for p in sys.argv[1:])
+b = got.split(b"\r\n", 1)[0]
+parts = [p.split(b"\r\n\r\n", 1)[1] for p in (b"\r\n" + got).split(b"\r\n" + b)[1:-1]]
+sys.exit(parts != [want[3000000:3000100], want[5:15]])
+PY
+        [ "$(curl -sI -o /dev/null -w '%{http_code}' "http://127.0.0.1:$bport/l/4")" = 200 ] || { echo "FAIL: HEAD of /l/4" >&2; exit 1; }
+        [ "$(curl -s -H 'If-None-Match: "l4"' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$bport/l/4")" = 304 ] || { echo "FAIL: a 304 for /l/4" >&2; exit 1; }
+        [ ! -s "$T/origin.log" ] || { cat "$T/origin.log" >&2; echo "FAIL: /l/4 was not served from disk" >&2; exit 1; }
+        curl -sf -o "$T/got" "http://127.0.0.1:$bport/r/5"
+        cmp -s "$T/got" "$T/want5" || { echo "FAIL: stale /r/5 in pieces differs" >&2; exit 1; }
+        i=0
+        until [ 1 -le "$(stat updates)" ]; do
+            i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL: the 304 for /r/5 was not written" >&2; exit 1; }
+            sleep 0.1
+        done
+        stop
+        start
+        curl -sf -o "$T/got" "http://127.0.0.1:$bport/r/5"
+        cmp -s "$T/got" "$T/want5" && ! grep -v ' 304$' "$T/origin.log" || { echo "FAIL: /r/5, freshened, was not served from disk after a restart" >&2; exit 1; }
+    fi
+    stop
+    held= memory= largest= streamed=0
+}
+for layout in whole fragments; do
+    pieces_check checked $layout
+    echo "ok: with no room for it, an object ($layout) is sent from the store in pieces, damage never sent as whole"
+    pieces_check control $layout
+    echo "ok: control: a range of a damaged object ($layout), not checked first, is served"
+done
+
 first_check checked
 echo "ok: a hit whose first fragment needed is damaged is a miss, fetched whole and kept again"
 first_check control
