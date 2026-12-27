@@ -64,6 +64,7 @@ pub const Live = struct {
     /// HTTP/2 served (`Config.http2`).
     http2: bool,
     http2_max_concurrent_streams: u32,
+    http2_control_frames_per_second: u32,
     parent_options: parent.Options,
     /// When a parent is down (`health`).
     parent_down: health.Limits,
@@ -320,6 +321,7 @@ pub const Live = struct {
             .connection_close = cfg.connection_close,
             .http2 = cfg.http2,
             .http2_max_concurrent_streams = @max(1, cfg.http2_max_concurrent_streams),
+            .http2_control_frames_per_second = cfg.http2_control_frames_per_second,
             .parent_options = .{
                 .connect_timeout_ms = cfg.parent_request_timeout_ms,
                 .header_timeout_ms = cfg.parent_response_header_timeout_ms,
@@ -558,6 +560,7 @@ const reloadable = [_][]const u8{
     "tls_fingerprints",
     "abuse_shield",
     "http2_max_concurrent_streams",
+    "http2_control_frames_per_second",
     "parent_request_timeout_ms",
     "parent_response_header_timeout_ms",
     "parent_down_failures",

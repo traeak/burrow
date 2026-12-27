@@ -112,7 +112,8 @@ ATS counts all but NO_ERROR; but burrow also resets streams for reasons of
 its own (REFUSED_STREAM while shutting down, INTERNAL_ERROR when a parent
 fails, CANCEL on its own timeout), and a restart or a failing parent must
 not get good clients blocked. A stream opened past the limit burrow gave, and
-a header list too large (431), count too: they never become requests, and
+a header list too large (431), count too, as does a connection ended for
+[control frames without end](connections.md#http2): they never become requests, and
 would else be free. A stream opened as another ends is not past the limit,
 even if burrow is not done with the one before and refuses it.
 

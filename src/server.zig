@@ -383,16 +383,18 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         break :plain std.mem.eql(u8, in.peek(4) catch return, "PRI ");
     };
     if (http2) {
-        const max_streams = max: {
+        const max_streams, const control_frames = max: {
             const g = h.acquire();
             defer g.release();
-            break :max g.http2_max_concurrent_streams;
+            break :max .{ g.http2_max_concurrent_streams, g.http2_control_frames_per_second };
         };
         var c: h2.Conn = undefined;
         c.init(gpa, io, in, out, &client, deadline, h.watchdog, .{ .context = h, .call = serveErased }, draining, body_buffer, .{
             .timeouts = t,
             .first_by = first_head_by,
             .max_concurrent_streams = max_streams,
+            .control_frames_per_second = control_frames,
+            .floods = &h.h2_floods,
             .no_idle_goaway = test_no_idle_goaway,
             .any_repeats = test_any_repeats,
             .fault = .{ .context = h, .call = Handler.h2Fault },

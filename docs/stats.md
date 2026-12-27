@@ -37,6 +37,7 @@ one:
   "waiting": 0,
   "request_bodies": { "bytes": 0, "refused": 0 },
   "response_bodies": { "bytes": 0, "passed_on": 0, "in_pieces": 0 },
+  "http2": { "floods": 0 },
   "cat_replay": { "used": 0, "refused": 0, "forgotten": 0 },
   "shield": {
     "matched": 12, "refused": 40, "blocked": 1, "block_failed": 0,
@@ -123,6 +124,8 @@ requests are not counted.
   caches, and, because there was no room, the responses passed on as they
   came and the hits sent from disk in pieces
   ([caching.md](caching.md#memory-for-responses-being-sent)).
+- **`http2`**: client connections ended for sending control frames without
+  end (`floods`, [HTTP/2](connections.md#http2)).
 - **`request_bodies`**: the memory request bodies take now, and those that
   got 503 for want of it ([Request bodies](connections.md#request-bodies)).
 - **`cat_replay`**: tokens good for one request

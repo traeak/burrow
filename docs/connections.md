@@ -86,6 +86,21 @@ large fields by naming them in the connection's header table (HPACK, RFC
 come to no more than the table holds, 4 KiB, which one naming each field
 once never passes.
 
+Frames that carry no request and no body (PING, SETTINGS, PRIORITY,
+WINDOW_UPDATE, unknown types, empty DATA, resets and small frames for a stream that is
+over) take work to read and often to answer, so a client may not send them
+without end (§10.5): `http2_control_frames_per_second` (default 100; 0 for
+no limit; a reload takes up a change for new connections), and two seconds'
+worth at once. Each request, and what burrow sends in answer, allows more
+of them, so a client that downloads much may give its windows back as often
+as it likes; one that opens them a byte at a time may not. Past the limit
+the connection ends with `ENHANCE_YOUR_CALM`, counted in the
+[stats](stats.md) (`http2.floods`). A client that
+then connects again may send as many again: the
+[abuse shield](abuse-shield.md) counts each such end as an HTTP/2 error, and
+can block the address. Requests opened and canceled at once are
+the shield's to limit too (`max_h2_error_rate`).
+
 The client timeouts apply per
 stream (`client_body_timeout_ms`, `client_write_timeout_ms`: a response
 stalled on the client's flow-control window is reset) and per connection

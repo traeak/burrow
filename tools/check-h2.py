@@ -4,7 +4,7 @@ names its rule's outcome), and to ones that keep them; its client
 timeouts; a shutdown with a stream in progress. Over plain HTTP (prior
 knowledge), against check-h2.sh's origin.
 
-usage: check-h2.py cases PORT | repeats PORT | timeouts PORT | drain PORT BURROW_PID
+usage: check-h2.py cases PORT | repeats PORT | floods PORT | timeouts PORT | drain PORT BURROW_PID
 (needs python3's hyperframe and hpack)"""
 import os, signal, socket, sys, time
 from hyperframe.frame import (Frame, SettingsFrame, HeadersFrame, DataFrame, ContinuationFrame,
@@ -95,8 +95,53 @@ def repeats():
         c.send(h); fs, _ = c.frames(ended(sid)); got.append(status(fs, sid))
     return got
 
+def flood(what, n=20000):
+    """How a client ends that sends `n` frames of a kind, reading what
+    comes: "calm" (ENHANCE_YOUR_CALM, then closed), or "served" after them."""
+    c = C(); c.send(c.req(1)); c.frames(ended(1)); sid = 3
+    if what == "empty DATA": c.send(c.req(3, path="/post", method="POST", end=False)); sid = 5
+    if what == "DATA after a reset": # malformed: reset at once
+        c.send(c.req(3, path="/post", method="POST", end=False, extra=[("content-length", "-1")])); c.frames(rst(3)); sid = 5
+    if what == "bytes of window":
+        c.send(SettingsFrame(0, settings={4: 0}), c.req(3, path="/len/200000")); sid = 5
+    f = {"PING": PingFrame(0, opaque_data=b"12345678"), "SETTINGS": SettingsFrame(0), "PRIORITY": PriorityFrame(9, depends_on=0, stream_weight=1),
+         "empty DATA": DataFrame(3, b""), "bytes of window": WindowUpdateFrame(3, window_increment=1), "DATA after a reset": DataFrame(3, b"x"),
+         "RST_STREAM on a closed stream": RstStreamFrame(1, error_code=0)}[what].serialize()
+    fs = []
+    try:
+        for _ in range(n // 200):
+            c.send(f * 200); got, closed = c.frames(timeout=0.001); fs += got
+            if closed or last_goaway(got) is not None: break
+        else:
+            if what == "bytes of window": c.send(RstStreamFrame(3, error_code=0), SettingsFrame(0, settings={4: 65535}))
+            c.send(c.req(sid))
+        got, closed = c.frames(ended(sid), timeout=10); fs += got
+        if last_goaway(fs) is not None: got, closed = c.frames(timeout=3)
+    except (ConnectionResetError, BrokenPipeError): closed = True; fs += c.frames(timeout=1)[0]
+    if last_goaway(fs) == CALM and closed: return "calm"
+    return "served" if status(fs, sid) == "200" else str((last_goaway(fs), closed, status(fs, sid)))
+FLOODS = ["PING", "SETTINGS", "PRIORITY", "empty DATA", "bytes of window", "RST_STREAM on a closed stream", "DATA after a reset"]
+
 def cases():
     c = None
+
+    # §10.5: frames without end that ask for nothing.
+    for what in FLOODS: case("%s without end" % what, "calm", flood(what))
+    # Not for a client that is sent much: 20 MB, both windows given back for
+    # every 4 KiB, 10000 frames; nor 1000 requests with 3 PRIORITY each.
+    c = C(); c.send(c.req(1, path="/len/20000000")); got = owed = 0; closed = False
+    while got < 20000000 and not closed:
+        fs, closed = c.frames(lambda f: isinstance(f, (DataFrame, GoAwayFrame)))
+        if not fs or last_goaway(fs) is not None: break
+        n = sum(len(f.data) for f in fs if isinstance(f, DataFrame)); got += n; owed += n
+        if 4096 <= owed: c.send((WindowUpdateFrame(0, window_increment=4096).serialize() + WindowUpdateFrame(1, window_increment=4096).serialize()) * (owed // 4096)); owed %= 4096
+    case("a large body, both windows given back every 4 KiB", 20000000, got)
+    c = C(); got = 0
+    for sid in range(1, 2001, 2):
+        c.send(*[PriorityFrame(sid, depends_on=0, stream_weight=1)] * 3, c.req(sid)); fs, closed = c.frames(ended(sid))
+        if status(fs, sid) != "200": break
+        got += 1
+    case("1000 requests, 3 PRIORITY with each", 1000, got)
 
     c = C(); c.send(c.req(1)); fs, _ = c.frames(ended(1))
     case("GET answered", "200", status(fs, 1))
@@ -270,6 +315,8 @@ def timeouts():
     case("a request after the GOAWAY is refused", REFUSED, rst_code(fs, 3))
     c.send(DataFrame(99, b"x")); fs, _ = c.frames(goaway)
     case("...and an error's GOAWAY names no higher stream", [(1, PROTOCOL)], [(f.last_stream_id, f.error_code) for f in fs if isinstance(f, GoAwayFrame)])
+    # (check-h2.sh runs these with no limit on control frames, so that it is
+    # the timeout that ends this one.)
     # PINGs without end, their answers read: still 1 s idle, 1 s to leave.
     # As many answers are read as PINGs sent: with more and more unread, both
     # ends would come to wait in a write. A wait that times out is no close.
@@ -305,6 +352,8 @@ def drain(pid):
 
 if sys.argv[1] == "repeats":
     r = repeats(); print(r if isinstance(r, str) else " ".join(map(str, r))); sys.exit(0)
+if sys.argv[1] == "floods":
+    print(" ".join(map(flood, FLOODS))); sys.exit(0)
 {"cases": lambda: cases(), "timeouts": lambda: timeouts(), "drain": lambda: drain(int(sys.argv[3]))}[sys.argv[1]]()
 print("%d/%d" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

@@ -96,6 +96,8 @@ config() { # HTTP2 [TIMEOUT_MS [SHUTDOWN_MS]]: burrow.zon
     .cert_file = "cert.pem",
     .key_file = "key.pem",
     .http2 = $1,
+    .stats_path = "/_stats",
+    .http2_control_frames_per_second = ${control:-100},
     .client_idle_timeout_ms = $t,
     .client_header_timeout_ms = $t,
     .client_body_timeout_ms = $t,
@@ -161,7 +163,18 @@ fi
 
 if python3 -I "$here/check-h2.py" cases $port > cases.out; then ok "$(tail -1 cases.out) frame-level cases"
 else grep "^FAIL" cases.out || true; problem "frame-level cases: $(tail -1 cases.out)"; fi
+floods() { curl -s "http://127.0.0.1:$port/_stats" | python3 -c 'import json, sys; print(json.load(sys.stdin)["http2"]["floods"])'; }
+expect "the stats count the connections ended for control frames without end" "$(floods)" "7"
 stop
+control=0
+config true
+start
+expect "control: with no limit on control frames, all are served" \
+  "$(python3 -I "$here/check-h2.py" floods $port)" "served served served served served served served"
+expect "control: and none counted" "$(floods)" "0"
+stop
+control=
+config true
 export BURROW_TEST_HPACK_REPEATS=1
 start
 unset BURROW_TEST_HPACK_REPEATS
@@ -171,7 +184,9 @@ stop
 
 # --- timeouts (1 s), and a shutdown ---
 
+control=0
 config true 1000
+control=
 start
 if python3 -I "$here/check-h2.py" timeouts $port > timeouts.out; then ok "$(tail -1 timeouts.out) timeout cases"
 else grep "^FAIL" timeouts.out || true; problem "timeout cases: $(tail -1 timeouts.out)"; fi

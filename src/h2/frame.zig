@@ -409,7 +409,7 @@ pub const FieldBlock = struct {
 
 // Writers. Frames go out with no padding and no unused flags (§4.1).
 
-fn writeHeader(w: *std.Io.Writer, length: usize, t: Type, fl: u8, stream: u31) std.Io.Writer.Error!void {
+pub fn writeHeader(w: *std.Io.Writer, length: usize, t: Type, fl: u8, stream: u31) std.Io.Writer.Error!void {
     const h: Header = .{ .length = @intCast(length), .type = t, .flags = fl, .stream = stream };
     const b = h.bytes();
     try w.writeAll(&b);

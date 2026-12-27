@@ -85,6 +85,12 @@ pub const Options = struct {
     /// A negative control: a request may name the header table's entries as
     /// often as the list's limit allows (`hpack.Decoder.bound_repeats`).
     any_repeats: bool = false,
+    /// Frames that carry no request and no body a client may send, a second,
+    /// beyond those its requests and what it is sent account for
+    /// (`Conn.overhead`); two seconds' worth may come at once. 0: no limit.
+    control_frames_per_second: u32 = 100,
+    /// Counts the connections ended for more.
+    floods: ?*std.atomic.Value(u64) = null,
     /// A negative control: the writer goes to the newest waiting for it,
     /// not the oldest.
     newest_first: bool = false,
@@ -111,6 +117,18 @@ const stream_window = 65535;
 const max_block_len = 128 * 1024;
 /// What a response body's writer holds before it sends a DATA frame.
 const body_buffer_len = 16 * 1024;
+/// Control frames a request accounts for: priorities, a window.
+const frames_per_request = 4;
+/// And a DATA frame sent, as long as burrow wanted it, besides one for each
+/// KiB: two windows. (Some clients give both back every 4 KiB they read.)
+const frames_per_data = 2;
+/// A DATA frame shorter than this counts as a control frame on a stream
+/// that burrow has reset.
+const tiny_data_len = 256;
+/// Seconds' worth of control frames a client may send at once. Each new
+/// connection has them again, so few: by default, about 1 ms of CPU time in
+/// PINGs.
+const control_burst_s = 2;
 
 pub const Conn = struct {
     gpa: std.mem.Allocator,
@@ -146,7 +164,14 @@ pub const Conn = struct {
     field_block: frame.FieldBlock,
     /// For field blocks that start no stream (trailers, refusals).
     scratch: std.heap.ArenaAllocator,
+    /// Control frames the client may still send (`overhead`), and since
+    /// when it has not been given more for the time passed.
+    spare: i64 = 0,
+    spare_at: i64 = 0,
     // Under `mutex`.
+    /// What to add to `spare`: frames accounted for, and body bytes sent.
+    earned: i64 = 0,
+    earned_bytes: u64 = 0,
     peer: frame.Settings = .{},
     send_window: i64 = 65535,
     /// What the client may still send on the connection, all streams.
@@ -207,6 +232,8 @@ pub const Conn = struct {
             .field_block = .{ .max_bytes = max_block_len, .max_frames = 128 },
             .scratch = .init(gpa),
             .rest = .{ .phase = .header, .at = options.first_by },
+            .spare = control_burst_s * cast(i64, options.control_frames_per_second),
+            .spare_at = watchdog.nowMs(io),
         };
         c.decoder.bound_repeats = !options.any_repeats;
     }
@@ -300,7 +327,32 @@ pub const Conn = struct {
         const idle = stream > c.last_stream;
         c.mutex.unlock(c.io);
         if (idle) return c.connectionError(fl.code);
+        try c.overhead();
         try c.resetFaulty(stream, fl.code);
+    }
+
+    /// Counts a frame that asks for nothing and brings nothing, but takes
+    /// work to read and often to answer. RFC 9113 §10.5: a peer may send
+    /// them without end, and a use of them that is suspicious may be taken
+    /// as a connection error, ENHANCE_YOUR_CALM. They are paid for by the
+    /// time passed, and by requests and responses, as good clients send
+    /// more the more they are sent (`earned`).
+    fn overhead(c: *Conn) DispatchError!void {
+        const rate: i64 = c.options.control_frames_per_second;
+        if (rate == 0) return;
+        c.spare -= 1;
+        if (0 <= c.spare) return;
+        const now = watchdog.nowMs(c.io);
+        c.spare += @min(control_burst_s * rate, @divTrunc((now - c.spare_at) *| rate, 1000));
+        c.spare_at = now;
+        c.mutex.lockUncancelable(c.io);
+        c.spare += c.earned + cast(i64, c.earned_bytes / 1024);
+        c.earned = 0;
+        c.earned_bytes %= 1024;
+        c.mutex.unlock(c.io);
+        if (0 <= c.spare) return;
+        if (c.options.floods) |n| _ = n.fetchAdd(1, .monotonic);
+        return c.connectionError(.enhance_your_calm);
     }
 
     const DispatchError = ReadError || error{ConnectionError};
@@ -329,6 +381,11 @@ pub const Conn = struct {
 
     fn dispatch(c: *Conn, f: frame.Frame) DispatchError!void {
         switch (f) {
+            .settings, .ping, .goaway, .window_update, .priority, .unknown => try c.overhead(),
+            // Only with nothing in it, or for a stream that is over: below.
+            .rst_stream, .headers, .continuation, .data => {},
+        }
+        switch (f) {
             .settings => |s| if (!s.ack) {
                 try c.applySettings(s);
                 try c.writeFrame(frame.writeSettingsAck, .{});
@@ -339,11 +396,14 @@ pub const Conn = struct {
             .rst_stream => |r| {
                 if (r.stream > c.last_stream) return c.connectionError(.protocol_error);
                 c.mutex.lockUncancelable(c.io);
+                var over = true;
                 if (c.streams.get(r.stream)) |s| {
+                    over = s.reset;
                     s.reset = true;
                     c.cond.broadcast(c.io);
                 }
                 c.mutex.unlock(c.io);
+                if (over) try c.overhead();
                 if (r.code != .no_error) try c.fault();
             },
             .headers => |hd| {
@@ -354,6 +414,7 @@ pub const Conn = struct {
                 if (block) |b| try c.fieldBlock(hd.stream, b, c.field_block.end_stream);
             },
             .continuation => |ct| {
+                if (ct.fragment.len == 0) try c.overhead();
                 const block = c.field_block.more(c.gpa, ct) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => |e| return c.frameError(e, ct.stream),
@@ -485,6 +546,8 @@ pub const Conn = struct {
     }
 
     fn data(c: *Conn, d: frame.Frame.Data) DispatchError!void {
+        // Nothing but padding, at most (§10.5).
+        if (d.data.len == 0 and !d.end_stream) try c.overhead();
         // The connection's window counts every DATA frame, whatever its
         // stream's state (§6.9).
         c.mutex.lockUncancelable(c.io);
@@ -502,11 +565,18 @@ pub const Conn = struct {
         if (refill > 0) try c.writeFrame(frame.writeWindowUpdate, .{ 0, refill });
 
         if (d.stream > c.last_stream) return c.connectionError(.protocol_error);
-        if (c.wasReset(d.stream)) return;
+        if (c.wasReset(d.stream)) {
+            // What was on its way when burrow reset it is dropped, and not
+            // held against the client but for tiny frames, which cost it
+            // nothing to send on and on.
+            if (d.data.len < tiny_data_len and (d.data.len != 0 or d.end_stream)) try c.overhead();
+            return;
+        }
         c.mutex.lockUncancelable(c.io);
         const s = c.streams.get(d.stream) orelse {
             c.mutex.unlock(c.io);
             // Closed (§5.1).
+            try c.overhead();
             return c.resetFaulty(d.stream, .stream_closed);
         };
         if (s.remote_ended) {
@@ -576,7 +646,7 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         if (std.mem.indexOfScalar(u31, &c.reset_ids, id) != null) {
             c.mutex.unlock(c.io);
-            return;
+            return c.overhead();
         }
         const s = c.streams.get(id) orelse {
             c.mutex.unlock(c.io);
@@ -656,6 +726,7 @@ pub const Conn = struct {
         };
         c.active += 1;
         c.requests += 1;
+        c.earned += frames_per_request;
         s.client = c.client.*;
         s.client.mark = &s.mark;
         s.client.counted = &s.tally;
@@ -1214,6 +1285,8 @@ pub const Stream = struct {
         if (@min(c.send_window, s.send_window) < n) return null;
         c.send_window -= n;
         s.send_window -= n;
+        c.earned += frames_per_data;
+        c.earned_bytes += n;
         return n;
     }
 
@@ -1234,11 +1307,17 @@ pub const Stream = struct {
                         c.mutex.unlock(c.io);
                         return error.WriteFailed;
                     }
-                    const room = @min(c.send_window, s.send_window, c.dataLen(rest.len));
+                    const want = c.dataLen(rest.len);
+                    const room = @min(c.send_window, s.send_window, want);
                     if (0 < room) {
                         n = cast(usize, room);
                         c.send_window -= @intCast(n);
                         s.send_window -= @intCast(n);
+                        // Cut short by the windows, only its bytes count: a
+                        // client that opens them a byte at a time (§10.5)
+                        // earns nothing by the frames it gets.
+                        if (n == want) c.earned += frames_per_data;
+                        c.earned_bytes += n;
                         break;
                     }
                     if (s.unflushed) {
@@ -1886,6 +1965,151 @@ test "what counts as the client's fault, and what does not" {
     try testing.expectEqual(3, server.faults.load(.acquire));
     stream.close(io);
     try task.await(io);
+}
+
+/// What a client sends in `testFlood`.
+const Flood = enum {
+    pings,
+    settings,
+    priorities,
+    unknown,
+    empty_data,
+    padding,
+    windows,
+    dead_resets,
+    reset_data,
+    byte_windows,
+    // Good clients: more frames than the limit alone allows, each with
+    // requests or a body to account for it.
+    many_requests,
+    large_body,
+    /// A refused upload's, on its way when burrow reset the stream.
+    late_data,
+
+    fn good(f: Flood) bool {
+        return f == .many_requests or f == .large_body or f == .late_data;
+    }
+};
+
+/// The code of the GOAWAY a client gets for `flood`: null if none, and it
+/// is served after it.
+fn testFlood(flood: Flood, rate: u32) !?frame.ErrorCode {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var floods: std.atomic.Value(u64) = .init(0);
+    var server: TestServer = .{ .opts = .{ .control_frames_per_second = rate, .floods = &floods } };
+    var task = try io.concurrent(TestServer.run, .{ &server, &listener });
+    defer _ = task.cancel(io) catch {};
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
+    defer cl.decoder.deinit();
+    defer cl.encoder.deinit(testing.allocator);
+    defer cl.block.deinit(testing.allocator);
+    cl.in = stream.reader(io, &cl.rbuf);
+    cl.out = stream.writer(io, &cl.wbuf);
+    const out = &cl.out.interface;
+    try out.writeAll(frame.preface);
+    // A window for its bodies of nothing, to be opened a byte at a time.
+    try frame.writeSettings(out, if (flood == .byte_windows) &.{.{ .id = .initial_window_size, .value = 0 }} else &.{});
+    try cl.request(1, "GET", "/none", &.{}, true);
+    try testing.expectEqual(null, try testEnd(&cl, 1));
+    try testIdle(&server);
+    var last: u31 = 3;
+    switch (flood) {
+        .empty_data, .padding => try cl.request(3, "POST", "/echo", &.{}, false),
+        .byte_windows, .large_body => try cl.request(3, "GET", "/alone", &.{}, true),
+        // Answered with its body not all here: reset, with NO_ERROR.
+        .reset_data, .late_data => {
+            try cl.request(3, "POST", "/none", &.{}, false);
+            while (true) {
+                const h, _ = try cl.next();
+                if (h.type == .rst_stream) break;
+            }
+        },
+        else => {},
+    }
+    // One step does not fill the sockets' buffers, so that both ends would
+    // wait to write; past the limit of the first ones.
+    for (0..100) |i| switch (flood) {
+        .pings => try frame.writePing(out, "12345678".*, i % 2 == 1),
+        .settings => try frame.writeSettings(out, &.{}),
+        .priorities => {
+            try frame.writeHeader(out, 5, .priority, 0, 9);
+            try out.writeAll(&@as([5]u8, @splat(0)));
+        },
+        .unknown => try frame.writeHeader(out, 0, @fromBackingInt(0xfa), 0, 0),
+        .empty_data => try frame.writeDataHeader(out, 3, 0, false),
+        .padding => {
+            try frame.writeHeader(out, 2, .data, frame.flags.padded, 3);
+            try out.writeAll(&.{ 1, 0 });
+        },
+        .reset_data, .late_data => {
+            const n: u24 = if (flood == .late_data) 256 else 1;
+            try frame.writeDataHeader(out, 3, n, false);
+            try out.splatByteAll('x', n);
+        },
+        .windows => try frame.writeWindowUpdate(out, 0, 1),
+        .byte_windows => try frame.writeWindowUpdate(out, 3, 1),
+        .dead_resets => try frame.writeRstStream(out, 1, .no_error),
+        .many_requests => {
+            for (0..3) |_| {
+                try frame.writeHeader(out, 5, .priority, 0, 9);
+                try out.writeAll(&@as([5]u8, @splat(0)));
+            }
+            try cl.request(last, "GET", "/none", &.{}, true);
+            try testing.expectEqual(null, try testEnd(&cl, last));
+            last += 2;
+        },
+        .large_body => {},
+    };
+    if (flood == .large_body) {
+        // Both windows given back for every 4 KiB read.
+        var got: usize = 0;
+        var owed: usize = 0;
+        while (got < big_body_len) {
+            const h, const p = try cl.next();
+            const f = try frame.Frame.parse(h, p);
+            if (f == .goaway) return f.goaway.code;
+            if (f != .data) continue;
+            got += f.data.data.len;
+            owed += f.data.data.len;
+            while (4096 <= owed) : (owed -= 4096) {
+                try frame.writeWindowUpdate(out, 0, 4096);
+                try frame.writeWindowUpdate(out, 3, 4096);
+            }
+            try out.flush();
+        }
+        last += 2;
+    }
+    if (flood == .byte_windows) try frame.writeRstStream(out, 3, .no_error);
+    if (flood == .empty_data or flood == .padding or flood == .byte_windows or flood == .reset_data or flood == .late_data) last = 5;
+    try cl.request(last, "GET", "/none", &.{}, true);
+    while (true) {
+        const h, const p = try cl.next();
+        const f = try frame.Frame.parse(h, p);
+        if (f == .goaway) {
+            try testing.expectEqual(1, floods.load(.monotonic));
+            return f.goaway.code;
+        }
+        if (h.stream == last and h.flags & frame.flags.end_stream != 0) break;
+    }
+    try testing.expectEqual(0, floods.load(.monotonic));
+    return null;
+}
+
+test "control frames without end: ENHANCE_YOUR_CALM; not for a client whose requests and bodies account for them (§10.5)" {
+    for (std.enums.values(Flood)) |flood| {
+        errdefer std.debug.print("flood: {s}\n", .{@tagName(flood)});
+        // Ten at once, and five more a second.
+        try testing.expectEqual(if (flood.good()) null else frame.ErrorCode.enhance_your_calm, try testFlood(flood, 5));
+        // Control: with no limit, served on.
+        try testing.expectEqual(null, try testFlood(flood, 0));
+        // Nor is a hundred too many by default.
+        try testing.expectEqual(null, try testFlood(flood, 100));
+    }
 }
 
 test "an idle connection is told GOAWAY before it is closed, at a shutdown and at the idle timeout" {

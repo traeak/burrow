@@ -386,6 +386,9 @@ pub const Handler = struct {
     passed_on: std.atomic.Value(u64) = .init(0),
     /// Hits sent from the disk tier in small pieces, for want of room.
     in_pieces: std.atomic.Value(u64) = .init(0),
+    /// HTTP/2 connections ended for control frames without end
+    /// (`config.Config.http2_control_frames_per_second`).
+    h2_floods: std.atomic.Value(u64) = .init(0),
     counters: *stats.Counters,
     /// Request ids, for the access log and `X-Request-Id`.
     ids: access_log.Ids = .{ .prefix = 0 },
@@ -4382,6 +4385,8 @@ const Stats = struct {
     /// Response bodies in memory now outside the caches, and those passed
     /// on as they came for want of room.
     response_bodies: struct { bytes: u64, passed_on: u64, in_pieces: u64 },
+    /// HTTP/2 connections ended for control frames without end.
+    http2: struct { floods: u64 },
     /// Common Access Tokens good for one request.
     cat_replay: cat.replay.Table.Stats,
     /// Revalidation rules.
@@ -4433,6 +4438,7 @@ const Stats = struct {
             .waiting = h.getter.waitingNow(),
             .request_bodies = .{ .bytes = h.bodies.bytes.load(.monotonic), .refused = h.bodies.refused.load(.monotonic) },
             .response_bodies = .{ .bytes = cacheobj.outside.held(), .passed_on = h.passed_on.load(.monotonic), .in_pieces = h.in_pieces.load(.monotonic) },
+            .http2 = .{ .floods = h.h2_floods.load(.monotonic) },
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),
             .shield = if (g.shield) |*s| try s.report(arena) else null,
