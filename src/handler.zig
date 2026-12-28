@@ -13,6 +13,7 @@ const Field = http.Field;
 const rfc = @import("rfc.zig");
 const remap = @import("remap.zig");
 const target_mod = @import("target.zig");
+const via = @import("via.zig");
 const url_sig = @import("plugins/url_sig/url_sig.zig");
 const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
@@ -392,6 +393,9 @@ pub const Handler = struct {
     counters: *stats.Counters,
     /// Request ids, for the access log and `X-Request-Id`.
     ids: access_log.Ids = .{ .prefix = 0 },
+    /// This burrow in `Via`, and the requests refused for having it.
+    via: via.Via = .{},
+    loops: std.atomic.Value(u64) = .init(0),
     /// For rules: the UUID made at startup, and the next request's and
     /// client connection's ids.
     process_id: [36]u8 = "00000000-0000-0000-0000-000000000000".*,
@@ -1062,6 +1066,16 @@ const Request = struct {
         // URL is looked at by `signed` and `admitted`, once it is cut out.
         if (g.url_sigs[index] == null and g.cats[index] == null and try g.rules.misread(r.arena, r.from_uri, rule)) return r.sendError(400);
         if (!rule.allowed(client_ip)) return r.sendError(403);
+        // Before the cache: a request that comes round for the same URL
+        // would wait for the fetch it is itself a part of. 508 is WebDAV's
+        // for a loop (RFC 5842 §7.2), and in use for this one.
+        if (h.via.passed(r.fields)) {
+            _ = h.loops.fetchAdd(1, .monotonic);
+            return r.sendOwn(508, &.{
+                .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            }, "Loop Detected");
+        }
         r.rule = rule;
         r.client_ip = client_ip;
         if (rule.connection_close) r.keep_alive = false;
@@ -2624,6 +2638,9 @@ const Request = struct {
         if (streamed) if (r.due() catch return r.failedGot()) |d| if (d.passed.len != 0) {
             fields = http.set(r.arena, fields, revalidate.field, d.passed) catch return r.failedGot();
         };
+        // Here, not in the request's own: a response varies by what the
+        // client sent.
+        fields = h.via.add(r.arena, fields, r.proto) catch return r.failedGot();
         // Hashed on the client's path and query, or on those a rules file
         // set, or on the key it set.
         const sel = r.selection();
@@ -3241,7 +3258,8 @@ const Request = struct {
     /// memory, from a parent of the remap rule it matches. Neither the
     /// cache nor that rule's rules take part, so a page under the same
     /// rules can't fetch itself; nor its throttler, which this request may
-    /// hold.
+    /// hold. It has the client's `Via` and this burrow's: the parent may be
+    /// this burrow, and the page's own request come here again.
     fn fetchBodyFrom(r: *Request, asked: []const u8) ?parent.Response {
         const g = r.g;
         const url = target_mod.normalize(r.arena, asked) catch return null;
@@ -3259,8 +3277,12 @@ const Request = struct {
         opts.timeout_ms = to.timeout_ms;
         if (to.header_timeout_ms) |t| opts.header_timeout_ms = t;
         if (to.proxy) |*p| opts.proxy = p;
+        var passed: std.ArrayList(Field) = .empty;
+        var it = http.values(r.fields, "Via");
+        while (it.next()) |v| passed.append(r.arena, .{ .name = "Via", .value = v }) catch return null;
+        const fields = r.h.via.add(r.arena, passed.items, r.proto) catch return null;
         const sent = Io.Clock.awake.now(r.h.io);
-        const resp = parent.request(r.h.pool, r.arena, "GET", uri, &.{}, null, opts) catch |err| {
+        const resp = parent.request(r.h.pool, r.arena, "GET", uri, fields, null, opts) catch |err| {
             parents.failed(chosen, err, sent);
             std.debug.print("burrow: setBodyFrom fetch of {s}: {s}\n", .{ uri, @errorName(err) });
             return null;
@@ -4398,6 +4420,8 @@ const Stats = struct {
     response_bodies: struct { bytes: u64, passed_on: u64, in_pieces: u64 },
     /// HTTP/2 connections ended for control frames without end.
     http2: struct { floods: u64 },
+    /// Requests refused for having been here before (`Via`).
+    loops: u64,
     /// Common Access Tokens good for one request.
     cat_replay: cat.replay.Table.Stats,
     /// Revalidation rules.
@@ -4450,6 +4474,7 @@ const Stats = struct {
             .request_bodies = .{ .bytes = h.bodies.bytes.load(.monotonic), .refused = h.bodies.refused.load(.monotonic) },
             .response_bodies = .{ .bytes = cacheobj.outside.held(), .passed_on = h.passed_on.load(.monotonic), .in_pieces = h.in_pieces.load(.monotonic) },
             .http2 = .{ .floods = h.h2_floods.load(.monotonic) },
+            .loops = h.loops.load(.monotonic),
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),
             .shield = if (g.shield) |*s| try s.report(arena) else null,

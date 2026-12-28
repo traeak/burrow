@@ -9,6 +9,7 @@ pub const rendezvous = @import("rendezvous.zig");
 pub const config = @import("config.zig");
 pub const remap = @import("remap.zig");
 pub const target = @import("target.zig");
+pub const via = @import("via.zig");
 pub const url_sig = @import("plugins/url_sig/url_sig.zig");
 pub const compress = @import("plugins/compress/compress.zig");
 pub const cat = @import("plugins/cat/cat.zig");

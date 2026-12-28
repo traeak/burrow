@@ -77,6 +77,8 @@ pub fn remap(req: burrow.ClientRequest) void {
 }
 ZIG
 sed 's/req.setHeader/req.setHeadr/' rules.zig > typo.zig
+sed 's/req.setHeader(.*/req.rmHeader("via");/' rules.zig > via.zig
+sed 's/pub fn remap(req: burrow.ClientRequest/pub fn send_request(req: burrow.ServerRequest/; s/req.setHeader(.*/req.setHeader("Via", "1.1 x");/' rules.zig > sent-via.zig
 
 config full <<ZON
   .https_port = $https, .management_port = $mport, .cert_file = "one.pem", .key_file = "one.key",
@@ -123,6 +125,12 @@ bad remap-key "unexpected field 'colour'" ".{ .rules = .{ .{ $rule, .colour = 1 
 ZON
 bad rules-typo "typo.zig:3:" ".{ .rules = .{ .{ $rule, .rules_file = \"typo.zig\" } } }" <<ZON
   .remap_rules_file = "bad-rules-typo-remap.zon",
+ZON
+bad rules-via "burrow writes via itself" ".{ .rules = .{ .{ $rule, .rules_file = \"via.zig\" } } }" <<ZON
+  .remap_rules_file = "bad-rules-via-remap.zon",
+ZON
+bad rules-sent-via "burrow writes Via itself" ".{ .rules = .{ .{ $rule, .rules_file = \"sent-via.zig\" } } }" <<ZON
+  .remap_rules_file = "bad-rules-sent-via-remap.zon",
 ZON
 bad rules-missing "nowhere.zig" ".{ .rules = .{ .{ $rule, .rules_file = \"nowhere.zig\" } } }" <<ZON
   .remap_rules_file = "bad-rules-missing-remap.zon",

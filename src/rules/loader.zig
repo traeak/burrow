@@ -193,6 +193,10 @@ pub fn checkRemapRule(rules: *const Rules, diag: *Diagnostic) error{InvalidRules
 /// could make a message mean something else to the next hop.
 const burrow_framing_fields = [_][]const u8{ "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade" };
 
+/// A request's `Via` (RFC 9110 §7.6.3): without what this burrow and those
+/// before it put there, a loop would not be seen.
+const burrow_request_fields = [_][]const u8{"Via"};
+
 /// Fields of a response burrow decides: the ranges it serves of a
 /// representation, and, to the client, the Age it computes and the ranges
 /// it accepts.
@@ -372,6 +376,7 @@ fn numberRefusal(number: plan.Number, hook: Hook) ?[]const u8 {
 fn checkField(p: plan.Plan, target: Target, name_id: plan.StrId, at: Position, diag: *Diagnostic) error{InvalidRules}!void {
     const name = p.strings[name_id];
     const owned = inList(&burrow_framing_fields, name) or
+        (target == .client_request or target == .server_request) and inList(&burrow_request_fields, name) or
         (target == .server_response or target == .client_response) and inList(&burrow_response_fields, name) or
         target == .client_response and inList(&burrow_client_response_fields, name);
     if (owned) {

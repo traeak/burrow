@@ -180,6 +180,7 @@ test "the host refuses what a hook cannot do" {
     try testing.expectEqual(.failed, api.url_set(txn, .path, .of("b")));
     // Fields burrow writes itself.
     try testing.expectEqual(.ok, api.field_set(txn, .client_response, .of("X-Ok"), .of("1")));
+    try testing.expectEqual(.ok, api.field_add(txn, .client_response, .of("Via"), .of("1.1 x")));
     for ([_][]const u8{ "Content-Length", "transfer-encoding", "Connection", "Age", "Accept-Ranges", "Content-Range" }) |n| {
         try testing.expectEqual(.failed, api.field_set(txn, .client_response, .of(n), .of("1")));
         try testing.expectEqual(.failed, api.field_remove(txn, .client_response, .of(n)));
@@ -191,9 +192,17 @@ test "the host refuses what a hook cannot do" {
     // Answers are for remap.
     try testing.expectEqual(.failed, api.respond(txn, 403, .of(""), .of("text/plain")));
     try testing.expectEqual(.failed, api.redirect(txn, 302, .of("http://x/")));
+    // Nor the request to the parent's own Via, by which a loop is seen.
+    var sreq = try rules_host.Msg.init(arena, &.{.{ .name = "Via", .value = "1.1 burrow" }}, 0);
+    r.host.msgs[@backingInt(rules_host.Target.server_request)] = &sreq;
+    r.host.hook = .send_request;
+    try testing.expectEqual(.ok, api.field_set(txn, .server_request, .of("C"), .of("x")));
+    try testing.expectEqual(.failed, api.field_remove(txn, .server_request, .of("Via")));
+    try testing.expectEqual(.failed, api.field_set(txn, .server_request, .of("via"), .of("x")));
     r.host.hook = .remap;
     try testing.expectEqual(.failed, api.respond(txn, 205, .of(""), .of("text/plain")));
     try testing.expectEqual(.failed, api.field_set(txn, .client_request, .of("Content-Length"), .of("1")));
+    try testing.expectEqual(.failed, api.field_remove(txn, .client_request, .of("via")));
     try testing.expectEqual(.ok, api.field_set(txn, .client_request, .of("C"), .of("x")));
     try testing.expectEqual(.failed, api.redirect(txn, 200, .of("http://x/")));
     try testing.expectEqual(.failed, api.redirect(txn, 302, .of("http://x/\r\nA: b")));

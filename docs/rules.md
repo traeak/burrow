@@ -655,8 +655,9 @@ checked when the rules load.
 Rules can't set, add or remove the fields burrow writes for a message's
 framing and its connections (RFC 9112 §6, RFC 9110 §7.6.1): `Content-Length`,
 `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`,
-`Trailer` and `Upgrade`. Nor can they change a response's `Content-Range`,
-or, on the response to the client, `Age` and `Accept-Ranges`. A rules file
+`Trailer` and `Upgrade`. Nor can they change a request's `Via`, by which
+burrow sees [loops](connections.md#loops), a response's `Content-Range`, or,
+on the response to the client, `Age` and `Accept-Ranges`. A rules file
 that names one of them is rejected when it loads.
 
 Status changes keep a response's framing too: `setStatus` can't give a

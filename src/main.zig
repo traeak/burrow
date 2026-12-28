@@ -363,6 +363,7 @@ pub fn main(init: std.process.Init) !void {
         .pool = &pool,
         .counters = &counters,
         .ids = .init(io),
+        .via = .init(io),
         .process_id = burrow.access_log.uuid4(io),
     };
     defer handler.live.release();
@@ -387,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
     burrow.doc.test_any_depth = init.environ_map.get("BURROW_TEST_ANY_DEPTH") != null;
     burrow.rfc.test_no_salvage = init.environ_map.get("BURROW_TEST_NO_SALVAGE") != null;
     burrow.http.test_pairwise = init.environ_map.get("BURROW_TEST_PAIRWISE") != null;
+    burrow.via.test_none = init.environ_map.get("BURROW_TEST_NO_VIA") != null;
     burrow.handler.test_connection_late = init.environ_map.get("BURROW_TEST_CONNECTION_LATE") != null;
     burrow.server.test_any_repeats = init.environ_map.get("BURROW_TEST_HPACK_REPEATS") != null;
     burrow.chunked.test_std = init.environ_map.get("BURROW_TEST_STD_CHUNKS") != null;

@@ -485,6 +485,25 @@ connection that sends nothing before the head timeout is closed without a
 response. A body shorter than its Content-Length is refused
 with 400, never forwarded.
 
+### Loops
+
+A rule whose parent is burrow itself, or another cache that asks this one
+again, would send a request round until something times out. So burrow adds
+itself to the `Via` field of each request it sends to a parent (RFC 9110
+§7.6.3), after what the client sent, as in `Via: 1.1 burrow-8f0e7a525d1c4a8e`:
+the HTTP version the request came with, and a name made at random at each
+start. A request that has this burrow's own name is refused with `508 Loop
+Detected`, before the cache is looked at, and counted in the
+[stats](stats.md) (`loops`).
+
+- Every burrow has another name, so tiers need no setting. But a request
+  may not pass the same burrow twice, by two of its rules either.
+- Rules files and plugins can't change a request's `Via`. A cache between
+  that takes it off hides the loop.
+- Some servers answer otherwise when a request has `Via`. nginx does not
+  compress for one unless `gzip_proxied` says so (`gzip_proxied any;`).
+- Responses to clients get no `Via` of burrow's: a gateway need not add it.
+
 ### Request bodies
 
 A request body is held in memory until the parent has it, so that nothing

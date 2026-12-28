@@ -165,7 +165,8 @@ way to wait on the network, but for `transformBody`'s reads of the body.
   one. A name must be a token, and a value must not hold CR, LF or another
   control but tab (RFC 9110 §5). The fields burrow writes itself, as in
   rules files, are refused: Content-Length, Transfer-Encoding,
-  Connection, Keep-Alive, Proxy-Connection, TE, Trailer and Upgrade;
+  Connection, Keep-Alive, Proxy-Connection, TE, Trailer and Upgrade; Via on
+  a request;
   Content-Range on a response; Accept-Ranges and Age on the client
   response.
 - `status` of a response; `setStatus` on the one the hook is for, not to
