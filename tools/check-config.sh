@@ -242,7 +242,8 @@ check() { # CONFIG: its exit status, and in $tmp/out/check what it said
 }
 start() { # CONFIG: "up", "hung" or its exit status, and in $tmp/out/start what it said
   up=hung
-  # A tier opens after the ports, and may end burrow then.
+  # A tier opens after the ports, and may end burrow then; or while burrow
+  # is still on its way to say that it listens.
   ready="burrow: listening on"
   if grep -q disk "$1"; then ready=": open after"; fi
   # Emptied before the fork: else what the last one said may be taken for
@@ -252,7 +253,7 @@ start() { # CONFIG: "up", "hung" or its exit status, and in $tmp/out/start what 
   bpid=$!
   n=0
   while [ $n -lt 100 ]; do
-    if grep -q "$ready" "$tmp/out/start"; then
+    if grep -q "burrow: listening on" "$tmp/out/start" && grep -q "$ready" "$tmp/out/start"; then
       up=up
       return
     fi
