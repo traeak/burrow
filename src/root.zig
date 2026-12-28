@@ -51,6 +51,7 @@ pub const doc = @import("doc.zig");
 pub const control = @import("control.zig");
 pub const management = @import("management.zig");
 pub const listen = @import("listen.zig");
+pub const storm = @import("storm.zig");
 pub const io_uring = @import("io_uring.zig");
 
 test {

@@ -3,6 +3,7 @@
 //! parents with retries.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
@@ -315,7 +316,7 @@ pub const NamedCache = struct {
         // In this order: a take-over changes the tier, then `handing_over`.
         if (handing_over.load(.acquire)) |succ| {
             if (succ.forwardDrop(c.name, key)) return;
-            if (!succ.died()) std.debug.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
+            if (!succ.died()) storm.print("burrow: hand-over: the successor did not confirm dropping '{s}'\n", .{key});
             if (c.disk) |slot| slot.note(key);
         } else if (disk != null) if (c.disk) |slot| if (slot.get() != disk) slot.note(key);
     }
@@ -451,6 +452,7 @@ pub const Handler = struct {
     pub fn swap(h: *Handler, new: *Live) void {
         // Reloads come one at a time: the current one stays so meanwhile.
         if (new.shield) |*s| if (h.live.shield) |*old| s.takeOver(old);
+        storm.burst.store(new.cfg.log_burst, .monotonic);
         h.live_mutex.lockUncancelable(h.io);
         const old = h.live;
         h.live = new;
@@ -569,7 +571,7 @@ pub const Handler = struct {
             };
             // With the access log's fields, if there is one, so the two
             // lines read alike.
-            if (ctx.debug) ctx.logLine(&.{
+            if (ctx.debug and storm.allows("a request a rules file flagged (setDebug)")) ctx.logLine(&.{
                 .fd = 2,
                 .owned = false,
                 .options = if (g.access_log) |*s| s.options else .{},
@@ -702,7 +704,7 @@ pub const Handler = struct {
 
         r.run(client_ip) catch |err| {
             if (!r.responded) {
-                std.debug.print("burrow: {s} {s}: {s}\n", .{ r.method, r.from_uri, @errorName(err) });
+                storm.print("burrow: answering {s} {s}: {s}\n", .{ r.method, r.from_uri, @errorName(err) });
                 failure.* = err;
                 try r.sendError(500);
             } else return err;
@@ -1814,7 +1816,7 @@ const Request = struct {
                 }
                 if (next.failed) return broke;
                 if (x.unfit(&next)) |why| {
-                    std.debug.print("burrow: {s}, broken off at byte {d}, not resumed from {s}: {s}\n", .{ r.from_uri, x.pos, r.log_parent orelse "", why });
+                    storm.print("burrow: {s}, broken off at byte {d}, not resumed from {s}: {s}\n", .{ r.from_uri, x.pos, r.log_parent orelse "", why });
                     next.finish(io);
                     continue;
                 }
@@ -1826,7 +1828,7 @@ const Request = struct {
                     if (err == error.Canceled) return err;
                     continue;
                 };
-                std.debug.print("burrow: parent body for {s}: {s} at byte {d}; resumed from {s}\n", .{ r.from_uri, @errorName(broke), x.pos, r.log_parent orelse "" });
+                storm.print("burrow: parent body for {s}: {s} at byte {d}; resumed from {s}\n", .{ r.from_uri, @errorName(broke), x.pos, r.log_parent orelse "" });
                 got.bodyFailed(broke);
                 if (next.counters) |c| _ = c.resumed.fetchAdd(1, .monotonic);
                 old.destroy(got.pool.?);
@@ -2006,7 +2008,7 @@ const Request = struct {
             error.OutOfMemory => return err,
             else => {
                 got.bodyFailed(err);
-                std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+                storm.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
                 got.finish(io);
                 var failed = r.failedGot();
                 if (err == error.Timeout) failed.status = code_gateway_timeout;
@@ -2075,7 +2077,7 @@ const Request = struct {
             if (failure) |err| {
                 // Cut short: the client must not take it as whole (RFC
                 // 9112 §8).
-                std.debug.print("burrow: changing the body of {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+                storm.print("burrow: changing the body of {s}: {s}\n", .{ r.from_uri, @errorName(err) });
                 r.keep_alive = false;
                 return .{ .sent = err };
             }
@@ -2085,7 +2087,7 @@ const Request = struct {
         if (x.answered) return .{ .sent = x.failure };
         if (failure) |err| {
             if (x.read_failure) |e| got.bodyFailed(e);
-            std.debug.print("burrow: changing the body of {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+            storm.print("burrow: changing the body of {s}: {s}\n", .{ r.from_uri, @errorName(err) });
             var failed = r.failedGot();
             if (x.read_failure) |e| if (e == error.Timeout) {
                 failed.status = code_gateway_timeout;
@@ -2450,7 +2452,7 @@ const Request = struct {
                     f.stop();
                 } else {
                     j.got.bodyFailed(err);
-                    std.debug.print("burrow: parent body for {s}: {s}\n", .{ j.url, @errorName(err) });
+                    storm.print("burrow: parent body for {s}: {s}\n", .{ j.url, @errorName(err) });
                     f.end(false, if (err == error.Timeout) code_gateway_timeout else code_connect_failure);
                 }
             } else {
@@ -2524,7 +2526,7 @@ const Request = struct {
             r.deadline.disarm();
             const n = got.read(dest) catch |err| {
                 got.bodyFailed(err);
-                std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+                storm.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
                 r.keep_alive = false;
                 return error.ParentBodyFailed;
             };
@@ -2694,7 +2696,7 @@ const Request = struct {
                     return r.rulesFailedGot();
                 }
                 _ = counters.errors[@backingInt(stats.ParentError.of(err))].fetchAdd(1, .monotonic);
-                std.debug.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
+                storm.print("burrow: parent error for {s} {s}: {s}\n", .{ method, uri, @errorName(err) });
                 // Its task is to end: another request could not be stopped.
                 if (err == error.Canceled) {
                     tries.canceled = true;
@@ -3284,7 +3286,7 @@ const Request = struct {
         const sent = Io.Clock.awake.now(r.h.io);
         const resp = parent.request(r.h.pool, r.arena, "GET", uri, fields, null, opts) catch |err| {
             parents.failed(chosen, err, sent);
-            std.debug.print("burrow: setBodyFrom fetch of {s}: {s}\n", .{ uri, @errorName(err) });
+            storm.print("burrow: setBodyFrom fetch of {s}: {s}\n", .{ uri, @errorName(err) });
             return null;
         };
         _ = parents.answered(chosen, resp.status, sent);
@@ -3821,7 +3823,7 @@ const Request = struct {
 
     fn runFailed(r: *Request, err: anyerror) error{ParentBodyFailed} {
         if (r.sliced_run) |*sr| sr.got.bodyFailed(err);
-        std.debug.print("burrow: parent body for {s} (a run of blocks): {s}\n", .{ r.from_uri, @errorName(err) });
+        storm.print("burrow: parent body for {s} (a run of blocks): {s}\n", .{ r.from_uri, @errorName(err) });
         r.endRun();
         return r.cutShort();
     }
@@ -4333,7 +4335,7 @@ const Request = struct {
 
     fn catchUpFailed(r: *Request, got: *const Got, err: anyerror) error{ParentBodyFailed} {
         got.bodyFailed(err);
-        std.debug.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
+        storm.print("burrow: parent body for {s}: {s}\n", .{ r.from_uri, @errorName(err) });
         return r.cutShort();
     }
 

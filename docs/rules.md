@@ -1323,7 +1323,9 @@ When every parent runs out of time, the client gets a 504.
 line to stderr as well, with `debug=true`, whether or not `access_log` is
 set. It is the language's `set-debug` from Traffic Server, where the flag
 turns on core's debug messages for the transaction; burrow has no such
-messages, so the line is what it logs.
+messages, so the line is what it logs. On stderr there are at most 10 such
+lines in 10 s ([`log_burst`](operations.md#burrows-own-messages)); the access
+log has them all.
 
 ```zig
 pub fn remap(req: burrow.ClientRequest) void {

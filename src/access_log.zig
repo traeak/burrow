@@ -17,6 +17,7 @@
 //! closed once the last request using it has ended.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const linux = std.os.linux;
 const Io = std.Io;
@@ -221,18 +222,11 @@ pub const Sink = struct {
             switch (linux.errno(rc)) {
                 .SUCCESS => rest = rest[rc..],
                 .INTR => continue,
-                else => |e| return warnOnce(e),
+                else => |e| return storm.print("burrow: writing an access log line failed ({s}): it is lost\n", .{@tagName(e)}),
             }
         }
     }
 };
-
-var warned: std.atomic.Value(bool) = .init(false);
-
-fn warnOnce(e: linux.E) void {
-    if (warned.swap(true, .monotonic)) return;
-    std.debug.print("burrow: writing the access log failed ({s}); lines are lost until it works again\n", .{@tagName(e)});
-}
 
 /// The keys every line can have, in order.
 const fixed_keys = [_][]const u8{ "ts", "id", "client", "effective", "tls", "ja3", "ja4", "proto", "method", "host", "path", "query", "status", "result", "rule", "refused", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "head_ms", "ms", "error", "sample" };

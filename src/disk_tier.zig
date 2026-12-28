@@ -30,6 +30,7 @@
 //! Locks: `mutex` (the queue and `pending`), then the store's own.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
@@ -1146,7 +1147,7 @@ pub const DiskTier = struct {
             else => {
                 _ = t.counters.read_failures.fetchAdd(1, .monotonic);
                 _ = t.counters.misses.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: reading {s}: {s}\n", .{ key, @errorName(err) });
+                storm.print("burrow: disk: reading {s}: {s}\n", .{ key, @errorName(err) });
                 return null;
             },
         } orelse return null;
@@ -1589,7 +1590,7 @@ pub const DiskTier = struct {
         if (job.kind == .tombstone) {
             _ = t.store.putTombstone(job.key) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: writing a tombstone for {s}: {s}\n", .{ job.key, @errorName(err) });
+                storm.print("burrow: disk: writing a tombstone for {s}: {s}\n", .{ job.key, @errorName(err) });
                 return null;
             };
             _ = t.counters.tombstones.fetchAdd(1, .monotonic);
@@ -1622,7 +1623,7 @@ pub const DiskTier = struct {
         if (job.kind == .head) {
             const filed = t.store.putHead(job.key, meta, obj.sliced.?.info, &job.cancel) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: writing the head of {s}: {s}\n", .{ job.key, @errorName(err) });
+                storm.print("burrow: disk: writing the head of {s}: {s}\n", .{ job.key, @errorName(err) });
                 return null;
             };
             if (filed != null) {
@@ -1640,7 +1641,7 @@ pub const DiskTier = struct {
             if (!t.opts.skip_body_check and (ref.len != len or ref.crc != crc)) break :update;
             const filed = t.store.putUpdate(job.key, meta, ref, &job.cancel) catch |err| {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: updating {s}: {s}\n", .{ job.key, @errorName(err) });
+                storm.print("burrow: disk: updating {s}: {s}\n", .{ job.key, @errorName(err) });
                 return null;
             };
             const pos = filed orelse return null;
@@ -1653,7 +1654,7 @@ pub const DiskTier = struct {
         if (job.kind == .update) _ = t.counters.updates_whole.fetchAdd(1, .monotonic);
         const filed = t.store.putUnless(job.key, meta, obj.body, &job.cancel) catch |err| {
             _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-            std.debug.print("burrow: disk: writing {s}: {s}\n", .{ job.key, @errorName(err) });
+            storm.print("burrow: disk: writing {s}: {s}\n", .{ job.key, @errorName(err) });
             return null;
         };
         const pos = filed orelse return null;
@@ -1671,7 +1672,7 @@ pub const DiskTier = struct {
             // over): not an error of the disk.
             if (err != error.TooLarge) {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: writing a piece of {s}: {s}\n", .{ s.key, @errorName(err) });
+                storm.print("burrow: disk: writing a piece of {s}: {s}\n", .{ s.key, @errorName(err) });
             }
             t.mutex.lockUncancelable(t.io);
             defer t.mutex.unlock(t.io);
@@ -1690,7 +1691,7 @@ pub const DiskTier = struct {
             // disk.
             if (err != error.TooLarge) {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: writing the manifest of {s}: {s}\n", .{ s.key, @errorName(err) });
+                storm.print("burrow: disk: writing the manifest of {s}: {s}\n", .{ s.key, @errorName(err) });
             }
             t.mutex.lockUncancelable(t.io);
             defer t.mutex.unlock(t.io);
@@ -1723,7 +1724,7 @@ pub const DiskTier = struct {
             // of the disk.
             if (err != error.TooLarge) {
                 _ = t.counters.write_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: writing the manifest of {s} again: {s}\n", .{ job.key, @errorName(err) });
+                storm.print("burrow: disk: writing the manifest of {s} again: {s}\n", .{ job.key, @errorName(err) });
             }
             return;
         };
@@ -1737,7 +1738,7 @@ pub const DiskTier = struct {
     /// A fragment of a hit that could not be read (`OnDisk.readFragment`).
     fn fragmentFailed(t: *DiskTier, err: anyerror) error{DiskReadFailed} {
         _ = t.counters.read_failures.fetchAdd(1, .monotonic);
-        std.debug.print("burrow: disk: reading a fragment: {s}\n", .{@errorName(err)});
+        storm.print("burrow: disk: reading a fragment: {s}\n", .{@errorName(err)});
         return error.DiskReadFailed;
     }
 
@@ -1752,7 +1753,7 @@ pub const DiskTier = struct {
             waited = 0;
             t.store.checkpoint() catch |err| {
                 _ = t.counters.checkpoint_errors.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: checkpoint: {s}\n", .{@errorName(err)});
+                storm.print("burrow: disk: checkpoint: {s}\n", .{@errorName(err)});
             };
         }
     }

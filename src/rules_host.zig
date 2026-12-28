@@ -9,6 +9,7 @@
 //! message back as burrow sends it.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const tls_fingerprint = @import("plugins/jax_fingerprint/jax_fingerprint.zig");
 const cast = @import("cast").cast;
 const engine = @import("rules");
@@ -946,9 +947,9 @@ pub const Host = struct {
         const path = if (h.file) |f| f.path else "rules";
         if (op_index < h.positions.len) {
             const at = h.positions[op_index];
-            std.debug.print("burrow: rules {s}:{d}:{d}: {s}\n", .{ path, at.line, at.column, @errorName(err) });
+            storm.print("burrow: rules {s}:{d}:{d}: {s}\n", .{ path, at.line, at.column, @errorName(err) });
         } else {
-            std.debug.print("burrow: rules {s}: {s}\n", .{ path, @errorName(err) });
+            storm.print("burrow: rules {s}: {s}\n", .{ path, @errorName(err) });
         }
     }
 };

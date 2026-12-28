@@ -7,6 +7,9 @@ const Io = std.Io;
 const burrow = @import("burrow");
 const cast = @import("cast").cast;
 
+/// std's own messages, as burrow's.
+pub const std_options: std.Options = .{ .logFn = burrow.storm.logFn };
+
 const usage =
     \\usage: burrow -cfg FILE
     \\       burrow -check -cfg FILE
@@ -349,6 +352,7 @@ pub fn main(init: std.process.Init) !void {
             cfg_path.?, live.rules.rules.len, live.rule_files.len, disk_cfgs.len, if (https_port != 0) "on" else "off",
         }));
     }
+    burrow.storm.burst.store(cfg.log_burst, .monotonic);
     var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls, .max_response_head = cfg.parent_response_header_bytes };
     pool.h2_options.max_header_list_size = cfg.parent_response_header_bytes;
     defer pool.deinit();
@@ -685,6 +689,7 @@ pub fn main(init: std.process.Init) !void {
         if (handler.live.access_log) |*s| s.close();
         burrow.access_log.socket.awaitWriters(3000);
     }
+    burrow.storm.flush(true);
     switch (drained) {
         .successor_died => unreachable, // taken over from
         .clean => std.debug.print("burrow: stopped\n", .{}),

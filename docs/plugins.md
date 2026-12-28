@@ -181,7 +181,8 @@ way to wait on the network, but for `transformBody`'s reads of the body.
 - In `remap` only: `setCacheKey`, `redirect`, `respond`.
 - `state`, `setState`: the request's states, which its rules files share
   (`burrow.state`).
-- `bp.log(level, fmt, args)`: a line on burrow's stderr.
+- `bp.log(level, fmt, args)`: a line on burrow's stderr, which takes 10
+  from plugins in 10 s ([`log_burst`](operations.md#burrows-own-messages)).
 
 A call burrow refuses is `error.HostFailure`. Strings burrow gives a
 hook live until the request ends. Strings a hook

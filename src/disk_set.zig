@@ -16,6 +16,7 @@
 //! store, so never comes back.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const disk = @import("disk/disk.zig");
@@ -837,7 +838,7 @@ pub const DiskSet = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 _ = t.counters.read_failures.fetchAdd(1, .monotonic);
-                std.debug.print("burrow: disk: reading block {d} of {s}: {s}\n", .{ index, sl.key, @errorName(err) });
+                storm.print("burrow: disk: reading block {d} of {s}: {s}\n", .{ index, sl.key, @errorName(err) });
                 return null;
             },
         };

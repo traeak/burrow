@@ -101,6 +101,11 @@ pub const Config = struct {
     /// go to stderr.
     access_log: access_log.Options = .{},
 
+    /// Lines of each kind burrow logs in 10 s of what requests,
+    /// connections and objects can cause; how many more there were is said
+    /// in one. 0 for no limit.
+    log_burst: u32 = 10,
+
     /// Time to connect to a parent, TLS handshake included.
     parent_request_timeout_ms: u32 = 30 * 1000,
     /// Idle parent connections kept for reuse, across all parents.
@@ -407,6 +412,7 @@ test "a ZON config loads, with defaults" {
     try std.testing.expectEqual(cast(u8, 20), cfg.ram_small_share_pct);
     try std.testing.expectEqual(cast(u32, 8192), cfg.parent_response_header_bytes);
     try std.testing.expectEqual(cast(u32, 100), cfg.http2_control_frames_per_second);
+    try std.testing.expectEqual(10, cfg.log_burst);
     try std.testing.expectEqualStrings("/var/cache/burrow/store", cfg.disk.?.path);
     // No name: the store's label gives it.
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.disk.?.name);
@@ -524,7 +530,7 @@ test "a JSON config loads, with defaults, as ZON does" {
         \\   .cat_replay_tokens = 500, .ktls = true, .request_body_memory_bytes = 1048576,
         \\   .response_body_memory_bytes = 2097152,
         \\   .parent_down_failures = 3, .parent_down_ms = 5000,
-        \\   .parent_response_header_bytes = 32768, .http2_control_frames_per_second = 50,
+        \\   .parent_response_header_bytes = 32768, .log_burst = 25, .http2_control_frames_per_second = 50,
         \\   .ram_small_object_bytes = 98304, .ram_small_share_pct = 25,
         \\   .remap_rules_file = "./remap.json",
         \\   .disk = .{ .path = "/var/cache/burrow/store", .queue_bytes = 1048576 } }
@@ -534,7 +540,7 @@ test "a JSON config loads, with defaults, as ZON does" {
         \\  "cat_replay_tokens": 500, "ktls": true, "request_body_memory_bytes": 1048576,
         \\  "response_body_memory_bytes": 2097152,
         \\  "parent_down_failures": 3, "parent_down_ms": 5000,
-        \\  "parent_response_header_bytes": 32768, "http2_control_frames_per_second": 50,
+        \\  "parent_response_header_bytes": 32768, "log_burst": 25, "http2_control_frames_per_second": 50,
         \\  "ram_small_object_bytes": 98304, "ram_small_share_pct": 25,
         \\  "remap_rules_file": "./remap.json",
         \\  "disk": { "path": "/var/cache/burrow/store", "queue_bytes": 1048576 } }
@@ -546,6 +552,7 @@ test "a JSON config loads, with defaults, as ZON does" {
     try std.testing.expectEqual(cast(u32, 5000), json.parent_down_ms);
     try std.testing.expectEqual(cast(u32, 32768), json.parent_response_header_bytes);
     try std.testing.expectEqual(cast(u32, 50), json.http2_control_frames_per_second);
+    try std.testing.expectEqual(25, json.log_burst);
     try std.testing.expectEqual(cast(u64, 1048576), json.request_body_memory_bytes);
     try std.testing.expectEqual(2097152, json.responseBodyMemory());
     // Left out: a quarter of the memory cache's, and at least 1 GiB.

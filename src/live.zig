@@ -559,6 +559,7 @@ const reloadable = [_][]const u8{
     "http2",
     "tls_fingerprints",
     "abuse_shield",
+    "log_burst",
     "http2_max_concurrent_streams",
     "http2_control_frames_per_second",
     "parent_request_timeout_ms",

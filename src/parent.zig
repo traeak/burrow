@@ -17,6 +17,7 @@
 //! stops answering PING.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const http = @import("http.zig");
@@ -417,7 +418,7 @@ pub const Pool = struct {
         var why: []const u8 = "";
         t.conn.connect(&why) catch |err| {
             if (t.canceled()) return error.Canceled;
-            std.debug.print("burrow: TLS with parent {s}:{d}: {s}\n", .{ host, port, why });
+            storm.print("burrow: TLS with parent {s}:{d}: {s}\n", .{ host, port, why });
             return switch (err) {
                 error.NoApplicationProtocol => error.ProtocolMismatch,
                 error.Handshake => error.TlsFailed,
@@ -494,7 +495,7 @@ pub const Pool = struct {
                 if (t.conn.chosen() != .h2) {
                     p.gpa.destroy(l);
                     if (want == .http2) {
-                        std.debug.print("burrow: parent {s}:{d} does not offer HTTP/2 (ALPN)\n", .{ host, port });
+                        storm.print("burrow: parent {s}:{d} does not offer HTTP/2 (ALPN)\n", .{ host, port });
                         p.destroyTls(t);
                         return error.ProtocolMismatch;
                     }
@@ -573,7 +574,7 @@ pub const Pool = struct {
             error.Canceled => return error.Canceled,
             error.Closed => {
                 if (l.conn.failure == .not_http2) {
-                    std.debug.print("burrow: parent {s}:{d} does not speak HTTP/2\n", .{ host, port });
+                    storm.print("burrow: parent {s}:{d} does not speak HTTP/2\n", .{ host, port });
                     return error.ProtocolMismatch;
                 }
                 return error.ConnectFailed;
@@ -1449,7 +1450,7 @@ const TlsLink = struct {
         }
         if (status / 100 == 2) return;
         if (status == 407) return error.ProxyAuthRequired;
-        std.debug.print("burrow: proxy {s} refused CONNECT {s}:{d}: {d}\n", .{ proxy.name, t.host, t.port, status });
+        storm.print("burrow: proxy {s} refused CONNECT {s}:{d}: {d}\n", .{ proxy.name, t.host, t.port, status });
         return error.ConnectFailed;
     }
 };
@@ -1594,7 +1595,7 @@ const H2Link = struct {
             }
             if (h.ping_since_ms) |at| {
                 if (t - at > p.h2_ping_timeout_ms) {
-                    std.debug.print("burrow: HTTP/2 parent connection: no answer to PING in {d} ms; closed\n", .{p.h2_ping_timeout_ms});
+                    storm.print("burrow: HTTP/2 parent connection: no answer to PING in {d} ms; closed\n", .{p.h2_ping_timeout_ms});
                     l.retire();
                     l.shutdown();
                     return;

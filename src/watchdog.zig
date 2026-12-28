@@ -15,6 +15,7 @@
 //! and a slow client that keeps reading is not cut off.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const Io = std.Io;
 const net = Io.net;
@@ -222,6 +223,7 @@ pub const Watchdog = struct {
         while (true) {
             w.io.sleep(.fromMilliseconds(w.tick_ms), .awake) catch return;
             w.scan();
+            storm.flush(false);
         }
     }
 

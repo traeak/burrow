@@ -76,8 +76,8 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false pro
   `\xNN` escapes, so a client can't forge a line. A value over 512 bytes
   is cut, ending in `...`, so the other keys always fit.
 - **Writing to a file.** Each line is one appending write, so lines from
-  requests in parallel never interleave. A failed write is reported once
-  on stderr, and those lines are lost.
+  requests in parallel never interleave. A failed write is logged
+  on stderr, and its line is lost.
 - **Writing to a socket.** A request never waits on the collector. Lines
   queue in a buffer of `buffer_bytes` (4 MiB by default; there are two,
   one filling while the other is sent), which a thread of its own sends
@@ -108,4 +108,5 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false pro
   parent gets it as `X-Request-Id`, and rules files see it on the client
   request.
 
-burrow's own messages (startup, reloads, errors) go to stderr.
+burrow's own messages (startup, reloads, errors) go to stderr, and are
+[limited](operations.md#burrows-own-messages).

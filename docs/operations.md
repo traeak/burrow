@@ -12,7 +12,7 @@ rules files, `url_sig`, `cat`, `revalidate` and `compress` files they name), plu
 burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
-`connection_close`, `http2`, `tls_fingerprints`, `abuse_shield` (its file is read again; counts and blocks are kept), `http2_max_concurrent_streams`,
+`connection_close`, `log_burst`, `http2`, `tls_fingerprints`, `abuse_shield` (its file is read again; counts and blocks are kept), `http2_max_concurrent_streams`,
 `http2_control_frames_per_second`,
 `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `parent_down_failures`,
@@ -45,6 +45,25 @@ again from the new rules, so for a moment both old and new limits count.
 When it passes, or on a second `SIGTERM` or `SIGINT`, every client
 connection is shut down; if requests are still waiting on a parent a
 second later, burrow exits 1 without waiting for them.
+
+### burrow's own messages
+
+Messages go to stderr. What requests, connections and objects can cause (a
+parent that doesn't answer, a disk that can't be written, a rules file that
+fails, a plugin's messages, the line of a request flagged with `setDebug`)
+is limited, so that a fault met by every request does not flood the log: 10
+lines of each kind in 10 s (`log_burst`; 0 for no limit). One line then says
+how many more there were:
+
+```
+burrow: 48211 more in 10 s, not logged, like: parent error for ... ...: ...
+```
+
+A kind is the message without what is in it: a parent that fails for every
+request can hide another's errors of the same kind. The [stats](stats.md)
+count them by parent, and the [access log](access-log.md), which is not
+limited, has every request's. Starts, reloads and parents that go down or
+come up again are always logged.
 
 ### Restarting without closing the port
 

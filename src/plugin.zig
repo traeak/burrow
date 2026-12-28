@@ -8,6 +8,7 @@
 //! old copy is unloaded when the old generation's last request ends.
 
 const std = @import("std");
+const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const sdk = @import("burrow_plugin");
 const engine = @import("rules");
@@ -377,7 +378,7 @@ fn hLog(plugin: *const abi.Plugin, level: abi.Level, msg: abi.Str) callconv(.c) 
         .info => "info",
         _ => "?",
     };
-    std.debug.print("burrow: plugin {s}: {s}: {s}\n", .{ plugin.name.slice(), tag, msg.slice() });
+    storm.print("burrow: plugin {s}: {s}: {s}\n", .{ plugin.name.slice(), tag, msg.slice() });
 }
 
 fn fieldGet(txn: *abi.Handle, t: abi.Target, name: abi.Str, nth: u32, out: *abi.Str) callconv(.c) abi.Rc {
