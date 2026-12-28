@@ -193,6 +193,25 @@ before anything is sent. A record the writer reached, or that fails a
 check, is a miss (and a damaged one is dropped from the index), so a
 client never gets other bytes than the object's, after a power cut too.
 
+A CRC that fits shows a write was whole, not that burrow made it: whoever
+can write the store can make one. So the values burrow does arithmetic
+with are bounded as well, and one no store has is damage, never an
+overflow (which would end burrow):
+
+- a checkpoint's generation, next seq and head position, an open mark's
+  next seq and serial, and a set state's generation and serial are at most
+  2^62; one past it is not taken, as if its CRC had failed;
+- an index entry that leads outside the log is dead;
+- a record's lengths and offsets, and a sliced object's length, are at most
+  2^56 (as a parent's, [connections.md](connections.md)); a response's
+  status is one that can be sent, and its times within 2^40 seconds of
+  1970. One that is not is a miss.
+
+That keeps burrow running, not its content right: a store someone else can
+write can hold any response they like. burrow makes its stores readable
+and writable by their owner alone. `tools/check-damage.sh` damages a
+store in each of these ways.
+
 `verify_bodies = false` skips the body's CRC (it was about two thirds of
 the CPU a 256 KiB disk hit spends outside the kernel). The header, key,
 metadata and the write-limit check stay, so a lapped or torn record is

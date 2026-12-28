@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const format = @import("format.zig");
 const Meta = @import("meta.zig").Meta;
+const max_length = @import("../http.zig").max_length;
 
 const block = format.block;
 const Header = format.Header;
@@ -2009,7 +2010,9 @@ pub const Store = struct {
             const b = buf[h.prefixLen()..][0..SliceInfo.len_bytes];
             if (!s.hooks.skip_header_check and format.Crc.hash(b) != h.body_crc) return s.damaged(hash, pos);
             const info = SliceInfo.decode(b);
-            if (info.block_bytes == 0) return s.damaged(hash, pos);
+            // No longer than a parent may say it is: past that, sums of
+            // its offsets could wrap.
+            if (info.block_bytes == 0 or max_length < info.length) return s.damaged(hash, pos);
             head = info;
         }
         if (h.kind == .manifest) {
@@ -2813,6 +2816,102 @@ test "a head whose record claims a length no store has, under a CRC that fits, i
         h.encode(b[0..format.header_len]);
         try s.file.writePositionalAll(testing.io, &b, off);
         try testing.expectEqual(if (len == 0) info else null, try headOf(s, key));
+    }
+}
+
+test "a head whose shape claims more bytes than a parent may is a miss" {
+    for ([_]u64{ max_length, max_length + 1, std.math.maxInt(u64) }) |len| {
+        var t = try T.init(4 << 20, 4096);
+        defer t.deinit();
+        const info: SliceInfo = .{ .length = len, .block_bytes = 40000, .id = 7 };
+        _ = (try t.store.putHead("GET http://a/k", testMeta(200), info, null)).?;
+        try testing.expectEqual(if (len == max_length) info else null, try headOf(&t.store, "GET http://a/k"));
+    }
+}
+
+test "a checkpoint's entries that lead outside the log are dead, under CRCs that fit" {
+    const Off = enum { as_is, before, end, past, far };
+    for (std.enums.values(Off)) |where| for (0..4) |lap| {
+        if (where == .as_is and lap != 0) continue;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = testing.io;
+        _ = try formatStore(io, tmp.dir, "s", 4 << 20, .{ .avg_object_bytes = 4096 });
+        const key = "GET http://a/k";
+        {
+            var s = try Store.open(testing.allocator, io, tmp.dir, "s", .{});
+            defer s.close();
+            _ = try s.put(key, testMeta(200), "body");
+            // The head far enough on that one past the end can pass for a
+            // record of the lap before.
+            for (0..3) |_| _ = try s.put("GET http://a/other", testMeta(200), "body");
+            try s.checkpoint();
+            // Every entry of the checkpoint just written, moved.
+            const at = format.Checkpoint.tableAt(if (s.ckpt_gen % 2 == 1) s.sb.checkpoint_a else s.sb.checkpoint_b);
+            var chunk: [table_mod.buckets_per_block]table_mod.Bucket align(block) = undefined;
+            for (0..s.table.blockCount()) |i| {
+                _ = try s.file.readPositionalAll(io, std.mem.asBytes(&chunk), at + i * block);
+                for (&chunk) |*b| for (&b.slots) |*slot| {
+                    if (slot.w[0] == 0) continue;
+                    const to: u64 = switch (where) {
+                        .as_is => continue,
+                        .before => 1,
+                        .end => s.sb.log_end / block,
+                        .past => s.sb.log_end / block + 1,
+                        .far => (1 << 34) - 1,
+                    };
+                    slot.w[0] = @truncate(to);
+                    slot.w[1] = slot.w[1] & ~@as(u32, 3) | cast(u32, to >> 32);
+                    slot.w[2] = slot.w[2] & ~@as(u32, 3 << 10) | cast(u32, lap) << 10;
+                };
+                table_mod.stamp(s.ckpt_gen, &chunk);
+                try s.file.writePositionalAll(io, std.mem.asBytes(&chunk), at + i * block);
+            }
+        }
+        var s = try Store.open(testing.allocator, io, tmp.dir, "s", .{});
+        defer s.close();
+        // The control: stamped again as it was, the entry is there.
+        try testing.expectEqual(where == .as_is, s.lookup(key) != null);
+        try testing.expectEqual(@as(usize, if (where == .as_is) 2 else 0), s.count());
+        _ = try s.put(key, testMeta(200), "again");
+        try testing.expect(s.lookup(key) != null);
+    };
+}
+
+test "a newest checkpoint with a count no store reaches: the one before is loaded" {
+    const Which = enum { none, head_pos, next_seq };
+    for (std.enums.values(Which)) |which| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = testing.io;
+        _ = try formatStore(io, tmp.dir, "s", 4 << 20, .{ .avg_object_bytes = 4096 });
+        const key = "GET http://a/k";
+        var gen: u64 = 0;
+        {
+            var s = try Store.open(testing.allocator, io, tmp.dir, "s", .{});
+            defer s.close();
+            _ = try s.put(key, testMeta(200), "body");
+            try s.checkpoint();
+            gen = s.ckpt_gen;
+            const at = if (gen % 2 == 1) s.sb.checkpoint_a else s.sb.checkpoint_b;
+            var hb: [format.checkpoint_header_len]u8 = undefined;
+            _ = try s.file.readPositionalAll(io, &hb, at);
+            var c = try format.Checkpoint.decode(&hb);
+            const lap = s.sb.logLen();
+            switch (which) {
+                .none => {},
+                // Where it puts the head in the log stays as it was.
+                .head_pos => c.head_pos += (std.math.maxInt(u64) - c.head_pos) / lap * lap,
+                .next_seq => c.next_seq = std.math.maxInt(u64),
+            }
+            c.encode(&hb);
+            try s.file.writePositionalAll(io, &hb, at);
+        }
+        var s = try Store.open(testing.allocator, io, tmp.dir, "s", .{});
+        defer s.close();
+        try testing.expectEqual(if (which == .none) gen else gen - 1, s.recovery.gen);
+        // Replayed from the one before: nothing is lost.
+        try testing.expect(s.lookup(key) != null);
     }
 }
 
@@ -3804,7 +3903,7 @@ const RunState = struct {
             return rs.streamStep();
         }
         if (rand.uintLessThan(u32, 100) < run.head_pct) {
-            const info: SliceInfo = .{ .length = rand.int(u64), .block_bytes = 1 + rand.int(u32) / 2, .id = rand.int(u64) };
+            const info: SliceInfo = .{ .length = rand.int(u64) % (max_length + 1), .block_bytes = 1 + rand.int(u32) / 2, .id = rand.int(u64) };
             const b = try gpa.alloc(u8, SliceInfo.len_bytes);
             info.encode(b[0..SliceInfo.len_bytes]);
             if (s.putHead(key, testMeta(200), info, null)) |_| {

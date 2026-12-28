@@ -315,13 +315,15 @@ pub const Table = struct {
     }
 
     /// The entry in `s`, its position the latest before `head` that its
-    /// offset and lap allow.
+    /// offset and lap allow. An offset outside the log, as a damaged
+    /// checkpoint may have, is dead: at position 0, behind any limit.
     fn decode(t: *const Table, s: Slot, head: u64) Entry {
         const off = s.get(f_block) * block;
-        const base = off - t.log_start;
+        const base = off -% t.log_start;
         const lap = s.get(f_lap);
         var pos: u64 = 0;
-        if (base < head) {
+        // (An offset before the log wraps to one past its end.)
+        if (base < t.log_len and base < head) {
             const q_max = (head - 1 - base) / t.log_len;
             const d = (q_max % 4 + 4 - lap) % 4;
             if (d <= q_max) pos = (q_max - d) * t.log_len + base;

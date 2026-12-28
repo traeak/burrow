@@ -13,6 +13,13 @@ pub const Crc = @import("crc.zig").Crc;
 
 pub const StoreId = [16]u8;
 
+/// The most a count kept on disk (a seq, a generation, a serial, the
+/// head's position in bytes) is taken to be. No store gets there: at 10
+/// GB/s its head would in 14 years. A larger one is damage, or someone's
+/// who can write the store, and a CRC is no proof against them; one within
+/// it can be added to without wrapping.
+pub const max_count: u64 = 1 << 62;
+
 // ---------------------------------------------------------------- superblock
 
 pub const super_magic = "BURROWD1";
@@ -61,6 +68,8 @@ pub const SetState = struct {
         if (!std.mem.eql(u8, b[0..4], magic)) return null;
         if (get(u32, b, crc_at) != Crc.hash(b[0..crc_at])) return null;
         if (get(u16, b, 4) != version) return null;
+        // serial, gen
+        for ([_]usize{ 8, 16 }) |at| if (max_count < get(u64, b, at)) return null;
         return .{ .serial = get(u64, b, 8), .gen = get(u64, b, 16), .members = get(u64, b, 24) };
     }
 
@@ -120,6 +129,8 @@ pub const OpenMark = struct {
         if (!std.mem.eql(u8, b[0..4], magic)) return null;
         if (get(u32, b, crc_at) != Crc.hash(b[0..crc_at])) return null;
         if (get(u16, b, 4) != version) return null;
+        // serial, next_seq
+        for ([_]usize{ 24, 40 }) |at| if (max_count < get(u64, b, at)) return null;
         return .{ .store_id = b[8..24].*, .serial = get(u64, b, 24), .gen = get(u64, b, 32), .next_seq = get(u64, b, 40), .limit_ahead = get(u64, b, 48) };
     }
 
@@ -351,6 +362,8 @@ pub const Checkpoint = struct {
             return error.BadCheckpoint;
         }
         if (get(u16, b, 4) != checkpoint_version) return error.UnknownVersion;
+        // gen, next_seq, head_pos
+        for ([_]usize{ 24, 40, 64 }) |at| if (max_count < get(u64, b, at)) return error.BadCheckpoint;
         return .{
             .store_id = b[8..24].*,
             .gen = get(u64, b, 24),
@@ -427,8 +440,9 @@ pub const SliceInfo = struct {
     /// How many blocks the representation has.
     pub fn blocks(i: SliceInfo) u64 {
         if (i.block_bytes == 0) return 0;
-        // Not `length + block_bytes - 1`: the length is a parent's word,
-        // or the disk's, up to the last u64.
+        // Not `length + block_bytes - 1`, which wraps near the last u64:
+        // right for any length, though none past `http.max_length` is
+        // taken from a parent or the disk.
         return i.length / i.block_bytes + @intFromBool(i.length % i.block_bytes != 0);
     }
 
@@ -684,6 +698,39 @@ test "checkpoint header round trip" {
     }
     b[30] ^= 1;
     try testing.expectError(error.BadCheckpoint, Checkpoint.decode(&b));
+}
+
+test "a count no store reaches is refused, under a CRC that fits" {
+    const c: Checkpoint = .{ .store_id = @splat(9), .gen = max_count, .head = 1 << 20, .next_seq = max_count, .buckets = 3, .head_pos = max_count };
+    var b: [checkpoint_header_len]u8 = undefined;
+    c.encode(&b);
+    try testing.expectEqual(c, try Checkpoint.decode(&b));
+    inline for (.{ "gen", "next_seq", "head_pos" }) |name| {
+        var over = c;
+        @field(over, name) += 1;
+        over.encode(&b);
+        try testing.expectError(error.BadCheckpoint, Checkpoint.decode(&b));
+    }
+    const m: OpenMark = .{ .store_id = @splat(9), .serial = max_count, .gen = 5, .next_seq = max_count };
+    var mb: [OpenMark.slot_len]u8 = undefined;
+    m.encode(&mb);
+    try testing.expectEqual(m, OpenMark.decode(&mb).?);
+    inline for (.{ "serial", "next_seq" }) |name| {
+        var over = m;
+        @field(over, name) += 1;
+        over.encode(&mb);
+        try testing.expectEqual(null, OpenMark.decode(&mb));
+    }
+    const st: SetState = .{ .serial = max_count, .gen = max_count, .members = 1 };
+    var sb: [SetState.slot_len]u8 = undefined;
+    st.encode(&sb);
+    try testing.expectEqual(st, SetState.decode(&sb).?);
+    inline for (.{ "serial", "gen" }) |name| {
+        var over = st;
+        @field(over, name) += 1;
+        over.encode(&sb);
+        try testing.expectEqual(null, SetState.decode(&sb));
+    }
 }
 
 test "a checkpoint area holds the header's block and the table" {

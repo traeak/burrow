@@ -975,7 +975,7 @@ pub fn readStateFile(io: Io, arena: std.mem.Allocator, path: []const u8) (error{
             try members.append(arena, parseId(val) orelse return error.BadStateFile);
         } else return error.BadStateFile;
     }
-    if (!have_set or !have_gen or out.gen == 0 or members.items.len == 0) return error.BadStateFile;
+    if (!have_set or !have_gen or out.gen == 0 or format.max_count < out.gen or members.items.len == 0) return error.BadStateFile;
     out.members = members.items;
     return out;
 }
@@ -1443,6 +1443,11 @@ test "a lost state file empties every store; one of another set refuses" {
     other.gen = 2;
     try writeStateFile(testing.io, ts.arena.allocator(), try ts.path("set.state"), other);
     try testing.expectError(error.OtherSet, ts.open(&.{ a, b }, .{}));
+    // One whose generation no set reaches: the next would wrap.
+    other = st;
+    other.gen = std.math.maxInt(u64);
+    try writeStateFile(testing.io, ts.arena.allocator(), try ts.path("set.state"), other);
+    try testing.expectError(error.StateFile, ts.open(&.{ a, b }, .{}));
     // One that is not one.
     try ts.tmp.dir.writeFile(testing.io, .{ .sub_path = "set.state", .data = "nonsense\n" });
     try testing.expectError(error.StateFile, ts.open(&.{ a, b }, .{}));

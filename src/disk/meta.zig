@@ -48,6 +48,23 @@ pub const Meta = struct {
 
     pub const DecodeError = error{ BadMeta, UnknownMetaVersion, OutOfMemory };
 
+    /// The furthest a time is taken to be from 1970, in seconds (some
+    /// 35,000 years): ages are differences of them (RFC 9111 §4.2.3),
+    /// which cannot wrap within it.
+    const max_time = 1 << 40;
+
+    /// Whether `code` is a status a stored response may have: three
+    /// digits (RFC 9110 §15), and not the interim 100, which cannot be
+    /// sent as an answer; or 0, of a record that is no response (a
+    /// block's, a list of variants).
+    fn goodCode(code: u16) bool {
+        return code == 0 or (100 < code and code < 1000);
+    }
+
+    fn goodTime(t: i64) bool {
+        return -max_time <= t and t <= max_time;
+    }
+
     /// Decodes `b`; strings point into it, field slices are allocated.
     pub fn decode(arena: std.mem.Allocator, b: []const u8) DecodeError!Meta {
         var r: Reader = .{ .b = b };
@@ -63,6 +80,9 @@ pub const Meta = struct {
             .resp_fields = try r.fields(arena),
         };
         if (r.at != b.len) return error.BadMeta;
+        // As much as is trusted of what is read: the CRC is no proof
+        // (`format.Header.decode`).
+        if (!goodCode(m.code) or !goodCode(m.origin_code) or !goodTime(m.request_time) or !goodTime(m.response_time)) return error.BadMeta;
         return m;
     }
 };
@@ -143,4 +163,21 @@ test "metadata round trip" {
     try std.testing.expectError(error.BadMeta, Meta.decode(arena, b[0 .. b.len - 1]));
     const longer = try std.mem.concat(arena, u8, &.{ b, &[_]u8{0} });
     try std.testing.expectError(error.BadMeta, Meta.decode(arena, longer));
+    // A status that is none, a time no clock has: refused.
+    for ([_]u16{ 100, 1000, 65535 }) |code| {
+        var bad = m;
+        bad.code = code;
+        try std.testing.expectError(error.BadMeta, Meta.decode(arena, try bad.encode(arena)));
+        bad = m;
+        bad.origin_code = code;
+        try std.testing.expectError(error.BadMeta, Meta.decode(arena, try bad.encode(arena)));
+    }
+    for ([_]i64{ Meta.max_time + 1, -Meta.max_time - 1, std.math.minInt(i64), std.math.maxInt(i64) }) |t| {
+        var bad = m;
+        bad.request_time = t;
+        try std.testing.expectError(error.BadMeta, Meta.decode(arena, try bad.encode(arena)));
+        bad = m;
+        bad.response_time = t;
+        try std.testing.expectError(error.BadMeta, Meta.decode(arena, try bad.encode(arena)));
+    }
 }
