@@ -9,7 +9,7 @@ const Io = std.Io;
 const Reader = std.http.Reader;
 
 /// A larger chunk is refused: none is real, and sums with it can't wrap.
-const max_size = 1 << 56;
+const max_size = @import("http.zig").max_length;
 /// A size's line, its extensions included (§7.1.1 asks for a limit).
 const max_line = 4096;
 /// The trailer section, which is read past and dropped (§7.1.2).

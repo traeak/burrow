@@ -35,6 +35,11 @@
 #  - more first requests with Range (no controls: the section above has
 #    it): bytes=N- kept, the origin asked once; one block or less, and an
 #    origin that ignores Range, not sliced (as in any rule).
+#  - a first request with Range so far past the end that its blocks' end
+#    does not fit in 64 bits: answered as in a rule that does not slice
+#    (the control), burrow still there.
+#  - a parent that says a response is nearly 2^64 bytes long: refused,
+#    burrow still there. Control: 2^56 bytes, the most, served in runs.
 #  - a sliced object read often outlives laps of the log: its head and
 #    blocks written again near eviction. Control
 #    (BURROW_TEST_NO_SLICE_REWRITE): fetched from the origin again.
@@ -598,6 +603,69 @@ if [ "$3" -eq 0 ]; then
 else
     problem "Range ignored: $1 of 2 right, $3 head(s)"
 fi
+
+# --- a first request with Range far past the end ---
+# The blocks around it would end past what 64 bits count: no run, the miss
+# goes on as in any rule, and burrow with it. Control: a rule that does not
+# slice answers the same.
+far_check() { # SLICE: the statuses of three such, and whether /p/14 is right after them
+    fresh_stores
+    rules "$1"
+    config a b c
+    start
+    n=15
+    for far in 18446744073709551615- 18446744073709551615-18446744073709551615 18446744073709289472-; do
+        printf '%s ' "$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' -H "Range: bytes=$far" "http://127.0.0.1:$bport/p/$n" || true)"
+        n=$((n + 1))
+    done
+    if get /p/14 && same; then echo yes; else echo no; fi
+    stop || true
+}
+want_large 14
+far=$(far_check true)
+if [ "$far" = "200 200 200 yes" ]; then
+    ok "Range first, far past the end: answered as any miss ($far)"
+else
+    problem "Range far past the end: $far"
+fi
+far=$(far_check false)
+if [ "$far" = "200 200 200 yes" ]; then
+    ok "control: the same without slicing"
+else
+    problem "control: far past the end without slicing: $far"
+fi
+
+# --- a parent that says a response is nearly 2^64 bytes long ---
+# No such length is taken (a sum with it would wrap): an error, and burrow
+# goes on. Control: the longest one that is taken, 2^56, has its first and
+# last bytes served from runs of blocks.
+long_check() { # LENGTH: the statuses for its first and last bytes and the whole, and whether /p/14 is right after them
+    fresh_stores
+    rules true
+    config a b c
+    start
+    for range in bytes=0-9 bytes=-1; do
+        status=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H "Range: $range" "http://127.0.0.1:$bport/h/$1" || true)
+        printf '%s ' "$status"
+        # Its head, which the last byte is found by.
+        if [ "$range $status" = "bytes=0-9 206" ]; then wait_heads 1; fi
+    done
+    printf '%s ' "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$bport/h/$1?whole" || true)"
+    if get /p/14 && same; then echo yes; else echo no; fi
+    stop || true
+}
+want_large 14
+long=$(long_check 18446744073709551615)
+if [ "$long" = "502 502 502 yes" ]; then
+    ok "a response said to be 2^64-1 bytes long: refused ($long)"
+else
+    problem "a response said to be 2^64-1 bytes long: $long"
+fi
+long=$(long_check 72057594037927936)
+case "$long" in
+"206 206 "*" yes") ok "control: one of 2^56 bytes: its first and last bytes served ($long)" ;;
+*) problem "control: one of 2^56 bytes: $long" ;;
+esac
 
 # --- a sliced object read often outlives laps of the log ---
 # One store; /p/11 sliced, then three laps of other sliced objects written

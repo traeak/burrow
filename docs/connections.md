@@ -264,6 +264,9 @@ does not count towards marking the parent down. Each plain HTTP/1.1
 connection, idle ones included, holds a buffer of that size. Changing it
 takes a restart.
 
+An answer from a parent that gives its length as more than 2^56 bytes is a
+502 too: no such file is real, and sums with such numbers could overflow.
+
 The header clock stops only at the final response head: 1xx interim
 responses do not stop it. If a GET or HEAD is re-sent because a pooled
 connection turned out dead, the clock keeps running from the first

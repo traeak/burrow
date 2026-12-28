@@ -3917,14 +3917,25 @@ const Request = struct {
 
     /// The block-aligned run around the client's one byte range, in blocks
     /// of `bb`: up to `max_run_blocks`, as a Range field value. Null for
-    /// anything but one range (`bytes=A-B` or `bytes=A-`) of a GET.
-    fn runAsked(r: *Request, bb_in: u64) !?RunAsk {
+    /// anything but one range (`bytes=A-B` or `bytes=A-`) of a GET, and for
+    /// one too far on (`blockRun`).
+    fn runAsked(r: *Request, bb: u64) !?RunAsk {
         if (!std.mem.eql(u8, r.method, "GET")) return null;
         const spec = parseByteRange(http.get(r.fields, "Range") orelse return null) orelse return null;
-        const bb = bb_in;
-        const first = spec.start / bb;
-        const last = if (spec.end) |e| @min(e / bb, first + max_run_blocks - 1) else first + max_run_blocks - 1;
-        return .{ .first = first, .last = last, .bb = bb, .range = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ first * bb, (last + 1) * bb - 1 }) };
+        const blocks = blockRun(spec.start, spec.end, bb) orelse return null;
+        return .{ .first = blocks.first, .last = blocks.last, .bb = bb, .range = try std.fmt.allocPrint(r.arena, "bytes={d}-{d}", .{ blocks.first * bb, blocks.end - 1 }) };
+    }
+
+    /// The blocks of `bb` bytes around `start` to `last_byte` (null: to
+    /// the end), at most `max_run_blocks`, and where the last one ends.
+    /// Null if that is past what a u64 holds: the positions are the
+    /// client's word, any number that parses (RFC 9110 §14.1.1).
+    fn blockRun(start: u64, last_byte: ?u64, bb: u64) ?struct { first: u64, last: u64, end: u64 } {
+        const first = start / bb;
+        const most = std.math.add(u64, first, max_run_blocks - 1) catch return null;
+        const last = if (last_byte) |b| @min(b / bb, most) else most;
+        const after = std.math.add(u64, last, 1) catch return null;
+        return .{ .first = first, .last = last, .end = std.math.mul(u64, after, bb) catch return null };
     }
 
     const RunAsk = struct { first: u64, last: u64, bb: u64, range: []const u8 };
@@ -4574,7 +4585,8 @@ fn parseByteRange(v: []const u8) ?struct { start: u64, end: ?u64 } {
 }
 
 /// A 206's Content-Range, `bytes A-B/N` (RFC 9110 §14.4), with a known
-/// complete length: null for anything else.
+/// complete length, none longer than `http.max_length`: null for
+/// anything else.
 fn parseContentRange(v: []const u8) ?struct { start: u64, end: u64, total: u64 } {
     const t = std.mem.trim(u8, v, " \t");
     if (!std.ascii.startsWithIgnoreCase(t, "bytes ")) return null;
@@ -4582,9 +4594,9 @@ fn parseContentRange(v: []const u8) ?struct { start: u64, end: u64, total: u64 }
     const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return null;
     const slash = std.mem.indexOfScalar(u8, spec, '/') orelse return null;
     if (slash < dash) return null;
-    const start = std.fmt.parseInt(u64, spec[0..dash], 10) catch return null;
-    const end = std.fmt.parseInt(u64, spec[dash + 1 .. slash], 10) catch return null;
-    const total = std.fmt.parseInt(u64, spec[slash + 1 ..], 10) catch return null;
+    const start = http.parseLength(spec[0..dash]) orelse return null;
+    const end = http.parseLength(spec[dash + 1 .. slash]) orelse return null;
+    const total = http.parseLength(spec[slash + 1 ..]) orelse return null;
     if (end < start or total <= end) return null;
     return .{ .start = start, .end = end, .total = total };
 }
@@ -4627,6 +4639,32 @@ test "what a broken download may go on with" {
     try std.testing.expect(x.unfit(&got) != null);
 }
 
+test "the blocks around a range, up to the last a u64 can place" {
+    const run = Request.blockRun;
+    const max = std.math.maxInt(u64);
+    const bb = 65536;
+    // The first block of the last run whose end fits.
+    const top = max / bb - Request.max_run_blocks;
+    const Want = struct { start: u64, last: ?u64, first_block: u64, last_block: u64 };
+    for ([_]Want{
+        .{ .start = 100, .last = null, .first_block = 0, .last_block = 3 },
+        .{ .start = 100, .last = 199, .first_block = 0, .last_block = 0 },
+        .{ .start = bb - 1, .last = bb, .first_block = 0, .last_block = 1 },
+        .{ .start = 0, .last = max, .first_block = 0, .last_block = 3 },
+        .{ .start = top * bb, .last = null, .first_block = top, .last_block = top + 3 },
+        .{ .start = (top + 3) * bb, .last = (top + 3) * bb, .first_block = top + 3, .last_block = top + 3 },
+    }) |w| {
+        const got = run(w.start, w.last, bb).?;
+        try std.testing.expectEqual(w.first_block, got.first);
+        try std.testing.expectEqual(w.last_block, got.last);
+        try std.testing.expectEqual((w.last_block + 1) * bb, got.end);
+    }
+    try std.testing.expectEqual(null, run((top + 1) * bb, null, bb));
+    try std.testing.expectEqual(null, run(max, null, bb));
+    try std.testing.expectEqual(null, run(max, max, bb));
+    try std.testing.expectEqual(null, run(max, null, 1));
+}
+
 test "parseByteRange and parseContentRange" {
     const a = parseByteRange("bytes=100-199").?;
     try std.testing.expectEqual(@as(u64, 100), a.start);
@@ -4635,7 +4673,7 @@ test "parseByteRange and parseContentRange" {
     for ([_][]const u8{ "bytes=-5", "bytes=1-2,4-5", "items=1-2", "bytes=9-3", "bytes=x-" }) |bad| try std.testing.expectEqual(null, parseByteRange(bad));
     const c = parseContentRange("bytes 0-99/1000").?;
     try std.testing.expectEqual(@as(u64, 1000), c.total);
-    for ([_][]const u8{ "bytes 0-99/*", "bytes 5-3/10", "bytes 0-10/10", "bytes */10" }) |bad| try std.testing.expectEqual(null, parseContentRange(bad));
+    for ([_][]const u8{ "bytes 0-99/*", "bytes 5-3/10", "bytes 0-10/10", "bytes */10", "bytes 0-9/18446744073709551615", "bytes +0-9/10" }) |bad| try std.testing.expectEqual(null, parseContentRange(bad));
 }
 
 fn storedFields(arena: std.mem.Allocator, fields: []const Field) ![]const Field {

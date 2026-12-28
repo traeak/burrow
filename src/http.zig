@@ -271,6 +271,28 @@ pub fn allDigits(s: []const u8) bool {
     return s.len != 0;
 }
 
+/// The longest body or representation a parent may state: none is real
+/// past it, and sums with it (a block's end, a gap, what is held) can't
+/// wrap. As for a chunk's size (chunked.zig).
+pub const max_length: u64 = 1 << 56;
+
+/// A length or position a parent states: digits only, and at most
+/// `max_length`, or null. RFC 9110 §8.6: a recipient must expect large
+/// numerals, and not be broken by them.
+pub fn parseLength(s: []const u8) ?u64 {
+    if (!allDigits(s)) return null;
+    const n = std.fmt.parseInt(u64, s, 10) catch return null;
+    return if (n <= max_length) n else null;
+}
+
+test parseLength {
+    try std.testing.expectEqual(0, parseLength("0").?);
+    try std.testing.expectEqual(5, parseLength("005").?);
+    try std.testing.expectEqual(max_length, parseLength("72057594037927936").?);
+    for ([_][]const u8{ "", "+5", "-0", "0_5", " 5", "5a", "72057594037927937", "18446744073709551615", "99999999999999999999" }) |bad|
+        try std.testing.expectEqual(null, parseLength(bad));
+}
+
 test checkRequestHead {
     const good = [_][]const u8{
         "",

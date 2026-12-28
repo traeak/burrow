@@ -1313,7 +1313,7 @@ fn exchangeH2(pool: *Pool, l: *H2Link, arena: std.mem.Allocator, method: []const
     const resp: Response = .{ .status = head.status, .fields = resp_fields, .body = &.{}, .req_time = req_time, .resp_time = resp_time, .conn_uses = conn_uses };
     if (bodiless) return resp;
     var content_length: ?u64 = null;
-    if (http.get(resp_fields, "content-length")) |v| content_length = std.fmt.parseInt(u64, v, 10) catch null;
+    if (http.get(resp_fields, "content-length")) |v| content_length = http.parseLength(v);
     out.* = .{
         .content_length = content_length,
         .via = .{ .h2 = .{ .link = l, .stream = s } },
@@ -1739,8 +1739,7 @@ fn parseHead(arena: std.mem.Allocator, bytes: []const u8) Error!Head {
             const last = if (std.mem.lastIndexOfScalar(u8, v, ',')) |i| std.mem.trim(u8, v[i + 1 ..], " \t") else v;
             if (std.ascii.eqlIgnoreCase(last, "chunked")) h.transfer_encoding = .chunked else return error.BadResponse;
         } else if (std.ascii.eqlIgnoreCase(f.name, "Content-Length")) {
-            if (!http.allDigits(f.value)) return error.BadResponse;
-            const n = std.fmt.parseInt(u64, f.value, 10) catch return error.BadResponse;
+            const n = http.parseLength(f.value) orelse return error.BadResponse;
             if (h.content_length) |prev| if (prev != n) return error.BadResponse;
             h.content_length = n;
         }
@@ -1775,13 +1774,13 @@ test "parse head drops the fields Connection names (RFC 9110 §7.6.1)" {
     try std.testing.expect(h.keep_alive);
 }
 
-test "parse head: whitespace before a colon, and a Content-Length of digits only (RFC 9112 §5.1, RFC 9110 §8.6)" {
+test "parse head: whitespace before a colon, and a Content-Length of digits only, no longer than is taken (RFC 9112 §5.1, RFC 9110 §8.6)" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const h = try parseHead(a.allocator(), "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\nX-A\t: 1\r\n\r\n");
     try std.testing.expectEqual(.chunked, h.transfer_encoding);
     try std.testing.expectEqualStrings("1", http.get(h.fields, "X-A").?);
-    for ([_][]const u8{ "+5", "0_5", "-0", "" }) |v| {
+    for ([_][]const u8{ "+5", "0_5", "-0", "", "72057594037927937", "18446744073709551615" }) |v| {
         const bytes = try std.mem.concat(a.allocator(), u8, &.{ "HTTP/1.1 200 OK\r\nContent-Length: ", v, "\r\n\r\n" });
         try std.testing.expectError(error.BadResponse, parseHead(a.allocator(), bytes));
     }

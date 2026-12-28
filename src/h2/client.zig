@@ -869,9 +869,7 @@ fn parseHead(list: []const Field) error{Malformed}!ParsedHead {
         if (!validField(f.name, f.value) or f.name[0] == ':') return error.Malformed;
         for (dropped_fields[0 .. dropped_fields.len - 1]) |n| if (std.mem.eql(u8, f.name, n)) return error.Malformed;
         if (std.mem.eql(u8, f.name, "content-length")) {
-            if (f.value.len == 0) return error.Malformed;
-            for (f.value) |ch| if (!std.ascii.isDigit(ch)) return error.Malformed;
-            const n = std.fmt.parseInt(u64, f.value, 10) catch return error.Malformed;
+            const n = http.parseLength(f.value) orelse return error.Malformed;
             if (content_length != null and content_length.? != n) return error.Malformed;
             content_length = n;
         }
@@ -1218,6 +1216,7 @@ test parseHead {
         &.{ .{ .name = ":status", .value = "200" }, .{ .name = "transfer-encoding", .value = "chunked" } },
         &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "1" }, .{ .name = "content-length", .value = "2" } },
         &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "-1" } },
+        &.{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "18446744073709551615" } },
     };
     for (bad) |list| try std.testing.expectError(error.Malformed, parseHead(list));
 }

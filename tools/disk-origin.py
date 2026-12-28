@@ -26,7 +26,9 @@ while a file named LOG.fail exists. /d/N is /l/N's body sent slowly, 64
 KiB every 20 ms (a fill that lasts). /e/N is fresh for a second, at the
 version written in LOG.version (0 without it): a body of /l/N's length
 whose bytes depend on it, with an ETag "eN-V"; it answers If-None-Match
-(304), Range and If-Range as /p/N does. From /e/1000 on, fresh for an hour. While LOG.noinm exists, /e/N
+(304), Range and If-Range as /p/N does. /h/N says it is N bytes long, any
+number: a Range is answered with a 206 of that many "x"s (a whole GET with
+a 200 that breaks off after 64 KiB). From /e/1000 on, fresh for an hour. While LOG.noinm exists, /e/N
 ignores If-None-Match and is fresh for 3 s; /e/N answers 503 too while
 LOG.fail does. Any POST is answered 200
 (so it invalidates, RFC 9111 4.4).
@@ -121,6 +123,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "max-age=1")
             self.end_headers()
             self.wfile.write(b)
+            return
+        if self.path.startswith("/h/"):
+            total = int(self.path[3:].partition("?")[0])
+            rng = self.headers.get("Range")
+            if rng:
+                first, _, last = rng[6:].partition("-")
+                start = int(first) if first else total - int(last)
+                end = min(int(last), total - 1) if first and last else total - 1
+                self.record(" 206 %d-%d" % (start, end))
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+                n = end - start + 1
+            else:
+                self.record()
+                self.send_response(200)
+                n = total
+            self.send_header("Content-Length", str(n))
+            self.send_header("ETag", '"h"')
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            self.wfile.write(b"x" * min(n, 65536 if not rng else 1048576))
+            self.close_connection = not rng
             return
         if self.path[:3] in ("/p/", "/c/", "/e/") and os.path.exists(self.server.log + ".fail"):
             # Failing for now: the log's name with .fail beside it.
