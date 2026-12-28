@@ -45,6 +45,7 @@ const doc = @import("doc.zig");
 const live = @import("live.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
+const Outage = @import("outage.zig").Outage;
 
 const max_connections = 16;
 const max_body = 16 << 20;
@@ -94,23 +95,22 @@ pub const Management = struct {
 
     fn acceptLoop(m: *Management, io: Io) void {
         io_uring.placeChildrenInTurn(); // on io_uring, connections in turn
-        var failing = false;
+        const port = m.listener.socket.address.getPort();
+        var outage: Outage = .{};
         while (true) {
             const stream = m.listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return,
                 error.ConnectionAborted => continue,
                 // Out of descriptors, say: tried again until there are
-                // some, as the port is what shows why. Said once.
+                // some, as the port is what shows why.
                 else => {
-                    if (!failing) std.debug.print("burrow: management: accept: {s}; trying again until it works\n", .{@errorName(err)});
-                    failing = true;
+                    outage.failed(io, "management port", port, err);
                     if (test_accept_once) return;
                     io.sleep(.fromMilliseconds(100), .awake) catch return;
                     continue;
                 },
             };
-            if (failing) std.debug.print("burrow: management: accepting again\n", .{});
-            failing = false;
+            outage.worked(io, "management port", port);
             if (m.active.load(.acquire) >= max_connections) {
                 // Busy: answered at once, not queued.
                 var wb: [256]u8 = undefined;

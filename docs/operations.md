@@ -65,6 +65,21 @@ count them by parent, and the [access log](access-log.md), which is not
 limited, has every request's. Starts, reloads and parents that go down or
 come up again are always logged.
 
+### When connections cannot be accepted
+
+With no file descriptors left (or another reason a connection can't be
+accepted), new ones wait in the kernel's queue and burrow tries again ten
+times a second. Each port logs a line when this starts, and one when it is
+over (with `log_burst = 0`, one for each failure too):
+
+```
+burrow: port 80: accept: ProcessFdQuotaExceeded; trying again until it works
+burrow: port 80: accepting again, after 212 failed tries in 31480 ms
+```
+
+It is over when a connection is accepted and none has failed for 5 s, so
+that one let in now and then, as others close, does not fill the log.
+
 ### Restarting without closing the port
 
 `SIGUSR2` restarts burrow in place (docs/fast-restart.md): it starts a

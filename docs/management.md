@@ -117,8 +117,9 @@ or JSON nested more than 32 deep, 404 for no such rule or endpoint, 405 for a me
 isn't local, 500 when a file can't be read or written.
 
 With no file descriptors left (or another reason a connection can't be
-accepted), burrow logs it once and tries again ten times a second: the
-port answers again once there are some.
+accepted), burrow tries again ten times a second: the port answers again
+once there are some. What it logs is in
+[operations.md](operations.md#when-connections-cannot-be-accepted).
 
 ## Who can use it
 

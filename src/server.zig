@@ -20,6 +20,7 @@ const io_uring = @import("io_uring.zig");
 const h2 = @import("h2/conn.zig");
 const Successor = @import("handover.zig").Successor;
 const signals = @import("signals.zig");
+const Outage = @import("outage.zig").Outage;
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
@@ -229,6 +230,8 @@ pub const Server = struct {
         const listener = if (secure) &s.tls_listener.? else &s.listener;
         // On io_uring, connections go to the threads in turn.
         io_uring.placeChildrenInTurn();
+        const port = listener.socket.address.getPort();
+        var outage: Outage = .{};
         while (true) {
             // Beyond the limit, accepting waits.
             while (s.active.load(.acquire) >= s.max_connections) {
@@ -240,11 +243,12 @@ pub const Server = struct {
                 error.ConnectionAborted => continue,
                 else => {
                     if (s.stopping.load(.acquire)) return;
-                    std.debug.print("burrow: accept: {s}\n", .{@errorName(err)});
+                    outage.failed(io, "port", port, err);
                     io.sleep(.fromMilliseconds(100), .awake) catch return;
                     continue;
                 },
             };
+            outage.worked(io, "port", port);
             if (s.stopping.load(.acquire)) {
                 stream.close(io);
                 return;

@@ -311,7 +311,7 @@ pid, n = int(sys.argv[1]), int(sys.argv[2])
 hard = resource.prlimit(pid, resource.RLIMIT_NOFILE)[1]
 resource.prlimit(pid, resource.RLIMIT_NOFILE, (n, hard))' "$bpid" "$1"
 }
-failures() { grep -c "management: accept: ProcessFdQuotaExceeded" "$tmp/log" || true; }
+failures() { grep -c "management port $mport: accept: ProcessFdQuotaExceeded" "$tmp/log" || true; }
 run_out() { # until an accept has failed; then descriptors again
   before=$(failures)
   descriptors 3
@@ -333,7 +333,12 @@ answers() { # yes, once the port does (5 s at most); else no
 run_out
 expect "out of descriptors: said once" "$failed" 1
 expect "with some again, the port answers" "$(answers)" yes
-contains "and burrow says so" "$(tail -n 3 "$tmp/log")" "management: accepting again"
+for _ in $(seq 100); do # once none has failed for 5 s
+  grep -q "management port $mport: accepting again" "$tmp/log" && break
+  answers > "$tmp/null"
+  sleep 0.1
+done
+contains "and burrow says so" "$(tail -n 3 "$tmp/log")" "management port $mport: accepting again"
 stop
 export BURROW_TEST_ACCEPT_ONCE=1
 start "$tmp/burrow.json"
