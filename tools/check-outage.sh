@@ -60,8 +60,14 @@ cat > "$tmp/outage.py" <<'PY'
 import os, resource, socket, sys, time
 port, pid, rounds = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 old = resource.prlimit(pid, resource.RLIMIT_NOFILE)
-top = max(map(int, os.listdir("/proc/%d/fd" % pid)))
-resource.prlimit(pid, resource.RLIMIT_NOFILE, (top + 3, old[1]))
+# The limit is on their numbers, and there may be free ones below the highest
+# open (one burrow was started with): two free ones, wherever they are.
+have = set(map(int, os.listdir("/proc/%d/fd" % pid)))
+limit = free = 0
+while free < 2:
+    free += limit not in have
+    limit += 1
+resource.prlimit(pid, resource.RLIMIT_NOFILE, (limit, old[1]))
 served = 0
 for _ in range(rounds):
     ks = [socket.create_connection(("127.0.0.1", port)) for _ in range(8)]
