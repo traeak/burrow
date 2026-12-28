@@ -79,6 +79,7 @@ ZIG
 sed 's/req.setHeader/req.setHeadr/' rules.zig > typo.zig
 sed 's/req.setHeader(.*/req.rmHeader("via");/' rules.zig > via.zig
 sed 's/pub fn remap(req: burrow.ClientRequest/pub fn send_request(req: burrow.ServerRequest/; s/req.setHeader(.*/req.setHeader("Via", "1.1 x");/' rules.zig > sent-via.zig
+sed 's/"X-A"/"Max-Forwards"/' rules.zig > hops.zig
 
 config full <<ZON
   .https_port = $https, .management_port = $mport, .cert_file = "one.pem", .key_file = "one.key",
@@ -131,6 +132,9 @@ bad rules-via "burrow writes via itself" ".{ .rules = .{ .{ $rule, .rules_file =
 ZON
 bad rules-sent-via "burrow writes Via itself" ".{ .rules = .{ .{ $rule, .rules_file = \"sent-via.zig\" } } }" <<ZON
   .remap_rules_file = "bad-rules-sent-via-remap.zon",
+ZON
+bad rules-hops "burrow writes Max-Forwards itself" ".{ .rules = .{ .{ $rule, .rules_file = \"hops.zig\" } } }" <<ZON
+  .remap_rules_file = "bad-rules-hops-remap.zon",
 ZON
 bad rules-missing "nowhere.zig" ".{ .rules = .{ .{ $rule, .rules_file = \"nowhere.zig\" } } }" <<ZON
   .remap_rules_file = "bad-rules-missing-remap.zon",

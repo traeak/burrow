@@ -92,7 +92,8 @@ requests are not counted.
   unsafe methods, `not_cached` for a GET or HEAD with a body and methods never cached (OPTIONS,
   TRACE), `error_response` for burrow's own errors (no rule, refused,
   bad request), `answered` for a rules file's own answer (a redirect or
-  `respond`).
+  `respond`), and burrow's to a request that may go
+  [no further](connections.md#loops).
 - **`hit_ratio`**: of the requests a cache lookup answered (hits,
   revalidations, stale and misses), the share answered
   from a stored response; null before any.

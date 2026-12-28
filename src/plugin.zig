@@ -326,14 +326,14 @@ fn rc(r: Host.Error!void) abi.Rc {
 /// load time; a plugin is held to it per call. Only the message the hook
 /// is for (a change to another would not reach anyone), and not a field
 /// burrow writes itself: for its framing and connections (RFC 9112 §6,
-/// RFC 9110 §7.6.1), a request's Via (§7.6.3), the ranges it serves, and the
-/// Age it computes.
+/// RFC 9110 §7.6.1), a request's Via (§7.6.3) and Max-Forwards (§7.6.2), the
+/// ranges it serves, and the Age it computes.
 fn writable(h: *const Host, hdr: plan.Target, name: []const u8) bool {
     if (!plan.canWrite(h.hook, hdr)) return false;
     const framing = [_][]const u8{ "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade" };
     if (inList(&framing, name)) return false;
     const response = hdr == .server_response or hdr == .client_response;
-    if (!response and std.ascii.eqlIgnoreCase(name, "Via")) return false;
+    if (!response and inList(&.{ "Via", "Max-Forwards" }, name)) return false;
     if (response and std.ascii.eqlIgnoreCase(name, "Content-Range")) return false;
     if (hdr == .client_response and inList(&.{ "Accept-Ranges", "Age" }, name)) return false;
     return true;

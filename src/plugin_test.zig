@@ -199,10 +199,12 @@ test "the host refuses what a hook cannot do" {
     try testing.expectEqual(.ok, api.field_set(txn, .server_request, .of("C"), .of("x")));
     try testing.expectEqual(.failed, api.field_remove(txn, .server_request, .of("Via")));
     try testing.expectEqual(.failed, api.field_set(txn, .server_request, .of("via"), .of("x")));
+    try testing.expectEqual(.failed, api.field_set(txn, .server_request, .of("Max-Forwards"), .of("9")));
     r.host.hook = .remap;
     try testing.expectEqual(.failed, api.respond(txn, 205, .of(""), .of("text/plain")));
     try testing.expectEqual(.failed, api.field_set(txn, .client_request, .of("Content-Length"), .of("1")));
     try testing.expectEqual(.failed, api.field_remove(txn, .client_request, .of("via")));
+    try testing.expectEqual(.failed, api.field_remove(txn, .client_request, .of("max-forwards")));
     try testing.expectEqual(.ok, api.field_set(txn, .client_request, .of("C"), .of("x")));
     try testing.expectEqual(.failed, api.redirect(txn, 200, .of("http://x/")));
     try testing.expectEqual(.failed, api.redirect(txn, 302, .of("http://x/\r\nA: b")));

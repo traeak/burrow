@@ -15,6 +15,7 @@ const rfc = @import("rfc.zig");
 const remap = @import("remap.zig");
 const target_mod = @import("target.zig");
 const via = @import("via.zig");
+const max_forwards = @import("max_forwards.zig");
 const url_sig = @import("plugins/url_sig/url_sig.zig");
 const cat = @import("plugins/cat/cat.zig");
 const revalidate = @import("plugins/revalidate/revalidate.zig");
@@ -1071,7 +1072,10 @@ const Request = struct {
         // Before the cache: a request that comes round for the same URL
         // would wait for the fetch it is itself a part of. 508 is WebDAV's
         // for a loop (RFC 5842 §7.2), and in use for this one.
-        if (h.via.passed(r.fields)) {
+        // One that goes no further is answered below: it may be to find out
+        // where the loop is.
+        const last = (max_forwards.of(r.method, r.fields) catch null) == 0;
+        if (!last and h.via.passed(r.fields)) {
             _ = h.loops.fetchAdd(1, .monotonic);
             return r.sendOwn(508, &.{
                 .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
@@ -1089,6 +1093,7 @@ const Request = struct {
             r.carried = try v.take(r.arena, &h.revalidate_rules, h.gpa, h.io, r.passed_rules, r.now);
         };
         r.mapped = .{ .suffix = r.from_uri[rule.from.len..] };
+        const asked = r.fields;
         var cache_key: ?[]const u8 = null;
         if (r.rule_set.has(.remap)) {
             switch (try r.remapHook(rule)) {
@@ -1099,6 +1104,9 @@ const Request = struct {
                 .answered => return,
             }
         }
+        // After the rules, which may refuse it.
+        const left = max_forwards.of(r.method, r.fields) catch return r.sendError(400);
+        if (left == 0) return r.answerLast(asked);
         // Not before: a client refused above can't make burrow hold one.
         if (r.unread and !try r.readBody()) return;
         r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
@@ -1250,6 +1258,27 @@ const Request = struct {
         defer obj.release();
         if (r.fillFailure(obj)) |code| return r.sendError(code);
         try r.sendObj(obj, null);
+    }
+
+    /// Answers an OPTIONS or a TRACE that may go no further (RFC 9110
+    /// §7.6.2) as its final recipient: the TRACE with the message it is, of
+    /// `fields`, as it came but for its tokens and before any rules
+    /// (§9.3.8). An OPTIONS gets no `Allow`: what the resource allows only
+    /// its origin knows.
+    fn answerLast(r: *Request, fields: []const Field) !void {
+        r.result = .answered;
+        const trace = std.mem.eql(u8, r.method, "TRACE");
+        const headers: []const std.http.Header = &.{
+            .{ .name = "Cache-Control", .value = "no-store" },
+            .{ .name = "Content-Type", .value = "message/http" },
+        };
+        var head: Head = .{
+            .status = 200,
+            .headers = try r.arena.dupe(std.http.Header, headers[0..if (trace) 2 else 1]),
+            .body = if (trace) try max_forwards.message(r.arena, r.target, r.proto, fields) else "",
+        };
+        if (!try r.sendResponseHook(&head, true)) return r.sendRulesFailure();
+        return r.respondWhole(head, head.body orelse "");
     }
 
     /// Whether a revalidation rule is for this request, and as new as
@@ -2639,6 +2668,9 @@ const Request = struct {
         // older.
         if (streamed) if (r.due() catch return r.failedGot()) |d| if (d.passed.len != 0) {
             fields = http.set(r.arena, fields, revalidate.field, d.passed) catch return r.failedGot();
+        };
+        if (max_forwards.of(r.method, fields) catch null) |left| if (left != 0) {
+            fields = max_forwards.next(r.arena, fields, left) catch return r.failedGot();
         };
         // Here, not in the request's own: a response varies by what the
         // client sent.

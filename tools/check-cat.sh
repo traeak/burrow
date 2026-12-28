@@ -172,6 +172,13 @@ for where in "CTA-Common-Access-Token: $t" "Cookie: x=1; cat=$t"; do
 done
 expect "what the parent was sent for those" "$(grep -o '/vod/a/new.*' "$T/origin.log" | tr '\n' ' ')" "/vod/a/new0 token=None cookie=None auth=None proof=None /vod/a/new1 token=None cookie=x=1 auth=None proof=None "
 expect "no token, with the response stored" "$(get "$u")" 403
+# burrow's own answer to a TRACE (RFC 9110 §9.3.8) has no token either.
+traced() { get -X TRACE -H 'Max-Forwards: 0' "$@"; echo " $(head -1 "$T/body" | tr -d '\r') tokens=$(grep -cF -e "$t" "$T/body" || true)"; }
+expect "a TRACE, its token in the query" "$(traced "$u?CAT=$t")" "200 TRACE /a/b.ts HTTP/1.1 tokens=0"
+expect "in the path" "$(traced "http://vod.test/a;CAT=$t/b.ts")" "200 TRACE /a/b.ts HTTP/1.1 tokens=0"
+expect "in the field" "$(traced -H "CTA-Common-Access-Token: $t" "$u")" "200 TRACE /a/b.ts HTTP/1.1 tokens=0"
+expect "control: in a field that is none of its" "$(traced -H "X-Other: $t" "$u?CAT=$t")" "200 TRACE /a/b.ts HTTP/1.1 tokens=1"
+expect "without one" "$(traced "$u")" "403 Forbidden tokens=0"
 expect "a bad one in the field, a good one in the query" "$(get -H "CTA-Common-Access-Token: x" "$u?CAT=$t")" 403
 expect "expired" "$(get "$u?CAT=$(sign -expires 1000)")" 403
 expect "its reason" "$(refused)" cat_claim.exp

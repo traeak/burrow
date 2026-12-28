@@ -42,7 +42,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false pro
 | `proto` | The HTTP version the request came in: `HTTP/1.0`, `HTTP/1.1` or `HTTP/2`. |
 | `method`, `host`, `path`, `query` | As the client sent them; `query` is left out without one, or with `.query = false`. |
 | `status` | The status sent; left out if no response was. |
-| `result` | How it was answered, as in the [stats](stats.md) `requests`: `mem_hit`, `miss`, `disk_revalidated`, `answered` (by a rules file), `error_response`, ... |
+| `result` | How it was answered, as in the [stats](stats.md) `requests`: `mem_hit`, `miss`, `disk_revalidated`, `answered` (by a rules file, or by burrow as its [last hop](connections.md#loops)), `error_response`, ... |
 | `rule` | The remap rule; left out when none matched. |
 | `refused` | Why the URL's [signature](url-sig.md#what-burrow-does-with-it) or the request's [token](cat.md#on-requests) was refused; left out when it was not. |
 | `parent`, `parent_status`, `attempts`, `parent_ms` | The last parent asked, its status (left out if it didn't answer), the attempts made (retries included, and revalidations or catch-up requests), and the milliseconds from asking it to its response head (or its whole response, for a body read whole). Left out when no parent was asked, as for a hit or a request that shared another's fetch. |

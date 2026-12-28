@@ -193,9 +193,10 @@ pub fn checkRemapRule(rules: *const Rules, diag: *Diagnostic) error{InvalidRules
 /// could make a message mean something else to the next hop.
 const burrow_framing_fields = [_][]const u8{ "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade" };
 
-/// A request's `Via` (RFC 9110 §7.6.3): without what this burrow and those
-/// before it put there, a loop would not be seen.
-const burrow_request_fields = [_][]const u8{"Via"};
+/// A request's `Via` (RFC 9110 §7.6.3) and `Max-Forwards` (§7.6.2): without
+/// what this burrow and those before it made of them, a loop would not be
+/// seen, or not end.
+const burrow_request_fields = [_][]const u8{ "Via", "Max-Forwards" };
 
 /// Fields of a response burrow decides: the ranges it serves of a
 /// representation, and, to the client, the Age it computes and the ranges

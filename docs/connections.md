@@ -498,11 +498,26 @@ Detected`, before the cache is looked at, and counted in the
 
 - Every burrow has another name, so tiers need no setting. But a request
   may not pass the same burrow twice, by two of its rules either.
-- Rules files and plugins can't change a request's `Via`. A cache between
+- Rules files and plugins can't change a request's `Via` or `Max-Forwards`. A cache between
   that takes it off hides the loop.
 - Some servers answer otherwise when a request has `Via`. nginx does not
   compress for one unless `gzip_proxied` says so (`gzip_proxied any;`).
 - Responses to clients get no `Via` of burrow's: a gateway need not add it.
+
+To see the way a request takes, send a `TRACE` with `Max-Forwards` 0, then
+1, and so on (RFC 9110 §7.6.2): each hop takes one off, and the one that gets
+a 0 answers.
+
+```
+curl -X TRACE -H 'Max-Forwards: 1' http://www.example.com/a
+```
+
+burrow does so for `TRACE` and `OPTIONS`, for clients the rule lets in. Its
+answer to a `TRACE` is the request as it came, `Via` included, without
+cookies, credentials, signatures and tokens; to an `OPTIONS`, an empty 200.
+One that has come round a loop is answered too, where any other gets the
+508. A `Max-Forwards` that is no number gets 400. Other methods' goes on as it
+came.
 
 ### Request bodies
 

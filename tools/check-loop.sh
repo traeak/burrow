@@ -6,6 +6,10 @@
 # one that only passes through two burrows is not. The control sends no Via
 # (BURROW_TEST_NO_VIA), and its loops go on until something times out.
 #
+# And of Max-Forwards (§7.6.2): an OPTIONS or a TRACE goes that many hops,
+# and the one it ends at answers it, also where it has come round a loop. The
+# control passes it on as it came (BURROW_TEST_IGNORE_MAX_FORWARDS).
+#
 # usage: tools/check-loop.sh   (after zig build; needs python3 and curl
 # with HTTP/2. BURROW=path picks another binary; BURROW_IO is passed on.)
 set -eu
@@ -37,7 +41,8 @@ expect() { # NAME GOT WANT
 
 cat > "$tmp/origin.py" <<'PY'
 # Answers with the Via lines it got; /count/X with how many paths that start
-# with /X it was asked for; and 404 for one under /missing.
+# with /X it was asked for; and 404 for one under /missing. OPTIONS and TRACE
+# with the method, and the Max-Forwards it got.
 import http.server, sys
 asked = []
 class H(http.server.BaseHTTPRequestHandler):
@@ -54,11 +59,27 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
+    def limited(self):
+        b = ("%s %s" % (self.command, self.headers.get("Max-Forwards"))).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    do_OPTIONS = do_TRACE = limited
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 python3 -I "$tmp/origin.py" $oport 2> "$tmp/origin.log" &
 pids="$pids $!"
 
+cat > "$tmp/refuse.zig" <<'ZIG'
+const burrow = @import("burrow");
+pub fn remap(req: burrow.ClientRequest) void {
+    req.setHeader("X-Secret", "of-the-rules");
+    if (req.path().eql("refused")) {
+        req.respond(403, "no", "text/plain");
+    }
+}
+ZIG
 cat > "$tmp/page.zig" <<'ZIG'
 const burrow = @import("burrow");
 pub fn read_response(sresp: burrow.ServerResponse, req: burrow.ClientRequest) void {
@@ -72,6 +93,7 @@ start() { # NAME PORT OTHER: burrow on PORT, whose loops go by OTHER
 .{ .retry_num = 0, .timeout_ms = 1500, .retry_codes = .{}, .parent_selection = .consistent_hash,
    .rules = .{
      .{ .from = "http://origin.test/", .to = .{.{ .url = "http://127.0.0.1:$oport/" }} },
+     .{ .from = "http://rules.test/", .rules_file = "$tmp/refuse.zig", .to = .{.{ .url = "http://127.0.0.1:$oport/" }} },
      // Through the other burrow, to the origin.
      .{ .from = "http://tier.test/", .to = .{.{ .url = "http://127.0.0.1:$3/up/" }} },
      .{ .from = "http://127.0.0.1:$2/up/", .to = .{.{ .url = "http://127.0.0.1:$oport/" }} },
@@ -102,9 +124,9 @@ EOF
 }
 start burrow $port $bport
 start other $bport $port
-export BURROW_TEST_NO_VIA=1
+export BURROW_TEST_NO_VIA=1 BURROW_TEST_IGNORE_MAX_FORWARDS=1
 start control $cport $cport
-unset BURROW_TEST_NO_VIA
+unset BURROW_TEST_NO_VIA BURROW_TEST_IGNORE_MAX_FORWARDS
 
 ask() { # PORT HOST PATH [CURL OPTIONS]: the body and the status
   p=$1 host=$2 path=$3
@@ -148,6 +170,33 @@ expect "control: the loop ends with its timeout" "$(ask $cport self.test /x)" "G
 ask $cport error.test /e > "$tmp/null"
 n=$(ask $oport x /count/missing/control/ | cut -d' ' -f1)
 if [ 10 -le "$n" ]; then ok "control: $n error pages asked for"; else problem "control: $n error pages asked for"; fi
+
+# --- Max-Forwards ---
+mf() { # PORT HOST METHOD VALUE [CURL OPTIONS]: as ask, on one line
+  p=$1 host=$2 method=$3 value=$4
+  shift 4
+  ask "$p" "$host" /m -X "$method" -H "Max-Forwards: $value" "$@" | tr -d '\r' | tr '\n' ';' | names | sed 's/X-Request-Id: [0-9a-f]*/ID/I'
+}
+for m in OPTIONS TRACE; do
+  expect "$m: one less for the parent" "$(mf $port origin.test $m 5)" "$m 4 200"
+  expect "$m: the last hop" "$(mf $port origin.test $m 1)" "$m 0 200"
+  expect "$m: through two burrows, two less" "$(mf $port tier.test $m 2)" "$m 0 200"
+  expect "$m: more than it counts to" "$(mf $port origin.test $m 99999999999)" "$m 4294967294 200"
+  expect "$m: none is not made up" "$(ask $port origin.test /m -X $m)" "$m None 200"
+  for bad in x -1 "1, 2"; do expect "$m: '$bad' is no number" "$(mf $port origin.test $m "$bad")" "Bad Request 400"; done
+  expect "$m: control: passed on as it came" "$(mf $cport origin.test $m 0) $(mf $cport origin.test $m 5)" "$m 0 200 $m 5 200"
+done
+expect "OPTIONS: at 0 burrow answers" "$(mf $port origin.test OPTIONS 0)" " 200"
+expect "a TRACE with its message" "$(mf $port origin.test TRACE 0 -A me -H 'Accept: x' -H 'X-Request-Id: ab' | tr ';' '\n' | sed '/^$/d' | LC_ALL=C sort | tr '\n' ';')" " 200;Accept: x;Host: origin.test;ID;Max-Forwards: 0;TRACE /m HTTP/1.1;User-Agent: me;"
+expect "over HTTP/2" "$(mf $port origin.test TRACE 0 --http2-prior-knowledge | cut -d';' -f1)" "TRACE /m HTTP/2"
+expect "without its credentials" "$(mf $port origin.test TRACE 0 -H 'Cookie: s=1' -H 'Authorization: Basic x' | grep -ciE 'cookie|authorization' || true)" 0
+expect "as message/http, not to be stored" "$(curl -s -o "$tmp/null" -D - -X TRACE -H 'Host: origin.test' -H 'Max-Forwards: 0' "http://127.0.0.1:$port/m" | tr -d '\r' | grep -iE '^(content-type|cache-control)' | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')" "cache-control: no-store content-type: message/http "
+expect "the second burrow answers a 1, and shows the first" "$(mf $port tier.test TRACE 1 | grep -o 'Max-Forwards: 0;.*Via: 1.1 NAME' | grep -c Via)" 1
+expect "not what a rules file put there" "$(mf $port rules.test TRACE 0 | grep -c of-the-rules || true)" 0
+expect "which may refuse it" "$(ask $port rules.test /refused -X TRACE -H 'Max-Forwards: 0')" "no 403"
+expect "a loop: refused where it comes round" "$(mf $port round.test TRACE 9)" "Loop Detected 508"
+expect "but traced up to there" "$(mf $port round.test TRACE 2 | grep -o 'Via: 1.1 NAME' | wc -l)" 2
+expect "a GET's is let be" "$(ask $port origin.test /g0 -H 'Max-Forwards: 0' | names)" "1.1 NAME 200"
 
 if grep -E 'panic|reached unreachable|Segmentation' "$tmp"/*.log; then problem "burrow's log has a crash"; fi
 if [ $problems -ne 0 ]; then echo "$problems problem(s)"; exit 1; fi

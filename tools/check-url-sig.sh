@@ -176,6 +176,13 @@ expect "where it is sent" "$(curl -s -o /dev/null -w '%{redirect_url}' --connect
 expect "signatures logged for the good" "$(grep ' status=200 ' "$T/access.log" | grep -v ' rule=open ' | grep -c 'S=\|urlsig' || true)" 0
 expect "control: without url_sig" "$(grep ' status=200 ' "$T/access.log" | grep ' rule=open ' | grep -c 'S=' || true)" 4
 
+# Nor in burrow's answer to a TRACE (RFC 9110 §9.3.8).
+traced() { curl -s -g -X TRACE -H 'Max-Forwards: 0' --connect-to "::127.0.0.1:$port" "$1" | tr -d '\r' | head -1; } # URL
+expect "a TRACE, signed in the query" "$(traced "$a")" "TRACE /a/b.ts?x=1 HTTP/1.1"
+expect "in the path" "$(traced "$anchored")" "TRACE /v/index.m3u8?x=1 HTTP/1.1"
+expect "unsigned" "$(traced "$u")" Forbidden
+expect "control: without url_sig" "$(traced "$(sign "$T/keys.zon" "$o")" | grep -c 'S=' || true)" 1
+
 # --- reload --------------------------------------------------------------
 reload() { # waits for TEXT in the log, after what it has
     n=$(grep -c "$1" "$T/burrow.log" || true)
