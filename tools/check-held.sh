@@ -167,7 +167,11 @@ while still < 6 and time.monotonic() < until:
     if 1 <= time.monotonic() - last: c.drip(); last = time.monotonic()
 print(most, flush=True)
 until = time.monotonic() + 60
-while not os.path.exists(go) and time.monotonic() < until: c.drip(); time.sleep(0.2)
+# No more often than before: 60 windows a byte wider are 60 control frames,
+# and http2_control_frames_per_second is 100.
+while not os.path.exists(go) and time.monotonic() < until:
+    if 1 <= time.monotonic() - last: c.drip(); last = time.monotonic()
+    time.sleep(0.1)
 print(c.rest(), flush=True)
 PY
 python3 -I "$tmp/origin.py" $oport &
