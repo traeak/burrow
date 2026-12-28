@@ -5,7 +5,8 @@
 # the rule's own parent as a path. Two servers listen: the rules' parent,
 # and another one that only the rule "other" names. An answer from that
 # one to any other host's request is a problem. Also the absolute form a
-# client may send (RFC 9112 §3.2.2), and the Host field's rules (§3.2).
+# client may send (RFC 9112 §3.2.2), and the Host field's rules (§3.2),
+# its case among them (RFC 9110 §4.2.3).
 #
 # usage: tools/check-targets.sh   (after `zig build`; needs python3, curl
 # with HTTP/2 and openssl. BURROW=path picks another binary; BURROW_IO is
@@ -49,10 +50,19 @@ import http.server, sys, threading
 def serve(port, name):
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        count = 0
         def answer(self):
             if self.path == "/huge": # a chunk of a size that is none
                 self.close_connection = True
                 return self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhello")
+            if self.path == "/count": # how often it was asked for
+                H.count += 1
+                b = b"count %d" % H.count
+                self.send_response(200)
+                self.send_header("Cache-Control", "max-age=600")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                return self.wfile.write(b)
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             b = ("%s %s" % (name, self.path)).encode()
             self.send_response(200)
@@ -100,6 +110,7 @@ cat > remap.zon <<ZON
         .{ .name = "tls", .from = "https://a.test", .certificate_file = "$tmp/cert.pem", .certificate_key_file = "$tmp/key.pem", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
         .{ .name = "admin", .from = "http://e.test/admin", .to = .{.{ .url = "http://127.0.0.1:$xport/admin" }} },
         .{ .name = "all", .from = "http://e.test", .query_string = .{ .remap = true, .cache = true }, .to = .{.{ .url = "http://127.0.0.1:$oport/base" }} },
+        .{ .name = "caps", .from = "http://Caps.Test/V1", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
         .{ .name = "other", .from = "http://other.test", .to = .{.{ .url = "http://127.0.0.1:$xport" }} },
     },
 }
@@ -165,7 +176,7 @@ heads() { # PORT: the statuses of the malformed heads
 expect "malformed heads" "$(heads $port)" "10 400"
 expect "a well-formed Content-Length" "$(raw 'GET /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0')" "200 parent /x"
 sed "s/port = $port/port = $lport/; /https_port/d; /cert_file/d; /key_file/d" burrow.zon > lax.zon
-BURROW_TEST_ANY_READING=1 BURROW_TEST_LAX_HEAD=1 BURROW_TEST_STD_CHUNKS=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
+BURROW_TEST_HOST_CASE=1 BURROW_TEST_ANY_READING=1 BURROW_TEST_LAX_HEAD=1 BURROW_TEST_STD_CHUNKS=1 "$burrow" -cfg lax.zon >> burrow.log 2>&1 &
 lpid=$!
 for _ in $(seq 50); do if curl -s -o /dev/null "http://127.0.0.1:$lport/"; then break; fi; sleep 0.1; done
 expect "control: with the check off, they are served" "$(heads $lport)" "10 200"
@@ -196,6 +207,18 @@ expect "control: with the check off, the parent is asked for them" "$(odd $lport
 expect "the rule's own path" "$(ask e.test /admin/x)" "200 OTHER /admin/x"
 expect "a path none may read as another rule's goes on as it came" "$(ask e.test '//y/%61%2fb;c/.d?e=/../%2e')" "200 parent /base//y/%61%2fb;c/.d?e=/../%2e"
 expect "h2: another rule's path" "$(h2 e.test //admin/x)" "Bad Request 400"
+
+# --- the host's case: it is one host, however written ---
+cases() { # PORT: the statuses for a rule's host in capitals, for a rule written with them asked in lower case, and in absolute form
+  for r in "A.Test /x" "caps.test /V1/x" "other.test http://A.TEST/x"; do
+    python3 -I raw.py "$1" "GET ${r#* } HTTP/1.1\r\nHost: ${r% *}" | cut -d' ' -f1-3 | tr '\n' ' '
+  done | sed 's/ $//'
+}
+expect "a host in capitals, in the request or the rule" "$(cases $port)" "200 parent /x 200 parent /x 200 parent /x"
+expect "control: taken as written, no rule names it" "$(cases $lport)" "404 Not Found 404 Not Found 404 Not Found"
+expect "one cached response for every spelling" "$(ask a.test /count) $(ask A.TEST /count) $(ask a.Test:80 /count)" "200 count 1 200 count 1 200 count 1"
+expect "a path's case matters" "$(ask caps.test /v1/x)" "404 Not Found"
+expect "h2: a host in capitals" "$(h2 A.Test /x)" "parent /x 200"
 kill "$lpid"; wait "$lpid" 2>/dev/null || true; lpid=
 
 # --- absolute form ---

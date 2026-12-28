@@ -520,8 +520,10 @@ another scheme than the connection's gets 421. A rule's `from` must be
 `http://` or `https://` and a host, with a port and path if any, and
 matches that host and port whole: `http://www.example.com` is not a match
 for `www.example.com.other.test`, nor for `www.example.com:8080` (a port
-that is the scheme's own may be given or left out, on either side). Past
-the host, `from` is a literal prefix. What follows it goes after the
+that is the scheme's own may be given or left out, on either side). Case
+does not matter in the host, on either side (RFC 9110 §4.2.3): burrow
+takes both in lower case. Past the host, `from` is a literal prefix, its
+case included. What follows it goes after the
 parent's URL, always as a path: a `/` is put between where neither has
 one.
 

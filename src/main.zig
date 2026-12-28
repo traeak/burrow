@@ -144,6 +144,8 @@ pub fn main(init: std.process.Init) !void {
     test_no_slice_rewrite = init.environ_map.get("BURROW_TEST_NO_SLICE_REWRITE") != null;
     test_no_stream_cancel = init.environ_map.get("BURROW_TEST_NO_STREAM_CANCEL") != null;
     test_keep_limit = init.environ_map.get("BURROW_TEST_KEEP_LIMIT") != null;
+    // Before the rules are read: their hosts too.
+    burrow.target.test_host_case = init.environ_map.get("BURROW_TEST_HOST_CASE") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's
     // Io.Uring with TCP added), a few threads for all connections; or,
     // with BURROW_IO=threaded, on std's threads, one per connection. Where

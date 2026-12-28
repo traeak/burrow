@@ -22,10 +22,14 @@ pub var test_any_reading: bool = false;
 /// Also by a token's claims (BURROW_TEST_ANY_READING=tokens).
 pub var test_any_claimed: bool = false;
 
+/// A host is taken as written, not in lower case (BURROW_TEST_HOST_CASE):
+/// the control of that.
+pub var test_host_case: bool = false;
+
 pub const Asked = struct {
-    /// `scheme://host[:port]/path?query`, the port left out where it is
-    /// the scheme's own. After the host, `*` for an `OPTIONS *`, which
-    /// no rule matches.
+    /// `scheme://host[:port]/path?query`, the host in lower case, the port
+    /// left out where it is the scheme's own. After the host, `*` for an
+    /// `OPTIONS *`, which no rule matches.
     url: []const u8,
     /// The path and query (origin form), or `*`.
     target: []const u8,
@@ -70,8 +74,14 @@ pub fn resolve(arena: std.mem.Allocator, scheme: []const u8, method: []const u8,
     return .{ .url = try url(arena, scheme, in_target, path), .target = path, .host = rest[0..end] };
 }
 
+/// The host in lower case: `H.test` and `h.test` are one origin (RFC 9110
+/// §4.2.3). The path stays as it is: its case may matter.
 fn url(arena: std.mem.Allocator, scheme: []const u8, host: []const u8, target: []const u8) error{OutOfMemory}![]const u8 {
-    return std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
+    const out = try std.mem.concat(arena, u8, &.{ scheme, "://", host, target });
+    if (!test_host_case) for (out[scheme.len + 3 ..][0..host.len]) |*c| {
+        c.* = std.ascii.toLower(c.*);
+    };
+    return out;
 }
 
 /// `text` as `host[:port]` (RFC 3986 §3.2.2, §3.2.3), without the port
@@ -108,8 +118,8 @@ fn nameChar(c: u8) bool {
 }
 
 /// An `http://` or `https://` URL with its authority checked and as
-/// `authority` gives it: what a rule's `from`, or a URL a rules file
-/// asks for, is matched as.
+/// `url` and `authority` give it: what a rule's `from`, or a URL a rules
+/// file asks for, is matched as.
 pub fn normalize(arena: std.mem.Allocator, text: []const u8) Error![]const u8 {
     const sep = std.mem.indexOf(u8, text, "://") orelse return error.BadTarget;
     const scheme = text[0..sep];
@@ -257,6 +267,9 @@ test "origin form: the Host field's host, and the path" {
         .{ "http", "[::1]:81", "/", "http://[::1]:81/" },
         .{ "http", "my_host", "//x/@y:z", "http://my_host//x/@y:z" },
         .{ "http", "", "/", "http:///" },
+        // The host's case does not matter, the path's does.
+        .{ "http", "WWW.H.Test:8080", "/A?B=C", "http://www.h.test:8080/A?B=C" },
+        .{ "http", "[2001:DB8::A]", "/", "http://[2001:db8::a]/" },
     };
     for (cases) |c| {
         const got = try resolve(a.allocator(), c[0], "GET", c[2], c[1]);
@@ -274,6 +287,7 @@ test "absolute form: the target's host, not the Host field's" {
         .{ "http", "HTTP://h.test:80", "http://h.test/", "/", "h.test:80" },
         .{ "http", "http://h.test?b=/c", "http://h.test/?b=/c", "/?b=/c", "h.test" },
         .{ "https", "https://h.test:444/a", "https://h.test:444/a", "/a", "h.test:444" },
+        .{ "http", "http://H.Test/A", "http://h.test/A", "/A", "H.Test" },
     };
     for (cases) |c| {
         const got = try resolve(a.allocator(), c[0], "GET", c[1], "other.test");
@@ -316,6 +330,7 @@ test normalize {
     try testing.expectEqualStrings("http://h", try normalize(a.allocator(), "http://h:80"));
     try testing.expectEqualStrings("https://h/a", try normalize(a.allocator(), "https://h:443/a"));
     try testing.expectEqualStrings("http://h:443/", try normalize(a.allocator(), "http://h:443/"));
+    try testing.expectEqualStrings("http://h.test/A?B", try normalize(a.allocator(), "http://H.Test:80/A?B"));
     for ([_][]const u8{ "h", "http://", "http:///x", "ftp://h", "http://u@h/", "http://h:x" }) |t|
         try testing.expectError(error.BadTarget, normalize(a.allocator(), t));
 }

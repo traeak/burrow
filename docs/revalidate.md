@@ -90,9 +90,9 @@ several client URLs it is asked for by. Under the remap rule above,
 - It has the query only if the cache key does (`query_string.cache`).
 - If a rules file sets the key (`setCacheKey`), it is that.
 
-With `url_type = .pristine` it is the client's URL instead, with its query
-and without any signature or token. A response that several client URLs lead
-to is then stale only for those the pattern matches; validated for one, it
+With `url_type = .pristine` it is the client's URL instead, its host in
+lower case, with its query and without any signature or token. A response
+that several client URLs lead to is then stale only for those the pattern matches; validated for one, it
 is new for all. The setting is for this burrow alone. The tiers above
 need not have the same: they do not match a rule again for the request it
 came with, and for other requests they match it with the URL their own

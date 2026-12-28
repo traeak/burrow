@@ -75,8 +75,8 @@ foo.com/downloads/expensive-app.exe?C=1.2.3.4&E=1453846938&A=1&K=2&P=1&S=
 
 gives `8c5cfa440458233452ee9b5b570063a0e71827f2`.
 
-**The parts** are the host (with its port, if not the scheme's own) and
-each segment of the path. `P` has a 1 for each one signed and a 0 for each
+**The parts** are the host (in lower case, with its port, if not the
+scheme's own) and each segment of the path. `P` has a 1 for each one signed and a 0 for each
 that is not, and its last digit stands for all the rest. `1` signs
 everything; `01` all but the host; `110` the host and the first
 directory, so one signature is good for all of that directory.
