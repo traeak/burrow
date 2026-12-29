@@ -161,10 +161,17 @@ for `parent_request_idle_connection_timeout_ms`; once the parent sent
 GOAWAY and its last stream ended (the next request makes a new one); or
 once the parent has been silent for 10 s and then leaves a PING
 unanswered for 5 s (its streams fail, and are retried as their method
-allows). Idle connections are pinged too, every 10 s until they close. A shutdown sends GOAWAY on each. A reload changes nothing here:
+allows). Idle connections are pinged too, every 10 s until they close. A shutdown sends GOAWAY on each. A reload changes little here:
+`http2_control_frames_per_second` is for new connections,
 a rule's new `protocol` applies to its next requests, and connections to
 parents no longer named close when idle.
 
+- **Control frames without end** end a parent's connection as they do
+  [a client's](#http2), under the same `http2_control_frames_per_second`;
+  interim responses (1xx) count as well. All its requests in progress fail,
+  as with any connection lost: a GET is retried, a POST is not, and it counts
+  toward `parent_down_failures`. The stats have it (`http2.parent_floods`),
+  and stderr says which parent.
 - **A parent that doesn't speak HTTP/2** under `.http2` (ALPN chose
   nothing, or refused `h2` alone; or its answer to the preface wasn't
   HTTP/2) fails that attempt before anything is sent, like an unreachable

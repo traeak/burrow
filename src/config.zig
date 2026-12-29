@@ -80,9 +80,9 @@ pub const Config = struct {
     /// connection (SETTINGS_MAX_CONCURRENT_STREAMS, RFC 9113 §6.5.2);
     /// more are refused, for the client to send again. 0 is taken as 1.
     http2_max_concurrent_streams: u32 = 100,
-    /// The frames an HTTP/2 client may send a second on one connection that
-    /// carry no request and no body (PING, SETTINGS, empty DATA and the
-    /// like), beyond those its requests and responses account for; two
+    /// The frames an HTTP/2 client, or parent, may send a second on one
+    /// connection that carry no request, response or body (PING, SETTINGS,
+    /// empty DATA and the like), beyond those the requests account for; two
     /// seconds' worth may come at once. More end the connection
     /// (ENHANCE_YOUR_CALM, RFC 9113 §10.5). 0 for no limit.
     http2_control_frames_per_second: u32 = 100,

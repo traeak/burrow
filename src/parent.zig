@@ -293,6 +293,11 @@ pub const Pool = struct {
     /// The HTTP/2 connections' readers and keepers.
     h2_tasks: Io.Group = .init,
     h2_options: h2.Options = .{},
+    /// `h2_options.control_frames_per_second` for new connections: a reload
+    /// may change it.
+    h2_control_frames: std.atomic.Value(u32) = .init(100),
+    /// Connections ended for control frames without end.
+    h2_floods: std.atomic.Value(u64) = .init(0),
     /// The most a response head may take over HTTP/1.1; over HTTP/2 it is
     /// `h2_options.max_header_list_size`.
     max_response_head: usize = max_head,
@@ -455,7 +460,7 @@ pub const Pool = struct {
                     sh.slots.removeByPtr(gop.key_ptr);
                     return err;
                 };
-                gop.value_ptr.*.* = .{};
+                gop.value_ptr.*.* = .{ .key = gop.key_ptr.* };
             }
             slot = gop.value_ptr.*;
             while (true) {
@@ -531,6 +536,8 @@ pub const Pool = struct {
             },
         }
         var options = p.h2_options;
+        options.control_frames_per_second = p.h2_control_frames.load(.monotonic);
+        options.floods = &p.h2_floods;
         if (p.watchdog) |wd| {
             wd.register(&l.deadline);
             options.write_deadline = &l.deadline;
@@ -1466,6 +1473,8 @@ const H2Shard = struct {
 
 /// What is known of a parent's HTTP/2 connection, in one shard.
 const H2Slot = struct {
+    /// Its own in the shard: "scheme host port proxy".
+    key: []const u8,
     /// The connection requests share; the slot holds a reference.
     conn: ?*H2Link = null,
     /// A request is making one: the others wait for it.
@@ -1563,6 +1572,11 @@ const H2Link = struct {
     /// The reader's task: until the connection ends.
     fn readLoop(l: *H2Link) void {
         l.conn.run();
+        if (l.conn.failure == .flood) {
+            var of = std.mem.tokenizeScalar(u8, l.slot.key, ' ');
+            _ = of.next();
+            storm.print("burrow: parent {s}:{s} sent HTTP/2 control frames without end; connection closed\n", .{ of.next() orelse "?", of.next() orelse "?" });
+        }
         l.retire();
         l.release();
     }

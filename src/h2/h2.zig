@@ -8,6 +8,7 @@ pub const frame = @import("frame.zig");
 pub const hpack = @import("hpack.zig");
 
 test {
+    _ = @import("allowance.zig");
     _ = client;
     _ = conn;
     _ = frame;

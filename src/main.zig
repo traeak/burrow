@@ -355,6 +355,7 @@ pub fn main(init: std.process.Init) !void {
     burrow.storm.burst.store(cfg.log_burst, .monotonic);
     var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls, .max_response_head = cfg.parent_response_header_bytes };
     pool.h2_options.max_header_list_size = cfg.parent_response_header_bytes;
+    pool.h2_control_frames.store(cfg.http2_control_frames_per_second, .monotonic);
     defer pool.deinit();
 
     var handler: burrow.handler.Handler = .{

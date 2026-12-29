@@ -9,10 +9,12 @@
 # with connections open. With HTTP/2 off at the parent, `.auto` gets
 # HTTP/1.1, `.http2` fails as a protocol mismatch (both ways: ALPN refused,
 # and an HTTP/1.1 answer to the preface), and a POST goes on to the next
-# parent.
+# parent. A parent that sends control frames without end (RFC 9113 §10.5)
+# has its connection ended; the control, with no limit (taken up by a
+# reload), waits them out.
 #
-# usage: tools/check-h2-parent.sh   (after `zig build`; needs python3,
-# curl, openssl and ss. BURROW=path picks another binary; BURROW_IO is
+# usage: tools/check-h2-parent.sh   (after `zig build`; needs python3 with
+# hyperframe and hpack, curl, openssl and ss. BURROW=path picks another binary; BURROW_IO is
 # passed on.)
 set -u
 
@@ -23,12 +25,14 @@ oport=18980  # origin (HTTP/1.1)
 pport=18981  # parent burrow, plain HTTP
 psport=18982 # parent burrow, HTTPS
 cport=18983  # child burrow
+fport=18984  # a parent that floods
 problems=0
 opid=
 ppid=
 cpid=
+fpid=
 cleanup() {
-  for p in $opid $ppid $cpid; do kill "$p" 2>/dev/null || true; done
+  for p in $opid $ppid $cpid $fpid; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$tmp"
 }
@@ -75,6 +79,47 @@ EOF
 python3 -I origin.py $oport &
 opid=$!
 
+cat > flood.py <<'EOF'
+# HTTP/2 by prior knowledge. /pings and /interim: 3000 PINGs or 103s, then
+# the answer; any other path the answer alone. Prints the code of each
+# GOAWAY that is not NO_ERROR.
+import hpack, socketserver, sys
+from hyperframe.frame import Frame, SettingsFrame, HeadersFrame, DataFrame, PingFrame, GoAwayFrame
+class H(socketserver.BaseRequestHandler):
+    def exactly(self, n):
+        b = b""
+        while len(b) < n:
+            got = self.request.recv(n - len(b))
+            if not got: raise OSError
+            b += got
+        return b
+    def handle(self):
+        try: self.serve()
+        except OSError: pass
+    def serve(self):
+        enc, dec = hpack.Encoder(), hpack.Decoder()
+        self.exactly(24)
+        self.request.sendall(SettingsFrame(0).serialize())
+        while True:
+            f, n = Frame.parse_frame_header(memoryview(self.exactly(9)))
+            f.parse_body(memoryview(self.exactly(n)))
+            if isinstance(f, GoAwayFrame) and f.error_code: print(f.error_code, flush=True)
+            if not isinstance(f, HeadersFrame): continue
+            path = dict(dec.decode(f.data))[":path"]
+            head = lambda st: HeadersFrame(f.stream_id, enc.encode([(":status", st)]), flags=["END_HEADERS"]).serialize()
+            try:
+                for _ in range(100):
+                    if path == "/pings": self.request.sendall(PingFrame(0, b"12345678").serialize() * 30)
+                    if path == "/interim": self.request.sendall(b"".join(head("103") for _ in range(30)))
+                self.request.sendall(head("200") + DataFrame(f.stream_id, b"answered", flags=["END_STREAM"]).serialize())
+            except OSError: pass
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+S(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+python3 -I flood.py $fport > flood.out 2>&1 &
+fpid=$!
+
 cat > premap.zon <<EOF
 .{ .retry_num = 0, .timeout_ms = 5000, .retry_codes = .{}, .parent_selection = .consistent_hash,
    .rules = .{
@@ -94,6 +139,7 @@ cat > cremap.zon <<EOF
      .{ .name = "auto", .from = "http://a.test", .to = .{.{ .url = "https://127.0.0.1:$psport" }} },
      .{ .name = "h2s", .from = "http://h.test", .to = .{.{ .url = "https://127.0.0.1:$psport", .protocol = .http2 }} },
      .{ .name = "h2c", .from = "http://p.test", .to = .{.{ .url = "http://127.0.0.1:$pport", .protocol = .http2 }} },
+     .{ .name = "flood", .from = "http://f.test", .to = .{.{ .url = "http://127.0.0.1:$fport", .protocol = .http2 }} },
      .{ .name = "h1s", .from = "http://one.test", .to = .{.{ .url = "https://127.0.0.1:$psport", .protocol = .http1 }} },
      .{ .name = "next", .from = "http://n.test", .parent_selection = .round_robin, .retry_num = 1, .to = .{
          .{ .url = "http://127.0.0.1:$oport", .protocol = .http2 },
@@ -208,6 +254,34 @@ done
 expect "a POST goes on to the next parent after a mismatch" "$codes" " 201 201 201 201"
 after=$(stat 's["parent_errors"]["protocol_mismatch"]')
 if [ "$after" -gt "$before" ]; then ok "the mismatches counted ($((after - before)))"; else problem "no mismatch counted"; fi
+
+# --- a parent that sends control frames without end ---
+
+ask() { curl -s --max-time 10 -w ' %{http_code}' -H 'Host: f.test' "http://127.0.0.1:$cport$1"; }
+expect "a parent's answer" "$(ask /plain)" "answered 200"
+for flood in pings interim; do
+  before=$(stat 's["http2"]["parent_floods"]')
+  expect "$flood without end: no answer" "$(ask /$flood)" "Bad Gateway 502"
+  after=$(stat 's["http2"]["parent_floods"]')
+  if [ "$before" -lt "$after" ]; then ok "counted ($((after - before)))"; else problem "$flood: not counted"; fi
+  expect "then a new connection" "$(ask /plain)" "answered 200"
+done
+expect "not counted as a client's" "$(stat 's["http2"]["floods"]')" 0
+i=0
+until [ 2 -le "$(grep -c . flood.out)" ] || [ 50 -lt $i ]; do i=$((i + 1)); sleep 0.1; done
+expect "the parent is told ENHANCE_YOUR_CALM" "$(sort -u flood.out)" 11
+grep -q "parent 127.0.0.1:$fport sent HTTP/2 control frames without end" child.log && ok "stderr says which parent" || problem "no word of the flood in the log"
+# Control: no limit. A reload takes it up for new connections: the old ones
+# are idle for long enough to close.
+sed 's|.stats_path|.http2_control_frames_per_second = 0, &|' child.zon > child.new && cat child.new > child.zon
+kill -HUP "$cpid"
+i=0
+until { grep -q "burrow: reloaded" child.log && [ "$(conns $fport)" = 0 ]; } || [ 200 -lt $i ]; do i=$((i + 1)); sleep 0.1; done
+expect "a reload, and no connection from before it" "$(grep -c 'burrow: reloaded' child.log) $(conns $fport)" "1 0"
+before=$(stat 's["http2"]["parent_floods"]')
+expect "control: with no limit, PINGs are waited out" "$(ask /pings)" "answered 200"
+expect "control: and interim responses" "$(ask /interim)" "answered 200"
+expect "control: and none counted" "$(stat 's["http2"]["parent_floods"]')" "$before"
 
 # --- HTTP/2 off at the parent ---
 

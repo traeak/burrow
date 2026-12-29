@@ -40,6 +40,7 @@ const http = @import("../http.zig");
 const Field = http.Field;
 const Header = std.http.Header;
 const watchdog = @import("../watchdog.zig");
+const allowance = @import("allowance.zig");
 const Deadline = watchdog.Deadline;
 const Phase = watchdog.Phase;
 const Counted = @import("../counted.zig").Counted;
@@ -118,18 +119,6 @@ const stream_window = 65535;
 const max_block_len = 128 * 1024;
 /// What a response body's writer holds before it sends a DATA frame.
 const body_buffer_len = 16 * 1024;
-/// Control frames a request accounts for: priorities, a window.
-const frames_per_request = 4;
-/// And a DATA frame sent, as long as burrow wanted it, besides one for each
-/// KiB: two windows. (Some clients give both back every 4 KiB they read.)
-const frames_per_data = 2;
-/// A DATA frame shorter than this counts as a control frame on a stream
-/// that burrow has reset.
-const tiny_data_len = 256;
-/// Seconds' worth of control frames a client may send at once. Each new
-/// connection has them again, so few: by default, about 1 ms of CPU time in
-/// PINGs.
-const control_burst_s = 2;
 
 pub const Conn = struct {
     gpa: std.mem.Allocator,
@@ -165,14 +154,9 @@ pub const Conn = struct {
     field_block: frame.FieldBlock,
     /// For field blocks that start no stream (trailers, refusals).
     scratch: std.heap.ArenaAllocator,
-    /// Control frames the client may still send (`overhead`), and since
-    /// when it has not been given more for the time passed.
-    spare: i64 = 0,
-    spare_at: i64 = 0,
+    /// Control frames the client may still send (`overhead`).
+    allowance: allowance.Allowance = .{},
     // Under `mutex`.
-    /// What to add to `spare`: frames accounted for, and body bytes sent.
-    earned: i64 = 0,
-    earned_bytes: u64 = 0,
     peer: frame.Settings = .{},
     send_window: i64 = 65535,
     /// What the client may still send on the connection, all streams.
@@ -233,8 +217,7 @@ pub const Conn = struct {
             .field_block = .{ .max_bytes = max_block_len, .max_frames = 128 },
             .scratch = .init(gpa),
             .rest = .{ .phase = .header, .at = options.first_by },
-            .spare = control_burst_s * cast(i64, options.control_frames_per_second),
-            .spare_at = watchdog.nowMs(io),
+            .allowance = .init(options.control_frames_per_second, watchdog.nowMs(io)),
         };
         c.decoder.bound_repeats = !options.any_repeats;
     }
@@ -333,25 +316,9 @@ pub const Conn = struct {
     }
 
     /// Counts a frame that asks for nothing and brings nothing, but takes
-    /// work to read and often to answer. RFC 9113 §10.5: a peer may send
-    /// them without end, and a use of them that is suspicious may be taken
-    /// as a connection error, ENHANCE_YOUR_CALM. They are paid for by the
-    /// time passed, and by requests and responses, as good clients send
-    /// more the more they are sent (`earned`).
+    /// work to read and often to answer (`allowance.zig`).
     fn overhead(c: *Conn) DispatchError!void {
-        const rate: i64 = c.options.control_frames_per_second;
-        if (rate == 0) return;
-        c.spare -= 1;
-        if (0 <= c.spare) return;
-        const now = watchdog.nowMs(c.io);
-        c.spare += @min(control_burst_s * rate, @divTrunc((now - c.spare_at) *| rate, 1000));
-        c.spare_at = now;
-        c.mutex.lockUncancelable(c.io);
-        c.spare += c.earned + cast(i64, c.earned_bytes / 1024);
-        c.earned = 0;
-        c.earned_bytes %= 1024;
-        c.mutex.unlock(c.io);
-        if (0 <= c.spare) return;
+        if (c.allowance.take(c.io, &c.mutex)) return;
         if (c.options.floods) |n| _ = n.fetchAdd(1, .monotonic);
         return c.connectionError(.enhance_your_calm);
     }
@@ -570,7 +537,7 @@ pub const Conn = struct {
             // What was on its way when burrow reset it is dropped, and not
             // held against the client but for tiny frames, which cost it
             // nothing to send on and on.
-            if (d.data.len < tiny_data_len and (d.data.len != 0 or d.end_stream)) try c.overhead();
+            if (d.data.len < allowance.tiny_data_len and (d.data.len != 0 or d.end_stream)) try c.overhead();
             return;
         }
         c.mutex.lockUncancelable(c.io);
@@ -727,7 +694,7 @@ pub const Conn = struct {
         };
         c.active += 1;
         c.requests += 1;
-        c.earned += frames_per_request;
+        c.allowance.earn(allowance.per_request, 0);
         s.client = c.client.*;
         s.client.mark = &s.mark;
         s.client.counted = &s.tally;
@@ -1289,8 +1256,7 @@ pub const Stream = struct {
         if (@min(c.send_window, s.send_window) < n) return null;
         c.send_window -= n;
         s.send_window -= n;
-        c.earned += frames_per_data;
-        c.earned_bytes += n;
+        c.allowance.earn(allowance.per_data, n);
         return n;
     }
 
@@ -1320,8 +1286,7 @@ pub const Stream = struct {
                         // Cut short by the windows, only its bytes count: a
                         // client that opens them a byte at a time (§10.5)
                         // earns nothing by the frames it gets.
-                        if (n == want) c.earned += frames_per_data;
-                        c.earned_bytes += n;
+                        c.allowance.earn(if (n == want) allowance.per_data else 0, n);
                         break;
                     }
                     if (s.unflushed) {

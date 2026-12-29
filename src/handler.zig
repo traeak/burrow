@@ -454,6 +454,7 @@ pub const Handler = struct {
         // Reloads come one at a time: the current one stays so meanwhile.
         if (new.shield) |*s| if (h.live.shield) |*old| s.takeOver(old);
         storm.burst.store(new.cfg.log_burst, .monotonic);
+        h.pool.h2_control_frames.store(new.cfg.http2_control_frames_per_second, .monotonic);
         h.live_mutex.lockUncancelable(h.io);
         const old = h.live;
         h.live = new;
@@ -4467,8 +4468,9 @@ const Stats = struct {
     /// Response bodies in memory now outside the caches, and those passed
     /// on as they came for want of room.
     response_bodies: struct { bytes: u64, passed_on: u64, in_pieces: u64 },
-    /// HTTP/2 connections ended for control frames without end.
-    http2: struct { floods: u64 },
+    /// HTTP/2 connections ended for control frames without end: clients'
+    /// and parents'.
+    http2: struct { floods: u64, parent_floods: u64 },
     /// Requests refused for having been here before (`Via`).
     loops: u64,
     /// Common Access Tokens good for one request.
@@ -4522,7 +4524,7 @@ const Stats = struct {
             .waiting = h.getter.waitingNow(),
             .request_bodies = .{ .bytes = h.bodies.bytes.load(.monotonic), .refused = h.bodies.refused.load(.monotonic) },
             .response_bodies = .{ .bytes = cacheobj.outside.held(), .passed_on = h.passed_on.load(.monotonic), .in_pieces = h.in_pieces.load(.monotonic) },
-            .http2 = .{ .floods = h.h2_floods.load(.monotonic) },
+            .http2 = .{ .floods = h.h2_floods.load(.monotonic), .parent_floods = h.pool.h2_floods.load(.monotonic) },
             .loops = h.loops.load(.monotonic),
             .cat_replay = h.cat_used.stats(h.io),
             .revalidate = h.revalidate_rules.stats(h.io),

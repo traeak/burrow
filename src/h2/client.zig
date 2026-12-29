@@ -47,6 +47,7 @@ const hpack = @import("hpack.zig");
 const http = @import("../http.zig");
 const Field = http.Field;
 const watchdog = @import("../watchdog.zig");
+const allowance = @import("allowance.zig");
 const Deadline = watchdog.Deadline;
 const Phase = watchdog.Phase;
 
@@ -66,6 +67,12 @@ pub const Options = struct {
     /// watchdog renews it while the parent acknowledges data.
     write_deadline: ?*Deadline = null,
     write_ms: u32 = 60_000,
+    /// Frames that bring no response the parent may send, a second, beyond
+    /// those the requests account for (`Conn.overhead`); two seconds'
+    /// worth may come at once. 0: no limit.
+    control_frames_per_second: u32 = 100,
+    /// Counts the connections ended for more.
+    floods: ?*std.atomic.Value(u64) = null,
     /// A negative control: `awaitSettings` returns once the parent's
     /// first SETTINGS is read, before it is applied (after a pause, so a
     /// request opened then goes out under the defaults).
@@ -123,6 +130,8 @@ pub const Failure = enum {
     not_http2,
     /// The parent broke the protocol; burrow sent GOAWAY.
     protocol,
+    /// It sent control frames without end (§10.5); burrow sent GOAWAY.
+    flood,
 };
 
 /// Fields HTTP/2 has no place for (§8.2.2), and Host, which `:authority`
@@ -159,6 +168,8 @@ pub const Conn = struct {
     field_block: frame.FieldBlock,
     /// For field blocks no stream keeps (1xx, trailers, closed streams).
     scratch: std.heap.ArenaAllocator,
+    /// Control frames the parent may still send (`overhead`).
+    allowance: allowance.Allowance,
 
     // Under `mutex`.
     peer: frame.Settings = .{},
@@ -213,6 +224,7 @@ pub const Conn = struct {
             // over what fails one stream, however little that is.
             .field_block = .{ .max_bytes = 2 * @max(64 * 1024, cast(usize, options.max_header_list_size)), .max_frames = 128 },
             .scratch = .init(gpa),
+            .allowance = .init(options.control_frames_per_second, watchdog.nowMs(io)),
         };
     }
 
@@ -413,7 +425,20 @@ pub const Conn = struct {
     fn frameError(c: *Conn, err: frame.Error, stream: u31) DispatchError!void {
         const fl = frame.failure(err);
         if (fl.connection or stream == 0 or c.idle(stream)) return c.connectionError(fl.code);
+        try c.overhead();
         try c.resetStream(stream, fl.code);
+    }
+
+    /// Counts a frame that brings nothing burrow waits for, but takes work
+    /// to read and often to answer (`allowance.zig`). Past the limit the
+    /// connection ends, and its streams with it.
+    fn overhead(c: *Conn) DispatchError!void {
+        if (c.allowance.take(c.io, &c.mutex)) return;
+        if (c.options.floods) |n| _ = n.fetchAdd(1, .monotonic);
+        c.mutex.lockUncancelable(c.io);
+        c.failure = .flood;
+        c.mutex.unlock(c.io);
+        return c.connectionError(.enhance_your_calm);
     }
 
     /// Whether `id` names a stream burrow never opened (§5.1: idle).
@@ -424,6 +449,12 @@ pub const Conn = struct {
     }
 
     fn dispatch(c: *Conn, f: frame.Frame) DispatchError!void {
+        switch (f) {
+            .settings, .ping, .goaway, .window_update, .priority, .unknown => try c.overhead(),
+            // Only with nothing in it, for a stream that is over, or an
+            // interim response: below.
+            .rst_stream, .headers, .continuation, .data => {},
+        }
         switch (f) {
             .settings => |s| if (!s.ack) {
                 try c.applySettings(s);
@@ -455,12 +486,15 @@ pub const Conn = struct {
             .rst_stream => |r| {
                 if (c.idle(r.stream)) return c.connectionError(.protocol_error);
                 c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
+                var over = true;
                 if (c.streams.get(r.stream)) |s| {
+                    over = s.reset;
                     s.reset = true;
                     s.peer_code = r.code;
                     s.cond.broadcast(c.io);
                 }
+                c.mutex.unlock(c.io);
+                if (over) try c.overhead();
             },
             .headers => |hd| {
                 const block = c.field_block.begin(c.gpa, hd) catch |err| switch (err) {
@@ -470,6 +504,7 @@ pub const Conn = struct {
                 if (block) |b| try c.fieldBlock(hd.stream, b, c.field_block.end_stream);
             },
             .continuation => |ct| {
+                if (ct.fragment.len == 0) try c.overhead();
                 const block = c.field_block.more(c.gpa, ct) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => |e| return c.frameError(e, ct.stream),
@@ -490,7 +525,7 @@ pub const Conn = struct {
     /// ends.
     fn goAway2(c: *Conn, code: frame.ErrorCode) error{Closed}!void {
         c.mutex.lockUncancelable(c.io);
-        c.failure = .protocol;
+        if (c.failure == null) c.failure = .protocol;
         c.goaway_sent = true;
         c.mutex.unlock(c.io);
         c.sendGoAway(code);
@@ -545,6 +580,8 @@ pub const Conn = struct {
     }
 
     fn data(c: *Conn, d: frame.Frame.Data) DispatchError!void {
+        // Nothing but padding, at most (§10.5).
+        if (d.data.len == 0 and !d.end_stream) try c.overhead();
         // The connection's window counts every DATA frame, whatever its
         // stream's state (§6.9).
         c.mutex.lockUncancelable(c.io);
@@ -565,15 +602,21 @@ pub const Conn = struct {
         c.mutex.lockUncancelable(c.io);
         if (std.mem.indexOfScalar(u31, &c.reset_ids, d.stream) != null) {
             c.mutex.unlock(c.io);
+            // What was on its way is dropped, and not held against the
+            // parent but for tiny frames, which cost it nothing to send on
+            // and on.
+            if (d.data.len < allowance.tiny_data_len and (d.data.len != 0 or d.end_stream)) try c.overhead();
             return;
         }
         const s = c.streams.get(d.stream) orelse {
             c.mutex.unlock(c.io);
             // Closed (§5.1).
+            try c.overhead();
             return c.resetStream(d.stream, .stream_closed);
         };
         if (s.remote_ended) {
             c.mutex.unlock(c.io);
+            try c.overhead();
             return c.resetStream(d.stream, .stream_closed);
         }
         // §8.1: DATA only after the final response's head.
@@ -628,14 +671,17 @@ pub const Conn = struct {
         const st = (if (gone) null else c.streams.get(id)) orelse {
             c.mutex.unlock(c.io);
             // Closed by burrow: dropped. Else closed some other way: §5.1.
+            try c.overhead();
             if (gone) return;
             return c.resetStream(id, .stream_closed);
         };
         if (st.remote_ended) {
             c.mutex.unlock(c.io);
+            try c.overhead();
             return c.resetStream(id, .stream_closed);
         }
         var malformed = r.too_large;
+        var interim = false;
         if (!st.head_ready) {
             st.head_too_long = r.too_large;
             if (!malformed) if (parseHead(r.fields)) |head| {
@@ -643,6 +689,7 @@ pub const Conn = struct {
                     // §8.1: an informational response does not end the
                     // stream; it is passed over.
                     malformed = end_stream;
+                    interim = true;
                 } else if (http.dupe(st.arena_state.allocator(), r.fields[1..])) |fields| {
                     st.status = head.status;
                     st.fields = fields;
@@ -672,6 +719,9 @@ pub const Conn = struct {
         if (malformed) c.markMalformed(st);
         st.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
+        // They may come without end too, for a request that never gets its
+        // response.
+        if (interim) try c.overhead();
         // Too large is no fault of the parent's: burrow wants no more of it.
         if (malformed) try c.writeFrame(frame.writeRstStream, .{ id, if (r.too_large) frame.ErrorCode.cancel else frame.ErrorCode.protocol_error });
     }
@@ -1074,6 +1124,7 @@ pub const Stream = struct {
             s.id = @intCast(c.next_id);
             c.next_id += 2;
             c.opened += 1;
+            c.allowance.earn(allowance.per_request, 0);
             s.send_window = c.peer.initial_window_size;
             s.local_ended = end;
             c.streams.putAssumeCapacity(s.id, s);
@@ -1155,6 +1206,10 @@ pub const Stream = struct {
                         n = @min(cast(usize, room), rest.len);
                         c.send_window -= @intCast(n);
                         s.send_window -= @intCast(n);
+                        // Cut short by the windows, only its bytes count, as
+                        // on the server's side.
+                        const whole = n == @min(rest.len, c.peer.max_frame_size);
+                        c.allowance.earn(if (whole) allowance.per_data else 0, n);
                         break;
                     }
                     s.cond.wait(c.io, &c.mutex) catch return error.Canceled;
@@ -2076,6 +2131,161 @@ test "§8.1: a whole response before the whole request body is kept; the connect
     s2.close();
     tc.stream.shutdown(io, .both) catch {};
     try server.await(io);
+}
+
+/// What a parent sends in `testFlood`.
+const Flood = enum {
+    pings,
+    ping_acks,
+    settings,
+    windows,
+    unknown,
+    goaways,
+    empty_data,
+    interim,
+    dead_resets,
+    dead_data,
+    dead_heads,
+    /// On the stream whose response has just ended, still held.
+    after_end,
+    // A good parent: more frames than the limit alone allows, each with a
+    // request or its body to account for it.
+    many_requests,
+    upload,
+    /// Whole frames for a stream that is over, as after a download that
+    /// burrow gave up.
+    late_data,
+
+    fn good(f: Flood) bool {
+        return f == .many_requests or f == .upload or f == .late_data;
+    }
+};
+
+const flood_upload = 200_000;
+
+/// Answers a request, floods, and answers the next ones: the code of the
+/// GOAWAY it gets, or null if there is none.
+fn floodServe(listener: *Io.net.Server, flood: Flood) anyerror!?frame.ErrorCode {
+    var r: RawServer = .{ .decoder = try .init(testing.allocator, 4096), .arena = .init(testing.allocator) };
+    try r.accept(listener);
+    defer r.deinit();
+    try r.handshake(&.{});
+    const first, _ = try r.request();
+    try r.headers(first, ok_head, true);
+    if (flood == .many_requests) {
+        for (0..60) |_| {
+            const id, _ = try r.request();
+            for (0..2) |_| try r.write(frame.writePing, .{ "12345678".*, false });
+            try r.headers(id, ok_head, true);
+        }
+        // Closed with anything unread, the socket would take back what the
+        // client has not read of the last answer.
+        r.drain();
+        return null;
+    }
+    const id, _ = try r.request();
+    if (flood == .upload) {
+        var got: usize = 0;
+        while (got < flood_upload) {
+            const h, const p = try r.next();
+            const f = try frame.Frame.parse(h, p);
+            if (f == .goaway) return f.goaway.code;
+            if (f != .data) continue;
+            got += f.data.data.len;
+            // Both windows given back for every 4 KiB read.
+            for (0..f.data.data.len / 4096) |_| {
+                try r.write(frame.writeWindowUpdate, .{ 0, 4096 });
+                try r.write(frame.writeWindowUpdate, .{ id, 4096 });
+            }
+        }
+    }
+    if (flood == .empty_data) try r.headers(id, ok_head, false);
+    if (flood == .after_end) try r.headers(id, ok_head, true);
+    for (0..100) |i| switch (flood) {
+        .pings, .ping_acks => try r.write(frame.writePing, .{ "12345678".*, flood == .ping_acks }),
+        .settings => try r.write(frame.writeSettings, .{&[_]frame.Param{}}),
+        .windows => try r.write(frame.writeWindowUpdate, .{ @as(u31, if (i % 2 == 0) 0 else id), 1 }),
+        .unknown => try r.write(frame.writeHeader, .{ 0, @as(frame.Type, @fromBackingInt(0xfa)), 0, 0 }),
+        // Not one that refuses the request to come.
+        .goaways => try r.write(frame.writeGoAway, .{ id, .no_error, "" }),
+        .empty_data => try r.data(id, "", false),
+        .interim => try r.headers(id, &.{.{ .name = ":status", .value = "103" }}, false),
+        .dead_resets => try r.write(frame.writeRstStream, .{ first, .no_error }),
+        .dead_data => try r.data(first, "x", false),
+        .dead_heads => try r.headers(first, ok_head, false),
+        .late_data => try r.data(first, &@as([256]u8, @splat('x')), false),
+        .after_end => if (i % 2 == 0) try r.data(id, "x", false) else try r.headers(id, ok_head, false),
+        .many_requests, .upload => {},
+    };
+    if (flood == .empty_data) try r.data(id, "", true) else if (flood != .after_end) try r.headers(id, ok_head, true);
+    while (true) {
+        const h, const p = r.next() catch return null;
+        const f = try frame.Frame.parse(h, p);
+        if (f == .goaway) return f.goaway.code;
+        // The request after one that had its answer before the flood.
+        if (f == .headers and flood == .after_end) try r.headers(h.stream, ok_head, true);
+    }
+}
+
+fn testFlood(flood: Flood, rate: u32) !?frame.ErrorCode {
+    const io = testing.io;
+    var listener = try loopback();
+    defer listener.deinit(io);
+    var floods: std.atomic.Value(u64) = .init(0);
+    var tc: TestConn = .{ .io = io };
+    var server = try io.concurrent(floodServe, .{ &listener, flood });
+    defer _ = server.cancel(io) catch {};
+    try tc.open(listener.socket.address, .{ .control_frames_per_second = rate, .floods = &floods });
+    defer tc.close();
+    const s1 = try tc.req("GET", "/1", null);
+    try testing.expectEqual(200, (try s1.head()).status);
+    s1.close();
+    if (flood == .many_requests) {
+        for (0..60) |_| {
+            const s = try tc.req("GET", "/", null);
+            defer s.close();
+            try testing.expectEqual(200, (try s.head()).status);
+        }
+        try testing.expectEqual(0, floods.load(.monotonic));
+        tc.stream.shutdown(io, .send) catch {};
+        return server.await(io);
+    }
+    const body: ?[]u8 = if (flood == .upload) try testing.allocator.alloc(u8, flood_upload) else null;
+    defer if (body) |b| testing.allocator.free(b);
+    if (body) |b| @memset(b, 'x');
+    const s2 = try tc.req(if (body != null) "POST" else "GET", "/2", body);
+    defer s2.close();
+    // Until its end, or the connection's.
+    const failed: ?Error = failed: {
+        if (s2.head()) |h| try testing.expectEqual(200, h.status) else |err| break :failed err;
+        var buf: [16]u8 = undefined;
+        if (s2.read(&buf)) |n| try testing.expectEqual(0, n) else |err| break :failed err;
+        if (flood == .after_end) {
+            // Refused, if it comes only once the connection is over.
+            const s3 = tc.req("GET", "/3", null) catch |err| break :failed if (err == error.Refused) error.Closed else err;
+            defer s3.close();
+            if (s3.head()) |h| try testing.expectEqual(200, h.status) else |err| break :failed err;
+        }
+        break :failed null;
+    };
+    tc.stream.shutdown(io, .send) catch {};
+    const code = try server.await(io);
+    try testing.expectEqual(if (code == null) null else @as(?Error, error.Closed), failed);
+    try testing.expectEqual(@as(u64, if (code == null) 0 else 1), floods.load(.monotonic));
+    if (code != null) try testing.expectEqual(Failure.flood, tc.conn.failure.?);
+    return code;
+}
+
+test "control frames without end from a parent: ENHANCE_YOUR_CALM; not where requests and their bodies account for them (§10.5)" {
+    for (std.enums.values(Flood)) |flood| {
+        errdefer std.debug.print("flood: {s}\n", .{@tagName(flood)});
+        // Ten at once, and five more a second.
+        try testing.expectEqual(if (flood.good()) null else frame.ErrorCode.enhance_your_calm, try testFlood(flood, 5));
+        // Control: with no limit, the request is answered.
+        try testing.expectEqual(null, try testFlood(flood, 0));
+        // Nor is a hundred too many by default.
+        try testing.expectEqual(null, try testFlood(flood, 100));
+    }
 }
 
 fn openAndHead(tc: *TestConn, method: []const u8, body: ?[]const u8) anyerror!*Stream {
