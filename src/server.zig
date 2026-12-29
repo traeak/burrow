@@ -446,7 +446,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
             return;
         };
         client.requests += 1;
-        var ex: Exchange = .{ .h1 = .{ .request = &request, .buffer = body_buffer, .arena = arena_state.allocator() } };
+        var ex: Exchange = .{ .h1 = .init(&request, body_buffer, arena_state.allocator()) };
         const keep_alive = h.serve(arena_state.allocator(), &ex, &client, deadline) catch {
             clean = false;
             return;

@@ -630,6 +630,13 @@ pub const Handler = struct {
                 if (r.request_id.len == 0 and access_log.usableRequestId(f.value)) r.request_id = f.value;
                 continue;
             }
+            // For burrow alone, which reads the body before it asks a
+            // parent, and so has nothing for that one to expect (RFC 9110
+            // §10.1.1: least of all with no content).
+            if (std.ascii.eqlIgnoreCase(f.name, "Expect") and !exchange.test_std_expect) {
+                r.expects.add(f.value);
+                continue;
+            }
             // Never passed on as it came: from a client, it would make
             // the tiers above take its word (`Request.run`).
             if (std.ascii.eqlIgnoreCase(f.name, revalidate.field)) {
@@ -784,6 +791,8 @@ const Request = struct {
     /// The request body, once read; and whether there is one that is not.
     body: ?[]const u8 = null,
     unread: bool = false,
+    /// What the client's `Expect` fields say.
+    expects: http.Expectation = .{},
     /// Where it is, and what `Handler.bodies` counts of it.
     body_buf: std.ArrayList(u8) = .empty,
     body_counted: u64 = 0,
@@ -1069,6 +1078,12 @@ const Request = struct {
         // URL is looked at by `signed` and `admitted`, once it is cut out.
         if (g.url_sigs[index] == null and g.cats[index] == null and try g.rules.misread(r.arena, r.from_uri, rule)) return r.sendError(400);
         if (!rule.allowed(client_ip)) return r.sendError(403);
+        // RFC 9110 §15.5.18, whatever is stored: what is expected is not
+        // known, and so can't be met.
+        if (r.expects.other) return r.sendOwn(417, &.{
+            .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+            .{ .name = "Cache-Control", .value = "no-store" },
+        }, "Expectation Failed");
         // Before the cache: a request that comes round for the same URL
         // would wait for the fetch it is itself a part of. 508 is WebDAV's
         // for a loop (RFC 5842 §7.2), and in use for this one.

@@ -80,6 +80,43 @@ pub fn listedInConnection(fields: []const Field, name: []const u8) bool {
     return false;
 }
 
+/// What a client expects (RFC 9110 §10.1.1): a list, its case of no matter.
+pub const Expectation = struct {
+    /// `100-continue`: to be told to send the content.
+    go_on: bool = false,
+    /// Anything else. There is nothing else that burrow knows.
+    other: bool = false,
+
+    /// Adds what one `Expect` field says.
+    pub fn add(e: *Expectation, value: []const u8) void {
+        // A comma within quotes is in a member that is another one anyway.
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |m| {
+            const member = std.mem.trim(u8, m, " \t");
+            if (member.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(member, "100-continue")) e.go_on = true else e.other = true;
+        }
+    }
+};
+
+test Expectation {
+    const cases = [_]struct { []const u8, bool, bool }{
+        .{ "100-continue", true, false },
+        .{ "100-Continue", true, false },
+        .{ "100-continue , 100-continue,", true, false },
+        .{ "", false, false },
+        .{ "foo", false, true },
+        .{ "foo, 100-continue", true, true },
+        .{ "100-continue=1", false, true },
+        .{ "a=\"b, 100-continue\"", false, true },
+    };
+    for (cases) |c| {
+        var e: Expectation = .{};
+        e.add(c[0]);
+        try std.testing.expectEqual(Expectation{ .go_on = c[1], .other = c[2] }, e);
+    }
+}
+
 /// Field names to look others up in, the same in any case (RFC 9110 §5.1).
 /// Sorted: thousands of names cost little more each than a few, where to
 /// compare every one with every other takes ms of CPU for one message. (Not

@@ -1083,7 +1083,11 @@ pub const Stream = struct {
                 if (s.content_length != null and s.content_length.? != n) return error.Malformed;
                 s.content_length = n;
             }
-            if (std.mem.eql(u8, f.name, "expect") and std.ascii.eqlIgnoreCase(f.value, "100-continue")) s.expect_continue = true;
+            if (std.mem.eql(u8, f.name, "expect")) {
+                var e: http.Expectation = .{};
+                e.add(f.value);
+                if (e.go_on) s.expect_continue = true;
+            }
             if (std.mem.eql(u8, f.name, "host")) {
                 if (host != null) return error.Malformed;
                 host = f.value;

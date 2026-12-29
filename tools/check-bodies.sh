@@ -5,8 +5,12 @@
 # the parent whole; all together take no more memory than
 # request_body_memory_bytes; over HTTP/2 a refused one leaves the
 # connection's other streams be; and a GET with one neither fills the cache
-# nor is answered from it. The control reads every body first, with no
-# limit (BURROW_TEST_BODY_FIRST), and caches (BURROW_TEST_CACHE_WITH_BODY).
+# nor is answered from it. And of Expect (RFC 9110 §10.1.1): in any case and
+# more than once, 100-continue gets its 100, but not in HTTP/1.0; anything
+# else gets a 417 that is not stored; and no parent gets the field. The
+# control reads every body first, with no limit (BURROW_TEST_BODY_FIRST),
+# caches (BURROW_TEST_CACHE_WITH_BODY), and leaves Expect to std and the
+# parent (BURROW_TEST_STD_EXPECT).
 #
 # usage: tools/check-bodies.sh   (after zig build; needs python3 with hpack
 # and curl. BURROW=path picks another binary; BURROW_IO is passed on.)
@@ -38,7 +42,8 @@ expect() { # NAME GOT WANT
 
 cat > "$tmp/origin.py" <<'PY'
 # Answers with the length and hash of the body it got.
-# Under /c/, storable, the body itself, or "plain"; /c/slow takes 1 s.
+# Under /c/, storable, the body itself, or "plain"; /c/slow takes 1 s. Under
+# /e/, storable, the Expect it got, with a 417 if that is foo.
 import hashlib, http.server, sys, time
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -49,8 +54,10 @@ class H(http.server.BaseHTTPRequestHandler):
         stored = self.path.startswith("/c/")
         if stored: b = got or b"plain"
         if self.path == "/c/slow": time.sleep(1)
+        e = self.headers.get("Expect")
+        if self.path.startswith("/e/"): stored = True; b = ("expect=%s" % e).encode()
         part = stored and self.headers.get("Range") == "bytes=1-2"
-        self.send_response(206 if part else 200)
+        self.send_response(206 if part else 417 if e == "foo" else 200)
         if part: self.send_header("Content-Range", "bytes 1-2/%d" % len(b)); b = b[1:3]
         self.send_header("Cache-Control", "max-age=600" if stored else "no-store")
         if stored and not part: self.send_header("ETag", '"%s"' % b.decode())
@@ -82,7 +89,7 @@ def answers():
     except TimeoutError: pass
     except OSError: out.append("closed")
     n = len(out) if "closed" not in out else len(out) - 1
-    out[n:n] = [l.split()[1].decode() for l in got.split(b"\r\n") if l.startswith(b"HTTP/1.1 ")]
+    out[n:n] = [l.split()[1].decode() for l in got.split(b"\r\n") if l.startswith(b"HTTP/1.")]
 s.sendall(un(args[0]) + b"\r\n\r\n" + un(args[1]))
 answers()
 if args[2] and "closed" not in out:
@@ -206,7 +213,7 @@ conf $port > "$tmp/burrow.zon"
 conf $cport > "$tmp/control.zon"
 "$burrow" -cfg "$tmp/burrow.zon" > "$tmp/burrow.log" 2>&1 &
 bpid=$!
-BURROW_TEST_CACHE_WITH_BODY=1 BURROW_TEST_BODY_FIRST=1 "$burrow" -cfg "$tmp/control.zon" > "$tmp/control.log" 2>&1 &
+BURROW_TEST_CACHE_WITH_BODY=1 BURROW_TEST_BODY_FIRST=1 BURROW_TEST_STD_EXPECT=1 "$burrow" -cfg "$tmp/control.zon" > "$tmp/control.log" 2>&1 &
 cpid=$!
 up=
 for _ in $(seq 50); do
@@ -235,6 +242,37 @@ expect "a small body, and the connection goes on" "$(h1 $port "$(post none 'Cont
 expect "refused: no 100" "$(h1 $port "$(post shut "$big\\r\\nExpect: 100-continue")")" "403 closed"
 expect "control: a 100" "$(h1 $cport "$(post shut "$big\\r\\nExpect: 100-continue")")" "100"
 expect "for the parent: a 100" "$(h1 $port "$(post open "$big\\r\\nExpect: 100-continue")")" "100"
+for e in 100-Continue '100-continue, 100-continue'; do
+  expect "Expect: $e: a 100" "$(h1 $port "$(post open "$big\\r\\nExpect: $e")")" "100"
+done
+expect "in two fields: a 100" "$(h1 $port "$(post open "$big\\r\\nExpect: 100-continue\\r\\nExpect: 100-CONTINUE")")" "100"
+expect "in two fields, one of them other: a 417" "$(h1 $port "$(post open "$big\\r\\nExpect: foo\\r\\nExpect: 100-continue")")" "417 closed"
+expect "control: closed without an answer" "$(h1 $cport "$(post open "$big\\r\\nExpect: 100-Continue")")" "closed"
+old='POST /x HTTP/1.0\r\nHost: open.test\r\nContent-Length: 2\r\nExpect: 100-continue'
+expect "HTTP/1.0: no 100" "$(h1 $port "$old" hi)" "200 closed"
+expect "control: a 100" "$(h1 $cport "$old" hi)" "100 200 closed"
+
+# --- other expectations ---
+for e in foo '100-continue, foo' '100-continue=1'; do
+  expect "Expect: $e: no 100 for a body" "$(h1 $port "$(post open "$big\\r\\nExpect: $e")")" "417 closed"
+done
+expect "a small body, and the connection goes on" "$(h1 $port "$(post open 'Content-Length: 5\r\nExpect: foo')" hello "$get")" "417 200"
+expect "a denied client's is a 403" "$(h1 $port "$(post shut 'Expect: foo')")" "403"
+expect "control: closed without an answer" "$(h1 $cport "$get\\r\\nExpect: foo")" "closed"
+x() { # PORT PATH CURL-OPTIONS...: the answer, its status and Cache-Control
+  p=$1 path=$2
+  shift 2
+  curl -s -m 5 -H 'Host: open.test' -w ' %{http_code} %header{cache-control}' "$@" "http://127.0.0.1:$p/e/$path"
+}
+for how in --http1.1 --http2-prior-knowledge; do
+  expect "$how: a GET's" "$(x $port "a$how" $how -H 'Expect: foo')" "Expectation Failed 417 no-store"
+  expect "$how: not kept for the next" "$(x $port "a$how" $how)" "expect=None 200 max-age=600"
+  expect "$how: nor a stored one served" "$(x $port "a$how" $how -H 'Expect: foo')" "Expectation Failed 417 no-store"
+  expect "$how: 100-continue with no content is not passed on" "$(x $port "b$how" $how -H 'Expect: 100-continue')" "expect=None 200 max-age=600"
+  expect "$how: nor with some" "$(x $port "c$how" $how -H 'Expect: 100-Continue' -d hi)" "expect=None 200 max-age=600"
+done
+expect "control: passed on" "$(x $cport b --http1.1 -H 'Expect: 100-continue')" "expect=100-continue 200 max-age=600"
+expect "control: the parent's 417, and kept" "$(x $cport a --http2-prior-knowledge -H 'Expect: foo'), $(x $cport a)" "expect=foo 417 max-age=600, expect=foo 417 max-age=600"
 
 # --- whole bodies ---
 for n in 0 5 16384 16385 65535 65536 65537 131073 5000000 8388608; do

@@ -143,9 +143,8 @@ pub const Exchange = union(enum) {
     /// answered is the answer (RFC 9110 §10.1.1): std would send the 100
     /// first, and so ask for the body that is not wanted.
     fn withoutContinue(rq: *std.http.Server.Request) void {
-        if (rq.head.expect) |v| if (std.mem.eql(u8, v, "100-continue")) {
-            rq.head.expect = null;
-        };
+        if (test_std_expect) if (rq.head.expect) |v| if (!std.mem.eql(u8, v, "100-continue")) return;
+        rq.head.expect = null;
     }
 
     /// Sends a response with all of its body (none for HEAD).
@@ -193,6 +192,10 @@ pub const Exchange = union(enum) {
     }
 };
 
+/// `Expect` is left to std, and passed on (BURROW_TEST_STD_EXPECT): the
+/// control of tools/check-bodies.sh.
+pub var test_std_expect: bool = false;
+
 /// An HTTP/1.1 (or 1.0) request, read by `std.http.Server`.
 pub const H1 = struct {
     request: *std.http.Server.Request,
@@ -201,6 +204,20 @@ pub const H1 = struct {
     buffer: []u8,
     /// The request's: joined headers live here.
     arena: std.mem.Allocator,
+
+    pub fn init(request: *std.http.Server.Request, buffer: []u8, arena: std.mem.Allocator) H1 {
+        // std has the last `Expect` field, and fails every response to one
+        // that is not `100-continue` to the letter. It gets that, or none:
+        // the rest is the handler's. RFC 9110 §10.1.1: from an HTTP/1.0
+        // client it must be ignored.
+        if (request.head.expect != null and !test_std_expect) {
+            var e: http.Expectation = .{};
+            var it = request.iterateHeaders();
+            while (it.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "Expect")) e.add(f.value);
+            request.head.expect = if (e.go_on and request.head.version != .@"HTTP/1.0") "100-continue" else null;
+        }
+        return .{ .request = request, .buffer = buffer, .arena = arena };
+    }
 };
 
 pub const FieldIterator = union(enum) {

@@ -531,6 +531,10 @@ is sent for one that is cut short.
   regardless has up to 2 s, and may see a reset. A body with a
   `Content-Length` of up to 16 KiB is read at once instead, and the
   connection stays open.
+- **`Expect`** stays with burrow: a parent is asked once the body is here,
+  and gets no such field, nor do rules files see it. Anything but
+  `100-continue` in it gets `417 Expectation Failed`, stored response or
+  not.
 - **One body** may have 64 MiB; a larger one gets 413, before any of it is
   read where its `Content-Length` says so.
 - **All together** may take `request_body_memory_bytes` (burrow.zon, default

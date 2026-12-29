@@ -401,6 +401,7 @@ pub fn main(init: std.process.Init) !void {
         burrow.target.test_any_reading = true;
         burrow.target.test_any_claimed = std.mem.eql(u8, v, "tokens");
     }
+    burrow.exchange.test_std_expect = init.environ_map.get("BURROW_TEST_STD_EXPECT") != null;
     burrow.handler.test_body_first = init.environ_map.get("BURROW_TEST_BODY_FIRST") != null;
     burrow.handler.test_cache_with_body = init.environ_map.get("BURROW_TEST_CACHE_WITH_BODY") != null;
     burrow.handler.test_share_all_502 = init.environ_map.get("BURROW_TEST_SHARE_ALL_502") != null;
