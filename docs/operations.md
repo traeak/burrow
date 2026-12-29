@@ -13,7 +13,7 @@ burrow.zon keys: `remap_rules_file`, `access_log` (its file is opened
 again), `request_cache_control`,
 `heuristic_*`, `stats_path`, `concurrent_rule_requests`,
 `connection_close`, `log_burst`, `http2`, `tls_fingerprints`, `abuse_shield` (its file is read again; counts and blocks are kept), `http2_max_concurrent_streams`,
-`http2_control_frames_per_second`,
+`http2_control_frames_per_second`, `http2_canceled_requests_per_second`,
 `parent_request_timeout_ms`,
 `parent_response_header_timeout_ms`, `parent_down_failures`,
 `parent_down_ms`, `client_*_timeout_ms`,

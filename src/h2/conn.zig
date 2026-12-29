@@ -93,6 +93,11 @@ pub const Options = struct {
     control_frames_per_second: u32 = 100,
     /// Counts the connections ended for more.
     floods: ?*std.atomic.Value(u64) = null,
+    /// Requests in progress a client may give up, a second (`Conn.gaveUp`);
+    /// at once, twice as many as it may have open. 0: no limit.
+    canceled_requests_per_second: u32 = 20,
+    /// Counts the connections told GOAWAY for more.
+    cancel_goaways: ?*std.atomic.Value(u64) = null,
     /// A negative control: the writer goes to the newest waiting for it,
     /// not the oldest.
     newest_first: bool = false,
@@ -156,6 +161,8 @@ pub const Conn = struct {
     scratch: std.heap.ArenaAllocator,
     /// Control frames the client may still send (`overhead`).
     allowance: allowance.Allowance = .{},
+    /// Requests it may still cancel (`gaveUp`).
+    cancels: allowance.Allowance = .{},
     // Under `mutex`.
     peer: frame.Settings = .{},
     send_window: i64 = 65535,
@@ -218,6 +225,7 @@ pub const Conn = struct {
             .scratch = .init(gpa),
             .rest = .{ .phase = .header, .at = options.first_by },
             .allowance = .init(options.control_frames_per_second, watchdog.nowMs(io)),
+            .cancels = .initBurst(options.canceled_requests_per_second, 2 *| options.max_concurrent_streams, watchdog.nowMs(io)),
         };
         c.decoder.bound_repeats = !options.any_repeats;
     }
@@ -323,6 +331,21 @@ pub const Conn = struct {
         return c.connectionError(.enhance_your_calm);
     }
 
+    /// Counts a request that the client ended while burrow was at work on it:
+    /// canceled, or reset for a fault of the client's, which costs it as
+    /// little (§10.5). Past the limit the connection is told GOAWAY, with
+    /// NO_ERROR: what is in progress on it finishes, as it may be a proxy's
+    /// and carry others' requests, and more take a new connection.
+    fn gaveUp(c: *Conn) ReadError!void {
+        if (c.cancels.take(c.io, &c.mutex)) return;
+        c.mutex.lockUncancelable(c.io);
+        const told = c.goaway_sent;
+        c.mutex.unlock(c.io);
+        if (told) return;
+        if (c.options.cancel_goaways) |n| _ = n.fetchAdd(1, .monotonic);
+        return c.goAway(.no_error);
+    }
+
     const DispatchError = ReadError || error{ConnectionError};
 
     /// Tells `Options.fault` of an error that is the client's: a rule of
@@ -342,9 +365,13 @@ pub const Conn = struct {
     }
 
     /// A fault that ends its stream only.
-    fn resetFaulty(c: *Conn, id: u31, code: frame.ErrorCode) error{Closed}!void {
+    fn resetFaulty(c: *Conn, id: u31, code: frame.ErrorCode) ReadError!void {
         try c.fault();
-        return c.resetStream(id, code);
+        c.mutex.lockUncancelable(c.io);
+        const live = if (c.streams.get(id)) |s| s.inProgress() else false;
+        c.mutex.unlock(c.io);
+        try c.resetStream(id, code);
+        if (live) try c.gaveUp();
     }
 
     fn dispatch(c: *Conn, f: frame.Frame) DispatchError!void {
@@ -365,14 +392,18 @@ pub const Conn = struct {
                 if (r.stream > c.last_stream) return c.connectionError(.protocol_error);
                 c.mutex.lockUncancelable(c.io);
                 var over = true;
+                var live = false;
                 if (c.streams.get(r.stream)) |s| {
                     over = s.reset;
+                    live = s.inProgress();
                     s.reset = true;
                     c.cond.broadcast(c.io);
                 }
                 c.mutex.unlock(c.io);
                 if (over) try c.overhead();
-                if (r.code != .no_error) try c.fault();
+                // Whatever code it gives for it, a request given up counts.
+                if (live or r.code != .no_error) try c.fault();
+                if (live) try c.gaveUp();
             },
             .headers => |hd| {
                 const block = c.field_block.begin(c.gpa, hd) catch |err| switch (err) {
@@ -570,13 +601,15 @@ pub const Conn = struct {
         }
         const padding: u31 = @intCast(d.flow_length - d.data.len);
         s.recv_window += padding;
+        const live = s.inProgress();
         // Reset with the end, so the body is never read as whole.
         if (malformed) c.markReset(s);
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         if (malformed) {
             try c.fault();
-            return c.writeFrame(frame.writeRstStream, .{ d.stream, .protocol_error });
+            try c.writeFrame(frame.writeRstStream, .{ d.stream, .protocol_error });
+            return if (live) c.gaveUp();
         }
         // Padding is not the body: its share of the window comes back now.
         if (padding > 0 and !d.end_stream) try c.writeFrame(frame.writeWindowUpdate, .{ d.stream, padding });
@@ -626,6 +659,7 @@ pub const Conn = struct {
         }
         s.remote_ended = true;
         if (s.content_length) |n| malformed = malformed or s.received != n;
+        const live = s.inProgress();
         // Reset with the end, so the body is never read as whole.
         if (malformed) c.markReset(s);
         c.cond.broadcast(c.io);
@@ -633,6 +667,7 @@ pub const Conn = struct {
         if (malformed) {
             try c.fault();
             try c.writeFrame(frame.writeRstStream, .{ id, .protocol_error });
+            if (live) try c.gaveUp();
         }
     }
 
@@ -945,6 +980,11 @@ pub const Stream = struct {
     /// A final response's HEADERS went.
     responded: bool = false,
     body_reader: Io.Reader,
+
+    /// Under the connection's `mutex`: neither reset nor about to end.
+    fn inProgress(s: *const Stream) bool {
+        return !s.reset and !s.ending.load(.acquire);
+    }
 
     fn destroy(s: *Stream) void {
         s.recv.deinit(s.conn.gpa);
@@ -1906,9 +1946,10 @@ test "what counts as the client's fault, and what does not" {
     try cl.request(13, "GET", "/none", &.{.{ .name = "connection", .value = "close" }}, true);
     try testing.expectEqual(.protocol_error, try testEnd(&cl, 13));
     try testing.expectEqual(2, server.faults.load(.acquire));
-    // A stream it cancels; the answer to the one after shows it was read.
+    // A stream it cancels, whatever the code; the answer to the one after
+    // shows it was read.
     try cl.request(15, "GET", "/wait", &.{}, true);
-    try frame.writeRstStream(out, 15, .cancel);
+    try frame.writeRstStream(out, 15, .no_error);
     try cl.request(17, "GET", "/none", &.{}, true);
     _ = try testEnd(&cl, 17);
     try testing.expectEqual(3, server.faults.load(.acquire));
@@ -2072,6 +2113,118 @@ test "control frames without end: ENHANCE_YOUR_CALM; not for a client whose requ
         try testing.expectEqual(null, try testFlood(flood, 0));
         // Nor is a hundred too many by default.
         try testing.expectEqual(null, try testFlood(flood, 100));
+    }
+}
+
+/// How a client gives up the requests it opens, in `testCancels`.
+const GiveUp = enum {
+    cancel,
+    no_error,
+    // Burrow resets the stream, for a fault of the client's.
+    zero_window,
+    after_end,
+    bad_body,
+    bad_trailers,
+    /// It lets as many finish, which buys it nothing.
+    half,
+};
+
+/// The code of the GOAWAY a client gets that gives up thirty requests, one
+/// after another, with five allowed at once: null if none. Either way one it
+/// opened before them is answered.
+fn testCancels(how: GiveUp, rate: u32) !?frame.ErrorCode {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var goaways: std.atomic.Value(u64) = .init(0);
+    var server: TestServer = .{ .opts = .{
+        .max_concurrent_streams = 5,
+        .control_frames_per_second = 0,
+        .canceled_requests_per_second = rate,
+        .cancel_goaways = &goaways,
+    } };
+    var task = try io.concurrent(TestServer.run, .{ &server, &listener });
+    defer _ = task.cancel(io) catch {};
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var cl: TestClient = .{ .stream = stream, .in = undefined, .out = undefined, .decoder = try .init(testing.allocator, 4096) };
+    defer cl.decoder.deinit();
+    defer cl.encoder.deinit(testing.allocator);
+    defer cl.block.deinit(testing.allocator);
+    cl.in = stream.reader(io, &cl.rbuf);
+    cl.out = stream.writer(io, &cl.wbuf);
+    const out = &cl.out.interface;
+    try out.writeAll(frame.preface);
+    // No body gets through, so none of these responses can finish.
+    try frame.writeSettings(out, &.{.{ .id = .initial_window_size, .value = 0 }});
+    try cl.request(1, "GET", "/wait", &.{}, true);
+    var id: u31 = 3;
+    var requests: u64 = 1;
+    for (0..30) |_| {
+        const post = how == .bad_body or how == .bad_trailers;
+        try cl.request(id, if (post) "POST" else "GET", if (post) "/echo" else "/alone", if (post) &.{.{ .name = "content-length", .value = "1" }} else &.{}, !post);
+        switch (how) {
+            .cancel, .half => try frame.writeRstStream(out, id, .cancel),
+            .no_error => try frame.writeRstStream(out, id, .no_error),
+            .zero_window => {
+                try frame.writeHeader(out, 4, .window_update, 0, id);
+                try out.writeAll(&@as([4]u8, @splat(0)));
+            },
+            .after_end, .bad_body => {
+                try frame.writeDataHeader(out, id, 2, false);
+                try out.writeAll("xx");
+            },
+            .bad_trailers => try cl.request(id, "POST", "/echo", &.{}, true),
+        }
+        id += 2;
+        requests += 1;
+        if (how == .half) {
+            try cl.request(id, "GET", "/none", &.{}, true);
+            id += 2;
+            requests += 1;
+        }
+        try out.flush();
+        if (try testGivenUp(&server, requests)) break;
+    }
+    const told = goaways.load(.monotonic);
+    if (told != 0) {
+        try cl.request(id, "GET", "/none", &.{}, true);
+        try testing.expectEqual(.refused_stream, try testEnd(&cl, id));
+    }
+    try frame.writeWindowUpdate(out, 1, 100);
+    try out.flush();
+    server.go.set(io);
+    try testing.expectEqual(null, try testEnd(&cl, 1));
+    try testing.expectEqual(told, goaways.load(.monotonic));
+    try testing.expectEqual(told != 0, server.conn.?.goaway_sent);
+    return if (told == 0) null else .no_error;
+}
+
+/// Waits until `requests` have come and all but the first are over, or the
+/// connection was told GOAWAY: whether it was.
+fn testGivenUp(server: *TestServer, requests: u64) !bool {
+    for (0..5000) |_| {
+        if (server.conn) |c| {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            if (c.goaway_sent) return true;
+            if (c.requests == requests and c.active == 1) return false;
+        }
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestStillActive;
+}
+
+test "requests opened and given up without end: GOAWAY, and those in progress finish (§10.5)" {
+    for (std.enums.values(GiveUp)) |how| {
+        errdefer std.debug.print("given up: {s}\n", .{@tagName(how)});
+        // Ten at once, and one more a second.
+        try testing.expectEqual(.no_error, try testCancels(how, 1));
+        // Control: with no limit, served on.
+        try testing.expectEqual(null, try testCancels(how, 0));
+        // Nor are thirty too many by default.
+        try testing.expectEqual(null, try testCancels(how, 20));
     }
 }
 

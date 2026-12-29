@@ -3,7 +3,8 @@
 //! send them without end, and a use of them that is suspicious may be taken
 //! as a connection error, ENHANCE_YOUR_CALM. They are paid for by the time
 //! passed, and by requests and what goes with them, as a good peer sends
-//! more the more it is sent.
+//! more the more it is sent. The same count serves for requests a client
+//! opens and gives up, which nothing but time pays for.
 
 const std = @import("std");
 const cast = @import("cast").cast;
@@ -27,6 +28,8 @@ const burst_s = 2;
 pub const Allowance = struct {
     /// Frames a second; 0 for no limit.
     rate: i64 = 0,
+    /// How many may come at once.
+    burst: i64 = 0,
     // The reader's own.
     spare: i64 = 0,
     spare_at: i64 = 0,
@@ -36,7 +39,13 @@ pub const Allowance = struct {
     earned_bytes: u64 = 0,
 
     pub fn init(rate: u32, now_ms: i64) Allowance {
-        return .{ .rate = rate, .spare = burst_s * cast(i64, rate), .spare_at = now_ms };
+        return .initBurst(rate, 0, now_ms);
+    }
+
+    /// `least` at once, where that is more than `burst_s` seconds' worth.
+    pub fn initBurst(rate: u32, least: u32, now_ms: i64) Allowance {
+        const burst = @max(least, burst_s * cast(i64, rate));
+        return .{ .rate = rate, .burst = burst, .spare = burst, .spare_at = now_ms };
     }
 
     /// Under `mutex`: `frames` more, and what `bytes` of a body account
@@ -53,7 +62,7 @@ pub const Allowance = struct {
         a.spare -= 1;
         if (0 <= a.spare) return true;
         const now = watchdog.nowMs(io);
-        a.spare += @min(burst_s * a.rate, @divTrunc((now - a.spare_at) *| a.rate, 1000));
+        a.spare += @min(a.burst, @divTrunc((now - a.spare_at) *| a.rate, 1000));
         a.spare_at = now;
         mutex.lockUncancelable(io);
         a.spare += a.earned + cast(i64, a.earned_bytes / 1024);
@@ -86,4 +95,9 @@ test Allowance {
     try std.testing.expect(115 <= n and n < 200);
     a = .init(0, 0);
     try std.testing.expectEqual(1000, taken(&a, &mutex));
+    a = .initBurst(5, 40, watchdog.nowMs(io));
+    n = taken(&a, &mutex);
+    try std.testing.expect(40 <= n and n < 140);
+    a = .initBurst(50, 40, watchdog.nowMs(io));
+    try std.testing.expect(100 <= taken(&a, &mutex));
 }

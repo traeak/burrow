@@ -4,6 +4,7 @@
 usage: shield-h2.py PORT FROM HOST WHAT N
   FROM     the loopback address to come from
   WHAT     reset: N requests, each reset at once (CANCEL)
+           quiet: N requests for /slow, each reset at once with NO_ERROR
            bad: N requests without a path (malformed, RFC 9113 8.3.1)
            many: N requests at once, never read, past the streams allowed
            leaving: N requests after a GOAWAY of the client's own
@@ -75,6 +76,8 @@ try:
         n = 2 * i + 1
         if what == "reset":
             s.sendall(headers(n, "/ok") + frame(3, 0, n, struct.pack("!I", 8)))
+        elif what == "quiet":
+            s.sendall(headers(n, "/slow") + frame(3, 0, n, struct.pack("!I", 0)))
         elif what == "bad":
             s.sendall(headers(n, None))
         elif what == "many":

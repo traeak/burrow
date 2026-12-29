@@ -130,7 +130,8 @@ EOF
 pconfig() { # HTTP2
   cat > parent.zon <<EOF
 .{ .port = $pport, .https_port = $psport, .management_port = 0, .remap_rules_file = "premap.zon",
-   .cert_file = "cert.pem", .key_file = "key.pem", .http2 = $1, .http2_max_concurrent_streams = 5 }
+   .cert_file = "cert.pem", .key_file = "key.pem", .http2 = $1, .http2_max_concurrent_streams = 5,
+   .http2_canceled_requests_per_second = ${2:-20}, .stats_path = "/_stats" }
 EOF
 }
 cat > cremap.zon <<EOF
@@ -149,7 +150,8 @@ cat > cremap.zon <<EOF
 EOF
 cat > child.zon <<EOF
 .{ .port = $cport, .management_port = 0, .remap_rules_file = "cremap.zon", .parent_ca_file = "cert.pem",
-   .stats_path = "/_stats", .parent_request_idle_connection_timeout_ms = 2000 }
+   .stats_path = "/_stats", .parent_request_idle_connection_timeout_ms = 2000,
+   .max_object_bytes = 1048576 }
 EOF
 
 up() { # PORT
@@ -254,6 +256,49 @@ done
 expect "a POST goes on to the next parent after a mismatch" "$codes" " 201 201 201 201"
 after=$(stat 's["parent_errors"]["protocol_mismatch"]')
 if [ "$after" -gt "$before" ]; then ok "the mismatches counted ($((after - before)))"; else problem "no mismatch counted"; fi
+
+# --- clients that leave their downloads: canceled at the parent ---
+
+cat > leave.py <<'EOF'
+# leave.py PORT N: N downloads, 5 at a time, each left after its first bytes.
+# Longer than max_object_bytes and no-store, so passed on as they come: burrow
+# finishes the others' fetches.
+import concurrent.futures, socket, sys
+def one(i):
+    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10) as s:
+        s.sendall(b"GET /len/%d HTTP/1.1\r\nHost: p.test\r\n\r\n" % (20000001 + i)); return s.recv(12) == b"HTTP/1.1 200"
+with concurrent.futures.ThreadPoolExecutor(5) as ex: print(sum(ex.map(one, range(int(sys.argv[2])))))
+EOF
+goaways() { curl -s "http://127.0.0.1:$pport/_stats" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["http2"]["cancel_goaways"])'; }
+left=$((threads * 40)) # a connection a thread, ten at once on each
+leave() { # beside a download and uploads: how many were served, its size, and the uploads that failed
+  curl -s --max-time 60 --limit-rate 4M -H 'Host: p.test' "http://127.0.0.1:$cport/len/20000000" 2>/dev/null | wc -c > whole &
+  wpid=$!
+  while [ ! -e left ]; do curl -s -o /dev/null -w '%{http_code}\n' --max-time 10 -H 'Host: p.test' --data-binary posted "http://127.0.0.1:$cport/post"; done > posts &
+  upid=$!
+  python3 -I leave.py $cport $left
+  : > left
+  wait $wpid $upid
+  rm left
+  cat whole
+  [ -s posts ] && grep -v -c '^201$' posts || true
+}
+pstop
+pconfig true 1
+pstart
+before=$(stat 's["parent_errors"]')
+expect "$left downloads left: each was served, one beside them whole, and no upload failed" "$(leave | tr '\n' ' ')" "$left 20000000 0 "
+expect "no fault of the parent's" "$(stat 's["parent_errors"]')" "$before"
+n=$(goaways)
+if [ 0 -lt "$n" ]; then ok "the parent told connections to go away ($n)"; else problem "no GOAWAY for the canceled requests"; fi
+pstop
+pconfig true 0
+pstart
+expect "control: with no limit the same" "$(leave | tr '\n' ' ')" "$left 20000000 0 "
+expect "control: and no GOAWAY" "$(goaways)" 0
+pstop
+pconfig true
+pstart
 
 # --- a parent that sends control frames without end ---
 

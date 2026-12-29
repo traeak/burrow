@@ -98,8 +98,21 @@ the connection ends with `ENHANCE_YOUR_CALM`, counted in the
 [stats](stats.md) (`http2.floods`). A client that
 then connects again may send as many again: the
 [abuse shield](abuse-shield.md) counts each such end as an HTTP/2 error, and
-can block the address. Requests opened and canceled at once are
-the shield's to limit too (`max_h2_error_rate`).
+can block the address.
+
+Nor may a client open requests and give them up without end, by canceling
+them or by a fault that has burrow reset them: each may be work for a
+parent, and costs the client next to nothing. It may give up
+`http2_canceled_requests_per_second` (default 20; 0 for no limit; a reload
+takes up a change for new connections), and at once twice
+`http2_max_concurrent_streams`, so that a page may be left with all it had
+open. Past that the connection gets a GOAWAY with
+`NO_ERROR`: requests in progress finish, and further ones take a new
+connection. It is no harder than that because the connection may be a
+proxy's, where it carries others' requests too: a burrow below cancels the
+downloads over `max_object_bytes` that its own clients leave. The stats count it (`http2.cancel_goaways`).
+The shield counts each as an HTTP/2 error, and so limits them for an address
+(`max_h2_error_rate`).
 
 The client timeouts apply per
 stream (`client_body_timeout_ms`, `client_write_timeout_ms`: a response

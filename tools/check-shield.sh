@@ -321,6 +321,7 @@ flooded() { # ADDRESS WHAT N WHAT-IT-IS
 }
 restart "$tmp/h2.zon"
 flooded 127.0.0.2 reset 60 "a flood of resets"
+flooded 127.0.0.8 quiet 60 "resets that give no error"
 flooded 127.0.0.3 bad 60 "malformed requests"
 flooded 127.0.0.4 many 160 "streams past the limit"
 flooded 127.0.0.5 big 40 "header lists too large"

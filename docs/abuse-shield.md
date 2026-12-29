@@ -107,6 +107,8 @@ Where each is decided:
 | request rate | when a request's head is read, before the cache |
 | HTTP/2 errors | as each is received, or sent for a fault of the client's (ATS counts at the stream's or connection's end), so a flood of resets ends while it runs |
 
+Of a client's resets, those with NO_ERROR count too where the request was
+still in progress: it gives it up all the same.
 Of the errors burrow sends, only those for a client's fault count.
 ATS counts all but NO_ERROR; but burrow also resets streams for reasons of
 its own (REFUSED_STREAM while shutting down, INTERNAL_ERROR when a parent

@@ -37,7 +37,7 @@ one:
   "waiting": 0,
   "request_bodies": { "bytes": 0, "refused": 0 },
   "response_bodies": { "bytes": 0, "passed_on": 0, "in_pieces": 0 },
-  "http2": { "floods": 0, "parent_floods": 0 },
+  "http2": { "floods": 0, "parent_floods": 0, "cancel_goaways": 0 },
   "loops": 0,
   "cat_replay": { "used": 0, "refused": 0, "forgotten": 0 },
   "shield": {
@@ -128,7 +128,8 @@ requests are not counted.
   ([caching.md](caching.md#memory-for-responses-being-sent)).
 - **`http2`**: connections ended for control frames without end: clients'
   (`floods`, [HTTP/2](connections.md#http2)) and parents'
-  (`parent_floods`).
+  (`parent_floods`). Clients' told GOAWAY for requests opened and given up
+  (`cancel_goaways`).
 - **`loops`**: requests refused for having passed this burrow before
   ([Loops](connections.md#loops)).
 - **`request_bodies`**: the memory request bodies take now, and those that

@@ -98,6 +98,7 @@ config() { # HTTP2 [TIMEOUT_MS [SHUTDOWN_MS]]: burrow.zon
     .http2 = $1,
     .stats_path = "/_stats",
     .http2_control_frames_per_second = ${control:-100},
+    .http2_canceled_requests_per_second = ${cancels:-20},
     .client_idle_timeout_ms = $t,
     .client_header_timeout_ms = $t,
     .client_body_timeout_ms = $t,
@@ -163,17 +164,24 @@ fi
 
 if python3 -I "$here/check-h2.py" cases $port > cases.out; then ok "$(tail -1 cases.out) frame-level cases"
 else grep "^FAIL" cases.out || true; problem "frame-level cases: $(tail -1 cases.out)"; fi
-floods() { curl -s "http://127.0.0.1:$port/_stats" | python3 -c 'import json, sys; print(json.load(sys.stdin)["http2"]["floods"])'; }
+http2_stat() { curl -s "http://127.0.0.1:$port/_stats" | python3 -c 'import json, sys; print(json.load(sys.stdin)["http2"][sys.argv[1]])' "$1"; }
+floods() { http2_stat floods; }
 expect "the stats count the connections ended for control frames without end" "$(floods)" "7"
+expect "and those told GOAWAY for requests given up" "$(http2_stat cancel_goaways)" "4"
 stop
 control=0
+cancels=0
 config true
 start
 expect "control: with no limit on control frames, all are served" \
   "$(python3 -I "$here/check-h2.py" floods $port)" "served served served served served served served"
 expect "control: and none counted" "$(floods)" "0"
+expect "control: with no limit on canceled requests, all are served" \
+  "$(python3 -I "$here/check-h2.py" cancels $port)" "served served served served"
+expect "control: and none counted" "$(http2_stat cancel_goaways)" "0"
 stop
 control=
+cancels=
 config true
 export BURROW_TEST_HPACK_REPEATS=1
 start

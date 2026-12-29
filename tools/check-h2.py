@@ -4,7 +4,7 @@ names its rule's outcome), and to ones that keep them; its client
 timeouts; a shutdown with a stream in progress. Over plain HTTP (prior
 knowledge), against check-h2.sh's origin.
 
-usage: check-h2.py cases PORT | repeats PORT | floods PORT | timeouts PORT | drain PORT BURROW_PID
+usage: check-h2.py cases PORT | repeats PORT | floods PORT | cancels PORT | timeouts PORT | drain PORT BURROW_PID
 (needs python3's hyperframe and hpack)"""
 import os, signal, socket, sys, time
 from hyperframe.frame import (Frame, SettingsFrame, HeadersFrame, DataFrame, ContinuationFrame,
@@ -122,8 +122,42 @@ def flood(what, n=20000):
     return "served" if status(fs, sid) == "200" else str((last_goaway(fs), closed, status(fs, sid)))
 FLOODS = ["PING", "SETTINGS", "PRIORITY", "empty DATA", "bytes of window", "RST_STREAM on a closed stream", "DATA after a reset"]
 
+def cancels(how, n=1000):
+    """How a client fares that gives up `n` requests in progress, one after
+    another: "told" (GOAWAY NO_ERROR) or "served"; and that a download open
+    all the while still finishes."""
+    c = C(settings=False); sid = 1; fs = []
+    # Else each request waits 40 ms for the ACK of the frame before it.
+    c.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    c.send(SettingsFrame(0, settings={4: 0}), c.req(1, path="/len/60000"))
+    for _ in range(n):
+        sid += 2; c.send(c.req(sid, path="/len/200000"))
+        # Its head is here, and no body can be: it is in progress.
+        got, closed = c.frames(lambda f: f.stream_id == sid or isinstance(f, GoAwayFrame)); fs += got
+        if closed or last_goaway(got) is not None: break
+        c.send({"canceled": RstStreamFrame(sid, error_code=8), "canceled without an error": RstStreamFrame(sid, error_code=0),
+                "reset for the client's fault": DataFrame(sid, b"x"), "canceled, as many finished": RstStreamFrame(sid, error_code=8)}[how])
+        if how == "canceled, as many finished":
+            sid += 2; c.send(c.req(sid, path="/len/200000", method="HEAD")); got, closed = c.frames(ended(sid)); fs += got # a hit
+            if closed or last_goaway(got) is not None: break
+    c.send(WindowUpdateFrame(1, window_increment=60000)); got, _ = c.frames(ended(1)); fs += got
+    size = sum(len(f.data) for f in fs if isinstance(f, DataFrame) and f.stream_id == 1)
+    if size != 60000: return "download cut: %d, %s" % (size, last_goaway(fs))
+    return {0: "told", None: "served"}.get(last_goaway(fs), str(last_goaway(fs)))
+CANCELS = ["canceled", "canceled without an error", "reset for the client's fault", "canceled, as many finished"]
+
 def cases():
     c = None
+
+    # §10.5: requests opened and given up.
+    for how in CANCELS: case("requests %s without end" % how, "told", cancels(how))    # A page left with all it had open, twice.
+    c = C(settings=False); c.send(SettingsFrame(0, settings={4: 0}))
+    for first in (1, 201):
+        sids = range(first, first + 200, 2)
+        c.send(*[c.req(s, path="/len/200000") for s in sids]); c.frames(lambda f: f.stream_id == sids[-1])
+        c.send(*[RstStreamFrame(s, error_code=8) for s in sids]); c.frames(timeout=0.5)
+    c.send(c.req(401, path="/none", method="HEAD")); fs, _ = c.frames(ended(401))
+    case("a hundred canceled at once, twice: still served", ("404", None), (status(fs, 401), last_goaway(fs)))
 
     # §10.5: frames without end that ask for nothing.
     for what in FLOODS: case("%s without end" % what, "calm", flood(what))
@@ -355,6 +389,8 @@ if sys.argv[1] == "repeats":
     r = repeats(); print(r if isinstance(r, str) else " ".join(map(str, r))); sys.exit(0)
 if sys.argv[1] == "floods":
     print(" ".join(map(flood, FLOODS))); sys.exit(0)
+if sys.argv[1] == "cancels":
+    print(" ".join(map(cancels, CANCELS))); sys.exit(0)
 {"cases": lambda: cases(), "timeouts": lambda: timeouts(), "drain": lambda: drain(int(sys.argv[3]))}[sys.argv[1]]()
 print("%d/%d" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)
