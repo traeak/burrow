@@ -194,10 +194,13 @@ config() { # [DISK-STORE]: burrow.zon, with that disk tier
 ZON
 }
 start() { # [VAR=VALUE...]: with those in its environment
+  opened=$(grep -c ': open after' burrow.log || true)
   env "$@" "$burrow" -cfg burrow.zon >> burrow.log 2>&1 &
   bpid=$!
-  for _ in $(seq 50); do
-    curl -s -o /dev/null "http://127.0.0.1:$port/" && return 0
+  for _ in $(seq 100); do
+    # A disk tier opens after the ports: until then nothing comes from it.
+    if curl -s -o /dev/null "http://127.0.0.1:$port/" &&
+      { [ -z "$disk" ] || [ "$opened" -lt "$(grep -c ': open after' burrow.log)" ]; }; then return 0; fi
     sleep 0.1
   done
   problem "burrow did not start"; cat burrow.log; exit 1

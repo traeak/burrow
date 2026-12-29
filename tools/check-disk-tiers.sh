@@ -93,6 +93,13 @@ start() {
         if [ $i -gt 100 ]; then cat "$T/burrow.out" >&2; echo "burrow did not start" >&2; exit 1; fi
         sleep 0.1
     done
+    # The tiers open after the ports, and until then nothing is stored in them.
+    i=0
+    until [ "$(grep -c ': open after' "$T/burrow.out")" -eq 2 ]; do
+        i=$((i + 1))
+        if [ 300 -lt $i ]; then cat "$T/burrow.out" >&2; echo "the disk tiers did not open" >&2; exit 1; fi
+        sleep 0.1
+    done
 }
 stop() {
     kill -TERM "$burrow_pid"
