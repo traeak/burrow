@@ -102,7 +102,8 @@ pub const Config = struct {
     parent_cert_file: []const u8 = "",
     parent_key_file: []const u8 = "",
     interface_name: []const u8 = "",
-    /// Send `Connection: close` with every response (to drain a cache).
+    /// Clients' connections end (to drain a cache): over HTTP/1.1 with the
+    /// next response, over HTTP/2 after one, once a second old.
     connection_close: bool = false,
 
     /// Limits on each client address (docs/abuse-shield.md): the shield's

@@ -4,7 +4,8 @@ names its rule's outcome), and to ones that keep them; its client
 timeouts; a shutdown with a stream in progress. Over plain HTTP (prior
 knowledge), against check-h2.sh's origin.
 
-usage: check-h2.py cases PORT | repeats PORT | floods PORT | cancels PORT | timeouts PORT | drain PORT BURROW_PID
+usage: check-h2.py cases PORT | repeats PORT | floods PORT | cancels PORT | timeouts PORT | drain PORT BURROW_PID |
+    closes PORT [BURROW_PID]
 (needs python3's hyperframe and hpack)"""
 import os, signal, socket, sys, time
 from hyperframe.frame import (Frame, SettingsFrame, HeadersFrame, DataFrame, ContinuationFrame,
@@ -25,8 +26,8 @@ class C:
         self.s.sendall(b"".join(f if isinstance(f, bytes) else f.serialize() for f in frames))
     def block(self, headers):
         return self.enc.encode(headers)
-    def req(self, sid, path="/len/10", end=True, extra=(), method="GET"):
-        h = [(":method", method), (":scheme", "http"), (":path", path), (":authority", "w.test")] + list(extra)
+    def req(self, sid, path="/len/10", end=True, extra=(), method="GET", host="w.test"):
+        h = [(":method", method), (":scheme", "http"), (":path", path), (":authority", host)] + list(extra)
         fl = ["END_HEADERS"] + (["END_STREAM"] if end else [])
         return HeadersFrame(sid, self.block(h), flags=fl)
     def frames(self, until=None, timeout=3):
@@ -374,6 +375,42 @@ def timeouts():
     c.send(c.req(3, path="/len/50")); fs, _ = c.frames(timeout=1)
     case("...another stream still gets its 50 bytes in 100-byte window", "200", status(fs, 3))
 
+def closes(pid=None):
+    """With `pid`, connection_close off: on by its rule alone for c.test, and
+    for w.test once burrow is told to reload. Without: on for all."""
+    ends_after_one("w.test" if pid is None else "c.test")
+    if pid is None: return
+    c = C(); c.send(c.req(1)); fs, _ = c.frames(ended(1))
+    more, _ = c.frames(goaway, timeout=1.5)
+    case("control: off, a request ends and the connection goes on", ("200", None), (status(fs, 1), last_goaway(fs + more)))
+    os.kill(pid, signal.SIGHUP); end = time.time() + 10
+    while time.time() < end: # until a new connection is told
+        n = C(); n.send(n.req(1)); fs, _ = n.frames(goaway, timeout=1.5)
+        if last_goaway(fs) is not None: break
+    t0 = time.time(); c.send(c.req(3)); fs, _ = c.frames(goaway)
+    case("reloaded on: a connection open before is told with its next response", ("200", [(LAST, 0)], 0), (status(fs, 3), told(fs), round(time.time() - t0)))
+
+LAST = 2**31 - 1
+def ends_after_one(host):
+    """RFC 9113 §6.8: told twice. The first GOAWAY refuses nothing."""
+    c = C(); t0 = time.time(); c.send(c.req(1, host=host)); fs, _ = c.frames(goaway)
+    case(host + ": the response, then GOAWAY once open for ~1 s", ("200", [(LAST, 0)], 1), (status(fs, 1), told(fs), round(time.time() - t0)))
+    c.send(c.req(3, host=host)); t0 = time.time(); fs, _ = c.frames(goaway)
+    case(host + ": a request that crossed it is served, and named the last after ~1 s", ("200", [(3, 0)], 1), (status(fs, 3), told(fs), round(time.time() - t0)))
+    _, closed = c.frames(timeout=4)
+    case(host + ": then the connection closes, ~1 s later", (True, 2), (closed, round(time.time() - t0)))
+    # One in progress, held by its window, as others end.
+    c = C(); c.send(SettingsFrame(0, settings={4: 100})); c.frames(timeout=0.2)
+    c.send(c.req(1, path="/len/1000", host=host)); c.frames(lambda f: isinstance(f, DataFrame)); time.sleep(1.1)
+    c.send(c.req(3, host=host)); fs, _ = c.frames(goaway)
+    case(host + ": told as another ends", ("200", [(LAST, 0)]), (status(fs, 3), told(fs)))
+    time.sleep(1.1); c.send(c.req(5, host=host), c.req(7, host=host)); fs, _ = c.frames(rst(7)); more, _ = c.frames(ended(5), timeout=1) if status(fs, 5) is None else ([], False)
+    case(host + ": the client goes on: the last is named, the next refused", ("200", [(5, 0)], REFUSED), (status(fs + more, 5), told(fs + more), rst_code(fs, 7)))
+    c.send(WindowUpdateFrame(1, window_increment=2000)); fs, closed = c.frames(timeout=4)
+    case(host + ": the one in progress finishes, then it closes", (900, True), (sum(len(f.data) for f in fs if isinstance(f, DataFrame) and f.stream_id == 1), closed))
+
+def told(fs): return [(f.last_stream_id, f.error_code) for f in fs if isinstance(f, GoAwayFrame)]
+
 def drain(pid):
     c = C(); c.send(SettingsFrame(0, settings={4: 100})); c.frames(timeout=0.2)
     c.send(c.req(1, path="/len/1000")); fs, _ = c.frames(timeout=0.3)
@@ -391,6 +428,7 @@ if sys.argv[1] == "floods":
     print(" ".join(map(flood, FLOODS))); sys.exit(0)
 if sys.argv[1] == "cancels":
     print(" ".join(map(cancels, CANCELS))); sys.exit(0)
-{"cases": lambda: cases(), "timeouts": lambda: timeouts(), "drain": lambda: drain(int(sys.argv[3]))}[sys.argv[1]]()
+{"cases": lambda: cases(), "timeouts": lambda: timeouts(), "drain": lambda: drain(int(sys.argv[3])),
+ "closes": lambda: closes(*map(int, sys.argv[3:]))}[sys.argv[1]]()
 print("%d/%d" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

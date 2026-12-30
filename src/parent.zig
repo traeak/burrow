@@ -1002,6 +1002,14 @@ pub const Error = error{
     Unprocessed,
 } || std.mem.Allocator.Error;
 
+/// One exchange's failure: as the request's, or it may go again.
+const Failure = Error || error{
+    /// The connection ended before any of the response.
+    NoResponse,
+    /// It was to go away, before any of the request was sent (`unsent`).
+    NotSent,
+};
+
 /// Sends `method uri` with `fields` (hop-by-hop fields and Host are
 /// dropped; Host is set from `uri`) and reads the whole response.
 /// Everything returned is allocated in `arena`.
@@ -1153,6 +1161,7 @@ fn requestUntimed(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri
                 if (attempts > 0) continue;
                 return error.ParentFailed;
             },
+            error.NotSent => continue,
             error.Unprocessed => {
                 if (refusals == 0) return error.Unprocessed;
                 refusals -= 1;
@@ -1163,7 +1172,7 @@ fn requestUntimed(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri
     }
 }
 
-fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body, may_go_again: bool) (Error || error{NoResponse})!Response {
+fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []const u8, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body, may_go_again: bool) Failure!Response {
     const io = pool.client.io;
     const target = splitUri(uri) orelse return error.BadUri;
     const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(target.scheme, "http"))
@@ -1185,7 +1194,14 @@ fn exchange(pool: *Pool, arena: std.mem.Allocator, method: []const u8, uri: []co
     };
     var fresh_tls: ?*TlsLink = null;
     if (try_h2) switch (try pool.acquireH2(protocol, target.host, port, proxy, opts.protocol)) {
-        .h2 => |l| return exchangeH2(pool, l, arena, method, target, port, protocol, fields, req_body, opts, progress, mode, out, req_time, may_go_again),
+        .h2 => |l| {
+            // A free stream first: waiting for one is part of connecting.
+            const s = l.conn.reserve(std.mem.eql(u8, method, "HEAD"), .{}) catch |err| {
+                defer l.release();
+                return unsent(err, l.uses.load(.monotonic));
+            };
+            return exchangeH2(pool, l, s, arena, method, target, port, protocol, fields, req_body, opts, progress, mode, out, req_time, may_go_again);
+        },
         .h1 => |t| fresh_tls = t,
     };
     const conn: Link = switch (protocol) {
@@ -1317,14 +1333,25 @@ fn finish(arena: std.mem.Allocator, opts: Options, mode: Mode, out: *Body, resp:
     }
 }
 
-/// The exchange on a stream of `l`, which the caller holds and this gives
-/// back (or hands to `out` with the body).
-fn exchangeH2(pool: *Pool, l: *H2Link, arena: std.mem.Allocator, method: []const u8, target: Target, port: u16, protocol: std.http.Client.Protocol, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body, req_time: i64, may_go_again: bool) (Error || error{NoResponse})!Response {
+/// The failure of a request before any of it was sent, on a connection that
+/// `uses` others had taken. One the parent ends (RFC 9113 §6.8) while the
+/// request waits its turn is no try of it: with many waiting, a few in a row
+/// may; the time to connect bounds them all. One that is no use from the
+/// start counts, or this might not end.
+fn unsent(err: h2.Error, uses: u32) Failure {
+    if (err == error.Refused and uses != 0 and !test_count_waits) return error.NotSent;
+    return h2Failure(err);
+}
+
+/// A negative control: such a wait counts.
+var test_count_waits = false;
+
+/// The exchange on `s`, a stream of `l`, which the caller holds and this
+/// gives back (or hands to `out` with the body).
+fn exchangeH2(pool: *Pool, l: *H2Link, s: *h2.Stream, arena: std.mem.Allocator, method: []const u8, target: Target, port: u16, protocol: std.http.Client.Protocol, fields: []const Field, req_body: ?[]const u8, opts: Options, progress: ?*Progress, mode: Mode, out: *Body, req_time: i64, may_go_again: bool) Failure!Response {
     const io = pool.client.io;
     var held = true;
     defer if (held) l.release();
-    // A free stream first: waiting for one is part of connecting.
-    const s = l.conn.reserve(std.mem.eql(u8, method, "HEAD"), .{}) catch |err| return h2Failure(err);
     var stream_held = true;
     defer if (stream_held) s.close();
     const conn_uses = l.uses.fetchAdd(1, .monotonic);
@@ -1359,7 +1386,7 @@ fn exchangeH2(pool: *Pool, l: *H2Link, arena: std.mem.Allocator, method: []const
         .path = if (target.path[0] == '?') try std.mem.concat(arena, u8, &.{ "/", target.path }) else target.path,
         .fields = list.items,
         .body = req_body,
-    }) catch |err| return h2Failure(err);
+    }) catch |err| return if (s.id == 0) unsent(err, conn_uses) else h2Failure(err);
     const head = s.head() catch |err| return h2Failure(err);
     if (may_go_again and wrongConnection(head.status, protocol, conn_uses)) {
         l.retire();
@@ -1395,7 +1422,7 @@ fn wrongConnection(status: u16, protocol: std.http.Client.Protocol, conn_uses: u
 }
 
 /// A stream's failure, as the request's: whether it may go again.
-fn h2Failure(err: h2.Error) (Error || error{NoResponse}) {
+fn h2Failure(err: h2.Error) Failure {
     return switch (err) {
         error.Refused => error.Unprocessed,
         // Before the head: as an HTTP/1.1 connection that closed.
@@ -1411,7 +1438,7 @@ fn h2Failure(err: h2.Error) (Error || error{NoResponse}) {
 /// `otherwise`, unless the connection failed because the task was
 /// canceled, or a new one because the parent refused burrow's certificate,
 /// or its having none: the same again on another.
-fn failure(link: Link, otherwise: (Error || error{NoResponse})) (Error || error{NoResponse}) {
+fn failure(link: Link, otherwise: Failure) Failure {
     if (link == .tls and link.tls.uses == 0 and link.tls.conn.alert != 0) return error.TlsFailed;
     return if (link.canceled()) error.Canceled else otherwise;
 }
@@ -2250,11 +2277,14 @@ const H2Origin = struct {
     drain_first: bool = false,
     /// SETTINGS_MAX_CONCURRENT_STREAMS.
     max_streams: u32 = 100,
+    /// Each connection is told to go away after its first response.
+    closes: bool = false,
 
     fn serve(context: *anyopaque, arena: std.mem.Allocator, ex: *@import("exchange.zig").Exchange, client: *const @import("handler.zig").Handler.Client, deadline: *watchdog.Deadline) anyerror!bool {
         _ = .{ client, deadline };
         const o: *H2Origin = @ptrCast(@alignCast(context));
         const target = ex.target();
+        if (o.closes) ex.closeConnection();
         if (std.mem.startsWith(u8, target, "/len/")) {
             const n = try std.fmt.parseInt(usize, target[5..], 10);
             const body = try arena.alloc(u8, n);
@@ -2316,7 +2346,7 @@ const H2Origin = struct {
         var draining: std.atomic.Value(bool) = .init(false);
         var payload: [frame.min_max_frame_size]u8 = undefined;
         var c: @import("h2/conn.zig").Conn = undefined;
-        c.init(std.testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = o, .call = serve }, &draining, &payload, .{ .max_concurrent_streams = o.max_streams, .go_away_at_start = refuse }) catch return;
+        c.init(std.testing.allocator, io, &raw_in.interface, &raw_out.interface, &client, &deadline, null, .{ .context = o, .call = serve }, &draining, &payload, .{ .max_concurrent_streams = o.max_streams, .go_away_at_start = refuse, .closing_after_ms = 0 }) catch return;
         defer c.deinit();
         c.run();
     }
@@ -2480,6 +2510,40 @@ test "http2 to an http parent: a POST refused unprocessed goes again, on a new c
     try std.testing.expectEqual(201, resp.status);
     try std.testing.expectEqualStrings("again", resp.body);
     try std.testing.expectEqual(2, origin.accepted.load(.monotonic));
+}
+
+/// How many of 40 requests at once fail, asked of a parent that takes one at
+/// a time and ends each connection after a response.
+fn testManyWait() !u32 {
+    const io = std.testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var origin: H2Origin = .{ .io = io, .max_streams = 1, .closes = true };
+    var server = try io.concurrent(H2Origin.acceptLoop, .{ &origin, &listener });
+    defer server.cancel(io);
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator, .h2_shard_count = 1 };
+    defer pool.deinit();
+    var buf: [64]u8 = undefined;
+    const uri = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/len/10", .{listener.socket.address.getPort()});
+    var tasks: [40]Io.Future(anyerror!void) = undefined;
+    for (&tasks) |*t| t.* = try io.concurrent(h2Fetch, .{ &pool, uri, 10 });
+    var failed: u32 = 0;
+    for (&tasks) |*t| t.await(io) catch |err| {
+        if (err != error.Unprocessed) return err;
+        failed += 1;
+    };
+    return failed;
+}
+
+test "http2: requests waiting for a stream outlast the connections a parent ends" {
+    try std.testing.expectEqual(0, try testManyWait());
+    // The control: each such connection is one of a request's three tries.
+    test_count_waits = true;
+    defer test_count_waits = false;
+    try std.testing.expect(try testManyWait() != 0);
 }
 
 /// An HTTP/2 server that sends its SETTINGS and then nothing at all, nor

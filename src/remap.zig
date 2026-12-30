@@ -220,6 +220,7 @@ pub const Rule = struct {
     /// How its responses are compressed (`compress.File`, docs/compress.md);
     /// null: they are not.
     compress: ?[]const u8 = null,
+    /// As the config's `connection_close`, for clients that ask for this rule.
     connection_close: bool = false,
     query_string: QueryString = .{},
     /// 0: the global limit.

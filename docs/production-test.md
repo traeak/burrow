@@ -231,8 +231,11 @@ Decide **beforehand** what ends the test: say, more 5xx than now, parents
 over a given load, memory that keeps growing, or one wrong answer.
 
 - [ ] **A copy:** stop the copy, then burrow. No client notices.
-- [ ] **A share:** send the clients back to the present cache first, and wait
-  until few connections are left
+- [ ] **A share:** send the clients back to the present cache first. Then put
+  `.connection_close = true` in burrow.zon and reload with the `SIGHUP` above:
+  each client leaves [when it next asks for
+  something](connections.md#ending-clients-connections). Wait until few
+  connections are left
   (`ss -Htn state established '( sport = :443 )' | wc -l`): a DNS name takes its
   time to live, and some clients longer. Then stop burrow. Requests in
   progress have `shutdown_timeout_ms`, a minute, to finish.

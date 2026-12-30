@@ -77,6 +77,10 @@ pub const Options = struct {
     /// GOAWAY, for the client to close it, or to hear that a request it had
     /// sent already is refused (§6.8).
     going_away_ms: u32 = 1000,
+    /// How long a connection has been open, at least, when `connection_close`
+    /// ends it: a client with many requests, such as another tier, would
+    /// else spend its time, descriptors and ports on new connections.
+    closing_after_ms: u32 = 1000,
     /// A negative control: an idle connection is closed without a GOAWAY.
     no_idle_goaway: bool = false,
     /// Told of each error that is the client's fault (`Conn.fault`).
@@ -184,6 +188,10 @@ pub const Conn = struct {
     goaway_last: u31 = 0,
     /// A task is on its way to say GOAWAY (`idleOver`).
     leaving: bool = false,
+    /// A request's settings have the connection end (`Exchange.closeConnection`).
+    closing: bool = false,
+    /// When the client was told so (`askToLeave`; awake clock, ms).
+    asked_at: ?i64 = null,
     /// When the client's preface was complete (awake clock, ms).
     settled_at: i64 = 0,
     /// A frame is being written: the connection's deadline is the write's.
@@ -448,6 +456,33 @@ pub const Conn = struct {
         if (c.rest.phase == .idle) c.setIdle();
     }
 
+    /// The first of the two GOAWAYs of RFC 9113 §6.8, which names the highest
+    /// stream there can be: the client opens no more once it has it, and none
+    /// on its way is refused. The one that names the last (`goAway`) goes
+    /// `going_away_ms` later: with a stream that still comes, or to a
+    /// connection left idle, before it is closed.
+    fn askToLeave(c: *Conn) void {
+        c.mutex.lockUncancelable(c.io);
+        const told = c.goaway_sent or c.asked_at != null;
+        if (!told) c.asked_at = watchdog.nowMs(c.io);
+        c.leaving = false; // there is more to say
+        c.mutex.unlock(c.io);
+        if (told) return;
+        c.writeFrame(frame.writeGoAway, .{ std.math.maxInt(u31), .no_error, "" }) catch {};
+        // The time to leave runs from when the client was told.
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        c.asked_at = watchdog.nowMs(c.io);
+        if (c.rest.phase == .idle) c.setIdle();
+    }
+
+    /// Whether the client has had its time to hear `askToLeave`. Under
+    /// `mutex`.
+    fn askedLongAgo(c: *const Conn) bool {
+        const at = c.asked_at orelse return false;
+        return at + c.options.going_away_ms <= watchdog.nowMs(c.io);
+    }
+
     /// The reader's own look at the time, at each frame: the answers to a
     /// client that sends PINGs without end hide the deadline between them
     /// from the watchdog. Whether the connection is to end now.
@@ -456,6 +491,7 @@ pub const Conn = struct {
         const phase = c.rest.phase;
         const at = c.rest.at;
         const told = c.leaving or c.goaway_sent;
+        const ask = c.closing and !c.askedLongAgo();
         const wait_first = c.awaitsFirst();
         c.mutex.unlock(c.io);
         if (phase != .idle and phase != .linger) return false;
@@ -463,7 +499,8 @@ pub const Conn = struct {
         if (phase == .linger) return past;
         // A request that comes first is served, its GOAWAY sent with it.
         if (f == .headers or f == .continuation or told) return false;
-        if (past or (c.draining.load(.acquire) and !wait_first)) try c.goAway(.no_error);
+        const draining = c.draining.load(.acquire);
+        if (past and ask and !draining) c.askToLeave() else if (past or (draining and !wait_first)) try c.goAway(.no_error);
         return false;
     }
 
@@ -492,7 +529,10 @@ pub const Conn = struct {
     }
 
     fn leave(c: *Conn) void {
-        c.goAway(.no_error) catch {};
+        c.mutex.lockUncancelable(c.io);
+        const ask = c.closing and !c.askedLongAgo();
+        c.mutex.unlock(c.io);
+        if (ask and !c.draining.load(.acquire)) c.askToLeave() else c.goAway(.no_error) catch {};
     }
 
     fn applySettings(c: *Conn, s: frame.Frame.SettingsFrame) DispatchError!void {
@@ -702,7 +742,7 @@ pub const Conn = struct {
         // client that opens a stream as another ends may be refused, but is
         // not at fault (§5.1.2).
         const excess = !told and full and c.options.max_concurrent_streams <= c.openStreams();
-        const draining = c.draining.load(.acquire) and !c.goaway_sent;
+        const draining = (c.draining.load(.acquire) or c.askedLongAgo()) and !c.goaway_sent;
         c.mutex.unlock(c.io);
         if (draining) try c.goAway(.no_error);
         // The handler never sees such a request, nor the one below: a fault is
@@ -811,7 +851,13 @@ pub const Conn = struct {
     /// No stream is open: the idle timeout, or once the client was told
     /// GOAWAY, the time it has to leave. Under `mutex`.
     fn setIdle(c: *Conn) void {
-        if (c.goaway_sent) c.setRest(.linger, watchdog.nowMs(c.io) + c.options.going_away_ms) else c.setRest(.idle, c.idleAt());
+        const leave_by = watchdog.nowMs(c.io) + c.options.going_away_ms;
+        if (c.goaway_sent) return c.setRest(.linger, leave_by);
+        if (c.asked_at != null) return c.setRest(.idle, leave_by);
+        const at = c.idleAt();
+        if (!c.closing) return c.setRest(.idle, at);
+        const end = c.settled_at + c.options.closing_after_ms;
+        c.setRest(.idle, if (at) |t| @min(t, end) else end);
     }
 
     /// The deadline between writes; under `mutex`.
@@ -955,6 +1001,8 @@ pub const Stream = struct {
     /// The connection is to take no more requests after this one
     /// (`Exchange.endConnection`). Only its own task's.
     last: bool = false,
+    /// Nor, before long, any (`Exchange.closeConnection`). The same.
+    closing: bool = false,
 
     // Under the connection's `mutex`.
     recv: std.ArrayList(u8) = .empty,
@@ -1030,13 +1078,15 @@ pub const Stream = struct {
         c.mutex.lockUncancelable(c.io);
         _ = c.streams.remove(s.id);
         c.active -= 1;
+        if (s.closing) c.closing = true;
         const done = c.active == 0;
         if (done) c.setIdle();
         const draining = (s.last or c.draining.load(.acquire)) and !c.goaway_sent;
+        const closing = c.closing and c.settled_at + c.options.closing_after_ms <= watchdog.nowMs(c.io);
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
         // A shutdown, or the handler's word: once told, the client opens no more streams here.
-        if (draining) c.goAway(.no_error) catch {};
+        if (draining) c.goAway(.no_error) catch {} else if (closing) c.askToLeave();
         s.destroy();
     }
 

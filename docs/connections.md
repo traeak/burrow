@@ -276,7 +276,8 @@ parents no longer named close when idle.
   streams above a GOAWAY's last) are sent again, up to twice, whatever
   the method (RFC 9113 §8.7): on the same connection, or on a new one
   if the parent is going away; then on the next parent (`unprocessed` in
-  the stats).
+  the stats). One still waiting for a free stream when the connection is to
+  end moves to a new one, which is not counted as a try.
 - **Fields.** Those of the connection only (`Connection` and what it
   names, `Keep-Alive`, `Transfer-Encoding`, `TE` but `trailers`,
   `Upgrade`) are not sent; `Host` goes as `:authority` (a rules file's
@@ -585,6 +586,28 @@ already shut, a client still sending may see a reset anyway). A
 connection that sends nothing before the head timeout is closed without a
 response. A body shorter than its Content-Length is refused
 with 400, never forwarded.
+
+### Ending clients' connections
+
+`.connection_close = true`, in burrow.zon or in a rule, ends clients'
+connections as they are used, to move clients elsewhere, say: DNS or a load
+balancer may send them to another cache, but only for a new connection. A
+reload takes it up, for open connections too.
+
+- **HTTP/1.1:** the next response has `Connection: close` (RFC 9112 §9.6), and
+  the connection ends with it.
+- **HTTP/2:** the client is told after a response, once the connection has been
+  open for a second, and told twice (RFC 9113 §6.8). The first GOAWAY refuses
+  nothing, so that no request on its way is lost. The second, a second later,
+  names the last request taken. Those in progress finish, and the connection
+  closes.
+- **A rule's** ends an HTTP/2 connection for the other rules' requests on it
+  too.
+- **A connection idle since before the reload** is told nothing: it ends with
+  its next request, or after `client_idle_timeout_ms`.
+- **It costs** new connections and TLS handshakes: over HTTP/1.1 one a request,
+  over HTTP/2 about one a second for a busy client. Turn it off again
+  afterwards.
 
 ### Loops
 

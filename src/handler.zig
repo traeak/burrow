@@ -568,6 +568,7 @@ pub const Handler = struct {
             .identity = client.identity,
             .client_port = client.address.getPort(),
         };
+        if (g.connection_close) ex.closeConnection();
         // Every request with a response, early refusals (400, 408, 413)
         // included.
         defer if (ctx.responded) h.counters.request(ctx.result, ctx.status_sent);
@@ -1129,7 +1130,10 @@ const Request = struct {
         }
         r.rule = rule;
         r.client_ip = client_ip;
-        if (rule.connection_close) r.keep_alive = false;
+        if (rule.connection_close) {
+            r.keep_alive = false; // RFC 9112 §9.6
+            r.ex.closeConnection(); // RFC 9113 §6.8
+        }
         r.rule_set = g.rule_sets[index];
         // Before the cache: a stored response is for signed URLs too.
         if (g.url_sigs[index]) |*sig| if (!try r.signed(rule, sig, client_ip)) return;

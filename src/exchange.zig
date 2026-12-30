@@ -39,6 +39,17 @@ pub const Exchange = union(enum) {
         }
     }
 
+    /// The client's connection is to end (`connection_close`), with no
+    /// request lost and no haste: HTTP/2's once it has been open a moment
+    /// (`h2.Options.closing_after_ms`), HTTP/1.1's with the response's own
+    /// `keep_alive`.
+    pub fn closeConnection(x: *Exchange) void {
+        switch (x.*) {
+            .h1 => {},
+            .h2 => |s| s.closing = true,
+        }
+    }
+
     /// The request target, as sent (origin form, or absolute).
     pub fn target(x: *const Exchange) []const u8 {
         return switch (x.*) {

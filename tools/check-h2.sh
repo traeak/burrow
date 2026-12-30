@@ -4,7 +4,8 @@
 # HTTP; curl, nghttp and h2load get their requests answered (GET, HEAD,
 # POST, bodies past the flow-control windows, several streams at once);
 # tools/check-h2.py's frame-level cases get RFC 9113's answers; client
-# timeouts end a stream or an idle connection; a shutdown lets a stream
+# timeouts end a stream or an idle connection; connection_close ends one
+# after a response, with GOAWAY; a shutdown lets a stream
 # in progress finish, then sends GOAWAY. With `.http2 = false` (the
 # default) both ways give HTTP/1.1, and a reload turns it on.
 #
@@ -81,6 +82,7 @@ cat > remap.zon <<EOF
     .parent_selection = .consistent_hash,
     .rules = .{
         .{ .name = "w", .from = "http://w.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "c", .from = "http://c.test", .connection_close = true, .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
         .{ .name = "ws", .from = "https://w.test", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
     },
 }
@@ -96,6 +98,7 @@ config() { # HTTP2 [TIMEOUT_MS [SHUTDOWN_MS]]: burrow.zon
     .cert_file = "cert.pem",
     .key_file = "key.pem",
     .http2 = $1,
+    .connection_close = ${close:-false},
     .stats_path = "/_stats",
     .http2_control_frames_per_second = ${control:-100},
     .http2_canceled_requests_per_second = ${cancels:-20},
@@ -188,6 +191,27 @@ start
 unset BURROW_TEST_HPACK_REPEATS
 expect "control: with no limit on repeats, a field named twice is taken twice" \
   "$(python3 -I "$here/check-h2.py" repeats $port)" "200 200 200"
+stop
+
+# --- connection_close: a connection takes no more after a response ---
+
+closes() { # ARGS...: check-h2.py's cases
+  if python3 -I "$here/check-h2.py" closes $port "$@" > closes.out; then ok "$(tail -1 closes.out) connection_close cases"
+  else grep "^FAIL" closes.out || true; problem "connection_close cases: $(tail -1 closes.out)"; fi
+}
+start
+close=true
+config true
+closes "$bpid"
+closes
+expect "HTTP/1.1: each request has a connection of its own" \
+  "$(curl -s $tls --http1.1 -o /dev/null -o /dev/null -w '%{num_connects} ' https://w.test/len/1 https://w.test/len/2)" "1 1 "
+stop
+close=
+config true
+start
+expect "control: off, HTTP/1.1 goes on with one connection" \
+  "$(curl -s $tls --http1.1 -o /dev/null -o /dev/null -w '%{num_connects} ' https://w.test/len/1 https://w.test/len/2)" "1 0 "
 stop
 
 # --- timeouts (1 s), and a shutdown ---

@@ -5,7 +5,8 @@
 # under `.http2`; requests at once share a connection per thread of the
 # child (at most), past the parent's stream limit too; a cached response
 # is revalidated over it (304); `.http1` keeps HTTP/1.1; idle connections
-# close; a parent's restart (GOAWAY) is ridden out; the child exits at once
+# close; a parent's restart (GOAWAY) is ridden out, and no request lost to
+# one whose connection_close has it end its connections; the child exits at once
 # with connections open. With HTTP/2 off at the parent, `.auto` gets
 # HTTP/1.1, `.http2` fails as a protocol mismatch (both ways: ALPN refused,
 # and an HTTP/1.1 answer to the preface), and a POST goes on to the next
@@ -74,7 +75,9 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0")); got = self.rfile.read(n)
         self.out(201, [], b"got " + got)
     def log_message(self, *a): pass
-http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+class S(http.server.ThreadingHTTPServer):
+    request_queue_size = 1024 # a parent just started connects for a whole burst at once
+S(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
 python3 -I origin.py $oport &
 opid=$!
@@ -238,6 +241,52 @@ pstop
 pstart
 expect "the parent restarted (GOAWAY): http2 over https" "$(burst h.test 5)" "200x5"
 expect "the parent restarted: http2 over http" "$(burst p.test 5)" "200x5"
+
+# --- a parent that ends its connections (connection_close) loses nothing ---
+
+cat > load.py <<'EOF'
+# usage: load.py PORT HOST: for 3 s, 40 clients ask as fast as they can.
+import collections, http.client, sys, threading, time
+n, lock, end = collections.Counter(), threading.Lock(), time.monotonic() + 3
+def client():
+    c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=10)
+    while time.monotonic() < end:
+        try:
+            c.request("GET", "/len/100", headers={"Host": sys.argv[2]}); r = c.getresponse()
+            got = str(r.status) if len(r.read()) == 100 else "%d, not whole" % r.status
+        except Exception as e: got = type(e).__name__; c.close()
+        with lock: n[got] += 1
+ts = [threading.Thread(target=client) for _ in range(40)]
+for t in ts: t.start()
+for t in ts: t.join()
+print(*sorted(n))
+EOF
+errors() { stat 'sum(s["parent_errors"].values())'; }
+parents() { sed 's/.* client=\([^ ]*\) .*/\1/' plog | sort -u | wc -l | tr -d ' '; }
+for close in true false; do
+  pconfig true
+  sed -i "s/^\.{/.{ .connection_close = $close, .access_log = .{ .path = \"plog\" },/" parent.zon
+  pstop
+  rm -f plog
+  pstart
+  burst p.test 5 > /dev/null
+  : > plog
+  before=$(errors)
+  for host in p.test h.test; do
+    expect "connection_close $close: every request through $host is answered" "$(python3 -I load.py $cport $host)" "200"
+  done
+  expect "  at the first try" "$(errors)" "$before"
+  n=$(parents)
+  if [ $close = true ]; then
+    # Of 3 s each, a new connection a second for each thread that had one.
+    if [ $((threads * 2)) -lt "$n" ] && [ "$n" -le $((threads * 10)) ]; then ok "  on new connections, not too many ($n, threads $threads)"
+    else problem "  $n connections, threads $threads"; fi
+  elif [ "$n" -le $((threads * 2)) ]; then ok "  control: on those they had ($n)"
+  else problem "  control: $n connections, threads $threads"; fi
+done
+pconfig true
+pstop
+pstart
 
 # HTTP/1.1 (after the idle check: its idle connections close only as the
 # pool is next used).
