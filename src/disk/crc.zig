@@ -50,8 +50,11 @@ pub const Crc = struct {
 };
 
 fn std_crc(crc: u32, bytes: []const u8) u32 {
-    // std keeps the state before its final XOR; `crc` is a finished one.
-    var s: Std = .{ .crc = ~crc };
+    // `crc` is a finished one. std keeps its state so too with x86's crc32
+    // instruction, but elsewhere as it is before the final XOR: its initial
+    // state, 0 or all ones, tells which.
+    var s: Std = .init();
+    s.crc ^= crc;
     s.update(bytes);
     return s.final();
 }
