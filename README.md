@@ -91,6 +91,7 @@ anything on the machine can change the config there
 | --- | --- |
 | [Configuration](docs/configuration.md) | the files' format, `-check`, disk stores |
 | [Running](docs/operations.md) | reload, shutdown, restart in place, systemd |
+| [A first run on production traffic](docs/production-test.md) | a checklist, with a config to start from |
 | [Clients and parents](docs/connections.md) | HTTPS, client certificates, HTTP/2, proxies, timeouts |
 | [Management port](docs/management.md) | stats, and changing the config over HTTP |
 | [Access log](docs/access-log.md), [stats](docs/stats.md) | what was served, and how |

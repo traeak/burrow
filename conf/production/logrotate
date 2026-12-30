@@ -1,0 +1,14 @@
+# For /etc/logrotate.d/burrow. The SIGHUP opens the new file; requests in
+# progress end their lines in the old one, so it is compressed a day later.
+/var/log/burrow/access.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    nocreate
+    postrotate
+        systemctl kill -s HUP --kill-whom=main burrow.service
+    endscript
+}

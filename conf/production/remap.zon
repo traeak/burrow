@@ -1,0 +1,46 @@
+// The remap rules that go with burrow.zon here (docs/production-test.md).
+.{
+    // Refuses everything but GET and HEAD, so that a copied POST is not
+    // done twice. Take it out before real clients come: theirs are refused
+    // too.
+    .rules_file = "copy-only.zig",
+
+    // By the URL, as Traffic Server's consistent hash picks.
+    .parent_selection = .consistent_hash,
+    .retry_num = 1, // one other parent after the first fails
+    .retry_codes = .{ 502, 503, 504 },
+    .timeout_ms = 10000, // one parent request; longer if your parents are slower
+
+    .stats = .{ .allow = .{ "127.0.0.1/32", "::1/128" } }, // and your monitoring
+
+    // The first rule whose .from starts the URL is used: a rule for part
+    // of a site goes before the one for all of it.
+    .rules = .{
+        .{
+            .name = "www",
+            .from = "https://www.example.com", // FILL-IN
+            // Pass the query on, and cache each one apart. Both are off
+            // unless given.
+            .query_string = .{ .remap = true, .cache = true },
+            // Requests to the parents at once; more wait. Low to begin
+            // with: the cache is empty, and nearly all of them miss.
+            .concurrent_rule_requests = 200, // FILL-IN: what the parents can take
+            .to = .{
+                .{ .url = "http://parent1.example.net" }, // FILL-IN
+                .{ .url = "http://parent2.example.net" }, // FILL-IN
+            },
+        },
+        // The same site over plain HTTP, if it is served there: a rule is
+        // for one scheme. With the same parents they share what is cached.
+        .{
+            .name = "www-http",
+            .from = "http://www.example.com", // FILL-IN
+            .query_string = .{ .remap = true, .cache = true },
+            .concurrent_rule_requests = 200, // FILL-IN
+            .to = .{
+                .{ .url = "http://parent1.example.net" }, // FILL-IN
+                .{ .url = "http://parent2.example.net" }, // FILL-IN
+            },
+        },
+    },
+}

@@ -1,0 +1,52 @@
+// A starting burrow.zon for a first run on production traffic, step by step
+// in docs/production-test.md. For /etc/burrow, where conf/systemd's units
+// run burrow; paths without a / before them are from there.
+//
+// Lines marked FILL-IN are yours to set: take the mark off as you do, and
+//     grep -n FILL-IN /etc/burrow/*
+// says what is left. burrow does not start until the files exist.
+.{
+    // The ports of burrow.socket. Others (8080 and 8443, say) if something
+    // else on the machine has these; change them in both.
+    .port = 80,
+    .https_port = 443,
+    .cert_file = "FILL-IN.pem", // the certificate, then intermediates
+    .key_file = "FILL-IN.key", // not encrypted; the group burrow reads it
+    .http2 = true,
+
+    .remap_rules_file = "remap.zon",
+
+    // What may be cached in memory; see "Memory" in the checklist.
+    .cache_size_bytes = 17179869184, // FILL-IN: 16 GiB
+    // Clients' no-cache and max-age do not reach the parents.
+    .request_cache_control = false,
+
+    // The stores, each formatted with the first one's set id. The state
+    // file is on a disk that is none of them.
+    .disk = .{
+        .paths = .{
+            "/dev/disk/by-id/FILL-IN-1",
+            "/dev/disk/by-id/FILL-IN-2",
+        },
+        .state = "/var/lib/burrow/disk.state",
+    },
+
+    // Connections served at once; more wait to be accepted. A restart
+    // changes it.
+    .max_connections = 20000, // FILL-IN: over your peak
+    // Kept open to all parents together, for reuse.
+    .parent_request_max_idle_connections = 1000,
+
+    // To connect to a parent. The default, 30 s, is long to wait for one
+    // that is gone.
+    .parent_request_timeout_ms = 2000,
+    // One that fails three times in a row is asked last, for 10 s.
+    .parent_down_failures = 3,
+
+    // Without the query, which can hold tokens and personal data.
+    .access_log = .{ .path = "/var/log/burrow/access.log", .query = false },
+    // Who may read it: remap.zon's .stats.
+    .stats_path = "/_stats",
+    // On 127.0.0.1, without a password (docs/management.md).
+    .management_port = 9900,
+}
