@@ -1,5 +1,5 @@
 # The checks AGENTS.md lists: the unit tests, and the end-to-end checks on
-# each I/O backend.
+# each I/O backend; and on macOS the unit tests.
 name: checks
 
 on:
@@ -67,3 +67,40 @@ jobs:
         env:
           LOGS: ${{ runner.temp }}/logs
         run: tools/check-all.sh ${{ matrix.run }}
+
+  macos:
+    name: macos
+    runs-on: macos-26 # Apple Silicon
+    timeout-minutes: 45
+    env:
+      ZIG: zig-aarch64-macos-0.17.1
+      ZIG_SHA256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Zig's tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/zig-tarball
+          key: ${{ env.ZIG }}
+
+      - name: Install Zig
+        run: |
+          mkdir -p ~/zig-tarball
+          cd ~/zig-tarball
+          [ -f "$ZIG.tar.xz" ] || curl -fsS --retry 5 -o "$ZIG.tar.xz" "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  $ZIG.tar.xz" | shasum -a 256 -c
+          tar -xJf "$ZIG.tar.xz" -C ~
+          echo "$HOME/$ZIG" >> "$GITHUB_PATH"
+
+      # As the README has it.
+      - name: Install libraries
+        run: brew install openssl@3 pcre2 zstd brotli
+
+      - name: Build
+        run: zig build && zig build plugins
+
+      - name: Unit tests
+        run: zig build test --summary all
