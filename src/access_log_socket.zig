@@ -30,7 +30,8 @@
 
 const std = @import("std");
 const cast = @import("cast").cast;
-const linux = std.os.linux;
+const is_linux = @import("builtin").os.tag == .linux;
+const sys = if (is_linux) std.os.linux else std.c;
 
 /// The socket sinks' counts, across reloads (in `stats.Counters`).
 pub const Counters = struct {
@@ -53,7 +54,7 @@ pub const Target = struct {
 };
 
 /// The longest socket path (`sockaddr_un`'s, less its NUL).
-const max_path = 107;
+const max_path = @sizeOf(@FieldType(sys.sockaddr.un, "path")) - 1;
 
 pub const ParseError = error{BadTarget};
 
@@ -68,8 +69,8 @@ pub fn parseTarget(s: []const u8, why: *[]const u8) ParseError!?Target {
             why.* = "needs a socket path";
             return error.BadTarget;
         }
-        if (path.len > max_path) {
-            why.* = "the socket path is longer than 107 bytes";
+        if (max_path < path.len) {
+            why.* = if (is_linux) "the socket path is longer than 107 bytes" else "the socket path is longer than 103 bytes";
             return error.BadTarget;
         }
         return .{ .kind = p[1], .path = path };
@@ -88,8 +89,8 @@ pub fn awaitWriters(timeout_ms: u32) void {
         const n = writers.load(.acquire);
         if (n == 0) return;
         const now = nowMs();
-        if (now >= until) return;
-        futexWait(&writers, n, @intCast(@min(until - now, 100)));
+        if (until <= now) return;
+        futexWait(&writers, n, cast(u32, @min(until - now, 100)));
     }
 }
 
@@ -112,7 +113,7 @@ pub const Remote = struct {
     closing: std.atomic.Value(bool) = .init(false),
 
     // The thread's own.
-    fd: linux.fd_t = -1,
+    fd: sys.fd_t = -1,
     retry_at_ms: i64 = 0,
     backoff_ms: u32 = min_backoff_ms,
     give_up_at_ms: i64 = 0,
@@ -146,7 +147,7 @@ pub const Remote = struct {
     /// full. Never waits on the socket.
     pub fn push(r: *Remote, line: []const u8) void {
         r.lockBuf();
-        if (r.len + line.len > r.buf.len) {
+        if (r.buf.len < r.len + line.len) {
             r.unlockBuf();
             _ = r.counters.dropped.fetchAdd(1, .monotonic);
             return;
@@ -218,7 +219,7 @@ pub const Remote = struct {
         if (!r.closing.load(.seq_cst)) return false;
         const now = nowMs();
         if (r.give_up_at_ms == 0) r.give_up_at_ms = now + finish_ms;
-        return now >= r.give_up_at_ms;
+        return r.give_up_at_ms <= now;
     }
 
     fn drop(r: *Remote, bytes: []const u8) void {
@@ -234,12 +235,12 @@ pub const Remote = struct {
                 r.pauseUntilRetry();
                 continue;
             }
-            const rc = linux.sendto(r.fd, batch[off..].ptr, batch.len - off, linux.MSG.NOSIGNAL, null, 0);
-            switch (linux.errno(rc)) {
+            const rc = sys.sendto(r.fd, batch[off..].ptr, batch.len - off, send_flags, null, 0);
+            switch (sys.errno(rc)) {
                 .SUCCESS => {
-                    const n = std.mem.count(u8, batch[off..][0..rc], "\n");
+                    const n = std.mem.count(u8, batch[off..][0..cast(usize, rc)], "\n");
                     if (n != 0) _ = r.counters.sent.fetchAdd(n, .monotonic);
-                    off += rc;
+                    off += cast(usize, rc);
                 },
                 // Interrupted, or the send timeout (the collector is not
                 // reading): tried again, until a finish gives up.
@@ -269,8 +270,8 @@ pub const Remote = struct {
                 continue;
             }
             while (true) {
-                const rc = linux.sendto(r.fd, line.ptr, line.len, linux.MSG.NOSIGNAL, null, 0);
-                switch (linux.errno(rc)) {
+                const rc = sys.sendto(r.fd, line.ptr, line.len, send_flags, null, 0);
+                switch (sys.errno(rc)) {
                     .SUCCESS => _ = r.counters.sent.fetchAdd(1, .monotonic),
                     .INTR => continue,
                     // No one at the path (the receiver gone, or a new
@@ -279,6 +280,15 @@ pub const Remote = struct {
                         _ = r.counters.dropped.fetchAdd(1, .monotonic);
                         r.closeFd();
                         r.scheduleRetry();
+                    },
+                    // Darwin reports a removed Unix datagram peer as
+                    // ECONNRESET and disconnects this socket.
+                    .CONNRESET => {
+                        _ = r.counters.dropped.fetchAdd(1, .monotonic);
+                        if (!is_linux) {
+                            r.closeFd();
+                            r.scheduleRetry();
+                        }
                     },
                     // The receiver's queue stayed full past the send
                     // timeout, the line is too big, or anything else.
@@ -300,12 +310,12 @@ pub const Remote = struct {
         while (true) {
             const left = r.retry_at_ms - nowMs();
             if (left <= 0 or r.closing.load(.seq_cst)) return;
-            sleepMs(@intCast(@min(left, 50)));
+            sleepMs(cast(u32, @min(left, 50)));
         }
     }
 
     fn closeFd(r: *Remote) void {
-        if (r.fd >= 0) _ = linux.close(r.fd);
+        if (0 <= r.fd) _ = sys.close(r.fd);
         r.fd = -1;
     }
 
@@ -319,26 +329,23 @@ pub const Remote = struct {
         // again, or given up on while finishing); a datagram's 100 ms
         // (then the line is dropped).
         const ms: i64 = if (r.target.kind == .stream) 1000 else 100;
-        const tv: linux.timeval = .{ .sec = @intCast(@divTrunc(ms, 1000)), .usec = @intCast(@mod(ms, 1000) * 1000) };
-        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
+        const tv: sys.timeval = .{ .sec = cast(@FieldType(sys.timeval, "sec"), @divTrunc(ms, 1000)), .usec = cast(@FieldType(sys.timeval, "usec"), @mod(ms, 1000) * 1000) };
+        _ = sys.setsockopt(fd, sys.SOL.SOCKET, sys.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(sys.timeval));
         r.fd = fd;
         r.backoff_ms = min_backoff_ms;
         _ = r.counters.connects.fetchAdd(1, .monotonic);
         return true;
     }
 
-    fn open(r: *Remote) ?linux.fd_t {
+    fn open(r: *Remote) ?sys.fd_t {
         const sock_type: u32 = switch (r.target.kind) {
-            .stream => linux.SOCK.STREAM,
-            .datagram => linux.SOCK.DGRAM,
+            .stream => sys.SOCK.STREAM,
+            .datagram => sys.SOCK.DGRAM,
         };
-        const rc = linux.socket(linux.AF.UNIX, sock_type | linux.SOCK.CLOEXEC, 0);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        const fd: linux.fd_t = @intCast(rc);
-        var sa: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
-        @memcpy(sa.path[0..r.target.path.len], r.target.path);
-        if (linux.errno(linux.connect(fd, &sa, @sizeOf(linux.sockaddr.un))) != .SUCCESS) {
-            _ = linux.close(fd);
+        const fd = openSocket(sock_type) orelse return null;
+        var sa = unixAddress(r.target.path);
+        if (sys.errno(sys.connect(fd, @ptrCast(&sa), @sizeOf(sys.sockaddr.un))) != .SUCCESS) {
+            _ = sys.close(fd);
             return null;
         }
         return fd;
@@ -346,23 +353,57 @@ pub const Remote = struct {
 };
 
 fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: sys.timespec = undefined;
+    _ = sys.clock_gettime(.MONOTONIC, &ts);
     return cast(i64, ts.sec) * 1000 + @divTrunc(cast(i64, ts.nsec), std.time.ns_per_ms);
 }
 
 fn sleepMs(ms: u32) void {
-    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(cast(u64, ms % 1000) * std.time.ns_per_ms) };
-    _ = linux.nanosleep(&ts, null);
+    const ts: sys.timespec = .{
+        .sec = cast(@FieldType(sys.timespec, "sec"), ms / 1000),
+        .nsec = cast(@FieldType(sys.timespec, "nsec"), cast(u64, ms % 1000) * std.time.ns_per_ms),
+    };
+    _ = sys.nanosleep(&ts, null);
 }
 
+// Thread.Futex moved into Io in Zig 0.17. These operations use only the
+// OS thread's wait/wake primitives, not Io tasks or a worker pool.
 fn futexWait(word: *const std.atomic.Value(u32), expected: u32, ms: u32) void {
-    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(cast(u64, ms % 1000) * std.time.ns_per_ms) };
-    _ = linux.futex(&word.raw, .{ .cmd = .WAIT, .private = true }, expected, .{ .timeout = &ts }, null, 0);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    io.futexWaitTimeout(u32, &word.raw, expected, .{ .duration = .{
+        .raw = .fromMilliseconds(ms),
+        .clock = .awake,
+    } }) catch {};
 }
 
 fn futexWake(word: *const std.atomic.Value(u32), n: u32) void {
-    _ = linux.futex(&word.raw, .{ .cmd = .WAKE, .private = true }, n, .{ .val2 = 0 }, null, 0);
+    std.Io.Threaded.global_single_threaded.io().futexWake(u32, &word.raw, n);
+}
+
+const send_flags = if (is_linux) sys.MSG.NOSIGNAL else 0;
+
+fn unixAddress(path: []const u8) sys.sockaddr.un {
+    var sa: sys.sockaddr.un = .{ .family = sys.AF.UNIX, .path = @splat(0) };
+    if (!is_linux) sa.len = cast(u8, @sizeOf(sys.sockaddr.un));
+    @memcpy(sa.path[0..path.len], path);
+    return sa;
+}
+
+fn openSocket(sock_type: u32) ?sys.fd_t {
+    // Darwin has no socket(2) SOCK_CLOEXEC flag, nor MSG_NOSIGNAL.
+    const rc = sys.socket(sys.AF.UNIX, sock_type | (if (is_linux) sys.SOCK.CLOEXEC else 0), 0);
+    if (sys.errno(rc) != .SUCCESS) return null;
+    const fd = cast(sys.fd_t, rc);
+    if (!is_linux) {
+        const one: c_int = 1;
+        if (sys.errno(sys.fcntl(fd, sys.F.SETFD, cast(c_int, sys.FD_CLOEXEC))) != .SUCCESS or
+            sys.errno(sys.setsockopt(fd, sys.SOL.SOCKET, sys.SO.NOSIGPIPE, std.mem.asBytes(&one), @sizeOf(c_int))) != .SUCCESS)
+        {
+            _ = sys.close(fd);
+            return null;
+        }
+    }
+    return fd;
 }
 
 // Tests: receivers are raw sockets, read with a timeout.
@@ -370,48 +411,50 @@ fn futexWake(word: *const std.atomic.Value(u32), n: u32) void {
 const testing = std.testing;
 
 fn testPath(buf: []u8, name: []const u8) [:0]const u8 {
-    return std.fmt.bufPrintSentinel(buf, "/tmp/burrow-alog-{d}-{s}.sock", .{ linux.getpid(), name }, 0) catch unreachable;
+    return std.fmt.bufPrintSentinel(buf, "/tmp/burrow-alog-{d}-{s}.sock", .{ sys.getpid(), name }, 0) catch unreachable;
 }
 
-fn rcvTimeout(fd: linux.fd_t, ms: i64) void {
-    const tv: linux.timeval = .{ .sec = @intCast(@divTrunc(ms, 1000)), .usec = @intCast(@mod(ms, 1000) * 1000) };
-    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
+fn rcvTimeout(fd: sys.fd_t, ms: i64) void {
+    const tv: sys.timeval = .{ .sec = cast(@FieldType(sys.timeval, "sec"), @divTrunc(ms, 1000)), .usec = cast(@FieldType(sys.timeval, "usec"), @mod(ms, 1000) * 1000) };
+    _ = sys.setsockopt(fd, sys.SOL.SOCKET, sys.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(sys.timeval));
 }
 
-fn unixSocket(path: [:0]const u8, sock_type: u32) !linux.fd_t {
-    _ = linux.unlink(path);
-    const fd: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, sock_type | linux.SOCK.CLOEXEC, 0));
-    var sa: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
-    @memcpy(sa.path[0..path.len], path);
-    if (linux.errno(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.Bind;
-    if (sock_type == linux.SOCK.STREAM) _ = linux.listen(fd, 8);
+fn unixSocket(path: [:0]const u8, sock_type: u32) !sys.fd_t {
+    _ = sys.unlink(path);
+    const fd = openSocket(sock_type) orelse return error.Socket;
+    errdefer _ = sys.close(fd);
+    var sa = unixAddress(path);
+    if (sys.errno(sys.bind(fd, @ptrCast(&sa), @sizeOf(sys.sockaddr.un))) != .SUCCESS) return error.Bind;
+    if (sock_type == sys.SOCK.STREAM) _ = sys.listen(fd, 8);
     rcvTimeout(fd, 2000);
     return fd;
 }
 
-fn accept(fd: linux.fd_t) !linux.fd_t {
-    const rc = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
-    if (linux.errno(rc) != .SUCCESS) return error.Accept;
-    const conn: linux.fd_t = @intCast(rc);
+fn accept(fd: sys.fd_t) !sys.fd_t {
+    const rc = if (is_linux) sys.accept4(fd, null, null, sys.SOCK.CLOEXEC) else sys.accept(fd, null, null);
+    if (sys.errno(rc) != .SUCCESS) return error.Accept;
+    const conn = cast(sys.fd_t, rc);
+    errdefer _ = sys.close(conn);
+    if (!is_linux and sys.errno(sys.fcntl(conn, sys.F.SETFD, cast(c_int, sys.FD_CLOEXEC))) != .SUCCESS) return error.Accept;
     rcvTimeout(conn, 2000);
     return conn;
 }
 
 /// Reads from a stream until `want` bytes came (or the timeout).
-fn readStream(fd: linux.fd_t, buf: []u8, want: usize) []const u8 {
+fn readStream(fd: sys.fd_t, buf: []u8, want: usize) []const u8 {
     var n: usize = 0;
     while (n < want) {
-        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
-        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-        n += rc;
+        const rc = sys.read(fd, buf[n..].ptr, buf.len - n);
+        if (sys.errno(rc) != .SUCCESS or rc == 0) break;
+        n += cast(usize, rc);
     }
     return buf[0..n];
 }
 
-fn recvDatagram(fd: linux.fd_t, buf: []u8) []const u8 {
-    const rc = linux.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
-    if (linux.errno(rc) != .SUCCESS) return "";
-    return buf[0..rc];
+fn recvDatagram(fd: sys.fd_t, buf: []u8) []const u8 {
+    const rc = sys.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
+    if (sys.errno(rc) != .SUCCESS) return "";
+    return buf[0..cast(usize, rc)];
 }
 
 /// Waits (at most 3 s) for `v` to reach `want`.
@@ -440,15 +483,37 @@ test "targets" {
     try testing.expectEqual(Kind.datagram, g.kind);
     try testing.expectEqualStrings("/dev/log", g.path);
     try testing.expectError(error.BadTarget, parseTarget("unix:", &why));
-    try testing.expectError(error.BadTarget, parseTarget("unixgram:/" ++ @as([107]u8, @splat('x')), &why));
+    try testing.expectEqual(max_path, (try parseTarget("unix:" ++ @as([max_path]u8, @splat('x')), &why)).?.path.len);
+    try testing.expectError(error.BadTarget, parseTarget("unixgram:/" ++ @as([max_path]u8, @splat('x')), &why));
+}
+
+test "Unix socket address and descriptor use the native ABI" {
+    const path: [max_path]u8 = @splat('x');
+    const sa = unixAddress(&path);
+    try testing.expectEqual(sys.AF.UNIX, sa.family);
+    try testing.expectEqualStrings(&path, sa.path[0..max_path]);
+    try testing.expectEqual(0, sa.path[max_path]);
+    if (!is_linux) try testing.expectEqual(@sizeOf(sys.sockaddr.un), sa.len);
+
+    for ([_]u32{ sys.SOCK.STREAM, sys.SOCK.DGRAM }) |kind| {
+        const fd = openSocket(kind) orelse return error.Socket;
+        defer _ = sys.close(fd);
+        try testing.expectEqual(sys.FD_CLOEXEC, sys.fcntl(fd, sys.F.GETFD, cast(c_int, 0)));
+        if (!is_linux) {
+            var enabled: c_int = 0;
+            var len: sys.socklen_t = @sizeOf(c_int);
+            try testing.expectEqual(.SUCCESS, sys.errno(sys.getsockopt(fd, sys.SOL.SOCKET, sys.SO.NOSIGPIPE, &enabled, &len)));
+            try testing.expectEqual(1, enabled);
+        }
+    }
 }
 
 test "lines reach a Unix datagram socket, one each, without the newline" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "dgram");
-    const rx = try unixSocket(path, linux.SOCK.DGRAM);
-    defer _ = linux.close(rx);
-    defer _ = linux.unlink(path);
+    const rx = try unixSocket(path, sys.SOCK.DGRAM);
+    defer _ = sys.close(rx);
+    defer _ = sys.unlink(path);
     var counters: Counters = .{};
     const r = try Remote.start(testing.allocator, .{ .kind = .datagram, .path = path }, 64 * 1024, &counters);
     r.push("a=1\n");
@@ -464,15 +529,15 @@ test "lines reach a Unix datagram socket, one each, without the newline" {
 test "lines reach a Unix stream socket, each ending in a newline" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "stream");
-    const l = try unixSocket(path, linux.SOCK.STREAM);
-    defer _ = linux.close(l);
-    defer _ = linux.unlink(path);
+    const l = try unixSocket(path, sys.SOCK.STREAM);
+    defer _ = sys.close(l);
+    defer _ = sys.unlink(path);
     var counters: Counters = .{};
     const r = try Remote.start(testing.allocator, .{ .kind = .stream, .path = path }, 64 * 1024, &counters);
     r.push("a=1\n");
     r.push("b=2\n");
     const conn = try accept(l);
-    defer _ = linux.close(conn);
+    defer _ = sys.close(conn);
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("a=1\nb=2\n", readStream(conn, &buf, 8));
     try testing.expectEqual(2, waitFor(&counters.sent, 2));
@@ -484,7 +549,7 @@ test "lines reach a Unix stream socket, each ending in a newline" {
 test "with no one listening, lines are dropped and counted" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "absent");
-    _ = linux.unlink(path);
+    _ = sys.unlink(path);
     var counters: Counters = .{};
     const r = try Remote.start(testing.allocator, .{ .kind = .datagram, .path = path }, 64 * 1024, &counters);
     for (0..10) |_| r.push("x=1\n");
@@ -496,20 +561,20 @@ test "with no one listening, lines are dropped and counted" {
 test "a stream collector that never reads costs lines, not time" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "stuck");
-    const l = try unixSocket(path, linux.SOCK.STREAM);
-    defer _ = linux.close(l);
-    defer _ = linux.unlink(path);
+    const l = try unixSocket(path, sys.SOCK.STREAM);
+    defer _ = sys.close(l);
+    defer _ = sys.unlink(path);
     var counters: Counters = .{};
     const r = try Remote.start(testing.allocator, .{ .kind = .stream, .path = path }, 64 * 1024, &counters);
     r.push("first=1\n");
     const conn = try accept(l);
-    defer _ = linux.close(conn);
+    defer _ = sys.close(conn);
     // Far more than the socket and the buffer hold, none of it read.
     const line = "k=" ++ @as([1000]u8, @splat('v')) ++ "\n";
     const before = nowMs();
     for (0..20_000) |_| r.push(line);
     try testing.expect(nowMs() - before < 2000);
-    try testing.expect(counters.dropped.load(.monotonic) > 0);
+    try testing.expect(0 < counters.dropped.load(.monotonic));
     // A finish gives up on the stuck collector within its deadline.
     const finish_started = nowMs();
     try stop(r);
@@ -519,32 +584,32 @@ test "a stream collector that never reads costs lines, not time" {
 test "a stream connects again, and sends from the line it failed in" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "again");
-    const l = try unixSocket(path, linux.SOCK.STREAM);
-    defer _ = linux.close(l);
-    defer _ = linux.unlink(path);
+    const l = try unixSocket(path, sys.SOCK.STREAM);
+    defer _ = sys.close(l);
+    defer _ = sys.unlink(path);
     var counters: Counters = .{};
     const r = try Remote.start(testing.allocator, .{ .kind = .stream, .path = path }, 64 * 1024, &counters);
     var buf: [256]u8 = undefined;
     r.push("one=1\n");
     const first = try accept(l);
     try testing.expectEqualStrings("one=1\n", readStream(first, &buf, 6));
-    _ = linux.close(first);
+    _ = sys.close(first);
     // The first send after the close may still be taken by the kernel and
     // lost; keep sending until the sink notices and connects again.
-    var second: linux.fd_t = -1;
-    defer if (second >= 0) {
-        _ = linux.close(second);
+    var second: sys.fd_t = -1;
+    defer if (0 <= second) {
+        _ = sys.close(second);
     };
     var tries: usize = 0;
     while (second < 0 and tries < 100) : (tries += 1) {
         r.push("two=2\n");
-        var pfd = [1]linux.pollfd{.{ .fd = l, .events = linux.POLL.IN, .revents = 0 }};
-        if (linux.poll(&pfd, 1, 50) == 1) second = try accept(l);
+        var pfd = [1]sys.pollfd{.{ .fd = l, .events = sys.POLL.IN, .revents = 0 }};
+        if (sys.poll(&pfd, 1, 50) == 1) second = try accept(l);
     }
-    try testing.expect(second >= 0);
+    try testing.expect(0 <= second);
     const got = readStream(second, &buf, 6);
     try testing.expect(std.mem.startsWith(u8, got, "two=2\n"));
-    try testing.expect(counters.connects.load(.monotonic) >= 2);
+    try testing.expect(2 <= counters.connects.load(.monotonic));
     try stop(r);
 }
 
@@ -552,16 +617,16 @@ test "a Unix datagram receiver that restarts gets the lines after it" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "restart");
     var counters: Counters = .{};
-    var rx = try unixSocket(path, linux.SOCK.DGRAM);
-    defer _ = linux.unlink(path);
+    var rx = try unixSocket(path, sys.SOCK.DGRAM);
+    defer _ = sys.unlink(path);
     const r = try Remote.start(testing.allocator, .{ .kind = .datagram, .path = path }, 64 * 1024, &counters);
     var buf: [256]u8 = undefined;
     r.push("before=1\n");
     try testing.expectEqualStrings("before=1", recvDatagram(rx, &buf));
     // A new socket at the same path, as a restarted collector binds.
-    _ = linux.close(rx);
-    rx = try unixSocket(path, linux.SOCK.DGRAM);
-    defer _ = linux.close(rx);
+    _ = sys.close(rx);
+    rx = try unixSocket(path, sys.SOCK.DGRAM);
+    defer _ = sys.close(rx);
     rcvTimeout(rx, 50);
     var got = false;
     var tries: usize = 0;
@@ -576,9 +641,9 @@ test "a Unix datagram receiver that restarts gets the lines after it" {
 test "finishing sends what is queued" {
     var pbuf: [128]u8 = undefined;
     const path = testPath(&pbuf, "finish");
-    const rx = try unixSocket(path, linux.SOCK.DGRAM);
-    defer _ = linux.close(rx);
-    defer _ = linux.unlink(path);
+    const rx = try unixSocket(path, sys.SOCK.DGRAM);
+    defer _ = sys.close(rx);
+    defer _ = sys.unlink(path);
     var counters: Counters = .{};
     const r = try Remote.start(testing.allocator, .{ .kind = .datagram, .path = path }, 64 * 1024, &counters);
     for (0..50) |_| r.push("q=1\n");

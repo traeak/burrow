@@ -676,6 +676,7 @@ pub const Host = struct {
     /// tcp_info), or null when there is no socket or the kernel says
     /// nothing.
     fn tcpInfo(h: *Host, which: plan.TxnNumber) ?u64 {
+        if (@import("builtin").os.tag != .linux) return null;
         const m = h.mark orelse return null;
         const fd = m.handle orelse return null;
         // After eight one-byte fields, u32s: rto is the first, retrans the
@@ -1286,6 +1287,7 @@ test "isAnon and isTor read an anonymous-IP database by the client's address" {
 }
 
 test "tcpInfo reads the client socket's TCP_INFO, and nothing without one" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
     const a = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(a);

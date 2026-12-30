@@ -70,7 +70,8 @@ pub const Encoders = struct {
 
     fn work(e: *Encoders) void {
         // PRIO_PROCESS, 0: this thread alone, on Linux.
-        _ = std.os.linux.syscall3(.setpriority, 0, 0, niceness);
+        if (@import("builtin").os.tag == .linux)
+            _ = std.os.linux.syscall3(.setpriority, 0, 0, niceness);
         while (true) {
             e.mutex.lockUncancelable(e.io);
             const seen = e.queued.load(.acquire);
@@ -148,7 +149,7 @@ test "encoders: every step runs once, on another thread" {
 }
 
 test "encoders: asked from io_uring fibers" {
-    const Evented = @import("../../io_uring.zig");
+    const Evented = @import("../../io_backend.zig").Uring;
     var ev: Evented = undefined;
     ev.init(testing.allocator, .{ .log2_ring_entries = 8, .thread_limit = 3 }) catch return error.SkipZigTest;
     defer ev.deinit();

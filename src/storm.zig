@@ -121,8 +121,8 @@ fn plain(comptime fmt: []const u8) []const u8 {
 
 /// The awake clock, without an `Io`: not every message has one.
 fn nowMs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    if (std.os.linux.errno(std.os.linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+    var ts: std.posix.timespec = undefined;
+    if (std.posix.system.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
     return cast(i64, ts.sec) * 1000 + @divTrunc(cast(i64, ts.nsec), 1_000_000);
 }
 

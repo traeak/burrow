@@ -140,11 +140,11 @@ pub const DiskSet = struct {
         file: Io.File,
         limit: ?*disk.store.WriteLimits,
         /// Its table's memfd (docs/index-size.md, step 6), if passed.
-        table: ?std.os.linux.fd_t = null,
+        table: ?std.posix.fd_t = null,
 
         fn close(p: Passed, io: Io) void {
             p.file.close(io);
-            if (p.table) |fd| _ = std.os.linux.close(fd);
+            if (p.table) |fd| _ = std.c.close(fd);
         }
     };
 
@@ -1010,13 +1010,10 @@ pub fn writeStateFile(io: Io, arena: std.mem.Allocator, path: []const u8, sf: St
 
 /// fsync on a directory (best effort): `Io.Dir` handles are O_PATH.
 fn syncDir(arena: std.mem.Allocator, path: []const u8) void {
-    const linux = std.os.linux;
-    const z = arena.dupeSentinel(u8, path, 0) catch return;
-    const rc = linux.open(z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return;
-    const fd: linux.fd_t = @intCast(rc);
-    _ = linux.fsync(fd);
-    _ = linux.close(fd);
+  const z = arena.dupeSentinel(u8, path, 0) catch return;
+  const fd = std.posix.openatZ(std.posix.AT.FDCWD, z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0) catch return;
+  defer _ = std.c.close(fd);
+  _ = std.c.fsync(fd);
 }
 
 /// Whether two lists of store ids hold the same ids.
@@ -1603,9 +1600,9 @@ test "check: refuses what open refuses, with the same words, and takes what it t
         fn has(words: ?[]const u8, part: []const u8) !void {
             try testing.expect(std.mem.indexOf(u8, words orelse return error.Taken, part) != null);
         }
-        fn chmod(arena: std.mem.Allocator, path: []const u8, mode: std.os.linux.mode_t) !void {
-            const rc = std.os.linux.chmod(try arena.dupeSentinel(u8, path, 0), mode);
-            if (std.os.linux.errno(rc) != .SUCCESS) return error.Chmod;
+        fn chmod(arena: std.mem.Allocator, path: []const u8, mode: std.posix.mode_t) !void {
+            const rc = std.c.chmod(try arena.dupeSentinel(u8, path, 0), mode);
+            if (rc != 0) return error.Chmod;
         }
     };
     const state = try ts.path("dir/set.state");
@@ -1625,7 +1622,7 @@ test "check: refuses what open refuses, with the same words, and takes what it t
     try Both.has(try Both.say(ar, &.{c}, null), "(Truncated)");
     try testing.expectEqual(null, try Both.say(ar, &.{ a, b, c }, state));
     // Root may write these all the same.
-    if (std.os.linux.geteuid() == 0) return;
+    if (std.c.geteuid() == 0) return;
     const dir = try ts.path("dir");
     try Both.chmod(ar, dir, 0o555);
     defer Both.chmod(ar, dir, 0o755) catch {};

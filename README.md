@@ -27,12 +27,23 @@ through. It began as a port of Apache Traffic Control's grove
 
 ## Build
 
-It needs Zig 0.17.1, OpenSSL 3 and PCRE2 (with their headers), and Linux.
+It needs Zig 0.17.1, OpenSSL 3 and PCRE2 (with their headers), on Linux
+or macOS.
 
 ```sh
 zig build -Doptimize=ReleaseFast   # zig-out/bin/burrow
 zig build test                     # the unit tests
 ```
+
+On macOS, install the libraries with Homebrew (`brew install openssl@3
+pcre2`, and `zstd brotli` for compression). The build links Homebrew's
+`openssl@3`, not a newer OpenSSL; `-Dopenssl-prefix=PATH` names another
+OpenSSL 3. burrow runs there on threads, one per connection
+(`BURROW_IO=uring` is Linux only). These are Linux only, and refused or
+off on macOS: hand-over to a successor (SIGUSR2), systemd socket
+activation and notification, block devices as disk stores (files work),
+passing the disk table in memory, `SO_MARK`, the TCP congestion
+algorithm, and the rules' `tcpInfo` values. Plugins build as `.dylib`.
 
 ## Run
 

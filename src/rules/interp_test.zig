@@ -773,7 +773,7 @@ test "prefixText writes the address as inet_ntop does" {
     };
     for (cases) |bytes| {
         var want_buf: [46]u8 = undefined;
-        const want = std.mem.sliceTo(inet_ntop(10, &bytes, &want_buf, want_buf.len).?, 0);
+        const want = std.mem.sliceTo(inet_ntop(cast(c_int, std.posix.AF.INET6), &bytes, &want_buf, want_buf.len).?, 0);
         var buf: [interp.max_addr_text]u8 = undefined;
         const got = interp.prefixText(.{ .v4 = false, .bytes = bytes, .text = "" }, .{ .addr = .client, .v4 = 32, .v6 = 128 }, &buf);
         errdefer std.debug.print("want {s}\n", .{want});

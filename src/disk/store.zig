@@ -62,6 +62,8 @@ pub const LockError = error{
     /// A block device something other than burrow has claimed: mounted,
     /// or part of a RAID or LVM volume (its exclusive open was refused).
     DeviceBusy,
+    /// Block devices are supported only on Linux; regular files work elsewhere.
+    UnsupportedBlockDevice,
 } || Io.File.StatError || Io.File.LockError;
 
 /// Opens `path` (a regular file, or a block device) for reading and
@@ -94,6 +96,7 @@ fn openLocked(io: Io, dir: Io.Dir, path: []const u8, create: bool) !Io.File {
 /// belong to the open file description, so a burrow holding the store's
 /// passed fd holds both.
 fn openDevice(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
+    if (comptime builtin.os.tag != .linux) return error.UnsupportedBlockDevice;
     var busy_tries: u32 = 0;
     const fd = while (true) break std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDWR, .EXCL = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
         // Claimed: by burrow (the lock is held), or by the system. A
@@ -141,9 +144,11 @@ pub fn lockHeld(io: Io, dir: Io.Dir, path: []const u8) bool {
     return !got;
 }
 
-/// A store's length: a file's, or a block device's (BLKGETSIZE64).
+/// A store's length: a file's, or a Linux block device's (BLKGETSIZE64).
+/// Block devices elsewhere are explicitly unsupported.
 pub fn storeLength(io: Io, file: Io.File) !u64 {
     if ((try file.stat(io)).kind != .block_device) return file.length(io);
+    if (comptime builtin.os.tag != .linux) return error.UnsupportedBlockDevice;
     const blkgetsize64 = 0x80081272; // _IOR(0x12, 114, u64)
     var n: u64 = 0;
     const rc = std.os.linux.ioctl(file.handle, blkgetsize64, @intFromPtr(&n));
@@ -161,7 +166,7 @@ pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: Forma
     const device = (try file.stat(io)).kind == .block_device;
     const have = if (device) try storeLength(io, file) else 0;
     const want = if (size != 0) size else if (device) have else return error.SizeNeeded;
-    if (device and want > have) return error.DeviceTooSmall;
+    if (device and have < want) return error.DeviceTooSmall;
 
     var id: format.StoreId = undefined;
     io.random(&id);
@@ -173,7 +178,7 @@ pub fn formatStore(io: Io, dir: Io.Dir, path: []const u8, size: u64, opts: Forma
         const probe = try std.heap.page_allocator.alloc(u8, probe_len);
         defer std.heap.page_allocator.free(probe);
         const n = try file.readPositionalAll(io, probe, 0);
-        if (n >= block) {
+        if (block <= n) {
             if (Superblock.decode(probe[0..block])) |_| return error.AlreadyABurrowStore else |_| {}
         }
         for (probe[0..n]) |b| if (b != 0) return error.NotEmpty;
@@ -549,7 +554,7 @@ pub const OpenOptions = struct {
     /// store (docs/index-size.md, step 6), which the open owns: mapped
     /// instead of a checkpoint loaded if its seal checks (`Seal`), else
     /// closed untouched.
-    table_fd: ?std.os.linux.fd_t = null,
+    table_fd: ?std.posix.fd_t = null,
 };
 
 /// What a burrow handing a store over writes in the first page of the
@@ -726,7 +731,7 @@ pub const Store = struct {
         errdefer file.close(io);
         var table_fd = opts.table_fd;
         errdefer if (table_fd) |fd| {
-            _ = std.os.linux.close(fd);
+            _ = std.c.close(fd);
         };
         var b: [block]u8 = undefined;
         if (try file.readPositionalAll(io, &b, 0) != block) return error.NotABurrowStore;
@@ -750,7 +755,7 @@ pub const Store = struct {
             if (!opts.hooks.keep_seal) @memset(t.page[0..@sizeOf(Seal)], 0);
             break :passed t;
         } orelse Table.init(sb.max_entries, sb.log_start, sb.logLen()) catch return error.OutOfMemory;
-        if (table_fd) |fd| _ = std.os.linux.close(fd);
+        if (table_fd) |fd| _ = std.c.close(fd);
         table_fd = null;
         var s: Store = .{ .gpa = gpa, .io = io, .file = file, .sb = sb, .head = sb.log_start, .hooks = opts.hooks, .verify_bodies = opts.verify_bodies, .set = format.SetState.read(&b), .mark = format.OpenMark.read(&b, sb.store_id), .publish_limit = opts.publish_limit, .threads = @max(1, opts.threads), .table = table };
         s.table.hooks = opts.hooks.table;
@@ -2561,9 +2566,8 @@ test "across a hand-over, the successor's positions are the first burrow's" {
         }
         try testing.expect(50 < held.items.len);
 
-        const fd = std.os.linux.dup(t.store.file.handle);
-        try testing.expect(std.os.linux.errno(fd) == .SUCCESS);
-        var next = try Store.openFile(gpa, testing.io, .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limits, .hooks = .{ .pos_from_open = control } });
+        const fd = try dupFd(t.store.file.handle);
+        var next = try Store.openFile(gpa, testing.io, .{ .handle = fd, .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limits, .hooks = .{ .pos_from_open = control } });
         defer next.close();
         // The successor writes a lap and a half, over all of it; the first
         // checks what it holds as it goes: valid until the successor's
@@ -3145,13 +3149,13 @@ test "a stream that would write over its own first fragment is refused, and the 
 
 // docs/index-size.md, step 6: the table passed with its store.
 
-fn dupFd(fd: std.os.linux.fd_t) !std.os.linux.fd_t {
-    const rc = std.os.linux.dup(fd);
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.Unexpected;
-    return @intCast(rc);
+fn dupFd(fd: std.posix.fd_t) !std.posix.fd_t {
+    const rc = std.c.dup(fd);
+    if (rc < 0) return error.Unexpected;
+    return rc;
 }
 
-fn fileOf(fd: std.os.linux.fd_t) Io.File {
+fn fileOf(fd: std.posix.fd_t) Io.File {
     return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
 
@@ -3187,6 +3191,7 @@ fn passKey(buf: []u8, prefix: []const u8, i: usize) ![]const u8 {
 }
 
 test "a table passed with its store: nothing loaded or replayed, every entry as it was, and a crash later recovers from disk" {
+  if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The successor maps the table and goes on from its seal; it writes no
     // checkpoint, so its seqs must follow the seal's for a crash before its
     // first to replay through both burrows' records. Control: a seq gap as
@@ -3247,6 +3252,7 @@ test "a table passed with its store: nothing loaded or replayed, every entry as 
 }
 
 test "a store that passed its table finds nothing, and leaves the table passed as it was" {
+  if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Control: it goes on using it (`keep_passed_table`).
     for ([_]bool{ false, true }) |control| {
         var t = try T.init(8 << 20, 4096);
@@ -3282,6 +3288,7 @@ test "a store that passed its table finds nothing, and leaves the table passed a
 }
 
 test "a table passed is taken once, and only with a seal of its store: else the checkpoint is loaded and the table left as it was" {
+  if (builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     var key_buf: [64]u8 = undefined;
     // Taken, then passed again without a new seal (a freeze that wrote a
@@ -3491,9 +3498,8 @@ fn lapFromSuccessor(peer: bool) !union(enum) { overwritten, other_bytes: usize, 
     var chunk: [4096]u8 = undefined;
     _ = try r.read(&chunk);
 
-    const fd = std.os.linux.dup(t.store.file.handle);
-    try testing.expect(std.os.linux.errno(fd) == .SUCCESS);
-    var next = try Store.openFile(gpa, testing.io, .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limit });
+    const fd = try dupFd(t.store.file.handle);
+    var next = try Store.openFile(gpa, testing.io, .{ .handle = fd, .flags = .{ .nonblocking = false } }, .{ .publish_limit = &limit });
     defer next.close();
     try testing.expect(try next.get(arena_state.allocator(), "GET http://big") != null);
     // The successor stores until it is past the whole object, and a
@@ -4467,6 +4473,7 @@ test "a checkpoint with only the write limit moved is written: the limit lasts" 
 }
 
 test "a successor that took the table writes both areas whole first" {
+  if (builtin.os.tag != .linux) return error.SkipZigTest;
     // What the areas hold is the first burrow's last checkpoints, behind
     // the table it passed. Negative control: the successor's table taken
     // as written to both areas: they keep blocks the table has changed.
@@ -4870,6 +4877,7 @@ test "a store is used by one process at a time, and must be whole" {
 }
 
 test "a store on a block device (BURROW_TEST_DEVICE, emptied; skipped without it)" {
+  if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
     const path = std.mem.span(std.c.getenv("BURROW_TEST_DEVICE") orelse return error.SkipZigTest);
     const dir = Io.Dir.cwd();
@@ -4885,7 +4893,7 @@ test "a store on a block device (BURROW_TEST_DEVICE, emptied; skipped without it
     const f0 = try dir.openFile(io, path, .{});
     const have = try storeLength(io, f0);
     f0.close(io);
-    try testing.expect(have >= 64 << 20);
+    try testing.expect(64 << 20 <= have);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4895,7 +4903,7 @@ test "a store on a block device (BURROW_TEST_DEVICE, emptied; skipped without it
     // with no lock): refused, and not taken for burrow's.
     {
         const fd = try std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .EXCL = true, .CLOEXEC = true }, 0);
-        defer _ = std.os.linux.close(fd);
+        defer _ = std.c.close(fd);
         try testing.expectError(error.DeviceBusy, formatStore(io, dir, path, 0, .{}));
         try testing.expectError(error.DeviceBusy, Store.open(testing.allocator, io, dir, path, .{}));
     }
@@ -5259,4 +5267,21 @@ test "an open on several threads loads the table one thread does" {
     // Control: the comparison sees one slot changed.
     one[blocks].slots[0].w[0] ^= 1;
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(one), std.mem.sliceAsBytes(t.store.table.buckets)));
+}
+
+test "non-Linux regular file stores checkpoint instead of passing a table" {
+  if (builtin.os.tag == .linux) return error.SkipZigTest;
+  var t = try T.init(2 << 20, 4096);
+  defer t.deinit();
+  _ = try t.store.put("GET http://portable", testMeta(200), "body");
+  try testing.expect(!t.store.passTable());
+  try testing.expect(!t.store.table_passed);
+  try t.store.checkpoint();
+  t.store.close();
+  t.store = try Store.open(testing.allocator, testing.io, t.tmp.dir, "store", .{});
+  try testing.expect(t.store.lookup("GET http://portable") != null);
+}
+test "non-Linux block device opens are explicitly unsupported" {
+  if (builtin.os.tag == .linux) return error.SkipZigTest;
+  try testing.expectError(error.UnsupportedBlockDevice, openDevice(testing.io, Io.Dir.cwd(), "/dev/null"));
 }

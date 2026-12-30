@@ -54,7 +54,7 @@ pub const management = @import("management.zig");
 pub const listen = @import("listen.zig");
 pub const outage = @import("outage.zig");
 pub const storm = @import("storm.zig");
-pub const io_uring = @import("io_uring.zig");
+pub const io_uring = @import("io_backend.zig").Uring;
 
 test {
     _ = @import("golden_test.zig");

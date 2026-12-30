@@ -26,7 +26,7 @@ const watchdog = @import("watchdog.zig");
 const tls = @import("tls.zig");
 const h2 = @import("h2/client.zig");
 const frame = @import("h2/frame.zig");
-const io_uring = @import("io_uring.zig");
+const io_uring = @import("io_backend.zig").Uring;
 const Field = http.Field;
 
 /// HTTP/1.1 or HTTP/2 to a parent (a `to`'s `protocol`).
@@ -2336,7 +2336,8 @@ test "http2 to an http parent: prior knowledge, one connection for requests at o
 }
 
 test "http2 to an http parent, on io_uring" {
-    const Evented = @import("io_uring.zig");
+    if (!@import("io_backend.zig").supported) return error.SkipZigTest;
+    const Evented = io_uring;
     var ev: Evented = undefined;
     try ev.init(std.testing.allocator, .{ .log2_ring_entries = 8, .thread_limit = 4 });
     defer ev.deinit();
@@ -2598,6 +2599,7 @@ const ThreadProbe = struct {
 };
 
 test "http2 to an http parent on io_uring: a connection for each thread that asks" {
+    if (!@import("io_backend.zig").supported) return error.SkipZigTest;
     var ev: io_uring = undefined;
     try ev.init(std.testing.allocator, .{ .log2_ring_entries = 8, .thread_limit = 3 });
     defer ev.deinit();

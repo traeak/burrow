@@ -34,10 +34,19 @@
 //! `stopping`, `drop\tCACHE\tKEY` and `ok`.
 //! Neither a cache name nor a key holds a tab or a newline (a key is a
 //! method and a URL, which cannot).
+//!
+//! Linux-only: off Linux, starting a successor, mapping limits, resolving
+//! its path, or adopting passed stores returns error.Unsupported. No
+//! predecessor channel is adopted.
 
 const std = @import("std");
 const Io = std.Io;
 const linux = std.os.linux;
+const builtin = @import("builtin");
+const cast = @import("cast").cast;
+
+/// Fast restart needs Linux memfds and the fork/exec descriptor protocol.
+pub const supported = builtin.os.tag == .linux;
 const WriteLimits = @import("disk/store.zig").WriteLimits;
 
 pub const env_fd = "BURROW_HANDOVER_FD";
@@ -64,16 +73,18 @@ pub const Limits = struct {
     }
 
     /// A new page (the burrow handing over), zeroed: no limit.
-    pub fn create() error{SystemResources}!Limits {
+    pub fn create() error{ SystemResources, Unsupported }!Limits {
+        if (!supported) return error.Unsupported;
         const rc = linux.memfd_create("burrow-limits", linux.MFD.CLOEXEC);
         if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
-        const fd: linux.fd_t = @intCast(rc);
+        const fd: linux.fd_t = cast(linux.fd_t, rc);
         errdefer _ = linux.close(fd);
         if (linux.errno(linux.ftruncate(fd, len)) != .SUCCESS) return error.SystemResources;
         return .{ .fd = fd, .slots = try map(fd) };
     }
 
-    fn map(fd: linux.fd_t) error{SystemResources}![]WriteLimits {
+    fn map(fd: linux.fd_t) error{ SystemResources, Unsupported }![]WriteLimits {
+        if (!supported) return error.Unsupported;
         const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (linux.errno(addr) != .SUCCESS) return error.SystemResources;
         const p: [*]WriteLimits = @ptrFromInt(addr);
@@ -113,6 +124,7 @@ pub const PassedStores = struct {
     /// What `env` passes, if anything.
     pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map) !?PassedStores {
         const text = env.get(env_stores) orelse return null;
+        if (!supported) return error.Unsupported;
         const lfd = std.fmt.parseInt(linux.fd_t, env.get(env_limits) orelse return error.NoLimits, 10) catch return error.NoLimits;
         _ = linux.fcntl(lfd, linux.F.SETFD, linux.FD_CLOEXEC);
         const slots = Limits.map(lfd) catch |err| {
@@ -159,6 +171,7 @@ pub const PassedStores = struct {
     /// Closes the stores passed whose path `keep` does not return true
     /// for (the config has no such store).
     pub fn closeOthers(ps: *PassedStores, ctx: anytype, keep: fn (@TypeOf(ctx), []const u8) bool) void {
+        if (!supported) return;
         for (ps.entries) |*e| if (e.fd) |fd| if (!keep(ctx, e.path)) {
             _ = linux.close(fd);
             e.fd = null;
@@ -173,6 +186,7 @@ pub const PassedStores = struct {
 /// there then, a binary replaced since, or a link moved to another.
 /// A bare name is looked up in `PATH`.
 pub fn selfPath(io: Io, arena: std.mem.Allocator, argv0: []const u8, env: *const std.process.Environ.Map) ![:0]const u8 {
+    if (!supported) return error.Unsupported;
     if (std.mem.indexOfScalar(u8, argv0, '/') != null) {
         if (std.fs.path.isAbsolute(argv0)) return arena.dupeSentinel(u8, argv0, 0);
         const cwd = try std.process.currentPathAlloc(io, arena);
@@ -206,12 +220,13 @@ pub const Successor = struct {
     reader: ?Io.Future(void) = null,
     wbuf: [4096]u8 = undefined,
 
-    pub const StartError = error{ SystemResources, TooManySockets, OutOfMemory };
+    pub const StartError = error{ SystemResources, TooManySockets, OutOfMemory, Unsupported };
 
     /// Starts the successor: `exe` with `args`, the environment `env`
     /// plus the listening sockets `listeners`, the channel, and the
     /// stores `stores` with the page `limits` (slot i for `stores[i]`).
     pub fn start(s: *Successor, io: Io, arena: std.mem.Allocator, exe: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map, listeners: []const linux.fd_t, stores: []const StoreFd, limits: ?Limits) StartError!void {
+        if (!supported) return error.Unsupported;
         if (max_listeners < listeners.len or max_stores < stores.len) return error.TooManySockets;
         var pair: [2]linux.fd_t = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.SystemResources;
@@ -224,7 +239,7 @@ pub const Successor = struct {
         const n = listeners.len;
         const with_stores = limits != null and 0 < stores.len;
         var tables: usize = 0;
-        for (stores) |st| tables += @intFromBool(st.table != null);
+        for (stores) |st| tables += cast(usize, @intFromBool(st.table != null));
         const total = n + 1 + if (with_stores) 1 + stores.len + tables else 0;
         const high = try arena.alloc(linux.fd_t, total);
         var made: usize = 0;
@@ -288,24 +303,25 @@ pub const Successor = struct {
         if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
         if (rc == 0) {
             // The child: only system calls until the exec.
-            for (high, 0..) |fd, i| _ = linux.dup2(fd, @intCast(3 + i));
+            for (high, 0..) |fd, i| _ = linux.dup2(fd, cast(linux.fd_t, 3 + i));
             const digits = std.fmt.bufPrint(pid_var["LISTEN_PID=".len..], "{d}", .{linux.getpid()}) catch unreachable;
             pid_var["LISTEN_PID=".len + digits.len] = 0;
             _ = linux.execve(exe.ptr, argv.ptr, envp);
             linux.exit(127);
         }
         _ = linux.close(pair[1]);
-        s.* = .{ .io = io, .pid = @intCast(rc), .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } } };
+        s.* = .{ .io = io, .pid = cast(linux.pid_t, rc), .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } } };
         s.reader = io.concurrent(readLoop, .{s}) catch {
             s.kill();
             return error.SystemResources;
         };
     }
 
-    fn dupHigh(fd: linux.fd_t) error{SystemResources}!linux.fd_t {
+    fn dupHigh(fd: linux.fd_t) error{ SystemResources, Unsupported }!linux.fd_t {
+        if (!supported) return error.Unsupported;
         const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, high_base);
         if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
-        return @intCast(rc);
+        return cast(linux.fd_t, rc);
     }
 
     fn readLoop(s: *Successor) void {
@@ -377,6 +393,7 @@ pub const Successor = struct {
 
     /// Kills the successor (it failed) and waits for it.
     pub fn kill(s: *Successor) void {
+        if (!supported) return;
         s.mutex.lockUncancelable(s.io);
         s.closed = true;
         s.mutex.unlock(s.io);
@@ -443,6 +460,7 @@ pub const Predecessor = struct {
     /// The channel `env` names, if this burrow was started by one handing
     /// over to it.
     pub fn fromEnv(io: Io, env: *const std.process.Environ.Map) ?Predecessor {
+        if (!supported) return null;
         const text = env.get(env_fd) orelse return null;
         const fd = std.fmt.parseInt(linux.fd_t, text, 10) catch return null;
         _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
@@ -509,3 +527,24 @@ pub const Predecessor = struct {
         p.ended.store(true, .release);
     }
 };
+
+test "handover Linux entrypoints are unsupported off Linux" {
+    if (supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.Unsupported, Limits.create());
+    try std.testing.expectError(error.Unsupported, Limits.map(3));
+    try std.testing.expectError(error.Unsupported, selfPath(io, std.testing.allocator, "burrow", &env));
+    try std.testing.expectError(error.Unsupported, selfPath(io, std.testing.allocator, "/burrow", &env));
+    try std.testing.expectEqual(null, try PassedStores.fromEnv(std.testing.allocator, &env));
+    try env.put(env_stores, "3\t0\t-\tstore");
+    try env.put(env_limits, "4");
+    try std.testing.expectError(error.Unsupported, PassedStores.fromEnv(std.testing.allocator, &env));
+    try env.put(env_fd, "3");
+    try std.testing.expectEqual(null, Predecessor.fromEnv(io, &env));
+    var s: Successor = undefined;
+    try std.testing.expectError(error.Unsupported, s.start(io, std.testing.allocator, "/burrow", &.{"burrow"}, &env, &.{}, &.{}, null));
+    // Even a caller invoking cleanup after a refused start cannot kill a PID.
+    s.kill();
+}

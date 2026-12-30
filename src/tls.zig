@@ -20,7 +20,7 @@
 
 const std = @import("std");
 const cast = @import("cast").cast;
-const io_uring = @import("io_uring.zig");
+const io_uring = @import("io_backend.zig").Uring;
 pub const fingerprint = @import("plugins/jax_fingerprint/jax_fingerprint.zig");
 const CertField = @import("rules").plan.CertField;
 const Io = std.Io;

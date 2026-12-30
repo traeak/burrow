@@ -27,7 +27,13 @@ pub fn build(b: *std.Build) void {
         // Patterns are matched with the system PCRE2.
         .link_libc = true,
     });
-    rules.linkSystemLibrary("pcre2-8", .{ .use_pkg_config = .no });
+    // macOS: PCRE2 through pkg-config (Homebrew's prefix differs on Intel
+    // and Apple Silicon). OpenSSL is keg-only there, and pkg-config would
+    // pick the newest keg (openssl@4); burrow is written against libssl 3
+    // (src/tls.zig), so its prefix is named: Homebrew's openssl@3 unless
+    // -Dopenssl-prefix says otherwise.
+    const pkg_config: std.Build.Module.SystemLib.UsePkgConfig = if (target.result.os.tag == .macos) .yes else .no;
+    rules.linkSystemLibrary("pcre2-8", .{ .use_pkg_config = pkg_config });
 
     // What a plugin imports (docs/plugins.md), and burrow's side of the
     // same interface.
@@ -49,6 +55,11 @@ pub fn build(b: *std.Build) void {
         // HTTPS serving: the system OpenSSL (libssl 3).
         .link_libc = true,
     });
+    if (target.result.os.tag == .macos) {
+        const default_prefix = if (target.result.cpu.arch == .aarch64) "/opt/homebrew/opt/openssl@3" else "/usr/local/opt/openssl@3";
+        const prefix = b.option([]const u8, "openssl-prefix", "OpenSSL 3's install prefix (macOS; default Homebrew's openssl@3)") orelse default_prefix;
+        mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+    }
     mod.linkSystemLibrary("ssl", .{ .use_pkg_config = .no });
     mod.linkSystemLibrary("crypto", .{ .use_pkg_config = .no });
 
@@ -110,11 +121,11 @@ pub fn build(b: *std.Build) void {
     // load one, then reload with the other, as a rebuilt library.
     const stamp_a = stampPlugin(b, target, optimize, plugin_sdk, "a");
     const stamp_b = stampPlugin(b, target, optimize, plugin_sdk, "b");
-    // zig-out/lib/libstamp.so, and the "b" build beside it for
+    // zig-out/lib/libstamp (.so on Linux, .dylib on macOS), and "b" for
     // tools/check-plugins.sh.
     const plugins_step = b.step("plugins", "Build the example plugin");
     plugins_step.dependOn(&b.addInstallArtifact(stamp_a, .{}).step);
-    plugins_step.dependOn(&b.addInstallArtifact(stamp_b, .{ .dest_sub_path = "libstamp-b.so" }).step);
+    plugins_step.dependOn(&b.addInstallArtifact(stamp_b, .{ .dest_sub_path = if (target.result.os.tag == .macos) "libstamp-b.dylib" else "libstamp-b.so" }).step);
     const test_plugins = b.addOptions();
     test_plugins.addOptionPath("stamp_a", stamp_a.getEmittedBin());
     test_plugins.addOptionPath("stamp_b", stamp_b.getEmittedBin());

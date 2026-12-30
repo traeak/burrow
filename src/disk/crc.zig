@@ -50,7 +50,8 @@ pub const Crc = struct {
 };
 
 fn std_crc(crc: u32, bytes: []const u8) u32 {
-    var s: Std = .{ .crc = crc };
+    // std keeps the state before its final XOR; `crc` is a finished one.
+    var s: Std = .{ .crc = ~crc };
     s.update(bytes);
     return s.final();
 }

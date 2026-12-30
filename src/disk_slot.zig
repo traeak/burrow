@@ -157,17 +157,16 @@ pub const DiskSlot = struct {
         // A plain pwrite, not the Io's: into the page cache it takes a
         // microsecond or two, where a trip through the ring, the mutex held,
         // let through less than half the misses (docs/fast-restart.md).
-        const linux = std.os.linux;
         var done: usize = 0;
         while (done < rec.len) {
-            const rc = linux.pwrite(f.handle, rec[done..].ptr, rec.len - done, @intCast(s.end + done));
-            switch (linux.errno(rc)) {
+            const rc = std.c.pwrite(f.handle, rec[done..].ptr, rec.len - done, cast(std.c.off_t, s.end + done));
+            switch (std.posix.errno(rc)) {
                 .SUCCESS => if (rc == 0) return error.WriteFailed,
                 .INTR => continue,
                 .NOSPC, .DQUOT => return error.NoSpaceLeft,
                 else => return error.WriteFailed,
             }
-            done += rc;
+            done += cast(usize, rc);
         }
         s.end += rec.len;
     }

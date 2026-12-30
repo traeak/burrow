@@ -1321,7 +1321,7 @@ const Exchange = @import("../exchange.zig").Exchange;
 const HandlerClient = @import("../handler.zig").Handler.Client;
 const dscp = @import("../dscp.zig");
 const Counted = @import("../counted.zig").Counted;
-const Evented = @import("../io_uring.zig");
+const Evented = @import("../io_backend.zig").Uring;
 
 /// Byte `i` of a test body.
 fn bodyByte(i: usize) u8 {
@@ -1553,6 +1553,7 @@ test "against burrow's server: concurrent streams, bodies past the windows, a re
 }
 
 test "against burrow's server, on io_uring" {
+    if (!@import("../io_backend.zig").supported) return error.SkipZigTest;
     var ev: Evented = undefined;
     try ev.init(testing.allocator, .{ .log2_ring_entries = 8, .thread_limit = 2 });
     defer ev.deinit();

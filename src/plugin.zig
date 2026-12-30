@@ -4,10 +4,12 @@
 //! (`host`), over the request as burrow rules see it (`rules_host.Host`).
 //!
 //! Each config generation (`live.Live`) loads its own copy of each
-//! library, from a memfd, so a reload picks up a rebuilt library and the
-//! old copy is unloaded when the old generation's last request ends.
+//! library, from a memfd on Linux or a private temporary file on macOS,
+//! so a reload picks up a rebuilt library. The old copy is dlclosed when
+//! the old generation's last request ends (dyld can retain TLS images).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const storm = @import("storm.zig");
 const cast = @import("cast").cast;
 const sdk = @import("burrow_plugin");
@@ -37,7 +39,7 @@ pub const Diagnostic = struct {
 
 pub const Error = error{InvalidPlugin};
 
-/// Copies loaded, for unique memfd names.
+/// Copies loaded, for unique copy names.
 var loads: std.atomic.Value(u64) = .init(0);
 
 /// Tests: a negative control, `close` leaves what std.debug knows.
@@ -57,6 +59,14 @@ fn close(handle: *anyopaque) void {
     }
     const io = std.Options.debug_io;
     const known = std.debug.getSelfDebugInfo() catch unreachable;
+    if (builtin.os.tag == .macos) {
+        known.mutex.lockUncancelable(io);
+        defer known.mutex.unlock(io);
+        known.deinit(io);
+        known.modules = .empty;
+        _ = std.c.dlclose(handle);
+        return;
+    }
     known.rwlock.lockUncancelable(io);
     defer known.rwlock.unlock(io);
     known.deinit(io);
@@ -72,13 +82,12 @@ pub const Library = struct {
     /// As remap.zon names it.
     file: []const u8,
     handle: *anyopaque,
-    /// The memfd the copy was loaded from, kept open while it is loaded:
-    /// the loader knows a library by its path, `/proc/self/fd/N`, and a
-    /// reused N must not find this one.
-    fd: linux.fd_t,
+    /// The copy's fd, kept open while loaded: on Linux the loader knows
+    /// `/proc/self/fd/N`, and a reused N must not find this library.
+    fd: std.posix.fd_t,
     desc: *const abi.Plugin,
-    /// The memfd's name, as `/proc/self/maps` shows the copy.
-    memfd_name: []const u8,
+    /// The memfd's name on Linux; the private copy's path on macOS.
+    memfd_name: [:0]const u8,
 
     /// Loads a copy of `dir`/`file`. `file` is a file name: plugins load
     /// only from `dir`.
@@ -105,11 +114,16 @@ pub const Library = struct {
         const n = loads.fetchAdd(1, .monotonic);
         var name_buf: [128]u8 = undefined;
         const memfd_name = std.fmt.bufPrintSentinel(&name_buf, "burrow-plugin-{d}-{s}", .{ n, file[0..@min(file.len, 80)] }, 0) catch unreachable;
-        const fd = try memfd(memfd_name, bytes, path, diag);
-        errdefer _ = linux.close(fd);
+        var copy_buf: [256]u8 = undefined;
+        const fd = if (builtin.os.tag == .macos)
+            try temporaryCopy(n, bytes, path, &copy_buf, diag)
+        else
+            try memfd(memfd_name, bytes, path, diag);
+        const copy_name = if (builtin.os.tag == .macos) copy_buf[0..std.mem.indexOfScalar(u8, &copy_buf, 0).? :0] else memfd_name;
+        errdefer discardCopy(fd, copy_name);
 
         var proc_buf: [32]u8 = undefined;
-        const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+        const proc_path = if (builtin.os.tag == .macos) copy_name else std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
         // Every symbol bound now, so a missing one fails here rather than
         // in a request; and kept to itself.
         const handle = std.c.dlopen(proc_path, .{ .NOW = true }) orelse {
@@ -121,7 +135,7 @@ pub const Library = struct {
             diag.set("plugin '{s}': no {s} (bp.exportPlugin)", .{ path, abi.symbol });
             return error.InvalidPlugin;
         };
-        const get: *const fn () callconv(.c) *const abi.Plugin = @ptrCast(sym);
+        const get: *const fn () callconv(.c) *const abi.Plugin = @ptrCast(@alignCast(sym));
         const desc = get();
         if (desc.version != abi.version or desc.size < abi.Plugin.first_size) {
             diag.set("plugin '{s}': plugin interface version {d}; burrow has {d}", .{ path, desc.version, abi.version });
@@ -147,7 +161,7 @@ pub const Library = struct {
             .handle = handle,
             .fd = fd,
             .desc = desc,
-            .memfd_name = try gpa.dupe(u8, memfd_name),
+            .memfd_name = try gpa.dupeSentinel(u8, copy_name, 0),
         };
         return lib;
     }
@@ -155,13 +169,16 @@ pub const Library = struct {
     /// Unloads the copy: no instance of it may be left.
     pub fn unload(lib: *Library) void {
         close(lib.handle);
-        // A library the loader keeps (one with thread-local destructors,
-        // say) stays mapped; its memfd stays open, so its path is never
-        // another's.
-        if (mapped(lib.memfd_name)) {
+        // dyld can retain images with TLS after dlclose. Its random,
+        // generation-specific path is never reused, so remove the macOS
+        // backing copy anyway. Linux must keep the fd if still mapped:
+        // otherwise /proc/self/fd/N could name another library later.
+        if (builtin.os.tag == .macos) {
+            discardCopy(lib.fd, lib.memfd_name);
+        } else if (mapped(lib.memfd_name)) {
             std.debug.print("burrow: plugin {s}: still loaded after unloading; kept\n", .{lib.file});
         } else {
-            _ = linux.close(lib.fd);
+            discardCopy(lib.fd, lib.memfd_name);
         }
         const gpa = lib.gpa;
         gpa.free(lib.memfd_name);
@@ -174,6 +191,61 @@ pub const Library = struct {
     }
 };
 
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+/// dyld must see a distinct path and inode for every generation. A private
+/// mkdtemp directory prevents another user replacing the copy before dlopen.
+/// Keep the file until dlclose: debug info may need to read it meanwhile.
+fn temporaryCopy(n: u64, bytes: []const u8, path: []const u8, buf: *[256]u8, diag: *Diagnostic) Error!std.posix.fd_t {
+    var dir_buf: [128]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&dir_buf, "/private/tmp/burrow-plugin-{d}-XXXXXX", .{n}, 0) catch unreachable;
+    if (mkdtemp(dir.ptr) == null) {
+        diag.set("plugin '{s}': mkdtemp: {s}", .{ path, @tagName(std.posix.errno(-1)) });
+        return error.InvalidPlugin;
+    }
+    errdefer _ = std.c.rmdir(dir.ptr);
+    const copy_path = std.fmt.bufPrintSentinel(buf, "{s}/plugin.dylib", .{dir}, 0) catch unreachable;
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, copy_path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600) catch |err| {
+        diag.set("plugin '{s}': temporary copy: {s}", .{ path, @errorName(err) });
+        return error.InvalidPlugin;
+    };
+    errdefer {
+        _ = std.c.close(fd);
+        _ = std.c.unlink(copy_path.ptr);
+    }
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const w = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+        switch (std.posix.errno(w)) {
+            .SUCCESS => {
+                if (w == 0) {
+                    diag.set("plugin '{s}': copying: no progress", .{path});
+                    return error.InvalidPlugin;
+                }
+                off += cast(usize, w);
+            },
+            .INTR => {},
+            else => |e| {
+                diag.set("plugin '{s}': copying: {s}", .{ path, @tagName(e) });
+                return error.InvalidPlugin;
+            },
+        }
+    }
+    return fd;
+}
+
+fn discardCopy(fd: std.posix.fd_t, name: [:0]const u8) void {
+    if (builtin.os.tag == .macos) {
+        _ = std.c.close(fd);
+        _ = std.c.unlink(name.ptr);
+        var buf: [256]u8 = undefined;
+        const dir = std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(name).?}, 0) catch unreachable;
+        _ = std.c.rmdir(dir.ptr);
+    } else {
+        _ = linux.close(fd);
+    }
+}
+
 /// The copy of `bytes`, in a memfd that may be executed.
 fn memfd(name: [:0]const u8, bytes: []const u8, path: []const u8, diag: *Diagnostic) Error!linux.fd_t {
     // MFD_EXEC: where memfds are no-exec by default (vm.memfd_noexec);
@@ -185,7 +257,7 @@ fn memfd(name: [:0]const u8, bytes: []const u8, path: []const u8, diag: *Diagnos
         diag.set("plugin '{s}': memfd_create: {s}", .{ path, @tagName(linux.errno(made)) });
         return error.InvalidPlugin;
     }
-    const fd: linux.fd_t = @intCast(made);
+    const fd = cast(linux.fd_t, made);
     var off: usize = 0;
     while (off < bytes.len) {
         const w = linux.write(fd, bytes[off..].ptr, bytes.len - off);
@@ -202,8 +274,15 @@ fn memfd(name: [:0]const u8, bytes: []const u8, path: []const u8, diag: *Diagnos
     return fd;
 }
 
-/// Whether `/proc/self/maps` has the memfd `name`.
+/// Whether the loader still maps this copy (a memfd name or macOS path).
 pub fn mapped(name: []const u8) bool {
+    if (builtin.os.tag == .macos) {
+        var i: u32 = 0;
+        while (i < std.c._dyld_image_count()) : (i += 1) {
+            if (std.mem.eql(u8, name, std.mem.span(std.c._dyld_get_image_name(i)))) return true;
+        }
+        return false;
+    }
     var buf: [64 * 1024]u8 = undefined;
     const fd = std.posix.openatZ(std.posix.AT.FDCWD, "/proc/self/maps", .{ .CLOEXEC = true }, 0) catch return false;
     defer _ = linux.close(fd);

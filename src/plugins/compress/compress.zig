@@ -382,8 +382,23 @@ fn fail(arena: std.mem.Allocator, why: *[]const u8, comptime fmt: []const u8, ar
     return error.InvalidRules;
 }
 
+/// A library's names to load it by: its soname on Linux; on macOS its
+/// install name, then Homebrew's prefixes (dyld's default search has
+/// neither /opt/homebrew/lib nor, lately, /usr/local/lib).
+fn libNames(comptime base: []const u8) []const [:0]const u8 {
+    return if (comptime @import("builtin").os.tag.isDarwin())
+        &.{ base ++ ".1.dylib", "/opt/homebrew/lib/" ++ base ++ ".1.dylib", "/usr/local/lib/" ++ base ++ ".1.dylib" }
+    else
+        &.{base ++ ".so.1"};
+}
+
+fn openLib(names: []const [:0]const u8) ?*anyopaque {
+    for (names) |n| if (std.c.dlopen(n, .{ .NOW = true })) |lib| return lib;
+    return null;
+}
+
 fn sym(comptime T: type, lib: *anyopaque, name: [:0]const u8) ?T {
-    return @ptrCast(std.c.dlsym(lib, name) orelse return null);
+    return @ptrCast(@alignCast(std.c.dlsym(lib, name) orelse return null));
 }
 
 /// libzstd's streaming compression, as loaded.
@@ -396,7 +411,8 @@ const Zstd = struct {
     stream: *const fn (*anyopaque, *OutBuf, *InBuf, c_int) callconv(.c) usize,
     is_error: *const fn (usize) callconv(.c) c_uint,
 
-    const lib_name = "libzstd.so.1";
+    const lib_names = libNames("libzstd");
+    const lib_name = lib_names[0];
     /// zstd.h: ZSTD_c_compressionLevel, ZSTD_e_continue, ZSTD_e_end.
     const c_compression_level: c_int = 100;
     const e_continue: c_int = 0;
@@ -405,7 +421,7 @@ const Zstd = struct {
     const OutBuf = extern struct { dst: ?*anyopaque, size: usize, pos: usize };
 
     fn open() ?Zstd {
-        const lib = std.c.dlopen(lib_name, .{ .NOW = true }) orelse return null;
+        const lib = openLib(lib_names) orelse return null;
         return .{
             .lib = lib,
             .create = sym(@FieldType(Zstd, "create"), lib, "ZSTD_createCCtx") orelse return close(lib),
@@ -433,7 +449,8 @@ const Brotli = struct {
     finished: *const fn (*anyopaque) callconv(.c) c_int,
     more: *const fn (*anyopaque) callconv(.c) c_int,
 
-    const lib_name = "libbrotlienc.so.1";
+    const lib_names = libNames("libbrotlienc");
+    const lib_name = lib_names[0];
     /// encode.h: BROTLI_PARAM_QUALITY, BROTLI_PARAM_LGWIN,
     /// BROTLI_OPERATION_PROCESS, BROTLI_OPERATION_FINISH.
     const param_quality: c_int = 1;
@@ -442,7 +459,7 @@ const Brotli = struct {
     const op_finish: c_int = 2;
 
     fn open() ?Brotli {
-        const lib = std.c.dlopen(lib_name, .{ .NOW = true }) orelse return null;
+        const lib = openLib(lib_names) orelse return null;
         return .{
             .lib = lib,
             .create = sym(@FieldType(Brotli, "create"), lib, "BrotliEncoderCreateInstance") orelse return close(lib),
@@ -688,7 +705,7 @@ test "zstd and br: the bodies made decompress to the parent's" {
         var out = try compressed(&c, .br, text);
         defer out.deinit(testing.allocator);
         try testing.expect(out.items.len < text.len / 3);
-        const dec = std.c.dlopen("libbrotlidec.so.1", .{ .NOW = true }) orelse return error.SkipZigTest;
+        const dec = openLib(comptime libNames("libbrotlidec")) orelse return error.SkipZigTest;
         defer _ = std.c.dlclose(dec);
         const decompress = sym(*const fn (usize, [*]const u8, *usize, [*]u8) callconv(.c) c_int, dec, "BrotliDecoderDecompress").?;
         var n: usize = back.len;

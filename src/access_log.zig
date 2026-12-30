@@ -19,7 +19,7 @@
 const std = @import("std");
 const storm = @import("storm.zig");
 const cast = @import("cast").cast;
-const linux = std.os.linux;
+const sys = if (@import("builtin").os.tag == .linux) std.os.linux else std.c;
 const Io = std.Io;
 const http = @import("http.zig");
 pub const socket = @import("access_log_socket.zig");
@@ -56,7 +56,7 @@ pub const Options = struct {
 /// Where lines go.
 pub const Sink = struct {
     /// A file's (-1 for a socket).
-    fd: linux.fd_t,
+    fd: sys.fd_t,
     /// Ours to close: not stdout or stderr.
     owned: bool,
     /// A socket's.
@@ -82,7 +82,7 @@ pub const Sink = struct {
     const Asked = struct {
         header_keys: []const []const u8,
         response_keys: []const []const u8,
-        to: union(enum) { fd: linux.fd_t, socket: socket.Target, file: [:0]const u8 },
+        to: union(enum) { fd: sys.fd_t, socket: socket.Target, file: [:0]const u8 },
 
         /// Null for no access log.
         fn of(arena: std.mem.Allocator, options: Options, why: *[]const u8) OpenError!?Asked {
@@ -128,7 +128,7 @@ pub const Sink = struct {
                 .SUCCESS => {},
                 .NOENT => {
                     const dir = try arena.dupeSentinel(u8, std.fs.path.dirname(try linkedTo(arena, path)) orelse ".", 0);
-                    const e = linux.errno(linux.access(dir, linux.W_OK | linux.X_OK));
+                    const e = sys.errno(sys.access(dir, sys.W_OK | sys.X_OK));
                     if (e != .SUCCESS) return cannotOpen(arena, path, e, why);
                     sink.pending = .{ .create = path };
                 },
@@ -157,15 +157,15 @@ pub const Sink = struct {
     }
 
     /// Opens `path` for appending as the sink's file, if it can.
-    fn openFile(s: *Sink, path: [:0]const u8, create: bool) linux.E {
+    fn openFile(s: *Sink, path: [:0]const u8, create: bool) sys.E {
         // Not waited for: a FIFO no one reads would hold the start for
         // good (open(2): ENXIO instead).
-        const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = create, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, 0o640);
-        if (linux.errno(rc) != .SUCCESS) return linux.errno(rc);
-        s.fd = cast(linux.fd_t, rc);
+        const rc = sys.open(path, .{ .ACCMODE = .WRONLY, .CREAT = create, .APPEND = true, .NONBLOCK = true, .CLOEXEC = true }, cast(sys.mode_t, 0o640));
+        if (sys.errno(rc) != .SUCCESS) return sys.errno(rc);
+        s.fd = cast(sys.fd_t, rc);
         // Writes wait, as they do to a file.
-        const flags: linux.O = .{ .ACCMODE = .WRONLY, .APPEND = true };
-        _ = linux.fcntl(s.fd, linux.F.SETFL, @as(u32, @bitCast(flags)));
+        const flags: sys.O = .{ .ACCMODE = .WRONLY, .APPEND = true };
+        _ = sys.fcntl(s.fd, sys.F.SETFL, @as(u32, @bitCast(flags)));
         s.owned = true;
         return .SUCCESS;
     }
@@ -177,9 +177,9 @@ pub const Sink = struct {
         // As many as the kernel follows.
         for (0..40) |_| {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const rc = linux.readlink(at, &buf, buf.len);
-            if (linux.errno(rc) != .SUCCESS) break;
-            const to = buf[0..rc];
+            const rc = sys.readlink(at, &buf, buf.len);
+            if (sys.errno(rc) != .SUCCESS) break;
+            const to = buf[0..cast(usize, rc)];
             at = if (std.fs.path.isAbsolute(to))
                 try arena.dupeSentinel(u8, to, 0)
             else
@@ -188,7 +188,7 @@ pub const Sink = struct {
         return at;
     }
 
-    fn cannotOpen(arena: std.mem.Allocator, path: []const u8, e: linux.E, why: *[]const u8) error{OpenFailed} {
+    fn cannotOpen(arena: std.mem.Allocator, path: []const u8, e: sys.E, why: *[]const u8) error{OpenFailed} {
         why.* = std.fmt.allocPrint(arena, "access_log '{s}': {s}", .{ path, @tagName(e) }) catch "access_log: cannot open the file";
         return error.OpenFailed;
     }
@@ -207,7 +207,7 @@ pub const Sink = struct {
     pub fn close(s: *Sink) void {
         if (s.remote) |r| r.finish();
         s.remote = null;
-        if (s.owned) _ = linux.close(s.fd);
+        if (s.owned) _ = sys.close(s.fd);
         s.owned = false;
     }
 
@@ -217,10 +217,10 @@ pub const Sink = struct {
     pub fn write(s: *const Sink, line: []const u8) void {
         if (s.remote) |r| return r.push(line);
         var rest = line;
-        while (rest.len > 0) {
-            const rc = linux.write(s.fd, rest.ptr, rest.len);
-            switch (linux.errno(rc)) {
-                .SUCCESS => rest = rest[rc..],
+        while (0 < rest.len) {
+            const rc = sys.write(s.fd, rest.ptr, rest.len);
+            switch (sys.errno(rc)) {
+                .SUCCESS => rest = rest[cast(usize, rc)..],
                 .INTR => continue,
                 else => |e| return storm.print("burrow: writing an access log line failed ({s}): it is lost\n", .{@tagName(e)}),
             }
@@ -432,7 +432,7 @@ fn writeMs(w: *Io.Writer, key: []const u8, us: u64) Io.Writer.Error!void {
 
 /// RFC 3339, UTC, to the millisecond: `2026-12-09T14:03:22.418Z`.
 fn writeTimestamp(w: *Io.Writer, ms: i64) Io.Writer.Error!void {
-    const secs: u64 = @intCast(@max(ms, 0) / 1000);
+    const secs = cast(u64, @max(ms, 0) / 1000);
     const es: std.time.epoch.EpochSeconds = .{ .secs = secs };
     const yd = es.getEpochDay().calculateYearDay();
     const md = yd.calculateMonthDay();
@@ -446,7 +446,7 @@ fn writeTimestamp(w: *Io.Writer, ms: i64) Io.Writer.Error!void {
 
 fn needsQuotes(v: []const u8) bool {
     if (v.len == 0) return true;
-    for (v) |c| if (c <= ' ' or c == '=' or c == '"' or c == '\\' or c >= 0x7f) return true;
+    for (v) |c| if (c <= ' ' or c == '=' or c == '"' or c == '\\' or 0x7f <= c) return true;
     return false;
 }
 
@@ -503,10 +503,13 @@ pub fn uuid4(io: Io) [36]u8 {
 /// visible ASCII characters with no quotes or backslashes, so it is safe
 /// in a log line and a header.
 pub fn usableRequestId(v: []const u8) bool {
-    if (v.len == 0 or v.len > 128) return false;
-    for (v) |c| if (c <= ' ' or c >= 0x7f or c == '"' or c == '\\') return false;
+    if (v.len == 0 or 128 < v.len) return false;
+    for (v) |c| if (c <= ' ' or 0x7f <= c or c == '"' or c == '\\') return false;
     return true;
 }
+
+// libc's FIFO constructor is not exposed by std.c.
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 const testing = std.testing;
 
@@ -567,7 +570,11 @@ test "links and FIFOs: what cannot be made is refused by open, which waits for n
     try tmp.dir.symLink(io, "../made.log", "sub/second", .{});
     try tmp.dir.symLink(io, "nowhere/x.log", "dangling", .{});
     const fifo = try std.fmt.allocPrintSentinel(ar, "{s}/fifo", .{dir}, 0);
-    try testing.expectEqual(.SUCCESS, linux.errno(linux.mknod(fifo, linux.S.IFIFO | 0o600, 0)));
+    const rc_fifo = if (@import("builtin").os.tag == .linux)
+        sys.mknod(fifo, sys.S.IFIFO | 0o600, 0)
+    else
+        mkfifo(fifo, 0o600);
+    try testing.expectEqual(.SUCCESS, sys.errno(rc_fifo));
     var why: []const u8 = "";
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "good", null },
@@ -586,13 +593,14 @@ test "links and FIFOs: what cannot be made is refused by open, which waits for n
     }
     _ = try tmp.dir.statFile(io, "made.log", .{});
     // One that is read is taken, and its writes wait for room.
-    const rc = linux.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
-    try testing.expectEqual(.SUCCESS, linux.errno(rc));
-    defer _ = linux.close(cast(linux.fd_t, rc));
+    const rc = sys.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, cast(sys.mode_t, 0));
+    try testing.expectEqual(.SUCCESS, sys.errno(rc));
+    defer _ = sys.close(cast(sys.fd_t, rc));
     var sink = (try Sink.open(ar, .{ .path = fifo }, &why)).?;
     defer sink.close();
-    const flags: linux.O = @bitCast(cast(u32, linux.fcntl(sink.fd, linux.F.GETFL, 0)));
+    const flags: sys.O = @bitCast(cast(u32, sys.fcntl(sink.fd, sys.F.GETFL, cast(c_int, 0))));
     try testing.expect(!flags.NONBLOCK and flags.APPEND);
+    try testing.expectEqual(sys.FD_CLOEXEC, sys.fcntl(sink.fd, sys.F.GETFD, cast(c_int, 0)));
 }
 
 test "a line has its fields in order, and leaves out the absent ones" {

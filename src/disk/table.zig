@@ -16,9 +16,10 @@
 //! 2% when every object is the size the store was formatted for
 //! (docs/index-size.md has the figures).
 //!
-//! The table lives in a memfd (step 6), behind a page for a seal: a
+//! On Linux the table lives in a memfd (step 6), behind a page for a seal: a
 //! burrow handing its stores over passes it to its successor, which maps
-//! it instead of loading a checkpoint.
+//! it instead of loading a checkpoint. Elsewhere it uses zeroed heap
+//! memory and recovery loads a checkpoint.
 //!
 //! A position is rebuilt from a lap modulo 4, so an entry left four laps
 //! after it died would pass for a live one: `sweepTo` clears the dead, the
@@ -28,6 +29,7 @@
 
 const std = @import("std");
 const cast = @import("cast").cast;
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const format = @import("format.zig");
 const block = format.block;
@@ -173,8 +175,8 @@ pub const Table = struct {
     /// The memfd the table lives in (docs/index-size.md, step 6): a page
     /// (`page`, for the seal a burrow handing the table over writes),
     /// then the buckets. Null where no memfd could be made: anonymous
-    /// memory, which cannot be passed.
-    fd: ?linux.fd_t = null,
+    /// memory on Linux, heap memory elsewhere, which cannot be passed.
+    fd: ?std.posix.fd_t = null,
     page: *align(page_len) [page_len]u8,
     log_start: u64,
     log_len: u64,
@@ -223,7 +225,7 @@ pub const Table = struct {
     }
 
     /// A table for `entries` live, over a log of `log_len` bytes from
-    /// `log_start`: mapped, not allocated, and so zero (empty) until
+    /// `log_start`: mapped on Linux, heap-allocated elsewhere, and zero (empty) until
     /// written.
     pub fn init(entries: u64, log_start: u64, log_len: u64) Error!Table {
         return initBuckets(bucketsFor(entries), log_start, log_len);
@@ -231,9 +233,14 @@ pub const Table = struct {
 
     pub fn initBuckets(n: u64, log_start: u64, log_len: u64) Error!Table {
         const len = mappedLen(n);
+        if (comptime builtin.os.tag != .linux) {
+          const memory = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(page_len), cast(usize, len));
+          @memset(memory, 0);
+          return at(@intFromPtr(memory.ptr), null, n, log_start, log_len) orelse error.OutOfMemory;
+        }
         const rc = linux.memfd_create("burrow-table", linux.MFD.CLOEXEC);
         if (linux.errno(rc) == .SUCCESS) {
-            const fd: linux.fd_t = @intCast(rc);
+            const fd = cast(std.posix.fd_t, rc);
             if (linux.errno(linux.ftruncate(fd, @intCast(len))) == .SUCCESS) {
                 if (mapShared(fd, n, log_start, log_len)) |t| return t;
             }
@@ -247,7 +254,8 @@ pub const Table = struct {
     /// The table of `n` buckets in the memfd `fd` (another burrow's,
     /// passed), mapped as it is: null if the memfd is not of that size.
     /// The table owns `fd` once it is returned; else the caller does.
-    pub fn adopt(fd: linux.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+    pub fn adopt(fd: std.posix.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+        if (comptime builtin.os.tag != .linux) return null;
         const size = linux.lseek(fd, 0, linux.SEEK.END);
         if (linux.errno(size) != .SUCCESS or size != mappedLen(n)) return null;
         return mapShared(fd, n, log_start, log_len);
@@ -257,7 +265,8 @@ pub const Table = struct {
         return page_len + n * @sizeOf(Bucket);
     }
 
-    fn mapShared(fd: linux.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+    fn mapShared(fd: std.posix.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+        if (comptime builtin.os.tag != .linux) return null;
         const len = mappedLen(n);
         const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         if (linux.errno(addr) != .SUCCESS) return null;
@@ -267,16 +276,25 @@ pub const Table = struct {
         return at(addr, fd, n, log_start, log_len);
     }
 
-    fn at(addr: usize, fd: ?linux.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
+    fn at(addr: usize, fd: ?std.posix.fd_t, n: u64, log_start: u64, log_len: u64) ?Table {
         const p: [*]Bucket = @ptrFromInt(addr + page_len);
         var t: Table = .{ .buckets = p[0..n], .fd = fd, .page = @ptrFromInt(addr), .log_start = log_start, .log_len = log_len };
         const blocks: usize = @intCast((n + buckets_per_block - 1) / buckets_per_block);
         for (&t.dirty, 0..) |*d, i| d.* = std.DynamicBitSetUnmanaged.initFull(std.heap.page_allocator, blocks) catch {
             for (t.dirty[0..i]) |*e| e.deinit(std.heap.page_allocator);
-            _ = linux.munmap(@ptrFromInt(addr), mappedLen(n));
+            freeMemory(addr, n);
             return null;
         };
         return t;
+    }
+
+    fn freeMemory(addr: usize, n: u64) void {
+      if (comptime builtin.os.tag == .linux) {
+        _ = linux.munmap(@ptrFromInt(addr), mappedLen(n));
+      } else {
+        const memory: [*]align(page_len) u8 = @ptrFromInt(addr);
+        std.heap.page_allocator.free(memory[0..cast(usize, mappedLen(n))]);
+      }
     }
 
     /// Notes that `b` changed: its block is to be written to both
@@ -296,8 +314,8 @@ pub const Table = struct {
 
     pub fn deinit(t: *Table) void {
         for (&t.dirty) |*d| d.deinit(std.heap.page_allocator);
-        _ = linux.munmap(@ptrCast(t.page), mappedLen(t.buckets.len));
-        if (t.fd) |fd| _ = linux.close(fd);
+        freeMemory(@intFromPtr(t.page), t.buckets.len);
+        if (t.fd) |fd| _ = std.c.close(fd);
         t.* = undefined;
     }
 
@@ -817,4 +835,14 @@ test "a block of buckets checks under its checkpoint's generation or a later one
     try testing.expectEqual(null, back.loadPart(7, true, false, 1, 2, head, head - lap));
     // Negative control: unchecked, both pass.
     try testing.expect(back.loadPart(6, false, false, 0, 2, head, head - lap) != null);
+}
+
+test "non-Linux tables use zeroed heap memory and cannot adopt a memfd" {
+  if (builtin.os.tag == .linux) return error.SkipZigTest;
+  var t = try Table.initBuckets(buckets_per_block, 3 * block, 1000 * block);
+  defer t.deinit();
+  try testing.expectEqual(null, t.fd);
+  for (t.page) |byte| try testing.expectEqual(0, byte);
+  for (t.buckets) |bucket| for (bucket.slots) |slot| try testing.expect(!slot.used());
+  try testing.expectEqual(null, Table.adopt(-1, buckets_per_block, 3 * block, 1000 * block));
 }

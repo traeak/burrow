@@ -2,6 +2,7 @@
 //! twice, as "a" and "b".
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cast = @import("cast").cast;
 const burrow = @import("burrow");
 const paths = @import("test_plugins");
@@ -238,6 +239,39 @@ test "plugins that cannot load are refused, with why" {
     try testing.expect(std.mem.indexOf(u8, diag.message, "ConfigRefused") != null);
 }
 
+test "plugin macOS copies are private, unique, and removed on unload" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    var dir: Dir = try .init(a, "a");
+    defer dir.deinit(a);
+    var diag: plugin.Diagnostic = .{};
+    const first = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+    var first_loaded = true;
+    defer if (first_loaded) first.unload();
+    const copy = try a.dupe(u8, first.memfd_name);
+    defer a.free(copy);
+    const cwd = std.Io.Dir.cwd();
+    const file_stat = try cwd.statFile(testing.io, copy, .{});
+    const dir_stat = try cwd.statFile(testing.io, std.fs.path.dirname(copy).?, .{});
+    try testing.expectEqual(0, file_stat.permissions.toMode() & 0o077);
+    try testing.expectEqual(0, dir_stat.permissions.toMode() & 0o077);
+    const second = try plugin.Library.load(a, testing.io, dir.path, "stamp.so", &diag);
+    defer second.unload();
+    try testing.expect(!std.mem.eql(u8, first.memfd_name, second.memfd_name));
+    try testing.expect(first.handle != second.handle);
+    try testing.expect(plugin.mapped(copy));
+    try traceThrough(first);
+    const fd = first.fd;
+    first.unload();
+    first_loaded = false;
+    try testing.expectEqual(-1, std.c.fcntl(fd, std.c.F.GETFD));
+    // dyld may retain a TLS-bearing image; its backing copy must still go.
+    try testing.expectError(error.FileNotFound, cwd.statFile(testing.io, copy, .{}));
+    try testing.expectError(error.FileNotFound, cwd.statFile(testing.io, std.fs.path.dirname(copy).?, .{}));
+    try testing.expect(plugin.mapped(second.memfd_name));
+    try traceThrough(second);
+}
+
 /// A config generation, with `remap` (ZON) as its rules.
 fn loadLive(a: std.mem.Allocator, counters: *burrow.stats.Counters, plugin_dir: []const u8, remap: []const u8) !*Live {
     var diag: Live.Diagnostic = .{};
@@ -331,7 +365,13 @@ test "a reload runs the rebuilt plugin; the old copy unloads when its last reque
     try testing.expectEqualStrings("a/own", (try stamps(arena, in_flight, 0))[1]);
     try testing.expect(plugin.mapped(old_name));
     in_flight.release();
-    try testing.expect(!plugin.mapped(old_name));
+    // dyld can retain TLS-bearing images after dlclose; Linux unmaps.
+    if (builtin.os.tag == .linux) {
+        try testing.expect(!plugin.mapped(old_name));
+    } else if (builtin.os.tag == .macos) {
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, old_name, .{}));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, std.fs.path.dirname(old_name).?, .{}));
+    }
     try testing.expect(plugin.mapped(new.plugins.libs.items[0].memfd_name));
     try testing.expectEqualStrings("b/global", (try stamps(arena, new, 1))[0]);
 }
@@ -371,7 +411,7 @@ fn debugKnows(address: usize) bool {
 }
 
 test "a stack trace through a plugin loaded over part of an unloaded one's range" {
-    if (std.debug.SelfInfo == void) return error.SkipZigTest;
+    if (builtin.os.tag != .linux or std.debug.SelfInfo == void) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Options.debug_io;
     const page = std.heap.page_size_min;
@@ -436,8 +476,19 @@ fn traceThrough(lib: *plugin.Library) !void {
     try testing.expect(hook_arena.queryCapacity() != 0);
 }
 
-/// Whether any plugin copy is still loaded.
+/// Whether any plugin copy is still loaded (macOS: still backed on disk,
+/// since dyld can retain TLS-bearing images even after dlclose).
 fn mappedAny() bool {
+    if (builtin.os.tag == .macos) {
+        var i: u32 = 0;
+        while (i < std.c._dyld_image_count()) : (i += 1) {
+            const name = std.mem.span(std.c._dyld_get_image_name(i));
+            if (!std.mem.startsWith(u8, name, "/private/tmp/burrow-plugin-")) continue;
+            std.Io.Dir.cwd().access(testing.io, name, .{}) catch continue;
+            return true;
+        }
+        return false;
+    }
     var buf: [256 * 1024]u8 = undefined;
     const bytes = std.Io.Dir.cwd().readFile(testing.io, "/proc/self/maps", &buf) catch return true;
     return std.mem.indexOf(u8, bytes, "/memfd:burrow-plugin-") != null;

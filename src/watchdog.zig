@@ -164,12 +164,32 @@ pub const Deadline = struct {
 /// The bytes the peer has acknowledged (TCP_INFO's tcpi_bytes_acked,
 /// Linux 4.1 on); null if the kernel won't say.
 fn bytesAcked(stream: net.Stream) ?u64 {
+    switch (@import("builtin").os.tag) {
+        .linux => {},
+        .macos => return bytesSentDarwin(stream),
+        else => return null,
+    }
     const linux = std.os.linux;
     var info: [128]u8 align(8) = undefined;
     var len: linux.socklen_t = info.len;
     const rc = linux.getsockopt(stream.socket.handle, linux.IPPROTO.TCP, linux.TCP.INFO, &info, &len);
     if (linux.errno(rc) != .SUCCESS or len < 128) return null;
     return std.mem.readInt(u64, info[120..128], .little);
+}
+
+/// Darwin has no tcpi_bytes_acked. TCP_CONNECTION_INFO's new bytes sent
+/// (tcpi_txbytes less tcpi_txretransmitbytes, <netinet/tcp.h>) grow only
+/// as the peer's window opens, so as it acknowledges and reads: the same
+/// sign of progress.
+fn bytesSentDarwin(stream: net.Stream) ?u64 {
+    const TCP_CONNECTION_INFO = 0x106;
+    var info: [120]u8 align(8) = undefined;
+    var len: std.c.socklen_t = info.len;
+    if (std.c.getsockopt(stream.socket.handle, std.c.IPPROTO.TCP, TCP_CONNECTION_INFO, &info, &len) != 0 or len < 80) return null;
+    // tcpi_txpackets at 56, tcpi_txbytes at 64, tcpi_txretransmitbytes at 72.
+    const sent = std.mem.readInt(u64, info[64..72], .native);
+    const resent = std.mem.readInt(u64, info[72..80], .native);
+    return sent -| resent;
 }
 
 /// A deadline that never passes.

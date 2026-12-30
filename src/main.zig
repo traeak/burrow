@@ -165,7 +165,9 @@ pub fn main(init: std.process.Init) !void {
         .threaded
     else
         fatal("BURROW_IO={s}: uring or threaded", .{io_env});
-    const use_uring = want != .threaded and if (uring.init(gpa, .{ .log2_ring_entries = 8 })) true else |err| switch (want) {
+    if (builtin.os.tag != .linux and want == .uring)
+        fatal("BURROW_IO=uring is only supported on Linux; use threaded on macOS", .{});
+    const use_uring = builtin.os.tag == .linux and want != .threaded and if (uring.init(gpa, .{ .log2_ring_entries = 8 })) true else |err| switch (want) {
         .uring => fatal("io_uring: {s}", .{@errorName(err)}),
         else => no: {
             std.debug.print("burrow: io_uring unavailable ({s}): a thread per connection instead\n", .{@errorName(err)});
@@ -657,7 +659,7 @@ pub fn main(init: std.process.Init) !void {
         server.acceptAgain(io, gen) catch |err| fatal("cannot accept again: {s}", .{@errorName(err)});
         if (management) |*m| m.start(io) catch |err| std.debug.print("burrow: cannot start the management port again: {s}\n", .{@errorName(err)});
         var mb: [64]u8 = undefined;
-        const pid = std.os.linux.getpid();
+        const pid = std.c.getpid();
         burrow.sd_notify.notify(init.environ_map, std.fmt.bufPrint(&mb, "MAINPID={d}\nSTATUS=took over again from {d}", .{ pid, successor.pid }) catch unreachable);
         // The stores, one writer at a time: the successor is gone, and the
         // sets it was passed are frozen before they are opened anew.
@@ -943,7 +945,7 @@ var test_ignore_mark = false;
 fn testPause(io: Io, env: *const std.process.Environ.Map, at: []const u8) void {
     const want = env.get("BURROW_TEST_SUCCESSOR_PAUSE") orelse return;
     if (!std.mem.eql(u8, want, at)) return;
-    std.debug.print("burrow: test: successor {d} waits before '{s}'\n", .{ std.os.linux.getpid(), at });
+    std.debug.print("burrow: test: successor {d} waits before '{s}'\n", .{ std.c.getpid(), at });
     io.sleep(.fromMilliseconds(20_000), .awake) catch {};
 }
 
@@ -1101,7 +1103,6 @@ fn freezeStores(io: Io, slots: []const *burrow.disk_slot.DiskSlot, succ: *burrow
 /// changing the table it was passed. `old`, frozen, writes nothing; what is
 /// still read of it is checked against the new set's write limits.
 fn reopenTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, openers: *Io.Group, t: *const Tier, old: *burrow.disk_set.DiskSet) !void {
-    const linux = std.os.linux;
     _ = old.freeze();
     const entries = try arena.alloc(burrow.handover.PassedStores.Entry, old.tiers.len);
     for (old.tiers, old.paths, entries) |dt, path, *e| {
@@ -1113,9 +1114,9 @@ fn reopenTier(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, openers:
             dt.store.setPeerLimit(l);
             break :new l;
         };
-        const rc = linux.fcntl(dt.store.file.handle, linux.F.DUPFD_CLOEXEC, 3);
-        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
-        e.* = .{ .path = try arena.dupe(u8, path), .fd = @intCast(rc), .limit = limit };
+        const fd = std.c.fcntl(dt.store.file.handle, std.posix.F.DUPFD_CLOEXEC, cast(c_int, 3));
+        if (fd < 0) return error.SystemResources;
+        e.* = .{ .path = try arena.dupe(u8, path), .fd = fd, .limit = limit };
     }
     const ps = try arena.create(burrow.handover.PassedStores);
     ps.* = .{ .entries = entries };
@@ -1131,7 +1132,11 @@ fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, 
         std.debug.print("burrow: hand-over: this binary's path is unknown\n", .{});
         return false;
     }
-    var fds: [3]std.os.linux.fd_t = undefined;
+    if (builtin.os.tag != .linux) {
+        std.debug.print("burrow: hand-over is only supported on Linux\n", .{});
+        return false;
+    }
+    var fds: [3]std.posix.fd_t = undefined;
     var n: usize = 0;
     fds[n] = listener.socket.handle;
     n += 1;
@@ -1153,7 +1158,7 @@ fn handOver(succ: *burrow.handover.Successor, io: Io, arena: std.mem.Allocator, 
     };
     // Closed once passed; the page stays mapped.
     defer if (limits) |l| {
-        _ = std.os.linux.close(l.fd);
+        _ = std.c.close(l.fd);
     };
     // With each, its table's memfd (docs/index-size.md, step 6): the
     // freeze passes the table instead of writing a checkpoint.
