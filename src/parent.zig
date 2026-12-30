@@ -2311,6 +2311,15 @@ const H2Origin = struct {
         return true;
     }
 
+    /// Waits until `n` connections have ended, and no more.
+    fn expectEnded(o: *H2Origin, n: u32) !void {
+        for (0..1000) |_| {
+            if (n <= o.ended.load(.monotonic)) break;
+            try o.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expectEqual(n, o.ended.load(.monotonic));
+    }
+
     fn acceptLoop(o: *H2Origin, listener: *Io.net.Server) void {
         defer o.tasks.cancel(o.io);
         while (true) {
@@ -2609,7 +2618,7 @@ test "http2 to an http parent: idle connections close; GOAWAY'd ones close once 
     defer server.cancel(io);
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
     defer client.deinit();
-    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator, .idle_timeout_ms = 300, .h2_tick_ms = 20 };
+    var pool: Pool = .{ .client = &client, .gpa = std.testing.allocator, .idle_timeout_ms = 1000, .h2_tick_ms = 20 };
     defer pool.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2619,16 +2628,14 @@ test "http2 to an http parent: idle connections close; GOAWAY'd ones close once 
     // second, and the first is closed at once, its last stream ended.
     try h2Fetch(&pool, uri, 10);
     try std.testing.expectEqual(2, origin.accepted.load(.monotonic));
-    try io.sleep(.fromMilliseconds(100), .awake);
-    try std.testing.expectEqual(1, origin.ended.load(.monotonic));
-    // In use, it stays; idle past 300 ms, it closes.
-    for (0..4) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+    try origin.expectEnded(1);
+    // In use, it stays; idle past 1 s, it closes.
+    for (0..5) |_| {
+        try io.sleep(.fromMilliseconds(250), .awake);
         try h2Fetch(&pool, uri, 10);
     }
     try std.testing.expectEqual(1, origin.ended.load(.monotonic));
-    try io.sleep(.fromMilliseconds(500), .awake);
-    try std.testing.expectEqual(2, origin.ended.load(.monotonic));
+    try origin.expectEnded(2);
     try h2Fetch(&pool, uri, 10);
     try std.testing.expectEqual(3, origin.accepted.load(.monotonic));
 }

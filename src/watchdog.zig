@@ -434,7 +434,7 @@ fn testReadSlowly(conn: net.Stream, io: Io, total: usize, stop_after: usize) !us
         const there = r.interface.peekGreedy(1) catch return got;
         r.interface.toss(there.len);
         got += there.len;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try io.sleep(.fromMilliseconds(15), .awake);
     }
     return got;
 }
@@ -463,12 +463,17 @@ test "a write that keeps progressing outlives its deadline; a stalled one does n
     defer std.testing.allocator.free(body);
     @memset(body, 'x');
 
-    // Read slowly throughout: about 0.7 s against a 100 ms limit.
+    // Read slowly throughout: about 2 s against a limit of 1 s, which is
+    // several times what passes between two steps of progress (0.1 s is
+    // common on macOS, where the peer's window opens a batch at a time).
     {
         var reading = try io.concurrent(testReadSlowly, .{ client, io, body.len, body.len });
-        d.arm(.write, 100);
+        defer _ = reading.cancel(io) catch 0;
+        const t0 = nowMs(io);
+        d.arm(.write, 1000);
         var wr = conn.writer(io, &.{});
         try wr.interface.writeAll(body);
+        try std.testing.expect(1000 < nowMs(io) - t0);
         d.disarm();
         try std.testing.expectEqual(body.len, try reading.await(io));
         try std.testing.expectEqual(@as(?Phase, null), d.fired());
@@ -476,7 +481,8 @@ test "a write that keeps progressing outlives its deadline; a stalled one does n
     // Stop reading partway: the write's deadline passes.
     {
         var reading = try io.concurrent(testReadSlowly, .{ client, io, body.len, 1 << 20 });
-        d.arm(.write, 100);
+        defer _ = reading.cancel(io) catch 0;
+        d.arm(.write, 1000);
         var wr = conn.writer(io, &.{});
         try std.testing.expectError(error.WriteFailed, wr.interface.writeAll(body));
         _ = try reading.await(io);
