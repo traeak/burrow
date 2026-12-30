@@ -19,8 +19,9 @@ again), `request_cache_control`,
 `parent_down_ms`, `client_*_timeout_ms`,
 `shutdown_timeout_ms`, `max_object_bytes`, `request_body_memory_bytes`,
 `response_body_memory_bytes`, `share_window_bytes`, and
-`cert_file` and
-`key_file` (with the certificates themselves). The management port's
+`cert_file`,
+`key_file`, `client_ca_file`, `parent_ca_file`, `parent_cert_file` and
+`parent_key_file` (with the certificates themselves). The management port's
 `POST /reload` does the same. Any other key that
 changed (the port, cache sizes,
 admission, `disk`, `max_connections`, `cat_replay_tokens`, the parent connection pool,

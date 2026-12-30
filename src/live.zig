@@ -84,6 +84,10 @@ pub const Live = struct {
     /// The certificates for HTTPS: set when burrow.zon has `cert_file`
     /// and `key_file`. Read again on every reload.
     certs: ?*tls.Certs,
+    /// For connections to https parents (`parent_ca_file` and
+    /// `parent_cert_file`), read again on every reload; the pool has the
+    /// current one (`Handler.swap`).
+    parent_tls: tls.Client,
     /// Where request lines go; null for no access log. Opened again on
     /// every reload, which takes up a rotated file, and closed when the
     /// last request using this version ends.
@@ -268,6 +272,8 @@ pub const Live = struct {
         if (limits) |s| fingerprints.setUnion(s.wanted);
         const certs = try loadCerts(gpa, arena, io, &cfg, &rules, fingerprints, diag);
         errdefer if (certs) |c| c.deinit();
+        const parent_tls = try loadParentTls(gpa, arena, io, &cfg, diag);
+        errdefer parent_tls.deinit();
 
         var why: []const u8 = "";
         var log_sink = access_log.Sink.open(arena, cfg.access_log, &why) catch |err| switch (err) {
@@ -338,6 +344,7 @@ pub const Live = struct {
             .response_body_memory_bytes = cfg.responseBodyMemory(),
             .share_window_bytes = cfg.share_window_bytes,
             .certs = certs,
+            .parent_tls = parent_tls,
             .access_log = log_sink,
             .warnings = warnings.items,
             .shield = limits,
@@ -396,6 +403,7 @@ pub const Live = struct {
     pub fn release(l: *Live) void {
         if (l.refs.fetchSub(1, .acq_rel) != 1) return;
         if (l.certs) |c| c.deinit();
+        l.parent_tls.deinit();
         if (l.access_log) |*s| s.close();
         if (l.shield) |*s| s.deinit();
         for (l.rule_files) |f| f.destroy(l.gpa);
@@ -560,6 +568,39 @@ pub const Live = struct {
         };
     }
 
+    /// What connections to https parents trust, and show.
+    fn loadParentTls(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: *const config.Config, diag: *Diagnostic) (Error || error{OutOfMemory})!tls.Client {
+        if ((cfg.parent_cert_file.len == 0) != (cfg.parent_key_file.len == 0)) {
+            diag.set("config: parent_cert_file and parent_key_file go together", .{});
+            return error.InvalidConfig;
+        }
+        // Read before OpenSSL reads them: a file changed in between then
+        // differs at the next reload.
+        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+        inline for (.{ "parent_ca_file", "parent_cert_file", "parent_key_file" }) |key| {
+            const path = @field(cfg, key);
+            const bytes: []const u8 = if (path.len == 0) "" else Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.set("{s} '{s}': {s}", .{ key, path, @errorName(err) });
+                    return error.InvalidConfig;
+                },
+            };
+            hash.update(std.mem.asBytes(&bytes.len));
+            hash.update(bytes);
+        }
+        var tdiag: tls.Diagnostic = .{};
+        return tls.Client.init(gpa, .{
+            .ca_file = if (cfg.parent_ca_file.len == 0) null else cfg.parent_ca_file,
+            .shown = if (cfg.parent_cert_file.len == 0) null else .{ .cert_file = cfg.parent_cert_file, .key_file = cfg.parent_key_file },
+            .id = hash.finalResult(),
+        }, &tdiag) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            diag.set("TLS for parents: {s}", .{tdiag.message});
+            return error.InvalidCertificate;
+        };
+    }
+
     /// The index of `rule`, one of `l.rules.rules`.
     pub fn ruleIndex(l: *const Live, rule: *const remap.Rule) usize {
         return (@intFromPtr(rule) - @intFromPtr(l.rules.rules.ptr)) / @sizeOf(remap.Rule);
@@ -600,6 +641,9 @@ const reloadable = [_][]const u8{
     "cert_file",
     "key_file",
     "client_ca_file",
+    "parent_ca_file",
+    "parent_cert_file",
+    "parent_key_file",
     "access_log",
 };
 
@@ -791,6 +835,36 @@ test "a rule whose parent sees a query its cache key leaves out is warned of" {
         try std.testing.expectEqual(cast(usize, @intFromBool(c.warned)), l.warnings.len);
         if (c.warned) try std.testing.expect(std.mem.startsWith(u8, l.warnings[0], "rule api: "));
     }
+}
+
+test "parent_cert_file and parent_key_file: both, and a pair; another pair is another client" {
+    var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
+    defer counters.deinit();
+    const dir = "src/testdata/tls/";
+    const Case = struct { cfg: []const u8, why: ?[]const u8 = null };
+    var ids: [3]tls.Client.Id = undefined;
+    var n: usize = 0;
+    for ([_]Case{
+        .{ .cfg = "" },
+        .{ .cfg = ".parent_cert_file = \"" ++ dir ++ "client.pem\", .parent_key_file = \"" ++ dir ++ "client.key\"" },
+        .{ .cfg = ".parent_cert_file = \"" ++ dir ++ "named.pem\", .parent_key_file = \"" ++ dir ++ "named.key\"" },
+        .{ .cfg = ".parent_cert_file = \"" ++ dir ++ "client.pem\"", .why = "go together" },
+        .{ .cfg = ".parent_key_file = \"" ++ dir ++ "client.key\"", .why = "go together" },
+        .{ .cfg = ".parent_cert_file = \"" ++ dir ++ "client.pem\", .parent_key_file = \"" ++ dir ++ "named.key\"", .why = "named.key': " },
+        .{ .cfg = ".parent_cert_file = \"nowhere.pem\", .parent_key_file = \"" ++ dir ++ "named.key\"", .why = "parent_cert_file 'nowhere.pem': FileNotFound" },
+    }) |c| {
+        var buf: [256]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(&buf, ".{{ {s} }}", .{c.cfg});
+        var diag: Live.Diagnostic = .{};
+        if (Live.loadFrom(std.testing.allocator, std.testing.io, .{ .cfg_path = "burrow.zon", .cfg_bytes = cfg, .remap_bytes = ".{}" }, &.{""}, &counters, &diag)) |l| {
+            defer l.release();
+            try std.testing.expect(c.why == null);
+            ids[n] = l.parent_tls.id;
+            n += 1;
+        } else |_| try std.testing.expect(std.mem.indexOf(u8, diag.message, c.why.?) != null);
+    }
+    try std.testing.expectEqual(3, n);
+    try std.testing.expect(!std.mem.eql(u8, &ids[0], &ids[1]) and !std.mem.eql(u8, &ids[1], &ids[2]));
 }
 
 test "client_certs needs client_ca_file and HTTPS" {

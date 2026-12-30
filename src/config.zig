@@ -97,6 +97,10 @@ pub const Config = struct {
     /// PEM certificates of CAs that https parents' certificates may chain
     /// to, trusted as well as the system's.
     parent_ca_file: []const u8 = "",
+    /// The certificate burrow shows https parents that ask for one, and its
+    /// key (PEM; the chain).
+    parent_cert_file: []const u8 = "",
+    parent_key_file: []const u8 = "",
     interface_name: []const u8 = "",
     /// Send `Connection: close` with every response (to drain a cache).
     connection_close: bool = false,
@@ -440,6 +444,22 @@ test "tls_fingerprints, in ZON and in JSON; none unless given, and no others" {
     try std.testing.expectEqualSlices(@TypeOf(zon.tls_fingerprints[0]), zon.tls_fingerprints, json.tls_fingerprints);
     try std.testing.expectEqual(0, (try parseAs(Config, .zon, a, ".{}", &d)).tls_fingerprints.len);
     try std.testing.expectError(error.InvalidConfig, parseAs(Config, .zon, a, ".{ .tls_fingerprints = .{.ja4h} }", &d));
+}
+
+test "parent_cert_file and parent_key_file, in ZON and in JSON; none unless given" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{};
+    for ([_]Config{
+        try parseAs(Config, .zon, a, ".{ .parent_cert_file = \"a.pem\", .parent_key_file = \"a.key\" }", &d),
+        try parseAs(Config, .json, a, "{ \"parent_cert_file\": \"a.pem\", \"parent_key_file\": \"a.key\" }", &d),
+    }) |c| {
+        try std.testing.expectEqualStrings("a.pem", c.parent_cert_file);
+        try std.testing.expectEqualStrings("a.key", c.parent_key_file);
+    }
+    const none = try parseAs(Config, .zon, a, ".{}", &d);
+    try std.testing.expect(none.parent_cert_file.len == 0 and none.parent_key_file.len == 0);
 }
 
 test "client_ca_file, in ZON and in JSON; none unless given" {

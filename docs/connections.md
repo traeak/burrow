@@ -181,8 +181,8 @@ A parent whose `url` is `https://` is asked over TLS (1.2 or 1.3), on
 OpenSSL as for clients. Its certificate must be trusted by the system's
 CAs (OpenSSL's default locations; `SSL_CERT_FILE` or `SSL_CERT_DIR` in
 burrow's environment replace them) or by a CA in burrow.zon's
-`parent_ca_file` (PEM, trusted as well; a restart takes up a change), must name the parent's host, and is
-checked against the clock at every handshake. A parent named by an IP
+`parent_ca_file` (PEM, trusted as well), must name the parent's host, and
+is checked against the clock at every handshake. A parent named by an IP
 address must have it in its certificate; a name is also sent as SNI.
 TLS connections are kept open and reused, as plain ones are, up to
 `parent_request_max_idle_connections` idle and for
@@ -191,6 +191,34 @@ TLS connections are kept open and reused, as plain ones are, up to
 A handshake that fails, such as for an untrusted certificate, fails that
 attempt like an unreachable parent, and burrow's stderr says why
 (`burrow: TLS with parent host:443: self-signed certificate`).
+
+### burrow's own certificate
+
+A parent may ask burrow for a certificate, so that only your edges can
+reach it. burrow.zon names the one to show, and its key (PEM; the
+certificate, then intermediates; the key not encrypted):
+
+```zig
+.parent_cert_file = "/etc/burrow/edge.pem",
+.parent_key_file = "/etc/burrow/edge.key",
+```
+
+- **Every https parent that asks** is shown it, for requests and health
+  checks alike. One that doesn't ask never sees it.
+- **It must be for clients** (`clientAuth`, if it has an extended key usage):
+  most servers, burrow among them, refuse one that is for servers only.
+- **Where the parent is a burrow**, its rule lists the certificate's name
+  in [`client_certs`](#client-certificates), and answers 403 to any other.
+- **A parent that ends the connection** for want of a good certificate fails
+  that attempt, and stderr has its reason (`burrow: TLS with parent
+  host:443: tlsv13 alert certificate required`).
+- **A reload takes up a renewed one**, and a changed `parent_ca_file`.
+  Connections made with the old files finish what they carry and take
+  nothing more.
+
+A 421 from an https parent, on a connection that has carried requests
+before, is asked again on a new one (RFC 9110 §15.5.20): burrow gives one
+after its own `client_ca_file` changes.
 
 ## HTTP/2 to parents
 

@@ -157,6 +157,15 @@ ZON
 bad parent-ca "nowhere.pem" <<ZON
   $plain .parent_ca_file = "nowhere.pem",
 ZON
+bad parent-cert-alone "parent_cert_file and parent_key_file go together" <<ZON
+  $plain .parent_cert_file = "one.pem",
+ZON
+bad parent-key-of-another "key 'two.key'" <<ZON
+  $plain .parent_cert_file = "one.pem", .parent_key_file = "two.key",
+ZON
+bad client-ca "nowhere.pem" <<ZON
+  $plain .https_port = $https, .cert_file = "one.pem", .key_file = "one.key", .client_ca_file = "nowhere.pem",
+ZON
 bad shield "bad-shield.json" <<ZON
   $plain .abuse_shield = "bad-shield.json",
 ZON

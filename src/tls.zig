@@ -62,6 +62,7 @@ extern fn SSL_get_verify_result(ssl: *const SSL) c_long;
 extern fn X509_verify_cert_error_string(n: c_long) [*:0]const u8;
 extern fn SSL_CTX_new(method: ?*const SSL_METHOD) ?*SSL_CTX;
 extern fn SSL_CTX_free(ctx: *SSL_CTX) void;
+extern fn SSL_CTX_up_ref(ctx: *SSL_CTX) c_int;
 extern fn SSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
 extern fn SSL_CTX_callback_ctrl(ctx: *SSL_CTX, cmd: c_int, fp: ?*const fn () callconv(.c) void) c_long;
 extern fn SSL_CTX_set_options(ctx: *SSL_CTX, op: u64) u64;
@@ -97,7 +98,9 @@ extern fn ERR_peek_error() c_ulong;
 /// The reason in an OpenSSL error code (`ERR_GET_REASON`) for a
 /// `no_application_protocol` alert received: SSL_AD_REASON_OFFSET (1000)
 /// plus the alert's number, 120.
-const SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL = 1120;
+const SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL = SSL_AD_REASON_OFFSET + 120;
+const SSL_AD_REASON_OFFSET = 1000;
+extern fn ERR_reason_error_string(e: c_ulong) ?[*:0]const u8;
 extern fn ERR_error_string_n(e: c_ulong, buf: [*]u8, len: usize) void;
 extern fn BIO_get_new_index() c_int;
 extern fn BIO_meth_new(type: c_int, name: [*:0]const u8) ?*BIO_METHOD;
@@ -204,7 +207,38 @@ pub const Diagnostic = struct {
 };
 
 /// A certificate and its key, as files.
-pub const Pair = struct { cert_file: []const u8, key_file: []const u8 };
+pub const Pair = struct {
+    cert_file: []const u8,
+    key_file: []const u8,
+
+    /// Has `ctx` show this certificate.
+    fn use(p: Pair, gpa: std.mem.Allocator, ctx: *SSL_CTX, diag: *Diagnostic) error{ InvalidCertificate, OutOfMemory }!void {
+        const cert = try gpa.dupeSentinel(u8, p.cert_file, 0);
+        defer gpa.free(cert);
+        const key = try gpa.dupeSentinel(u8, p.key_file, 0);
+        defer gpa.free(key);
+        // An encrypted key is an error, not a prompt on the terminal.
+        SSL_CTX_set_default_passwd_cb(ctx, noPassword);
+        // The chain, so intermediates are sent too.
+        if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
+            diag.setSsl("certificate '{s}'", .{p.cert_file});
+            return error.InvalidCertificate;
+        }
+        if (SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
+            diag.setSsl("key '{s}'", .{p.key_file});
+            return error.InvalidCertificate;
+        }
+        if (SSL_CTX_check_private_key(ctx) != 1) {
+            diag.setSsl("key '{s}' does not match certificate '{s}'", .{ p.key_file, p.cert_file });
+            return error.InvalidCertificate;
+        }
+    }
+
+    fn noPassword(buf: [*]u8, size: c_int, rwflag: c_int, arg: ?*anyopaque) callconv(.c) c_int {
+        _ = .{ buf, size, rwflag, arg };
+        return 0;
+    }
+};
 
 /// The application protocols ALPN can choose (RFC 7301 §6 names them).
 pub const Protocol = enum {
@@ -359,14 +393,8 @@ pub const Certs = struct {
     }
 
     fn newCtx(gpa: std.mem.Allocator, c: *const Certs, p: Pair, diag: *Diagnostic) Error!*SSL_CTX {
-        const cert = try gpa.dupeSentinel(u8, p.cert_file, 0);
-        defer gpa.free(cert);
-        const key = try gpa.dupeSentinel(u8, p.key_file, 0);
-        defer gpa.free(key);
         const ctx = SSL_CTX_new(TLS_server_method()) orelse return error.OutOfMemory;
         errdefer SSL_CTX_free(ctx);
-        // An encrypted key is an error, not a prompt on the terminal.
-        SSL_CTX_set_default_passwd_cb(ctx, noPassword);
         if (SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, null) != 1) {
             diag.setSsl("setting the minimum TLS version", .{});
             return error.InvalidCertificate;
@@ -379,19 +407,7 @@ pub const Certs = struct {
         // another before ALPN is chosen.
         SSL_CTX_set_alpn_select_cb(ctx, alpnSelect, @constCast(c));
         SSL_CTX_set_client_hello_cb(ctx, Conn.onHello, null);
-        // The chain, so intermediates are sent too.
-        if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) {
-            diag.setSsl("certificate '{s}'", .{p.cert_file});
-            return error.InvalidCertificate;
-        }
-        if (SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
-            diag.setSsl("key '{s}'", .{p.key_file});
-            return error.InvalidCertificate;
-        }
-        if (SSL_CTX_check_private_key(ctx) != 1) {
-            diag.setSsl("key '{s}' does not match certificate '{s}'", .{ p.key_file, p.cert_file });
-            return error.InvalidCertificate;
-        }
+        try p.use(gpa, ctx, diag);
         if (c.options.client_ca.len != 0) try trustClients(ctx, c.options, diag);
         return ctx;
     }
@@ -434,11 +450,6 @@ pub const Certs = struct {
         return 1;
     }
 
-    fn noPassword(buf: [*]u8, size: c_int, rwflag: c_int, arg: ?*anyopaque) callconv(.c) c_int {
-        _ = .{ buf, size, rwflag, arg };
-        return 0;
-    }
-
     /// The ALPN callback: the first of those served the client offers.
     /// None of them is a fatal `no_application_protocol` alert (RFC 7301
     /// §3.2).
@@ -470,13 +481,27 @@ pub const Certs = struct {
     }
 };
 
-/// The TLS client side, for connections to parents.
+/// The TLS client side, for connections to parents. Counted: each
+/// `retain` has its `deinit`.
 pub const Client = struct {
     ctx: *SSL_CTX,
+    /// What tells it from another: `Options.id`.
+    id: Id = @splat(0),
+
+    pub const Id = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+    pub const Options = struct {
+        /// CAs (PEM) trusted beside the system's.
+        ca_file: ?[]const u8 = null,
+        /// Shown to a parent that asks for a certificate; null: none is.
+        shown: ?Pair = null,
+        /// A digest of the files.
+        id: Id = @splat(0),
+    };
 
     /// Trusts the system's CAs (OpenSSL's default paths, which
     /// `SSL_CERT_FILE` and `SSL_CERT_DIR` override), and `ca_file`'s too.
-    pub fn init(ca_file: ?[]const u8, diag: *Diagnostic) error{ TlsInit, OutOfMemory }!Client {
+    pub fn init(gpa: std.mem.Allocator, options: Options, diag: *Diagnostic) error{ TlsInit, InvalidCertificate, OutOfMemory }!Client {
         ERR_clear_error();
         const ctx = SSL_CTX_new(TLS_client_method()) orelse return error.OutOfMemory;
         errdefer SSL_CTX_free(ctx);
@@ -490,22 +515,25 @@ pub const Client = struct {
             diag.setSsl("loading the system's trusted certificates", .{});
             return error.TlsInit;
         }
-        if (ca_file) |f| {
-            var buf: [4096]u8 = undefined;
-            if (f.len >= buf.len) return error.TlsInit;
-            @memcpy(buf[0..f.len], f);
-            buf[f.len] = 0;
-            const path: [*:0]const u8 = buf[0..f.len :0];
+        if (options.ca_file) |f| {
+            const path = try gpa.dupeSentinel(u8, f, 0);
+            defer gpa.free(path);
             if (SSL_CTX_load_verify_locations(ctx, path, null) != 1) {
                 diag.setSsl("CA file '{s}'", .{f});
                 return error.TlsInit;
             }
         }
+        if (options.shown) |p| try p.use(gpa, ctx, diag);
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null);
-        return .{ .ctx = ctx };
+        return .{ .ctx = ctx, .id = options.id };
     }
 
-    pub fn deinit(c: *Client) void {
+    pub fn retain(c: *const Client) Client {
+        _ = SSL_CTX_up_ref(c.ctx);
+        return c.*;
+    }
+
+    pub fn deinit(c: *const Client) void {
         SSL_CTX_free(c.ctx);
     }
 };
@@ -530,6 +558,9 @@ pub const Conn = struct {
     eof: bool = false,
     /// A read or write failed: no close_notify may follow (OpenSSL).
     failed: bool = false,
+    /// The error in OpenSSL's words of the fatal alert the other side ended
+    /// the connection with, after the handshake; 0 for none.
+    alert: c_ulong = 0,
     /// The socket's writer (`out`'s), for the kernel's TLS: set before
     /// the handshake to allow it.
     sock: ?*Io.net.Stream.Writer = null,
@@ -648,7 +679,8 @@ pub const Conn = struct {
     pub fn connect(c: *Conn, why: *[]const u8) error{ Handshake, NoApplicationProtocol }!void {
         ERR_clear_error();
         if (SSL_connect(c.ssl) != 1) {
-            const reason = ERR_peek_error() & 0x7f_ffff;
+            const code = ERR_peek_error();
+            const reason = code & 0x7f_ffff;
             ERR_clear_error();
             c.failed = true;
             if (reason == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL) {
@@ -656,9 +688,18 @@ pub const Conn = struct {
                 return error.NoApplicationProtocol;
             }
             const v = SSL_get_verify_result(c.ssl);
-            why.* = if (v != 0) std.mem.span(X509_verify_cert_error_string(v)) else "handshake failed";
+            const said: ?[*:0]const u8 = if (v != 0) X509_verify_cert_error_string(v) else if (code != 0) ERR_reason_error_string(code) else null;
+            why.* = if (said) |s| std.mem.span(s) else "handshake failed";
             return error.Handshake;
         }
+    }
+
+    /// Why the other side ended the connection after the handshake, if it
+    /// said. In TLS 1.3 a server looks at the client's certificate only
+    /// then (RFC 8446 §4.4.2.4, §6.2).
+    pub fn refusal(c: *const Conn) ?[]const u8 {
+        if (c.alert == 0) return null;
+        return std.mem.span(ERR_reason_error_string(c.alert) orelse "a fatal alert");
     }
 
     /// What ALPN chose, client side: null when the server chose nothing
@@ -804,7 +845,10 @@ pub const Conn = struct {
         const rc = SSL_read_ex(c.ssl, dest.ptr, dest.len, &got);
         if (rc == 1) return got;
         const e = SSL_get_error(c.ssl, rc);
+        const code = ERR_peek_error();
         ERR_clear_error();
+        // Only alerts have a reason past the offset.
+        if (SSL_AD_REASON_OFFSET < code & 0x7f_ffff) c.alert = code;
         // close_notify, or (SSL_OP_IGNORE_UNEXPECTED_EOF) the socket's end.
         if (e == SSL_ERROR_ZERO_RETURN) return error.EndOfStream;
         if (e == SSL_ERROR_WANT_READ and c.shared != null) {
@@ -1501,13 +1545,8 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     var raw_in = s.reader(io, &raw_rbuf);
     var raw_out = s.writer(io, &raw_wbuf);
     var diag: Diagnostic = .{};
-    var client = try Client.init(ca_file, &diag);
+    var client = try Client.init(std.testing.allocator, .{ .ca_file = ca_file, .shown = test_shown }, &diag);
     defer client.deinit();
-    if (test_shown) |p| {
-        var buf: [2][128]u8 = undefined;
-        try std.testing.expectEqual(1, SSL_CTX_use_certificate_chain_file(client.ctx, try std.fmt.bufPrintSentinel(&buf[0], "{s}", .{p.cert_file}, 0)));
-        try std.testing.expectEqual(1, SSL_CTX_use_PrivateKey_file(client.ctx, try std.fmt.bufPrintSentinel(&buf[1], "{s}", .{p.key_file}, 0), SSL_FILETYPE_PEM));
-    }
     var c: Conn = undefined;
     try c.initClient(&client, name, &.{}, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();

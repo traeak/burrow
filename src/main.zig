@@ -341,10 +341,6 @@ pub fn main(init: std.process.Init) !void {
     defer client.deinit();
     // TLS both ways: to clients (below) and to https parents.
     burrow.tls.init() catch fatal("cannot set up TLS", .{});
-    var tdiag: burrow.tls.Diagnostic = .{};
-    const ca_file: ?[]const u8 = if (cfg.parent_ca_file.len != 0) cfg.parent_ca_file else null;
-    var parent_tls = burrow.tls.Client.init(ca_file, &tdiag) catch fatal("TLS for parents: {s}", .{tdiag.message});
-    defer parent_tls.deinit();
 
     if (check_only) {
         defer live.release();
@@ -353,7 +349,8 @@ pub fn main(init: std.process.Init) !void {
         }));
     }
     burrow.storm.burst.store(cfg.log_burst, .monotonic);
-    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .tls_client = &parent_tls, .max_response_head = cfg.parent_response_header_bytes };
+    var pool: burrow.parent.Pool = .{ .client = &client, .gpa = gpa, .idle_timeout_ms = cfg.parent_request_idle_connection_timeout_ms, .max_response_head = cfg.parent_response_header_bytes };
+    pool.setTls(&live.parent_tls);
     pool.h2_options.max_header_list_size = cfg.parent_response_header_bytes;
     pool.h2_control_frames.store(cfg.http2_control_frames_per_second, .monotonic);
     defer pool.deinit();

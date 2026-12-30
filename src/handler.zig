@@ -461,6 +461,7 @@ pub const Handler = struct {
         if (new.shield) |*s| if (h.live.shield) |*old| s.takeOver(old);
         storm.burst.store(new.cfg.log_burst, .monotonic);
         h.pool.h2_control_frames.store(new.cfg.http2_control_frames_per_second, .monotonic);
+        h.pool.setTls(&new.parent_tls);
         h.live_mutex.lockUncancelable(h.io);
         const old = h.live;
         h.live = new;
