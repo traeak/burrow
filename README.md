@@ -35,6 +35,17 @@ zig build -Doptimize=ReleaseFast   # zig-out/bin/burrow
 zig build test                     # the unit tests
 ```
 
+On Rocky Linux 8 (EL8), install `openssl3`, `openssl3-libs`,
+`openssl3-devel`, `pcre2-devel` and `pkgconf-pkg-config`. OpenSSL 1.1
+remains the system default; native builds detect `openssl3.pc` and link
+OpenSSL 3 from `/usr/lib64/openssl3` instead.
+
+For Linux/glibc targets before 2.34, the build uses LLVM and LLD to avoid
+Zig 0.17.1's unresolved `__libc_csu_init`/`__libc_csu_fini` errors with
+EL8's startup archive. `-Duse-lld=true` forces this workaround;
+`-Duse-lld=false` selects Zig's native linker. This applies to the main
+binary, tests, plugins and benchmarks.
+
 On macOS, install the libraries with Homebrew (`brew install openssl@3
 pcre2`, and `zstd brotli` for compression). The build links Homebrew's
 `openssl@3`, not a newer OpenSSL; `-Dopenssl-prefix=PATH` names another
