@@ -175,13 +175,16 @@ request.
 - **They apply to the request they came with**, without matching again: a
   URL may have another host and path at the next tier (`to`), and the edge
   has matched the one the rule was written for.
-- **They are remembered**, at most 1024 for all remap rules together, until
-  they expire, and apply to other requests too, under remap rules with the
-  same `keys`: so also to those of an edge that does not have the rule yet.
+- **They are remembered** until they expire, and apply to other requests
+  too, under remap rules with the same `keys`: so also to those of an edge
+  that does not have the rule yet.
   There the pattern is matched with this tier's URL. Where tiers do not
   share theirs, only a pattern for the part they share will do. A reload
   keeps them, unless the keys changed. A restart forgets them, and the next
   request brings them again.
+- **At most 1024 are remembered**, for all remap rules together. Past that,
+  the list of `keys` with the most rules loses its oldest: customers with a
+  list each push out their own, not those of one with fewer.
 
 What a signature does not say is for which URL a rule came. Whoever can
 reach a tier with `accept` directly, and has a genuine rule, can have each

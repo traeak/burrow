@@ -379,9 +379,32 @@ pub const Table = struct {
         return s;
     }
 
+    /// Which of `rules` makes room for one more of `scope`: the oldest of
+    /// the scope that has the most, the one more counted, and `scope` itself
+    /// where another has as many. So whoever signs many pushes out their own,
+    /// and not another's while they have more.
+    fn leastMissed(gpa: std.mem.Allocator, rules: []const *Rule, scope: *const [32]u8) error{OutOfMemory}!usize {
+        const Held = struct { n: usize = 0, oldest: usize = 0 };
+        var scopes: std.AutoArrayHashMapUnmanaged([32]u8, Held) = .empty;
+        defer scopes.deinit(gpa);
+        for (rules, 0..) |r, i| {
+            const got = try scopes.getOrPut(gpa, r.scope);
+            const h = got.value_ptr;
+            if (!got.found_existing) h.* = .{ .oldest = i };
+            h.n += 1;
+            if (r.time < rules[h.oldest].time) h.oldest = i;
+        }
+        var most: Held = .{};
+        if (scopes.get(scope.*)) |own| most = .{ .n = own.n + 1, .oldest = own.oldest };
+        for (scopes.values()) |h| if (most.n < h.n) {
+            most = h;
+        };
+        return most.oldest;
+    }
+
     /// Remembers a rule, also an older one of the same expression: edges
     /// send both, and one not remembered would have its signature checked
-    /// each time. With no room, the oldest goes.
+    /// each time. With no room, one goes (`leastMissed`).
     fn learn(t: *Table, gpa: std.mem.Allocator, io: std.Io, scope: *const [32]u8, wire: []const u8, pattern: []const u8, time: i64, expires: i64, now: i64) error{OutOfMemory}!void {
         const rule = try gpa.create(Rule);
         {
@@ -410,13 +433,7 @@ pub const Table = struct {
             if (std.mem.eql(u8, &r.scope, scope) and std.mem.eql(u8, r.wire, wire)) return;
             keep.appendAssumeCapacity(r);
         }
-        if (max_rules <= keep.items.len) {
-            var oldest: usize = 0;
-            for (keep.items, 0..) |r, i| if (r.time < keep.items[oldest].time) {
-                oldest = i;
-            };
-            _ = keep.swapRemove(oldest);
-        }
+        if (max_rules <= keep.items.len) _ = keep.swapRemove(try leastMissed(gpa, keep.items, scope));
         keep.appendAssumeCapacity(rule);
         const set = try gpa.create(Set);
         errdefer gpa.destroy(set);
@@ -723,6 +740,47 @@ test "a rule no key signed is refused, and those after it" {
     try testing.expectEqual(cast(usize, 0), (try mid.take(a, &t, gpa, io, &many, 1000)).len);
     try testing.expectEqual(cast(usize, 1), (try mid.take(a, &t, gpa, io, many[1..], 1000)).len);
     try testing.expectEqual(before, t.checked.load(.monotonic));
+}
+
+test "a full table forgets a rule of whoever has the most" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var t: Table = .{};
+    defer t.deinit(gpa);
+    const Of = struct {
+        fn learn(table: *Table, al: std.mem.Allocator, who: u8, time: i64) !void {
+            const wire = try std.fmt.allocPrint(al, "/x 9000 {d} AAAA", .{time});
+            try table.learn(testing.allocator, testing.io, &@splat(who), wire, "/x", time, 9000, 1000);
+        }
+        fn knows(table: *Table, al: std.mem.Allocator, who: u8, time: i64) !bool {
+            return table.set.?.knows(&@splat(who), try std.fmt.allocPrint(al, "/x 9000 {d} AAAA", .{time}));
+        }
+        fn count(table: *Table, who: u8) usize {
+            var n: usize = 0;
+            for (table.set.?.rules) |r| n += @intFromBool(r.scope[0] == who);
+            return n;
+        }
+    };
+    // Three of one's, older than all of another's, who signs without end.
+    for (1..4) |i| try Of.learn(&t, a, 1, cast(i64, i));
+    for (0..max_rules + 100) |i| try Of.learn(&t, a, 2, cast(i64, 100 + i));
+    try testing.expectEqual(cast(u64, max_rules), t.stats(io).learned);
+    for (1..4) |i| try testing.expect(try Of.knows(&t, a, 1, cast(i64, i)));
+    // Of the other's, the oldest went.
+    try testing.expect(!try Of.knows(&t, a, 2, 100 + 102));
+    try testing.expect(try Of.knows(&t, a, 2, 100 + 103));
+    try testing.expectEqual(max_rules - 3, Of.count(&t, 2));
+    // One with fewer gets room, older though its rules are, up to as many;
+    // one new to a full table too.
+    for (4..max_rules) |i| try Of.learn(&t, a, 1, cast(i64, i) - 5000);
+    try testing.expectEqual(max_rules / 2, Of.count(&t, 1));
+    try testing.expectEqual(max_rules / 2, Of.count(&t, 2));
+    try Of.learn(&t, a, 3, 1);
+    try testing.expect(try Of.knows(&t, a, 3, 1));
+    try testing.expectEqual(cast(u64, max_rules), t.stats(io).learned);
 }
 
 test "a full table forgets the oldest, and a request carries a few" {
