@@ -22,6 +22,7 @@ const std = @import("std");
 const cast = @import("cast").cast;
 const io_uring = @import("io_uring.zig");
 pub const fingerprint = @import("plugins/jax_fingerprint/jax_fingerprint.zig");
+const CertField = @import("rules").plan.CertField;
 const Io = std.Io;
 
 // The few OpenSSL calls burrow makes, declared by hand: several are
@@ -36,6 +37,13 @@ const X509_VERIFY_PARAM = opaque {};
 const X509_STORE = opaque {};
 const X509_STORE_CTX = opaque {};
 const ASN1_TIME = opaque {};
+const ASN1_STRING = opaque {};
+const ASN1_INTEGER = opaque {};
+const X509_NAME = opaque {};
+const X509_NAME_ENTRY = opaque {};
+const GENERAL_NAME = opaque {};
+/// `STACK_OF(GENERAL_NAME)`: its functions are macros over this one's.
+const OPENSSL_STACK = opaque {};
 
 extern fn TLS_server_method() ?*const SSL_METHOD;
 extern fn TLS_client_method() ?*const SSL_METHOD;
@@ -50,6 +58,31 @@ extern fn X509_STORE_set_flags(store: *X509_STORE, flags: c_ulong) c_int;
 extern fn SSL_get1_peer_certificate(ssl: *const SSL) ?*X509;
 extern fn X509_free(x: *X509) void;
 extern fn X509_get0_notAfter(x: *const X509) ?*const ASN1_TIME;
+extern fn X509_get0_notBefore(x: *const X509) ?*const ASN1_TIME;
+extern fn X509_get_subject_name(x: *const X509) ?*const X509_NAME;
+extern fn X509_get_issuer_name(x: *const X509) ?*const X509_NAME;
+extern fn X509_get0_serialNumber(x: *const X509) ?*const ASN1_INTEGER;
+extern fn X509_get0_signature(sig: *?*const ASN1_STRING, alg: ?*?*const anyopaque, x: *const X509) void;
+extern fn X509_get_version(x: *const X509) c_long;
+extern fn X509_get_ext_d2i(x: *const X509, nid: c_int, crit: ?*c_int, idx: ?*c_int) ?*anyopaque;
+extern fn X509_NAME_print_ex(out: *BIO, name: *const X509_NAME, indent: c_int, flags: c_ulong) c_int;
+extern fn X509_NAME_get_index_by_NID(name: *const X509_NAME, nid: c_int, lastpos: c_int) c_int;
+extern fn X509_NAME_get_entry(name: *const X509_NAME, loc: c_int) ?*const X509_NAME_ENTRY;
+extern fn X509_NAME_ENTRY_get_data(e: *const X509_NAME_ENTRY) ?*const ASN1_STRING;
+extern fn GENERAL_NAMES_free(names: *OPENSSL_STACK) void;
+extern fn GENERAL_NAME_get0_value(name: *const GENERAL_NAME, kind: *c_int) ?*const anyopaque;
+extern fn OPENSSL_sk_num(s: *const OPENSSL_STACK) c_int;
+extern fn OPENSSL_sk_value(s: *const OPENSSL_STACK, i: c_int) ?*const anyopaque;
+extern fn ASN1_STRING_get0_data(s: *const ASN1_STRING) [*]const u8;
+extern fn ASN1_STRING_length(s: *const ASN1_STRING) c_int;
+extern fn ASN1_STRING_print_ex(out: *BIO, s: *const ASN1_STRING, flags: c_ulong) c_int;
+extern fn ASN1_TIME_print(out: *BIO, t: *const ASN1_TIME) c_int;
+extern fn i2a_ASN1_INTEGER(out: *BIO, a: *const ASN1_INTEGER) c_int;
+extern fn PEM_write_bio_X509(out: *BIO, x: *const X509) c_int;
+extern fn BIO_s_mem() *const BIO_METHOD;
+extern fn BIO_write(b: *BIO, data: [*]const u8, len: c_int) c_int;
+extern fn BIO_ctrl(b: *BIO, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+extern fn inet_ntop(af: c_int, src: [*]const u8, dst: [*]u8, size: c_uint) ?[*:0]const u8;
 extern fn X509_cmp_current_time(t: *const ASN1_TIME) c_int;
 extern fn BIO_new_mem_buf(buf: *const anyopaque, len: c_int) ?*BIO;
 extern fn PEM_read_bio_X509(b: *BIO, x: ?*?*X509, cb: ?*const anyopaque, u: ?*anyopaque) ?*X509;
@@ -123,6 +156,14 @@ const SSL3_RT_HANDSHAKE = 22;
 const X509_V_OK = 0;
 const X509_V_FLAG_PARTIAL_CHAIN = 0x80000;
 const X509_CHECK_FLAG_NO_WILDCARDS = 0x2;
+/// ASN1_STRFLGS_RFC2253 | ASN1_STRFLGS_ESC_QUOTE | XN_FLAG_SEP_CPLUS_SPC |
+/// XN_FLAG_SPC_EQ: "C = US, CN = a", with control characters and those
+/// over 0x7e escaped.
+const XN_FLAG_ONELINE = 0x82031f;
+const ASN1_STRFLGS_UTF8_CONVERT = 0x10;
+const NID_commonName = 13;
+const NID_subject_alt_name = 85;
+const BIO_CTRL_INFO = 3;
 /// `ERR_GET_REASON` of what `PEM_read_bio_X509` ends with at the end of
 /// the text.
 const PEM_R_NO_START_LINE = 108;
@@ -287,6 +328,12 @@ pub const Identity = struct {
     ca: ?CaDigest = null,
     /// Its certificate, if it has one that verified.
     cert: ?*X509 = null,
+    /// `cert`'s `logName`, made once, with the handshake.
+    log_name: [max_log_name]u8 = undefined,
+    log_name_len: usize = 0,
+
+    /// One more than the log shows of a value: it marks the cut.
+    const max_log_name = 513;
 
     /// The SHA-256 of a `client_ca_file`.
     pub const CaDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
@@ -303,13 +350,11 @@ pub const Identity = struct {
     /// (`remap.Rule.client_certs`), as `certs` now are. A certificate that
     /// has run out since the handshake is none.
     pub fn is(id: *const Identity, names: []const []const u8, certs: ?*const Certs) Answer {
-        const c = certs orelse return .no;
-        const ca = c.client_ca orelse return .no;
-        const asked = id.ca orelse return .other_ca;
-        if (!std.mem.eql(u8, &asked, &ca)) return .other_ca;
-        const x = id.cert orelse return .no;
-        // 1: later than now; -1: not; 0: not a time.
-        if (X509_cmp_current_time(X509_get0_notAfter(x) orelse return .no) != 1) return .no;
+        const x = switch (id.standing(certs)) {
+            .cert => |x| x,
+            .none => return .no,
+            .other_ca => return .other_ca,
+        };
         for (names) |n| {
             if (std.mem.eql(u8, n, any_name)) return .yes;
             // A wildcard in it says which servers it may be, not which client.
@@ -320,6 +365,164 @@ pub const Identity = struct {
 
     /// In `names`: every certificate of the CA's.
     pub const any_name = "*";
+
+    /// The one judgement of whether the client has a certificate, for
+    /// `client_certs`, rules files and the log alike.
+    fn standing(id: *const Identity, certs: ?*const Certs) union(enum) { cert: *X509, none, other_ca } {
+        const c = certs orelse return .none;
+        const ca = c.client_ca orelse return .none;
+        const asked = id.ca orelse return .other_ca;
+        if (!std.mem.eql(u8, &asked, &ca)) return .other_ca;
+        const x = id.cert orelse return .none;
+        // 1: later than now; -1: not; 0: not a time.
+        if (X509_cmp_current_time(X509_get0_notAfter(x) orelse return .none) != 1) return .none;
+        return .{ .cert = x };
+    }
+
+    fn current(id: *const Identity, certs: ?*const Certs) ?*X509 {
+        return switch (id.standing(certs)) {
+            .cert => |x| x,
+            else => null,
+        };
+    }
+
+    /// For the access log: the names `is` goes by. Null without a
+    /// certificate that counts now.
+    pub fn logged(id: *const Identity, certs: ?*const Certs) ?[]const u8 {
+        _ = id.current(certs) orelse return null;
+        return id.log_name[0..id.log_name_len];
+    }
+
+    /// A field of the client's certificate, for rules files, in `arena`.
+    /// Null if it has none, or without a certificate that counts now.
+    pub fn field(id: *const Identity, certs: ?*const Certs, arena: std.mem.Allocator, which: CertField) error{OutOfMemory}!?[]const u8 {
+        const x = id.current(certs) orelse return null;
+        const bio = BIO_new(BIO_s_mem()) orelse return error.OutOfMemory;
+        defer _ = BIO_free(bio);
+        if (!writeField(x, which, bio)) {
+            ERR_clear_error();
+            return null;
+        }
+        const text = try arena.dupe(u8, written(bio));
+        // On one line, for a header.
+        if (which == .pem) std.mem.replaceScalar(u8, text, '\n', ' ');
+        return text;
+    }
+
+    /// Takes `x` as the client's.
+    fn take(id: *Identity, x: *X509) void {
+        id.cert = x;
+        const bio = BIO_new(BIO_s_mem()) orelse return;
+        defer _ = BIO_free(bio);
+        logName(x, bio);
+        ERR_clear_error();
+        const text = written(bio);
+        id.log_name_len = @min(text.len, id.log_name.len);
+        @memcpy(id.log_name[0..id.log_name_len], text[0..id.log_name_len]);
+    }
+
+    /// Its DNS names; without one, its common name, and without that, its
+    /// whole subject.
+    fn logName(x: *X509, bio: *BIO) void {
+        const dns = writeNames(x, .dns, bio);
+        if (dns == .written) return;
+        const subject = X509_get_subject_name(x) orelse return;
+        const at = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+        // Beside DNS names, even left out ones, its common name is not one
+        // `is` goes by.
+        if (dns == .none and 0 <= at) if (X509_NAME_get_entry(subject, at)) |e| if (X509_NAME_ENTRY_get_data(e)) |cn| {
+            if (0 < ASN1_STRING_print_ex(bio, cn, ASN1_STRFLGS_UTF8_CONVERT)) return;
+        };
+        _ = X509_NAME_print_ex(bio, subject, 0, XN_FLAG_ONELINE);
+    }
+
+    /// What a memory BIO holds; the BIO's.
+    fn written(bio: *BIO) []const u8 {
+        var p: ?[*]const u8 = null;
+        const n = BIO_ctrl(bio, BIO_CTRL_INFO, 0, @ptrCast(&p));
+        const text = p orelse return "";
+        return if (n <= 0) "" else text[0..cast(usize, n)];
+    }
+
+    fn put(bio: *BIO, text: []const u8) void {
+        _ = BIO_write(bio, text.ptr, cast(c_int, text.len));
+    }
+
+    /// As Traffic Server's header_rewrite has them (`CertField`). False
+    /// if the certificate has no such field.
+    fn writeField(x: *X509, which: CertField, bio: *BIO) bool {
+        switch (which) {
+            .pem => return PEM_write_bio_X509(bio, x) == 1,
+            .signature => {
+                var sig: ?*const ASN1_STRING = null;
+                X509_get0_signature(&sig, null, x);
+                for (bytesOf(sig orelse return false)) |b| put(bio, &.{ "0123456789ABCDEF"[b >> 4], "0123456789ABCDEF"[b & 15] });
+                return true;
+            },
+            .subject, .issuer => {
+                const name = (if (which == .subject) X509_get_subject_name(x) else X509_get_issuer_name(x)) orelse return false;
+                return 0 <= X509_NAME_print_ex(bio, name, 0, XN_FLAG_ONELINE);
+            },
+            .serial => return 0 <= i2a_ASN1_INTEGER(bio, X509_get0_serialNumber(x) orelse return false),
+            .not_before, .not_after => {
+                const t = (if (which == .not_before) X509_get0_notBefore(x) else X509_get0_notAfter(x)) orelse return false;
+                return ASN1_TIME_print(bio, t) == 1;
+            },
+            .version => {
+                var buf: [24]u8 = undefined;
+                put(bio, std.fmt.bufPrint(&buf, "{d}", .{X509_get_version(x)}) catch unreachable);
+                return true;
+            },
+            .san_dns => return writeNames(x, .dns, bio) == .written,
+            .san_ip => return writeNames(x, .ip, bio) == .written,
+            .san_email => return writeNames(x, .email, bio) == .written,
+            .san_uri => return writeNames(x, .uri, bio) == .written,
+        }
+    }
+
+    fn bytesOf(s: *const ASN1_STRING) []const u8 {
+        return ASN1_STRING_get0_data(s)[0..cast(usize, ASN1_STRING_length(s))];
+    }
+
+    /// OpenSSL's GEN_* numbers.
+    const NameKind = enum(c_int) { email = 1, dns = 2, uri = 6, ip = 7 };
+
+    /// Its subject alternative names of `kind`, joined by ';'. One that
+    /// has a ';', or anything but visible ASCII, is left out: it could
+    /// pass for two.
+    fn writeNames(x: *X509, kind: NameKind, bio: *BIO) enum { none, left_out, written } {
+        const names: *OPENSSL_STACK = @ptrCast(X509_get_ext_d2i(x, NID_subject_alt_name, null, null) orelse return .none);
+        defer GENERAL_NAMES_free(names);
+        var found = false;
+        var any = false;
+        var i: c_int = 0;
+        while (i < OPENSSL_sk_num(names)) : (i += 1) {
+            var has: c_int = -1;
+            const value = GENERAL_NAME_get0_value(@ptrCast(OPENSSL_sk_value(names, i) orelse continue), &has) orelse continue;
+            if (has != @backingInt(kind)) continue;
+            found = true;
+            const bytes = bytesOf(@ptrCast(value));
+            var buf: [64]u8 = undefined;
+            const text = if (kind == .ip) ip: {
+                // Four bytes or sixteen (RFC 5280 §4.2.1.6).
+                const af: c_int = switch (bytes.len) {
+                    4 => std.posix.AF.INET,
+                    16 => std.posix.AF.INET6,
+                    else => continue,
+                };
+                break :ip std.mem.span(inet_ntop(af, bytes.ptr, &buf, buf.len) orelse continue);
+            } else bytes;
+            if (text.len == 0) continue;
+            for (text) |c| {
+                if (c == ';' or !std.ascii.isGraphical(c)) break;
+            } else {
+                if (any) put(bio, ";");
+                put(bio, text);
+                any = true;
+            }
+        }
+        return if (any) .written else if (found) .left_out else .none;
+    }
 };
 
 /// The server's certificates: one default, and others chosen by the
@@ -764,7 +967,7 @@ pub const Conn = struct {
     fn identify(c: *Conn) void {
         if (c.identity.ca == null) return;
         const x = SSL_get1_peer_certificate(c.ssl) orelse return;
-        if (SSL_get_verify_result(c.ssl) == X509_V_OK) c.identity.cert = x else X509_free(x);
+        if (SSL_get_verify_result(c.ssl) == X509_V_OK) c.identity.take(x) else X509_free(x);
     }
 
     /// The application protocol ALPN chose: HTTP/1.1 when the client
@@ -1705,6 +1908,89 @@ test "a client is who its certificate names, whole; a changed CA file needs a ne
         try std.testing.expectEqual(Identity.Answer.other_ca, (Identity{}).is(&.{c.name}, certs));
         try std.testing.expectEqual(Identity.Answer.no, id.is(&.{c.name}, null));
     }
+}
+
+test "a certificate's fields and its name in the log" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{}, .{ .client_ca = test_client_ca, .ask_client = true }, &diag);
+    defer certs.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const names = @embedFile("testdata/tls/client-names.pem");
+    const mail = @embedFile("testdata/tls/client-mail.pem");
+    const Case = struct { pem: []const u8, field: CertField, want: ?[]const u8 };
+    // As `openssl x509 -nameopt oneline` has them.
+    for ([_]Case{
+        .{ .pem = names, .field = .subject, .want = "O = \"Test, Inc\", CN = M\\C3\\BCller" },
+        .{ .pem = names, .field = .issuer, .want = "O = \"Test, Inc\", CN = M\\C3\\BCller" },
+        .{ .pem = names, .field = .serial, .want = "5DDB772600A1734AD3E116137228509CE9610C36" },
+        .{ .pem = names, .field = .not_before, .want = "Dec 30 04:15:35 2026 GMT" },
+        .{ .pem = names, .field = .not_after, .want = "Dec  6 04:15:35 2126 GMT" },
+        .{ .pem = names, .field = .version, .want = "2" },
+        // Without "b;c.test", which would pass for two, and "d e.test".
+        .{ .pem = names, .field = .san_dns, .want = "a.test;f.test" },
+        .{ .pem = names, .field = .san_ip, .want = "10.1.2.3;2001:db8::1" },
+        .{ .pem = names, .field = .san_email, .want = "ops@a.test" },
+        .{ .pem = names, .field = .san_uri, .want = "spiffe://a.test/ops" },
+        .{ .pem = mail, .field = .san_dns, .want = null },
+        .{ .pem = mail, .field = .san_uri, .want = null },
+        .{ .pem = test_client_cn_pem, .field = .san_dns, .want = null },
+        .{ .pem = test_client_cn_pem, .field = .issuer, .want = "CN = burrow test client CA" },
+    }) |c| {
+        var id: Identity = .{ .ca = certs.client_ca };
+        id.take(testCert(c.pem));
+        defer X509_free(id.cert.?);
+        const got = try id.field(certs, arena, c.field);
+        if (c.want) |w| try std.testing.expectEqualStrings(w, got.?) else try std.testing.expectEqual(null, got);
+    }
+    // The PEM reads back as the certificate, once its spaces are newlines
+    // again; the signature is hex, in upper case.
+    {
+        var id: Identity = .{ .ca = certs.client_ca };
+        id.take(testCert(names));
+        defer X509_free(id.cert.?);
+        const pem = (try id.field(certs, arena, .pem)).?;
+        const label = "-----BEGIN CERTIFICATE----- ";
+        try std.testing.expectStringStartsWith(pem, label);
+        try std.testing.expect(std.mem.indexOfScalar(u8, pem, '\n') == null);
+        const lines = try arena.dupe(u8, pem);
+        std.mem.replaceScalar(u8, lines[label.len - 1 .. std.mem.indexOf(u8, pem, "-----END").?], ' ', '\n');
+        std.mem.replaceScalar(u8, lines[lines.len - 1 ..], ' ', '\n');
+        try std.testing.expectEqualStrings(names, lines);
+        const sig = (try id.field(certs, arena, .signature)).?;
+        try std.testing.expectStringStartsWith(sig, "30");
+        for (sig) |c| try std.testing.expect(std.ascii.isDigit(c) or ('A' <= c and c <= 'F'));
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ names, "a.test;f.test" },
+        .{ @embedFile("testdata/tls/client.pem"), "ops.test;*.wild.test" },
+        .{ test_client_cn_pem, "Ops Laptop" },
+        .{ mail, "O = Mail only" },
+        .{ @embedFile("testdata/tls/client-odd.pem"), "CN = Not Its Name" },
+    }) |c| {
+        var id: Identity = .{ .ca = certs.client_ca };
+        id.take(testCert(c[0]));
+        defer X509_free(id.cert.?);
+        try std.testing.expectEqualStrings(c[1], id.logged(certs).?);
+        // The same judgement as `is`: not of another CA file's, nor where
+        // no one is asked.
+        const before: Identity = .{ .ca = @splat(0), .cert = id.cert };
+        for ([_]?[]const u8{
+            before.logged(certs),                     id.logged(null),                     (Identity{ .ca = certs.client_ca }).logged(certs),
+            try before.field(certs, arena, .subject), try id.field(null, arena, .subject), try (Identity{}).field(certs, arena, .subject),
+        }) |none| try std.testing.expectEqual(null, none);
+    }
+    // Nor one that ran out.
+    var late: Identity = .{ .ca = certs.client_ca };
+    late.take(testCert(@embedFile("testdata/tls/client-expired.pem")));
+    defer X509_free(late.cert.?);
+    try std.testing.expectEqual(null, late.logged(certs));
+    try std.testing.expectEqual(null, try late.field(certs, arena, .san_dns));
 }
 
 test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {

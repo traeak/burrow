@@ -229,7 +229,7 @@ pub const Sink = struct {
 };
 
 /// The keys every line can have, in order.
-const fixed_keys = [_][]const u8{ "ts", "id", "client", "effective", "tls", "ja3", "ja4", "proto", "method", "host", "path", "query", "status", "result", "rule", "refused", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "head_ms", "ms", "error", "sample" };
+const fixed_keys = [_][]const u8{ "ts", "id", "client", "effective", "tls", "ja3", "ja4", "cert", "proto", "method", "host", "path", "query", "status", "result", "rule", "refused", "parent", "parent_status", "attempts", "bytes", "range", "dscp", "mark", "debug", "parent_ms", "head_ms", "ms", "error", "sample" };
 
 /// A request that is logged whatever `Options.sample` is.
 fn wentWrong(status: u16, failed: bool) bool {
@@ -311,6 +311,8 @@ pub const Entry = struct {
     /// The client's TLS fingerprints, those `tls_fingerprints` asks for.
     ja3: ?[]const u8 = null,
     ja4: ?[]const u8 = null,
+    /// The names of the client's certificate (`tls.Identity.logged`).
+    cert: ?[]const u8 = null,
     /// The HTTP version the request came in.
     proto: []const u8,
     method: []const u8,
@@ -365,6 +367,7 @@ pub fn format(w: *Io.Writer, sink: *const Sink, e: Entry) Io.Writer.Error!void {
     try w.print(" tls={}", .{e.tls});
     if (e.ja3) |x| try pair(w, "ja3", x);
     if (e.ja4) |x| try pair(w, "ja4", x);
+    if (e.cert) |x| try pair(w, "cert", x);
     try pair(w, "proto", e.proto);
     try pair(w, "method", e.method);
     try pair(w, "host", e.host);
@@ -605,6 +608,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .effective = try Io.net.IpAddress.parse("2001:db8::9", 0),
         .tls = true,
         .ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1",
+        .cert = "Ops Laptop",
         .proto = "HTTP/2",
         .method = "GET",
         .host = "www.example.com",
@@ -627,7 +631,7 @@ test "a line has its fields in order, and leaves out the absent ones" {
         .response_fields = &.{ .{ .name = "content-type", .value = "text/html" }, .{ .name = "Vary", .value = "x" } },
     });
     try testing.expectEqualStrings(
-        "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 effective=2001:db8::9 tls=true ja4=t13d1516h2_8daaf6152771_e5627efa2ab1 proto=HTTP/2 " ++
+        "ts=2026-12-09T14:03:22.418Z id=0a1b2c3d00000001 client=10.0.0.7:51234 effective=2001:db8::9 tls=true ja4=t13d1516h2_8daaf6152771_e5627efa2ab1 cert=\"Ops Laptop\" proto=HTTP/2 " ++
             "method=GET host=www.example.com path=/v1/items query=\"id=7\" status=200 result=miss rule=www parent=http://10.0.0.5:8080 parent_status=200 " ++
             "attempts=1 bytes=5123 dscp=10 mark=0x1f00 debug=true parent_ms=12.400 head_ms=12.750 ms=13.104 user_agent=\"curl/8.9 (x86_64)\" resp_content_type=text/html\n",
         w.buffered(),
@@ -657,7 +661,7 @@ test "header keys" {
     const al = a.allocator();
     try testing.expectEqualStrings("x_forwarded_for", try headerKey(al, .request, "X-Forwarded-For", &.{}, &.{}));
     try testing.expectEqualStrings("resp_x_a", try headerKey(al, .response, "X-A", &.{}, &.{}));
-    for ([_][]const u8{ "Host", "JA4", "Proto", "Head-Ms", "Sample" }) |n|
+    for ([_][]const u8{ "Host", "JA4", "Cert", "Proto", "Head-Ms", "Sample" }) |n|
         try testing.expectError(error.ReservedKey, headerKey(al, .request, n, &.{}, &.{}));
     try testing.expectError(error.InvalidHeaderName, headerKey(al, .request, "a b", &.{}, &.{}));
     // Written below the handler, so never seen: refused, not left out.
@@ -760,7 +764,7 @@ test "long values are cut, so the fixed keys always fit" {
     for (&fields, sink.options.headers) |*f, n| f.* = .{ .name = n, .value = &long };
     var buf: [max_line_len]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try format(&w, &sink, .{ .ts_ms = 0, .id = "x", .tls = false, .proto = "HTTP/1.1", .method = &long, .host = &long, .path = &long, .query = &long, .status = 200, .result = "miss", .us = 7, .fields = &fields });
+    try format(&w, &sink, .{ .ts_ms = 0, .id = "x", .tls = false, .cert = &long, .proto = "HTTP/1.1", .method = &long, .host = &long, .path = &long, .query = &long, .status = 200, .result = "miss", .us = 7, .fields = &fields });
     const line = w.buffered();
     try testing.expect(std.mem.indexOf(u8, line, " status=200 result=miss bytes=0 ms=0.007 ") != null);
     try testing.expect(std.mem.endsWith(u8, line, "...\"\n"));

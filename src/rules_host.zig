@@ -18,6 +18,7 @@ const remap = @import("remap.zig");
 const dscp = @import("dscp.zig");
 const stats = @import("stats.zig");
 const plugin = @import("plugin.zig");
+const tls = @import("tls.zig");
 
 const Field = http.Field;
 const plan = engine.plan;
@@ -425,6 +426,10 @@ pub const Host = struct {
     process_id: []const u8 = "",
     /// The client's TLS fingerprints; null for none.
     fingerprints: ?*const tls_fingerprint.Fingerprints = null,
+    /// Who the client is, and the certificates and CAs now in effect it is
+    /// judged by; null over plain HTTP.
+    identity: ?*const tls.Identity = null,
+    certs: ?*const tls.Certs = null,
 
     /// Set by the rules.
     cache_key: ?[]const u8 = null,
@@ -730,6 +735,10 @@ pub const Host = struct {
         if (which == .next_hop_host) return if (h.next_hop) |n| n.host else null;
         if (which == .ja3) return if (h.fingerprints) |f| f.text(.ja3) else null;
         if (which == .ja4) return if (h.fingerprints) |f| f.text(.ja4) else null;
+        if (which.isClientCert()) {
+            const id = h.identity orelse return null;
+            return id.field(h.certs, h.arena, which.certField().?) catch error.HostFailure;
+        }
         const whole = which == .from_url or which == .to_url or which == .server_url;
         const url: plan.TxnText.Url = if (which.isServerUrl())
             .server
@@ -1656,7 +1665,6 @@ test "burrow refuses what it cannot run" {
         .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    if (burrow.nextHopPort().eql(80)) {\n        resp.setHeader(\"X\", \"1\");\n    }\n}", .msg = "only in send_request" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    if (burrow.httpCntl(.skip_remap)) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", .msg = "keeps only the .logging" },
         .{ .src = "pub fn send_response(resp: burrow.ClientResponse) void {\n    resp.setHeader(\"X\", burrow.serverUrl(.path));\n}", .msg = "burrow.serverUrl() is only in send_request" },
-        .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    if (req.clientCert(.subject).exists()) {\n        req.setHeader(\"X\", \"1\");\n    }\n}", .msg = "asks clients for no certificate" },
         .{ .src = "pub fn remap(req: burrow.ClientRequest) void {\n    req.setHeader(\"X\", req.localCert(.pem));\n}", .msg = "its own certificate" },
     };
     for (cases) |c| {

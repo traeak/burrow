@@ -1659,6 +1659,10 @@ pub const TxnText = enum(u8) {
         return @fromBackingInt(@intCast((n - @backingInt(TxnText.client_cert_pem)) % cert_field_count));
     }
 
+    pub fn isClientCert(text: TxnText) bool {
+        return text.certField() != null and @backingInt(text) < @backingInt(TxnText.local_cert_pem);
+    }
+
     const cert_field_count = @typeInfo(CertField).@"enum".field_names.len;
     const cert_end = @backingInt(TxnText.local_cert_pem) + cert_field_count;
 };

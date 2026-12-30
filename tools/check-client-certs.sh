@@ -6,7 +6,9 @@
 # the same connection; over HTTP/1.1 and HTTP/2, TLS 1.2 and 1.3, on a
 # rule's own certificate (SNI) and in a resumed session; plain HTTP has
 # none; and a reload that takes out a name, or changes the CAs, counts for
-# connections that are open. The control: the same without client_certs.
+# connections that are open. Rules files read the certificate's fields and
+# the access log has its names, by the same judgement. The control: the
+# same without client_certs.
 #
 # usage: tools/check-client-certs.sh   (after zig build; needs python3 with
 # hpack and hyperframe, curl and openssl. BURROW=path picks another binary; BURROW_IO the
@@ -159,14 +161,25 @@ remap() { # RULE'S-NAMES STATS'-NAMES: remap.zon; "" for no client_certs
         .{ .name = "admin", .from = "https://admin.test:$sport", $rule
            .certificate_file = "$tmp/admin.pem", .certificate_key_file = "$tmp/admin.key",
            .to = .{.{ .url = "http://127.0.0.1:$mport" }} },
-        .{ .name = "open", .from = "https://open.test:$sport", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
-        .{ .name = "plain", .from = "http://plain.test:$port", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "open", .from = "https://open.test:$sport", .rules_file = "$tmp/cert.zig", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
+        .{ .name = "plain", .from = "http://plain.test:$port", .rules_file = "$tmp/cert.zig", .to = .{.{ .url = "http://127.0.0.1:$oport" }} },
     },
 }
 EOF
 }
+cat > "$tmp/cert.zig" <<'EOF'
+const burrow = @import("burrow");
+pub fn remap(req: burrow.ClientRequest) void {
+    if (req.path().matches("only") and !req.clientCert(.san_dns).matches("(^|;)ops\\.test($|;)")) {
+        req.respond(403, "", "text/plain");
+    }
+}
+pub fn send_response(resp: burrow.ClientResponse, req: burrow.ClientRequest) void {
+    resp.setHeader("X-Cert", .{ "[", req.clientCert(.subject), "|", req.clientCert(.issuer), "|", req.clientCert(.serial), "|", req.clientCert(.not_after), "|", req.clientCert(.san_dns), "]" });
+}
+EOF
 cat > "$tmp/burrow.zon" <<EOF
-.{ .port = $port, .https_port = $sport, .management_port = $mport, .http2 = true, .stats_path = "/_stats",
+.{ .access_log = .{ .path = "$tmp/access.log" }, .port = $port, .https_port = $sport, .management_port = $mport, .http2 = true, .stats_path = "/_stats",
    .remap_rules_file = "$tmp/remap.zon", .cert_file = "$tmp/default.pem", .key_file = "$tmp/default.key",
    .client_ca_file = "$tmp/trusted.pem" }
 EOF
@@ -224,6 +237,50 @@ expect "stats over plain HTTP: 403" "$(curl -s -m 5 -o /dev/null -w '%{http_code
 expect "and what plain HTTP is for still answers" \
     "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Host: plain.test:$port" "http://127.0.0.1:$port/obj/100/1")" 200
 
+# What a rules file reads, and what the log says.
+logged() { # PATH [QUERY]: the names its line has, "none" without; waits for the line
+    i=0
+    want=" path=$1 ${2:+query=$2 }"
+    until grep -q "$want" "$tmp/access.log"; do
+        i=$((i + 1))
+        if [ 50 -lt $i ]; then echo "no line"; return; fi
+        sleep 0.1
+    done
+    line=$(grep "$want" "$tmp/access.log" | tail -1)
+    case $line in *" cert="*) echo "$line" | sed 's/.* cert=\([^ ]*\) .*/\1/' ;; *) echo none ;; esac
+}
+says() { # CERT: the same fields, from openssl
+    for f in "-subject -nameopt oneline" "-issuer -nameopt oneline" -serial -enddate; do
+        # shellcheck disable=SC2086
+        openssl x509 -in "$tmp/$1.pem" -noout $f | sed 's/^[a-zA-Z]*= *//' | tr '\n' '|'
+    done
+}
+seen() { grep -i '^x-cert:' "$tmp/head" | sed 's/^[^:]*: //' | tr -d '\r'; }
+for v in --http1.1 --http2; do
+    for who in ops dev; do
+        get $who open.test "/obj/100/f$v-$who" $v -D "$tmp/head" > /dev/null
+        expect "$v, $who: a rules file reads what openssl does" "$(seen)" "[$(says $who)$who.test]"
+        expect "$v, $who: the log has its name" "$(logged "/obj/100/f$v-$who")" "$who.test"
+    done
+    for who in - stranger late server; do
+        get $who open.test "/obj/100/f$v-$who" $v -D "$tmp/head" > /dev/null
+        expect "$v, certificate '$who': no fields" "$(seen)" "[||||]"
+        expect "$v, certificate '$who': none in the log" "$(logged "/obj/100/f$v-$who")" none
+    done
+done
+for pair in ops:ops.test dev:dev.test -:none; do
+    get "${pair%:*}" open.test "/_stats?log-${pair%:*}" > /dev/null
+    get "${pair%:*}" admin.test "/config?log-${pair%:*}" > /dev/null
+    expect "the stats' line has who came: ${pair#*:}" "$(logged /_stats "log-${pair%:*}")" "${pair#*:}"
+    expect "and the management port's rule's, let in or not" "$(logged /config "log-${pair%:*}")" "${pair#*:}"
+done
+for who in ops:200 dev:403 -:403 stranger:403; do
+    expect "a rules file that wants ops.test, certificate '${who%:*}'" "$(get "${who%:*}" open.test /obj/100/only)" "${who#*:}"
+done
+curl -s -m 5 -D "$tmp/head" -o /dev/null -H "Host: plain.test:$port" "http://127.0.0.1:$port/obj/100/f-plain"
+expect "plain HTTP: no fields" "$(seen)" "[||||]"
+expect "plain HTTP: none in the log" "$(logged /obj/100/f-plain)" none
+
 # One connection, refused in one place and served in another.
 expect "403, then 200, on one connection" \
     "$(curl -s -m 10 --http1.1 --cacert "$tmp/servers.pem" --resolve "open.test:$sport:127.0.0.1" -o /dev/null -o /dev/null \
@@ -269,8 +326,12 @@ for v in h1 h2; do
     remap '"ops.test"' '"ops.test"'
     reload
     expect "$v: the name is back, on the same connection" "$(held admin.test /config)" 200
+    expect "$v: rules files have it" "$(held open.test "/obj/100/only-$v-a")" 200
+    expect "$v: and the log" "$(logged "/obj/100/only-$v-a")" ops.test
     cp "$tmp/others.pem" "$tmp/trusted.pem"
     reload
+    expect "$v: other CAs: to rules files it has no certificate" "$(held open.test "/obj/100/only-$v-b")" 403
+    expect "$v: nor in the log" "$(logged "/obj/100/only-$v-b")" none
     expect "$v: other CAs: it is told to come back on another (421)" "$(held admin.test /config)" "421 closed"
     exec 9>&-
     expect "$v: where the old CA's certificate is no use" "$(get ops admin.test /config)" 403
@@ -282,5 +343,6 @@ remap "" ""
 reload
 expect "control: without client_certs, anyone has the rule" "$(get - admin.test /config)" 200
 expect "control: and the stats" "$(get - open.test /_stats)" 200
+expect "a rules file that reads certificates is enough to be asked" "$(get stranger open.test /obj/100/only-last)" 200
 
 if [ "$problems" -eq 0 ]; then echo "check-client-certs: all passed"; else echo "check-client-certs: $problems problem(s)"; exit 1; fi

@@ -126,6 +126,26 @@ pub const Rules = struct {
     pub fn planFor(self: *const Rules, hook: Hook) ?plan.Plan {
         return self.plans[@backingInt(hook)];
     }
+
+    /// Whether any hook reads the client's certificate, in a test or in a
+    /// value: clients are then asked for one.
+    pub fn readsClientCert(self: *const Rules) bool {
+        for (self.plans) |maybe| {
+            const p = maybe orelse continue;
+            for (p.ops) |op| switch (op) {
+                .cond => |c| switch (c.subject) {
+                    .txn_text => |t| if (t.isClientCert()) return true,
+                    else => {},
+                },
+                else => {},
+            };
+            for (p.parts) |part| switch (part) {
+                .txn_text => |t| if (t.isClientCert()) return true,
+                else => {},
+            };
+        }
+        return false;
+    }
 };
 
 pub const Position = struct { line: usize = 0, column: usize = 0 };
@@ -345,12 +365,7 @@ fn txnTextRefusal(which: plan.TxnText, hook: Hook) ?[]const u8 {
     if (which.isServerUrl()) {
         return if (hook == .send_request) null else "burrow knows the parent only while sending to it, so burrow.serverUrl() is only in send_request";
     }
-    if (which.certField() != null) {
-        return if (@backingInt(which) < @backingInt(plan.TxnText.local_cert_pem))
-            "burrow asks clients for no certificate, so there is none to read"
-        else
-            "burrow doesn't give rules its own certificate";
-    }
+    if (which.certField() != null and !which.isClientCert()) return "burrow doesn't give rules its own certificate";
     return switch (which) {
         .protocol_stack => "burrow doesn't give rules the client's protocols",
         .next_hop_strategy => "burrow has no next-hop strategies; a rule's parents are in remap.zon",

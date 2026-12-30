@@ -421,6 +421,46 @@ pub fn remap(req: burrow.ClientRequest) void {
 }
 ```
 
+### Client certificates
+
+`req.clientCert(.field)` is a field of the certificate the client showed, in
+every hook. A rules file that reads one makes burrow ask HTTPS clients for a
+certificate, so it needs burrow.zon's `client_ca_file` and HTTPS (see
+[Client certificates](connections.md#client-certificates)).
+
+| Field | Value |
+|----|----|
+| `.subject`, `.issuer` | On one line, as `O = Example, CN = ops`. |
+| `.san_dns`, `.san_ip`, `.san_email`, `.san_uri` | Its alternative names of that kind, joined by `;`. A name with a `;`, a space or anything but visible ASCII is left out. |
+| `.serial` | In hex. |
+| `.not_before`, `.not_after` | As `Jun  3 22:37:00 2027 GMT`. |
+| `.version` | `2` for a v3 certificate. |
+| `.signature` | In hex. |
+| `.pem` | The certificate, with spaces for its newlines. |
+
+``` zig
+pub fn remap(req: burrow.ClientRequest) void {
+    // Set always, so that a client's own X-Client-Name is never believed.
+    req.setHeader("X-Client-Name", req.clientCert(.san_dns));
+    if (!req.clientCert(.san_dns).matches("(^|;)ops\\.example\\.com($|;)")) {
+        req.respond(403, "", "text/plain");
+    }
+}
+```
+
+- **None** is there over plain HTTP, or from a client that showed no
+  certificate, or one of another CA or that has run out: `exists()` is
+  false, and in a value it is empty.
+- **After a change to `client_ca_file`**, or the reload that first made
+  burrow ask, a client on a connection opened before it has none either,
+  until it connects again. With
+  `.client_certs = .{"*"}` on the remap rule, burrow tells it to (421)
+  before the rules run.
+- **Decide in `remap`**, which runs for every request. What
+  `read_response` sets from a certificate is stored, and sent to others;
+  so is an answer the parent made for one client, unless the
+  [cache key](#cache-key) has the client in it or the answer isn't stored.
+
 ### Request ids, counts and random numbers
 
 These read what burrow knows about the request and its connections, and
@@ -1420,8 +1460,9 @@ rejected when it loads:
 - **`burrow.nextHopHost()`, `burrow.nextHopPort()` and
   `burrow.serverUrl()` past `send_request`**: burrow knows the parent
   only while it sends to it.
-- **Certificates** (`req.clientCert()`, `req.localCert()`): burrow asks
-  clients for no certificate, and doesn't give rules its own.
+- **burrow's own certificate** (`req.localCert()`): burrow doesn't give
+  it to rules. The client's is there (`req.clientCert()`, see
+  [Client certificates](#client-certificates)).
 
 ## Examples
 

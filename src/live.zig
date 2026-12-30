@@ -270,7 +270,7 @@ pub const Live = struct {
         // What the shield's rules need is computed too.
         var fingerprints: tls.fingerprint.Wanted = .initMany(cfg.tls_fingerprints);
         if (limits) |s| fingerprints.setUnion(s.wanted);
-        const certs = try loadCerts(gpa, arena, io, &cfg, &rules, fingerprints, diag);
+        const certs = try loadCerts(gpa, arena, io, &cfg, &rules, files.items, fingerprints, diag);
         errdefer if (certs) |c| c.deinit();
         const parent_tls = try loadParentTls(gpa, arena, io, &cfg, diag);
         errdefer parent_tls.deinit();
@@ -526,9 +526,9 @@ pub const Live = struct {
 
     /// The default certificate and each rule's own, if HTTPS is
     /// configured (both `cert_file` and `key_file`); a rule's own need
-    /// both files too. Clients are asked for a certificate only if a rule or
-    /// the stats need one.
-    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: *const config.Config, rs: *const remap.Rules, fingerprints: tls.fingerprint.Wanted, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
+    /// both files too. Clients are asked for a certificate only if a rule, the
+    /// stats or a rules file needs one.
+    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: *const config.Config, rs: *const remap.Rules, files: []const *rules_host.File, fingerprints: tls.fingerprint.Wanted, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
         if ((cfg.cert_file.len == 0) != (cfg.key_file.len == 0)) {
             diag.set("config: cert_file and key_file go together; HTTPS needs both", .{});
             return error.InvalidConfig;
@@ -542,11 +542,13 @@ pub const Live = struct {
             }
             try named.append(arena, .{ .cert_file = r.certificate_file, .key_file = r.certificate_key_file });
         }
-        const asks: ?[]const u8 = if (rs.stats_client_certs != null) "stats" else for (rs.rules) |r| {
-            if (r.client_certs != null) break try std.fmt.allocPrint(arena, "rule {s}", .{r.name});
+        const asks: ?[]const u8 = if (rs.stats_client_certs != null) "stats: client_certs" else for (rs.rules) |r| {
+            if (r.client_certs != null) break try std.fmt.allocPrint(arena, "rule {s}: client_certs", .{r.name});
+        } else for (files) |f| {
+            if (f.rules.readsClientCert()) break try std.fmt.allocPrint(arena, "rules file {s}: clientCert()", .{f.path});
         } else null;
         if (asks) |who| if (cfg.client_ca_file.len == 0 or cfg.cert_file.len == 0) {
-            diag.set("{s}: client_certs needs burrow.zon's client_ca_file, and HTTPS (cert_file and key_file)", .{who});
+            diag.set("{s} needs burrow.zon's client_ca_file, and HTTPS (cert_file and key_file)", .{who});
             return error.InvalidRules;
         };
         if (cfg.cert_file.len == 0) return null;
@@ -867,13 +869,39 @@ test "parent_cert_file and parent_key_file: both, and a pair; another pair is an
     try std.testing.expect(!std.mem.eql(u8, &ids[0], &ids[1]) and !std.mem.eql(u8, &ids[1], &ids[2]));
 }
 
-test "client_certs needs client_ca_file and HTTPS" {
+test "client_certs, and rules that read a certificate, need client_ca_file and HTTPS" {
     var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
     defer counters.deinit();
     const rule = ".{ .name = \"a\", .from = \"https://a\", .client_certs = .{\"*\"}, .to = .{.{ .url = \"http://p\" }} }";
     const tls_files = ".cert_file = \"src/testdata/tls/default.pem\", .key_file = \"src/testdata/tls/default.key\",";
+    // Rules files that read one: in a value, in a test, or not at all.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var by_file: [5][256]u8 = undefined;
+    var with_file: [5][]const u8 = undefined;
+    for ([_][]const u8{
+        "req.setHeader(\"X-Client\", .{ \"a \", req.clientCert(.subject) });",
+        "if (!req.clientCert(.san_dns).exists()) {\n req.respond(403, \"\", \"text/plain\");\n }",
+        "req.setHeader(\"X-Client\", burrow.ja4());",
+        "if (req.clientCert(.san_uri).matches(\"^spiffe://(.*)$\")) |m| {\n req.setHeader(\"X-Client\", m.group(1));\n }",
+        "if (req.method().eql(\"PUT\") and (req.header(\"A\").exists() or req.clientCert(.san_dns).eql(\"a\"))) {\n req.rmHeader(\"A\");\n }",
+    }, &by_file, &with_file, 0..) |body, *b, *with, i| {
+        var src: [512]u8 = undefined;
+        var name: [16]u8 = undefined;
+        const n = try std.fmt.bufPrint(&name, "{d}.zig", .{i});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = n, .data = try std.fmt.bufPrint(&src, "const burrow = @import(\"burrow\");\npub fn remap(req: burrow.ClientRequest) void {{\n {s}\n}}\n", .{body}) });
+        with.* = try std.fmt.bufPrint(b, ".{{ .name = \"a\", .from = \"https://a\", .rules_file = \".zig-cache/tmp/{s}/{s}\", .to = .{{.{{ .url = \"http://p\" }}}} }}", .{ tmp.sub_path, n });
+    }
+    const with_ca = tls_files ++ ".client_ca_file = \"src/testdata/tls/client-ca.pem\"";
     const Case = struct { cfg: []const u8, stats: []const u8 = "", rule: []const u8 = "", asks: bool = true, why: ?[]const u8 = null };
     for ([_]Case{
+        .{ .cfg = tls_files, .rule = with_file[0], .why = "0.zig: clientCert() needs" },
+        .{ .cfg = tls_files, .rule = with_file[1], .why = "1.zig: clientCert() needs" },
+        .{ .cfg = with_ca, .rule = with_file[0] },
+        .{ .cfg = with_ca, .rule = with_file[1] },
+        .{ .cfg = with_ca, .rule = with_file[2], .asks = false },
+        .{ .cfg = with_ca, .rule = with_file[3] },
+        .{ .cfg = with_ca, .rule = with_file[4] },
         .{ .cfg = tls_files, .rule = rule, .why = "rule a: client_certs needs" },
         .{ .cfg = tls_files, .stats = ".client_certs = .{\"*\"}", .why = "stats: client_certs needs" },
         .{ .cfg = ".client_ca_file = \"src/testdata/tls/client-ca.pem\"", .rule = rule, .why = "and HTTPS" },

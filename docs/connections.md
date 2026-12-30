@@ -96,10 +96,14 @@ and remap.zon says what needs one, and whose:
   a rule with `client_certs` must have an `https://` `from`. A second rule
   for the same place over `http://` is a way around it.
 - **`allow` and `deny`** count too: a client must pass both.
-- **Every HTTPS client is asked** for a certificate once a rule or the
-  stats need one, as the stats answer on any host. One without connects all
+- **Every HTTPS client is asked** for a certificate once a rule, the
+  stats or a [rules file](rules.md#client-certificates) needs one, as the
+  stats answer on any host. One without connects all
   the same. A browser may ask its user, if it has a certificate of those
   CAs.
+- **Who came** is in the [access log](access-log.md), as `cert`, and a
+  rules file can read the certificate's fields, to decide on them or to
+  pass them to a parent.
 - **Every certificate in the file is trusted as it is**: an intermediate CA
   does not need its root there, and without the root only its own
   certificates count. A client's own certificate there lets that client in

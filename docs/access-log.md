@@ -39,6 +39,7 @@ ts=2026-12-09T19:30:11.731Z id=4061130600000001 client=[::1]:37990 tls=false pro
 | `effective` | The address a rules file's `setEffectiveAddress` gave the request, without a port; left out when none did. |
 | `tls` | Whether it came over HTTPS. |
 | `ja3`, `ja4` | The client's [TLS fingerprints](abuse-shield.md), those `tls_fingerprints` or a rule of the abuse shield asks for; left out over plain HTTP. |
+| `cert` | The names of the client's certificate, those [`client_certs`](connections.md#client-certificates) goes by: its DNS names, joined by `;` (one with a `;`, a space or anything but visible ASCII is left out), or if it has none, its common name. With neither, its subject. Left out without a certificate that counts: none shown, or one of another CA or that has run out, or no one is asked for one. |
 | `proto` | The HTTP version the request came in: `HTTP/1.0`, `HTTP/1.1` or `HTTP/2`. |
 | `method`, `host`, `path`, `query` | As the client sent them; `query` is left out without one, or with `.query = false`. |
 | `status` | The status sent; left out if no response was. |

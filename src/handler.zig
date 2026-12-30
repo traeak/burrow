@@ -1036,6 +1036,7 @@ const Request = struct {
             .tls = client.secure,
             .ja3 = client.fingerprints.text(.ja3),
             .ja4 = client.fingerprints.text(.ja4),
+            .cert = if (client.identity) |id| id.logged(r.g.certs) else null,
             .proto = r.proto,
             .method = r.method,
             .host = host,
@@ -3166,6 +3167,8 @@ const Request = struct {
             .txn_count = r.txn_count,
             .process_id = &r.h.process_id,
             .fingerprints = &r.fingerprints,
+            .identity = r.identity,
+            .certs = r.g.certs,
         };
         host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
         return host;
