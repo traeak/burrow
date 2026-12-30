@@ -141,7 +141,7 @@ itself, with a remap rule on the public port, guarded as any rule is:
     .name = "manage",
     .from = "https://manage.example.com",
     .allow = .{"10.0.0.0/8"},
-    .rules_file = "conf/rules/manage.zig", // say, a token check
+    .client_certs = .{"ops.example.com"}, // needs client_ca_file (connections.md)
     .to = .{.{ .url = "http://127.0.0.1:9900" }},
 },
 ```

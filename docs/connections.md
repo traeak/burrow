@@ -62,6 +62,55 @@ that does not load, or a key that does not match, keeps the running
 config. Connections keep the certificate they started with. Turning
 HTTPS on or off, or changing `https_port`, takes a restart.
 
+### Client certificates
+
+A remap rule, or the stats endpoint, can be for clients with a certificate
+only. burrow.zon names the CAs that sign them (PEM, one or more):
+
+```zig
+.client_ca_file = "/etc/burrow/clients-ca.pem",
+```
+
+and remap.zon says what needs one, and whose:
+
+```zig
+.stats = .{ .client_certs = .{ "ops.example.com", "monitor.example.com" } },
+.rules = .{
+    .{
+        .name = "admin",
+        .from = "https://admin.example.com",
+        .client_certs = .{"ops.example.com"},
+        .to = .{.{ .url = "http://127.0.0.1:9900" }},
+    },
+},
+```
+
+- **Names** are the certificate's DNS names (its subject alternative
+  names) or, if it has none, its common name (`"Ops Laptop"`). They match
+  whole, in any case; a wildcard in a certificate matches nothing.
+  `.{"*"}` takes any certificate those CAs signed.
+- **Anyone else gets a 403** there: without a certificate, or with one
+  that has another name, another CA, or has run out, or is for servers only
+  (its extended key usage). They are served as before everywhere else.
+- **Over plain HTTP** there are no certificates: the stats answer 403, and
+  a rule with `client_certs` must have an `https://` `from`. A second rule
+  for the same place over `http://` is a way around it.
+- **`allow` and `deny`** count too: a client must pass both.
+- **Every HTTPS client is asked** for a certificate once a rule or the
+  stats need one, as the stats answer on any host. One without connects all
+  the same. A browser may ask its user, if it has a certificate of those
+  CAs.
+- **Every certificate in the file is trusted as it is**: an intermediate CA
+  does not need its root there, and without the root only its own
+  certificates count. A client's own certificate there lets that client in
+  by itself.
+- **To shut a client out**, take its name off the list and reload: that
+  counts at once, on open connections too. burrow reads no revocation
+  lists. After a change to `client_ca_file`, or the first `client_certs`,
+  a connection opened before it gets a 421 where a certificate is needed,
+  and is closed (over HTTP/2, told GOAWAY), for the client to ask again on
+  a new one (RFC 9110 §15.5.20).
+
 ## HTTP/2
 
 `.http2 = true` serves HTTP/2 (RFC 9113) to clients: over HTTPS to those

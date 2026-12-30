@@ -239,6 +239,10 @@ pub const Rule = struct {
     retry_group: RetryGroup = .same,
     allow: []const Cidr = &.{},
     deny: []const Cidr = &.{},
+    /// The clients it is for, by a name in the certificate they show, which
+    /// a CA of burrow.zon's `client_ca_file` signed (`tls.Identity`): "*"
+    /// for any. Null: they need none.
+    client_certs: ?[]const []const u8 = null,
     retry_codes: []const u16,
     /// As `retry_codes`, and they count towards marking the parent down.
     down_codes: []const u16 = &.{},
@@ -322,6 +326,8 @@ pub const Rules = struct {
     /// Who may read the stats endpoints.
     stats_allow: []const Cidr = &.{},
     stats_deny: []const Cidr = &.{},
+    /// As `Rule.client_certs`.
+    stats_client_certs: ?[]const []const u8 = null,
 
     /// The first rule whose `from` prefixes `uri` (`scheme://host/path?q`,
     /// its host as `target.resolve` or `target.normalize` gives it).
@@ -499,6 +505,7 @@ const RuleFile = struct {
     retry_group: ?RetryGroup = null,
     allow: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
+    client_certs: ?[]const []const u8 = null,
     retry_codes: ?[]const u16 = null,
     down_codes: ?[]const u16 = null,
     health_check: ?HealthCheck = null,
@@ -522,6 +529,7 @@ pub const PluginRef = struct {
 const StatsFile = struct {
     allow: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
+    client_certs: ?[]const []const u8 = null,
 };
 
 /// The rules file as written (ZON or JSON), before it is checked.
@@ -587,6 +595,8 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
     var out: Rules = .{ .rules = &.{}, .rules_file = nonEmpty(j.rules_file), .plugins = j.plugins };
     out.stats_allow = try cidrs(arena, j.stats.allow, diag);
     out.stats_deny = try cidrs(arena, j.stats.deny, diag);
+    if (j.stats.client_certs) |names| if (wrongNames(names)) |why| return fail(diag, arena, "stats: client_certs: {s}", .{why});
+    out.stats_client_certs = j.stats.client_certs;
 
     const rules = try arena.alloc(Rule, j.rules.len);
     var built: usize = 0;
@@ -607,6 +617,10 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             error.OutOfMemory => return error.OutOfMemory,
             else => return fail(diag, arena, "rule {s}: from must be http:// or https://, a host, and a port and path if any: {s}", .{ jr.name, jr.from }),
         };
+        if (jr.client_certs) |names| {
+            if (wrongNames(names)) |why| return fail(diag, arena, "rule {s}: client_certs: {s}", .{ jr.name, why });
+            if (!std.mem.startsWith(u8, from, "https://")) return fail(diag, arena, "rule {s}: client_certs needs an https:// from: plain HTTP has no certificates", .{jr.name});
+        }
         if (jr.groups.len != 0 and jr.to.len != 0) return fail(diag, arena, "rule {s}: both to and groups - its parents are in one of them", .{jr.name});
         var parents: usize = 0;
         for (file_groups, 0..) |fg, gi| {
@@ -675,6 +689,7 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
             .retry_group = jr.retry_group orelse j.retry_group orelse .same,
             .allow = try cidrs(arena, jr.allow, diag),
             .deny = try cidrs(arena, jr.deny, diag),
+            .client_certs = jr.client_certs,
             .retry_codes = retry_codes,
             .down_codes = jr.down_codes orelse j.down_codes orelse &.{},
             .health_check = if (health_check) |h| (if (h.path.len == 0) null else h) else null,
@@ -692,6 +707,19 @@ pub fn parseAs(gpa: std.mem.Allocator, arena: std.mem.Allocator, format: config.
     }
     out.rules = rules;
     return out;
+}
+
+/// What is wrong with a `client_certs` list, if anything. An empty one
+/// could be meant as anyone or as no one.
+fn wrongNames(names: []const []const u8) ?[]const u8 {
+    if (names.len == 0) return "empty - give the names, or \"*\" for any certificate of client_ca_file's";
+    for (names) |n| {
+        if (n.len == 0) return "an empty name";
+        if (std.mem.eql(u8, n, "*")) continue;
+        // To OpenSSL, a dot first is any name under it.
+        if (n[0] == '.' or std.mem.indexOfScalar(u8, n, '*') != null) return "names are whole - \"*\" alone is any";
+    }
+    return null;
 }
 
 /// `%XX` decoding as Go's URL parser does for the path; `+` stays.
@@ -968,13 +996,14 @@ test "the example rules read the same in ZON and JSON" {
         \\    .share_errors = false,
         \\    .store_set_cookie = false,
         \\    .rules_file = "conf/rules/edge.zig",
-        \\    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
+        \\    .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" }, .client_certs = .{"*"} },
         \\    .rules = .{
         \\        .{
         \\            .name = "www",
         \\            .from = "https://www.example.com",
         \\            .certificate_file = "/etc/burrow/www.pem",
         \\            .certificate_key_file = "/etc/burrow/www.key",
+        \\            .client_certs = .{ "ops.example.com", "Ops Laptop" },
         \\            .url_sig = "conf/www-keys.zon",
         \\            .cat = "conf/www-cat.zon",
         \\            .revalidate = "conf/www-revalidate.zon",
@@ -1028,13 +1057,14 @@ test "the example rules read the same in ZON and JSON" {
         \\  "share_errors": false,
         \\  "store_set_cookie": false,
         \\  "rules_file": "conf/rules/edge.zig",
-        \\  "stats": { "allow": ["127.0.0.1/32", "10.0.0.0/8"] },
+        \\  "stats": { "allow": ["127.0.0.1/32", "10.0.0.0/8"], "client_certs": ["*"] },
         \\  "rules": [
         \\    {
         \\      "name": "www",
         \\      "from": "https://www.example.com",
         \\      "certificate_file": "/etc/burrow/www.pem",
         \\      "certificate_key_file": "/etc/burrow/www.key",
+        \\      "client_certs": ["ops.example.com", "Ops Laptop"],
         \\      "url_sig": "conf/www-keys.zon",
         \\      "cat": "conf/www-cat.zon",
         \\      "revalidate": "conf/www-revalidate.zon",
@@ -1484,6 +1514,39 @@ test "parent hashing decodes the path" {
         var w: std.Io.Writer = .fixed(&buf);
         for (decoded) |c| if (c == ' ' or c >= 0x80) try w.print("%{X:0>2}", .{c}) else try w.writeByte(c);
         try testing.expectEqual(r.groups[0].parent(decoded, "", 0, 0), r.groups[0].parent(w.buffered(), "", 0, 0));
+    }
+}
+
+test "client_certs: a rule's and stats'; none unless given; what is refused" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const Case = struct { stats: []const u8 = "", rule: []const u8 = "", from: []const u8 = "https://a", why: ?[]const u8 = null };
+    for ([_]Case{
+        .{},
+        .{ .rule = ".client_certs = .{\"ops.test\"}," },
+        .{ .stats = ".client_certs = .{\"*\"}," },
+        .{ .rule = ".client_certs = .{},", .why = "rule a: client_certs: empty" },
+        .{ .stats = ".client_certs = .{},", .why = "stats: client_certs: empty" },
+        .{ .rule = ".client_certs = .{\"\"},", .why = "an empty name" },
+        .{ .rule = ".client_certs = .{\".ops.test\"},", .why = "names are whole" },
+        .{ .rule = ".client_certs = .{ \"a\", \"*.ops.test\" },", .why = "names are whole" },
+        .{ .rule = ".client_certs = .{\"ops.test\"},", .from = "http://a", .why = "needs an https:// from" },
+    }) |c| {
+        const text = try std.fmt.allocPrint(a.allocator(),
+            \\.{{ .retry_num = 0, .retry_codes = .{{}}, .timeout_ms = 1, .parent_selection = .round_robin, .stats = .{{ {s} }},
+            \\   .rules = .{{.{{ .name = "a", .from = "{s}", {s} .to = .{{.{{ .url = "http://p" }}}} }}}} }}
+        , .{ c.stats, c.from, c.rule });
+        var diag: Diagnostic = .{};
+        if (parse(testing.allocator, a.allocator(), text, &diag)) |rules| {
+            var rs = rules;
+            defer rs.deinit(testing.allocator);
+            try testing.expect(c.why == null);
+            try testing.expectEqual(c.rule.len != 0, rs.rules[0].client_certs != null);
+            try testing.expectEqual(c.stats.len != 0, rs.stats_client_certs != null);
+        } else |err| {
+            try testing.expectEqual(error.InvalidRules, err);
+            try testing.expect(std.mem.indexOf(u8, diag.message, c.why.?) != null);
+        }
     }
 }
 

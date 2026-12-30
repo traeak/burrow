@@ -952,6 +952,9 @@ pub const Stream = struct {
     has_body: bool = false,
     content_length: ?u64 = null,
     expect_continue: bool = false,
+    /// The connection is to take no more requests after this one
+    /// (`Exchange.endConnection`). Only its own task's.
+    last: bool = false,
 
     // Under the connection's `mutex`.
     recv: std.ArrayList(u8) = .empty,
@@ -1029,10 +1032,10 @@ pub const Stream = struct {
         c.active -= 1;
         const done = c.active == 0;
         if (done) c.setIdle();
-        const draining = c.draining.load(.acquire) and !c.goaway_sent;
+        const draining = (s.last or c.draining.load(.acquire)) and !c.goaway_sent;
         c.cond.broadcast(c.io);
         c.mutex.unlock(c.io);
-        // A shutdown: once told, the client opens no more streams here.
+        // A shutdown, or the handler's word: once told, the client opens no more streams here.
         if (draining) c.goAway(.no_error) catch {};
         s.destroy();
     }

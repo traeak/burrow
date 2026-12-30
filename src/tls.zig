@@ -33,12 +33,26 @@ const BIO = opaque {};
 const BIO_METHOD = opaque {};
 const X509 = opaque {};
 const X509_VERIFY_PARAM = opaque {};
+const X509_STORE = opaque {};
+const X509_STORE_CTX = opaque {};
+const ASN1_TIME = opaque {};
 
 extern fn TLS_server_method() ?*const SSL_METHOD;
 extern fn TLS_client_method() ?*const SSL_METHOD;
 extern fn SSL_CTX_set_default_verify_paths(ctx: *SSL_CTX) c_int;
 extern fn SSL_CTX_load_verify_locations(ctx: *SSL_CTX, file: ?[*:0]const u8, path: ?[*:0]const u8) c_int;
-extern fn SSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, cb: ?*const anyopaque) void;
+extern fn SSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, cb: ?*const fn (ok: c_int, ctx: *X509_STORE_CTX) callconv(.c) c_int) void;
+extern fn SSL_CTX_set_session_id_context(ctx: *SSL_CTX, sid_ctx: [*]const u8, len: c_uint) c_int;
+extern fn SSL_CTX_add_client_CA(ctx: *SSL_CTX, x: *X509) c_int;
+extern fn SSL_CTX_get_cert_store(ctx: *const SSL_CTX) ?*X509_STORE;
+extern fn X509_STORE_add_cert(store: *X509_STORE, x: *X509) c_int;
+extern fn X509_STORE_set_flags(store: *X509_STORE, flags: c_ulong) c_int;
+extern fn SSL_get1_peer_certificate(ssl: *const SSL) ?*X509;
+extern fn X509_free(x: *X509) void;
+extern fn X509_get0_notAfter(x: *const X509) ?*const ASN1_TIME;
+extern fn X509_cmp_current_time(t: *const ASN1_TIME) c_int;
+extern fn BIO_new_mem_buf(buf: *const anyopaque, len: c_int) ?*BIO;
+extern fn PEM_read_bio_X509(b: *BIO, x: ?*?*X509, cb: ?*const anyopaque, u: ?*anyopaque) ?*X509;
 extern fn SSL_ctrl(ssl: *SSL, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
 extern fn SSL_set1_host(ssl: *SSL, host: [*:0]const u8) c_int;
 extern fn SSL_get0_param(ssl: *SSL) ?*X509_VERIFY_PARAM;
@@ -103,6 +117,12 @@ extern fn BIO_clear_flags(b: *BIO, flags: c_int) void;
 
 const SSL_CTRL_SET_MSG_CALLBACK_ARG = 16;
 const SSL3_RT_HANDSHAKE = 22;
+const X509_V_OK = 0;
+const X509_V_FLAG_PARTIAL_CHAIN = 0x80000;
+const X509_CHECK_FLAG_NO_WILDCARDS = 0x2;
+/// `ERR_GET_REASON` of what `PEM_read_bio_X509` ends with at the end of
+/// the text.
+const PEM_R_NO_START_LINE = 108;
 const SSL3_MT_CLIENT_HELLO = 1;
 const SSL_CLIENT_HELLO_SUCCESS = 1;
 const SSL_CLIENT_HELLO_ERROR = 0;
@@ -226,6 +246,48 @@ fn choose(ours: []const Protocol, offered: []const u8) ?Protocol {
     return null;
 }
 
+/// What a connection's client showed of itself in the handshake: a
+/// certificate a CA of `client_ca_file` signed, or none.
+pub const Identity = struct {
+    /// The CA file it was asked for one of; null: it was not asked.
+    ca: ?CaDigest = null,
+    /// Its certificate, if it has one that verified.
+    cert: ?*X509 = null,
+
+    /// The SHA-256 of a `client_ca_file`.
+    pub const CaDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+    pub const Answer = enum {
+        yes,
+        no,
+        /// The connection was made before the CA file now in effect was: a
+        /// new one may do better.
+        other_ca,
+    };
+
+    /// Whether the client may have what is for `names` only
+    /// (`remap.Rule.client_certs`), as `certs` now are. A certificate that
+    /// has run out since the handshake is none.
+    pub fn is(id: *const Identity, names: []const []const u8, certs: ?*const Certs) Answer {
+        const c = certs orelse return .no;
+        const ca = c.client_ca orelse return .no;
+        const asked = id.ca orelse return .other_ca;
+        if (!std.mem.eql(u8, &asked, &ca)) return .other_ca;
+        const x = id.cert orelse return .no;
+        // 1: later than now; -1: not; 0: not a time.
+        if (X509_cmp_current_time(X509_get0_notAfter(x) orelse return .no) != 1) return .no;
+        for (names) |n| {
+            if (std.mem.eql(u8, n, any_name)) return .yes;
+            // A wildcard in it says which servers it may be, not which client.
+            if (X509_check_host(x, n.ptr, n.len, X509_CHECK_FLAG_NO_WILDCARDS, null) == 1) return .yes;
+        }
+        return .no;
+    }
+
+    /// In `names`: every certificate of the CA's.
+    pub const any_name = "*";
+};
+
 /// The server's certificates: one default, and others chosen by the
 /// client's server name.
 pub const Certs = struct {
@@ -235,6 +297,8 @@ pub const Certs = struct {
     named: []*SSL_CTX,
     gpa: std.mem.Allocator,
     options: Options,
+    /// Of `Options.client_ca`, where clients are asked for a certificate.
+    client_ca: ?Identity.CaDigest = null,
 
     pub const Options = struct {
         /// Offer OpenSSL the kernel's TLS for sending (see `Conn`).
@@ -243,6 +307,11 @@ pub const Certs = struct {
         h2: bool = false,
         /// The fingerprints computed of each client (`Conn.fingerprints`).
         fingerprints: fingerprint.Wanted = .empty,
+        /// The CAs (PEM) clients' certificates may chain to; "" for none.
+        /// Only read by `load`.
+        client_ca: []const u8 = "",
+        /// Ask every client for a certificate; one without still connects.
+        ask_client: bool = false,
     };
 
     pub const Error = error{ InvalidCertificate, OutOfMemory };
@@ -270,6 +339,12 @@ pub const Certs = struct {
             list.appendAssumeCapacity(try newCtx(gpa, c, p, diag));
         }
         c.* = .{ .default = d, .named = try list.toOwnedSlice(gpa), .gpa = gpa, .options = options };
+        c.options.client_ca = "";
+        if (options.ask_client) {
+            var digest: Identity.CaDigest = undefined;
+            std.crypto.hash.sha2.Sha256.hash(options.client_ca, &digest, .{});
+            c.client_ca = digest;
+        }
         _ = SSL_CTX_callback_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, @ptrCast(&serverName));
         _ = SSL_CTX_ctrl(d, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, c);
         return c;
@@ -317,7 +392,46 @@ pub const Certs = struct {
             diag.setSsl("key '{s}' does not match certificate '{s}'", .{ p.key_file, p.cert_file });
             return error.InvalidCertificate;
         }
+        if (c.options.client_ca.len != 0) try trustClients(ctx, c.options, diag);
         return ctx;
+    }
+
+    /// Has `ctx` ask clients for a certificate of `options.client_ca`'s.
+    /// On every context, as the servername callback may switch to another,
+    /// whose CAs then count.
+    fn trustClients(ctx: *SSL_CTX, options: Options, diag: *Diagnostic) Error!void {
+        const store = SSL_CTX_get_cert_store(ctx) orelse return error.OutOfMemory;
+        const bio = BIO_new_mem_buf(options.client_ca.ptr, cast(c_int, options.client_ca.len)) orelse return error.OutOfMemory;
+        defer _ = BIO_free(bio);
+        ERR_clear_error();
+        var n: usize = 0;
+        while (PEM_read_bio_X509(bio, null, null, null)) |x| : (n += 1) {
+            defer X509_free(x);
+            // The names go with the request for a certificate (RFC 8446
+            // §4.2.4), so that a browser with none of theirs need not ask
+            // its user.
+            if (X509_STORE_add_cert(store, x) != 1 or SSL_CTX_add_client_CA(ctx, x) != 1) return error.OutOfMemory;
+        }
+        if (n == 0 or ERR_peek_error() & 0x7f_ffff != PEM_R_NO_START_LINE) {
+            diag.setSsl("client_ca_file: {s}", .{if (n == 0) "no PEM certificate in it" else "a certificate in it is not valid"});
+            return error.InvalidCertificate;
+        }
+        ERR_clear_error();
+        // Each of them is trusted as it is, an intermediate CA without its
+        // root too.
+        if (X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN) != 1) return error.OutOfMemory;
+        // OpenSSL resumes no session without one where it asks for
+        // certificates; the client's is kept in the session.
+        if (SSL_CTX_set_session_id_context(ctx, "burrow", 6) != 1) return error.OutOfMemory;
+        if (options.ask_client) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, anyCertificate);
+    }
+
+    /// The handshake goes on whatever the certificate: only what is for
+    /// certain clients is refused (`Identity.is`), so a bad one is as none
+    /// (`Conn.identify` looks at the result).
+    fn anyCertificate(ok: c_int, ctx: *X509_STORE_CTX) callconv(.c) c_int {
+        _ = .{ ok, ctx };
+        return 1;
     }
 
     fn noPassword(buf: [*]u8, size: c_int, rwflag: c_int, arg: ?*anyopaque) callconv(.c) c_int {
@@ -432,6 +546,8 @@ pub const Conn = struct {
     /// handshake has read it.
     fingerprints: fingerprint.Fingerprints = .{},
     wanted: fingerprint.Wanted = .empty,
+    /// Who the client is, once the handshake is done.
+    identity: Identity = .{},
     /// Asked once they are known, before the ClientHello is answered: the
     /// handshake may be refused.
     judge: ?Judge = null,
@@ -472,6 +588,7 @@ pub const Conn = struct {
     pub fn init(c: *Conn, certs: *const Certs, in: *Io.Reader, out: *Io.Writer, rbuf: []u8, wbuf: []u8) error{OutOfMemory}!void {
         try c.initCtx(certs.default, in, out, rbuf, wbuf);
         c.wanted = certs.options.fingerprints;
+        c.identity.ca = certs.client_ca;
     }
 
     /// OpenSSL's message callback: the first ClientHello, whole, however
@@ -581,6 +698,7 @@ pub const Conn = struct {
     }
 
     pub fn deinit(c: *Conn) void {
+        if (c.identity.cert) |x| X509_free(x);
         SSL_free(c.ssl);
     }
 
@@ -597,6 +715,15 @@ pub const Conn = struct {
             c.failed = true;
             return error.Handshake;
         }
+        c.identify();
+    }
+
+    /// Keeps the client's certificate, if it verified. The result is "OK"
+    /// for a client that sent none, too.
+    fn identify(c: *Conn) void {
+        if (c.identity.ca == null) return;
+        const x = SSL_get1_peer_certificate(c.ssl) orelse return;
+        if (SSL_get_verify_result(c.ssl) == X509_V_OK) c.identity.cert = x else X509_free(x);
     }
 
     /// The application protocol ALPN chose: HTTP/1.1 when the client
@@ -922,6 +1049,11 @@ const test_default_pem = @embedFile("testdata/tls/default.pem");
 const test_default_key = @embedFile("testdata/tls/default.key");
 const test_named_pem = @embedFile("testdata/tls/named.pem");
 const test_named_key = @embedFile("testdata/tls/named.key");
+const test_client_ca = @embedFile("testdata/tls/client-ca.pem");
+/// Signed by `test_client_ca`: for ops.test and *.wild.test, with another
+/// common name; and with a common name only, "Ops Laptop".
+const test_client: Pair = .{ .cert_file = "src/testdata/tls/client.pem", .key_file = "src/testdata/tls/client.key" };
+const test_client_cn_pem = @embedFile("testdata/tls/client-cn.pem");
 
 /// The test certificates, written to a test directory; paths relative to
 /// the working directory.
@@ -1311,7 +1443,7 @@ test "ALPN: the first protocol of ours the client offers" {
     try std.testing.expectEqual(@as(?Protocol, null), choose(&.{.http1_1}, "\x04http"));
 }
 
-const AlpnResult = struct { ok: bool = false, protocol: Protocol = .h2, fingerprints: fingerprint.Fingerprints = .{} };
+const AlpnResult = struct { ok: bool = false, protocol: Protocol = .h2, fingerprints: fingerprint.Fingerprints = .{}, any: Identity.Answer = .no, ops: Identity.Answer = .no };
 
 /// Refuses every ClientHello, or none; keeps the fingerprints it was asked
 /// about.
@@ -1327,6 +1459,8 @@ const TestJudge = struct {
         return j.refuse;
     }
 };
+/// The client's in `testAlpn`.
+var test_shown: ?Pair = null;
 /// The server's in `testAlpnServe`.
 var test_judge: ?*TestJudge = null;
 
@@ -1342,7 +1476,13 @@ fn testAlpnServe(io: Io, listener: *Io.net.Server, certs: *const Certs, result: 
     defer c.deinit();
     if (test_judge) |j| c.judge = .{ .context = j, .refuses = TestJudge.refuses };
     c.handshake() catch return;
-    result.* = .{ .ok = true, .protocol = c.protocol(), .fingerprints = c.fingerprints };
+    result.* = .{
+        .ok = true,
+        .protocol = c.protocol(),
+        .fingerprints = c.fingerprints,
+        .any = c.identity.is(&.{"*"}, certs),
+        .ops = c.identity.is(&.{ "other.test", "ops.test" }, certs),
+    };
 }
 
 /// A handshake for `name`, trusting `ca_file`, offering `offer` (an ALPN list; null for no extension).
@@ -1363,6 +1503,11 @@ fn testAlpn(certs: *const Certs, ca_file: []const u8, name: []const u8, offer: ?
     var diag: Diagnostic = .{};
     var client = try Client.init(ca_file, &diag);
     defer client.deinit();
+    if (test_shown) |p| {
+        var buf: [2][128]u8 = undefined;
+        try std.testing.expectEqual(1, SSL_CTX_use_certificate_chain_file(client.ctx, try std.fmt.bufPrintSentinel(&buf[0], "{s}", .{p.cert_file}, 0)));
+        try std.testing.expectEqual(1, SSL_CTX_use_PrivateKey_file(client.ctx, try std.fmt.bufPrintSentinel(&buf[1], "{s}", .{p.key_file}, 0), SSL_FILETYPE_PEM));
+    }
     var c: Conn = undefined;
     try c.initClient(&client, name, &.{}, &raw_in.interface, &raw_out.interface, &.{}, &.{});
     defer c.deinit();
@@ -1432,6 +1577,95 @@ test "a ClientHello may be refused, by its fingerprints" {
         try std.testing.expectStringStartsWith(j.seen.text(.ja4).?, "t13d");
         try std.testing.expect(j.seen.ja3 != null);
     };
+}
+
+test "a client's certificate: asked for, and one that is missing or bad is as none" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const asking = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .client_ca = test_client_ca, .ask_client = true }, &diag);
+    defer asking.deinit();
+    const other_ca = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .client_ca = test_named_pem, .ask_client = true }, &diag);
+    defer other_ca.deinit();
+    const silent = try Certs.load(std.testing.allocator, t.default, &.{t.named}, .{ .client_ca = test_client_ca }, &diag);
+    defer silent.deinit();
+    defer test_shown = null;
+    const Case = struct { certs: *const Certs, shown: ?Pair, want: Identity.Answer };
+    for ([_]Case{
+        .{ .certs = asking, .shown = test_client, .want = .yes },
+        .{ .certs = asking, .shown = null, .want = .no },
+        // Of no CA's, or of another's.
+        .{ .certs = asking, .shown = t.default, .want = .no },
+        .{ .certs = other_ca, .shown = test_client, .want = .no },
+        .{ .certs = silent, .shown = test_client, .want = .no },
+    }) |c| {
+        test_shown = c.shown;
+        // By the default certificate, and by a named one.
+        for ([_][]const u8{ t.default.cert_file, t.named.cert_file }, [_][]const u8{ "localhost", "named.test" }) |ca, name| {
+            const r, const told = try testAlpn(c.certs, ca, name, null);
+            defer if (told) |x| std.testing.allocator.free(x);
+            // The connection is made all the same.
+            try std.testing.expect(r.ok);
+            try std.testing.expectEqual(c.want, r.any);
+            try std.testing.expectEqual(c.want, r.ops);
+        }
+    }
+    // One that is itself in the file is trusted as it is.
+    test_shown = t.named;
+    const r, const told = try testAlpn(other_ca, t.default.cert_file, "localhost", null);
+    defer if (told) |x| std.testing.allocator.free(x);
+    try std.testing.expectEqual(Identity.Answer.yes, r.any);
+    // A broken certificate after a good one.
+    try std.testing.expectError(error.InvalidCertificate, Certs.load(std.testing.allocator, t.default, &.{}, .{ .client_ca = test_client_ca ++ "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "is not valid") != null);
+}
+
+fn testCert(pem: []const u8) *X509 {
+    const bio = BIO_new_mem_buf(pem.ptr, cast(c_int, pem.len)).?;
+    defer _ = BIO_free(bio);
+    return PEM_read_bio_X509(bio, null, null, null).?;
+}
+
+test "a client is who its certificate names, whole; a changed CA file needs a new connection" {
+    try init();
+    var t: TestCerts = .{ .tmp = undefined };
+    try t.make();
+    defer t.tmp.cleanup();
+    var diag: Diagnostic = .{};
+    const certs = try Certs.load(std.testing.allocator, t.default, &.{}, .{ .client_ca = test_client_ca, .ask_client = true }, &diag);
+    defer certs.deinit();
+    const san = testCert(@embedFile("testdata/tls/client.pem"));
+    defer X509_free(san);
+    const cn = testCert(test_client_cn_pem);
+    defer X509_free(cn);
+    const expired = testCert(@embedFile("testdata/tls/client-expired.pem"));
+    defer X509_free(expired);
+    const Case = struct { x: *X509, name: []const u8, want: Identity.Answer };
+    for ([_]Case{
+        // It ran out while the connection was open.
+        .{ .x = expired, .name = "ops.test", .want = .no },
+        .{ .x = san, .name = "ops.test", .want = .yes },
+        .{ .x = san, .name = "OPS.test", .want = .yes },
+        .{ .x = san, .name = "*", .want = .yes },
+        .{ .x = san, .name = "ops.tes", .want = .no },
+        .{ .x = san, .name = "a.ops.test", .want = .no },
+        // Not by its wildcard, nor by the common name it has other names
+        // beside (RFC 6125 §6.4.4).
+        .{ .x = san, .name = "a.wild.test", .want = .no },
+        .{ .x = san, .name = "ignored.test", .want = .no },
+        .{ .x = cn, .name = "Ops Laptop", .want = .yes },
+        .{ .x = cn, .name = "Ops", .want = .no },
+    }) |c| {
+        const id: Identity = .{ .ca = certs.client_ca, .cert = c.x };
+        try std.testing.expectEqual(c.want, id.is(&.{c.name}, certs));
+        // Made when others were trusted, or no one was asked.
+        const before: Identity = .{ .ca = @splat(0), .cert = c.x };
+        try std.testing.expectEqual(Identity.Answer.other_ca, before.is(&.{c.name}, certs));
+        try std.testing.expectEqual(Identity.Answer.other_ca, (Identity{}).is(&.{c.name}, certs));
+        try std.testing.expectEqual(Identity.Answer.no, id.is(&.{c.name}, null));
+    }
 }
 
 test "ALPN in the handshake: HTTP/1.1 chosen, or none offered, or refused" {

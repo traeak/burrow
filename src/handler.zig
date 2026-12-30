@@ -131,6 +131,7 @@ pub var handing_over: std.atomic.Value(?*handover.Successor) = .init(null);
 const thread = @import("thread.zig");
 const watchdog = @import("watchdog.zig");
 const udi = @import("udi.zig");
+const tls = @import("tls.zig");
 const tls_fingerprint = @import("plugins/jax_fingerprint/jax_fingerprint.zig");
 const shield = @import("plugins/abuse_shield/abuse_shield.zig");
 const stats = @import("stats.zig");
@@ -425,6 +426,8 @@ pub const Handler = struct {
         requests: u64 = 0,
         /// Of its TLS ClientHello (`Config.tls_fingerprints`).
         fingerprints: tls_fingerprint.Fingerprints = .{},
+        /// Who it showed itself to be, over HTTPS.
+        identity: ?*const tls.Identity = null,
         /// Shutting down: every response on it closes it.
         draining: *const std.atomic.Value(bool) = &never,
         /// Its socket, for `cut`.
@@ -561,6 +564,7 @@ pub const Handler = struct {
             .session_id = client.session_id,
             .txn_count = client.requests,
             .fingerprints = client.fingerprints,
+            .identity = client.identity,
             .client_port = client.address.getPort(),
         };
         // Every request with a response, early refusals (400, 408, 413)
@@ -740,6 +744,7 @@ const Request = struct {
     h: *Handler,
     /// Its connection's (`Client.draining`).
     draining: *const std.atomic.Value(bool) = &Handler.Client.never,
+    identity: ?*const tls.Identity = null,
     /// The rules and settings this request uses throughout.
     g: *Live,
     arena: std.mem.Allocator,
@@ -1062,6 +1067,24 @@ const Request = struct {
         sink.write(w.buffered());
     }
 
+    /// The status for a client whose certificate has none of `names`; null
+    /// if it has, or needs none. On a connection made before the CAs now in
+    /// effect were, that is 421: the client may ask again on another (RFC
+    /// 9110 §15.5.20).
+    fn refusesClient(r: *Request, names: ?[]const []const u8) ?u16 {
+        const want = names orelse return null;
+        const id = r.identity orelse return 403;
+        switch (id.is(want, r.g.certs)) {
+            .yes => return null,
+            .no => return 403,
+            .other_ca => {
+                r.keep_alive = false;
+                r.ex.endConnection();
+                return 421;
+            },
+        }
+    }
+
     fn run(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
         defer r.freeDiskPiece();
@@ -1082,6 +1105,7 @@ const Request = struct {
         // URL is looked at by `signed` and `admitted`, once it is cut out.
         if (g.url_sigs[index] == null and g.cats[index] == null and try g.rules.misread(r.arena, r.from_uri, rule)) return r.sendError(400);
         if (!rule.allowed(client_ip)) return r.sendError(403);
+        if (r.refusesClient(rule.client_certs)) |code| return r.sendError(code);
         // RFC 9110 §15.5.18, whatever is stored: what is expected is not
         // known, and so can't be met.
         if (r.expects.other) return r.sendOwn(417, &.{
@@ -4410,6 +4434,7 @@ const Request = struct {
     fn sendStats(r: *Request, client_ip: remap.Ip) !void {
         const h = r.h;
         if (!r.g.rules.statsAllowed(client_ip)) return r.sendError(403);
+        if (r.refusesClient(r.g.rules.stats_client_certs)) |code| return r.sendError(code);
         if (!cacheableMethod(r.method)) {
             // RFC 9110 §15.5.6: a 405 lists the methods supported.
             r.starting(405);

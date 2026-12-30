@@ -10,6 +10,9 @@ one:
 .stats = .{ .allow = .{ "127.0.0.1/32", "10.0.0.0/8" } },
 ```
 
+`client_certs` there asks for a certificate as well
+([client certificates](connections.md#client-certificates)).
+
 ```json
 {
   "uptime_s": 3600,

@@ -373,6 +373,7 @@ pub fn serveConnection(h: *Handler, draining: *const std.atomic.Value(bool), io:
         .session_id = h.next_session_id.fetchAdd(1, .monotonic),
         .draining = draining,
         .fingerprints = if (secured) conn.fingerprints else .{},
+        .identity = if (secured) &conn.identity else null,
         .socket = stream,
     };
 

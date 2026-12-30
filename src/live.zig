@@ -266,7 +266,7 @@ pub const Live = struct {
         // What the shield's rules need is computed too.
         var fingerprints: tls.fingerprint.Wanted = .initMany(cfg.tls_fingerprints);
         if (limits) |s| fingerprints.setUnion(s.wanted);
-        const certs = try loadCerts(gpa, arena, &cfg, rules.rules, fingerprints, diag);
+        const certs = try loadCerts(gpa, arena, io, &cfg, &rules, fingerprints, diag);
         errdefer if (certs) |c| c.deinit();
 
         var why: []const u8 = "";
@@ -518,14 +518,15 @@ pub const Live = struct {
 
     /// The default certificate and each rule's own, if HTTPS is
     /// configured (both `cert_file` and `key_file`); a rule's own need
-    /// both files too.
-    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: *const config.Config, rules: []const remap.Rule, fingerprints: tls.fingerprint.Wanted, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
+    /// both files too. Clients are asked for a certificate only if a rule or
+    /// the stats need one.
+    fn loadCerts(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cfg: *const config.Config, rs: *const remap.Rules, fingerprints: tls.fingerprint.Wanted, diag: *Diagnostic) (Error || error{OutOfMemory})!?*tls.Certs {
         if ((cfg.cert_file.len == 0) != (cfg.key_file.len == 0)) {
             diag.set("config: cert_file and key_file go together; HTTPS needs both", .{});
             return error.InvalidConfig;
         }
         var named: std.ArrayList(tls.Pair) = .empty;
-        for (rules) |r| {
+        for (rs.rules) |r| {
             if (r.certificate_file.len == 0 and r.certificate_key_file.len == 0) continue;
             if (r.certificate_file.len == 0 or r.certificate_key_file.len == 0) {
                 diag.set("rule {s}: certificate_file and certificate_key_file go together", .{r.name});
@@ -533,9 +534,27 @@ pub const Live = struct {
             }
             try named.append(arena, .{ .cert_file = r.certificate_file, .key_file = r.certificate_key_file });
         }
+        const asks: ?[]const u8 = if (rs.stats_client_certs != null) "stats" else for (rs.rules) |r| {
+            if (r.client_certs != null) break try std.fmt.allocPrint(arena, "rule {s}", .{r.name});
+        } else null;
+        if (asks) |who| if (cfg.client_ca_file.len == 0 or cfg.cert_file.len == 0) {
+            diag.set("{s}: client_certs needs burrow.zon's client_ca_file, and HTTPS (cert_file and key_file)", .{who});
+            return error.InvalidRules;
+        };
         if (cfg.cert_file.len == 0) return null;
+        const client_ca: []const u8 = if (cfg.client_ca_file.len == 0) "" else Io.Dir.cwd().readFileAlloc(io, cfg.client_ca_file, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.set("client_ca_file '{s}': {s}", .{ cfg.client_ca_file, @errorName(err) });
+                return error.InvalidConfig;
+            },
+        };
+        if (cfg.client_ca_file.len != 0 and client_ca.len == 0) {
+            diag.set("client_ca_file '{s}': empty", .{cfg.client_ca_file});
+            return error.InvalidConfig;
+        }
         var tdiag: tls.Diagnostic = .{};
-        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2, .fingerprints = fingerprints }, &tdiag) catch |err| {
+        return tls.Certs.load(gpa, .{ .cert_file = cfg.cert_file, .key_file = cfg.key_file }, named.items, .{ .ktls = cfg.ktls, .h2 = cfg.http2, .fingerprints = fingerprints, .client_ca = client_ca, .ask_client = asks != null }, &tdiag) catch |err| {
             if (err == error.InvalidCertificate) diag.set("{s}", .{tdiag.message});
             return err;
         };
@@ -580,6 +599,7 @@ const reloadable = [_][]const u8{
     "share_window_bytes",
     "cert_file",
     "key_file",
+    "client_ca_file",
     "access_log",
 };
 
@@ -770,6 +790,35 @@ test "a rule whose parent sees a query its cache key leaves out is warned of" {
         defer l.release();
         try std.testing.expectEqual(cast(usize, @intFromBool(c.warned)), l.warnings.len);
         if (c.warned) try std.testing.expect(std.mem.startsWith(u8, l.warnings[0], "rule api: "));
+    }
+}
+
+test "client_certs needs client_ca_file and HTTPS" {
+    var counters: stats.Counters = .init(std.testing.allocator, std.testing.io);
+    defer counters.deinit();
+    const rule = ".{ .name = \"a\", .from = \"https://a\", .client_certs = .{\"*\"}, .to = .{.{ .url = \"http://p\" }} }";
+    const tls_files = ".cert_file = \"src/testdata/tls/default.pem\", .key_file = \"src/testdata/tls/default.key\",";
+    const Case = struct { cfg: []const u8, stats: []const u8 = "", rule: []const u8 = "", asks: bool = true, why: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .cfg = tls_files, .rule = rule, .why = "rule a: client_certs needs" },
+        .{ .cfg = tls_files, .stats = ".client_certs = .{\"*\"}", .why = "stats: client_certs needs" },
+        .{ .cfg = ".client_ca_file = \"src/testdata/tls/client-ca.pem\"", .rule = rule, .why = "and HTTPS" },
+        .{ .cfg = tls_files ++ ".client_ca_file = \"nowhere.pem\"", .rule = rule, .why = "'nowhere.pem': FileNotFound" },
+        .{ .cfg = tls_files ++ ".client_ca_file = \"src/testdata/tls/default.key\"", .rule = rule, .why = "no PEM certificate" },
+        .{ .cfg = tls_files ++ ".client_ca_file = \"src/testdata/tls/client-ca.pem\"", .rule = rule },
+        .{ .cfg = tls_files ++ ".client_ca_file = \"src/testdata/tls/client-ca.pem\"", .stats = ".client_certs = .{\"*\"}" },
+        // No one is asked for what nothing needs.
+        .{ .cfg = tls_files ++ ".client_ca_file = \"src/testdata/tls/client-ca.pem\"", .asks = false },
+    }) |c| {
+        var buf: [2][512]u8 = undefined;
+        const cfg = try std.fmt.bufPrint(&buf[0], ".{{ {s} }}", .{c.cfg});
+        const rules = try std.fmt.bufPrint(&buf[1], ".{{ .retry_num = 0, .retry_codes = .{{}}, .timeout_ms = 1, .parent_selection = .round_robin, .stats = .{{ {s} }}, .rules = .{{ {s} }} }}", .{ c.stats, c.rule });
+        var diag: Live.Diagnostic = .{};
+        if (Live.loadFrom(std.testing.allocator, std.testing.io, .{ .cfg_path = "burrow.zon", .cfg_bytes = cfg, .remap_bytes = rules }, &.{""}, &counters, &diag)) |l| {
+            defer l.release();
+            try std.testing.expect(c.why == null);
+            try std.testing.expectEqual(c.asks, l.certs.?.client_ca != null);
+        } else |_| try std.testing.expect(std.mem.indexOf(u8, diag.message, c.why.?) != null);
     }
 }
 

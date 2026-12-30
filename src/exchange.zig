@@ -29,6 +29,16 @@ pub const Exchange = union(enum) {
         };
     }
 
+    /// After this response the client is to use another connection. HTTP/2
+    /// says so with GOAWAY (RFC 9113 §6.8), once it is sent; HTTP/1.1 with
+    /// the response's own `keep_alive`.
+    pub fn endConnection(x: *Exchange) void {
+        switch (x.*) {
+            .h1 => {},
+            .h2 => |s| s.last = true,
+        }
+    }
+
     /// The request target, as sent (origin form, or absolute).
     pub fn target(x: *const Exchange) []const u8 {
         return switch (x.*) {

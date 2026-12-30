@@ -64,6 +64,9 @@ pub const Config = struct {
     concurrent_rule_requests: u32 = 100000,
     cert_file: []const u8 = "",
     key_file: []const u8 = "",
+    /// PEM certificates of the CAs that sign clients' certificates, for the
+    /// rules and the stats that need one (remap.zon's `client_certs`).
+    client_ca_file: []const u8 = "",
     /// HTTPS responses encrypted by the kernel (kTLS) where it can: Linux's
     /// `tls` module loaded and a cipher it has. Otherwise OpenSSL does it,
     /// which took less CPU for large responses where it was measured
@@ -437,6 +440,16 @@ test "tls_fingerprints, in ZON and in JSON; none unless given, and no others" {
     try std.testing.expectEqualSlices(@TypeOf(zon.tls_fingerprints[0]), zon.tls_fingerprints, json.tls_fingerprints);
     try std.testing.expectEqual(0, (try parseAs(Config, .zon, a, ".{}", &d)).tls_fingerprints.len);
     try std.testing.expectError(error.InvalidConfig, parseAs(Config, .zon, a, ".{ .tls_fingerprints = .{.ja4h} }", &d));
+}
+
+test "client_ca_file, in ZON and in JSON; none unless given" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Diagnostic = .{};
+    try std.testing.expectEqualStrings("ca.pem", (try parseAs(Config, .zon, a, ".{ .client_ca_file = \"ca.pem\" }", &d)).client_ca_file);
+    try std.testing.expectEqualStrings("ca.pem", (try parseAs(Config, .json, a, "{ \"client_ca_file\": \"ca.pem\" }", &d)).client_ca_file);
+    try std.testing.expectEqualStrings("", (try parseAs(Config, .zon, a, ".{}", &d)).client_ca_file);
 }
 
 test "abuse_shield, in ZON and in JSON; none unless given" {

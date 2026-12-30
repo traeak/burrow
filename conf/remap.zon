@@ -24,6 +24,8 @@
     // Who may read the stats endpoint (burrow.zon's stats_path).
     .stats = .{
         .allow = .{ "127.0.0.1/32", "10.0.0.0/8" },
+        // And only with a certificate for this name (docs/connections.md); rules can have it too.
+        // .client_certs = .{"ops.example.com"},
     },
 
     .rules = .{

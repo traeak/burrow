@@ -26,9 +26,10 @@ and the message a start would end with. It stops at the first thing wrong.
 
 - **Checked:** burrow.zon, the remap rules, rules files, the files of
   `url_sig`, `cat`, `revalidate`, `compress` and `abuse_shield`,
-  certificates and keys, `parent_ca_file`, plugins (which are loaded, and
-  so run their set-up), the stores' labels and sizes, and whether the
-  stores, their state file and the access log can be written.
+  certificates and keys, `client_ca_file`, `parent_ca_file`, plugins
+  (which are loaded, and so run their set-up), the stores' labels and
+  sizes, and whether the stores, their state file and the access log can
+  be written.
 - **Not checked:** whether the ports are free, whether another program has
   a store, what the stores hold, and whether parents answer.
 - **It writes nothing** and takes no port, so it can run beside a burrow
