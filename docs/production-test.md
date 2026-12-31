@@ -99,6 +99,7 @@ Add these up, and leave the kernel some for its page cache:
 | each store's index | 15.2 bytes × size / `-avg-object`: 0.24 GB for each TB at 64K, half that at 128K |
 | each store's `queue_bytes` | 256 MiB unless set, when the drive is behind |
 | connections | buffers for each, not in any limit: watch the process |
+| what malloc keeps | freed memory, held for the next objects: more with more CPUs, a little more with a larger cache. Measured beyond the cache after 25 minutes of steady load, 8 CPUs: 0.7 GB with a cache of 1 GiB, 0.9 GB with 2, 1.1 GB with 4; 32 CPUs: 1.6 GB with 1. More load can add to it. See [caching.md](caching.md#memory-split-by-size) |
 
 - [ ] `systemctl reload` starts a second burrow while the first finishes its
   requests, so for up to `shutdown_timeout_ms` there can be two. The new one's

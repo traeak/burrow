@@ -397,8 +397,12 @@ With glibc, burrow fixes malloc's mmap threshold at 32 MiB and its trim
 threshold at 64 MiB, so a cached object comes from the heap and the
 space it frees is kept for the next, rather than mapped, faulted in and
 given back each time: a 256 KiB disk hit took 9 to 60 page faults
-without this. Memory freed by evictions is kept (tens of MiB) rather
-than returned. `GLIBC_TUNABLES` naming any `glibc.malloc.` setting
+without this. Memory freed by evictions is kept rather than returned,
+in malloc's arenas, of which each thread tends to have one of its own: the
+process is larger than its caches by 0.7 GB with a 1 GiB cache on 8
+CPUs, 1.1 GB with 4 GiB, and 1.6 GB with 1 GiB on 32 CPUs (sizes from 16
+KiB to 1.5 MiB, 500 requests a second for 25 minutes; what is in progress
+is in these too). `GLIBC_TUNABLES` naming any `glibc.malloc.` setting
 leaves glibc's own choices.
 
 ## The cache key
