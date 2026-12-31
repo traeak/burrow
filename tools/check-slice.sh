@@ -88,7 +88,7 @@ problem() {
 }
 
 free_port() {
-    python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+    python3 -I "$here/free-port.py"
 }
 oport=$(free_port)
 bport=$(free_port)
@@ -761,6 +761,9 @@ fi
 # The same without Range: the new one fetched whole, a new head.
 stale_setup
 get /e/14 && same && whole=yes || whole=no
+# The new head is written after its last block, behind the response.
+i=0
+until [ 2 -le "$(disk heads_written)" ]; do i=$((i + 1)); [ $i -lt 100 ] || break; sleep 0.1; done
 heads=$(disk heads_written)
 stop
 # Two: version 0's, and version 1's.

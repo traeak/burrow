@@ -29,11 +29,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT INT TERM
-set -- $(python3 -I -c '
-import socket
-s = [socket.socket() for _ in range(7)]
-for x in s: x.bind(("127.0.0.1", 0))
-print(*[x.getsockname()[1] for x in s])')
+set -- $(python3 -I "$here/free-port.py" 7)
 http=$1 https=$2 mid1=$3 mid2=$4 origin=$5 chttp=$6 chttps=$7
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \

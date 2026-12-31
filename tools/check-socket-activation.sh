@@ -30,7 +30,7 @@ trap cleanup EXIT INT TERM
 problems=0
 ok() { echo "ok: $*"; }
 problem() { echo "PROBLEM: $*"; problems=$((problems + 1)); }
-free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+free_port() { python3 -I "$here/free-port.py"; }
 oport=$(free_port) port=$(free_port) mport=$(free_port) spare=$(free_port)
 
 python3 "$here/bench-origin.py" "$oport" > "$T/origin.out" 2>&1 &

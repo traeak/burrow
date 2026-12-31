@@ -46,7 +46,7 @@ problem() { echo "PROBLEM: $*"; problems=$((problems + 1)); }
 expect() { # WHAT GOT WANT
     if [ "$2" = "$3" ]; then ok "$1: $2"; else problem "$1: $2, not $3"; fi
 }
-free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+free_port() { python3 -I "$here/free-port.py"; }
 
 # Every file is the word in $T/version, but /same; /swr has a window.
 cat > "$T/origin.py" <<'PY'

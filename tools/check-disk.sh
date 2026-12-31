@@ -37,7 +37,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 free_port() {
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+    python3 -I "$here/free-port.py"
 }
 oport=$(free_port)
 bport=$(free_port)

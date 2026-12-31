@@ -43,11 +43,7 @@ expect() { # NAME GOT WANT
 # Those meant for other checks (BURROW_TEST_DEVICE) would be warned of.
 for v in $(env | grep -o '^BURROW_TEST_[A-Z_]*' || true); do unset "$v"; done
 
-set -- $(python3 -I -c '
-import socket
-s = [socket.socket() for _ in range(3)]
-for x in s: x.bind(("127.0.0.1", 0))
-print(*[x.getsockname()[1] for x in s])')
+set -- $(python3 -I "$here/free-port.py" 3)
 port=$1 https=$2 mport=$3
 
 mkdir "$tmp/run" "$tmp/run/plugins" "$tmp/out"

@@ -41,11 +41,7 @@ expect() { # NAME GOT WANT
     if [ "$2" = "$3" ]; then ok "$1"; else problem "$1: got '$2', want '$3'"; fi
 }
 
-set -- $(python3 -I -c '
-import socket
-s = [socket.socket() for _ in range(4)]
-for x in s: x.bind(("127.0.0.1", 0))
-print(*[x.getsockname()[1] for x in s])')
+set -- $(python3 -I "$here/free-port.py" 4)
 http=$1 https=$2 mport=$3 origin=$4
 
 cp "$here"/../conf/production/*.zon "$here"/../conf/production/*.zig "$T/"
