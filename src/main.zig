@@ -27,6 +27,8 @@ const usage =
     \\       burrow -sign-revalidate KEY_FILE -alg es256|ps256 -regex REGEX
     \\                          -for SECONDS | -expires TIME [-at TIME] [-json]
     \\
+++ burrow.ctl.usage ++
+    \\
     \\An HTTP caching proxy (RFC 9111). FILE is the ZON config (see docs/configuration.md);
     \\its .disk field keeps objects on disk as well as in memory, in a store
     \\made with -format-disk (or several: .disk.paths, formatted with -set).
@@ -72,6 +74,15 @@ const usage =
     \\names: stored responses whose URL REGEX matches (after remapping, or
     \\the client's, as that file's url_type says), as old as TIME (now), are validated before they are served, until the rule
     \\expires.
+    \\
+    \\-ctl asks the burrow running on this machine, through its management
+    \\port (docs/management.md): FILE's, or PORT, or else 9900. status is one
+    \\screen of how it does, or a line of rates every SECONDS; parents is
+    \\each parent's state; stats the whole report. reload reads the files
+    \\again, as SIGHUP does, and says what came of it. leave on has clients
+    \\leave (connection_close), and writes that to the config file. blocks
+    \\lists the addresses the abuse shield blocks, and unblock lets one, or
+    \\-all, back. -json answers in JSON.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -140,6 +151,10 @@ fn allowDescriptors(max_connections: u32) void {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     tuneMalloc(init.environ_map);
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    // Before io_uring is set up, which it has no use for.
+    if (1 < args.len and std.mem.eql(u8, args[1], "-ctl")) return burrow.ctl.run(gpa, arena, init.io, args[2..]);
     // Before any store opens (`tierOptions`).
     test_no_remanifest = init.environ_map.get("BURROW_TEST_NO_REMANIFEST") != null;
     test_ignore_mark = init.environ_map.get("BURROW_TEST_IGNORE_MARK") != null;
@@ -180,8 +195,6 @@ pub fn main(init: std.process.Init) !void {
     if (use_uring) IoUring.placeChildrenInTurn();
     const io = if (use_uring) uring.io() else init.io;
     threads_io = init.io;
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
     // For a successor (SIGUSR2): this binary's path as it is now, so a
     // binary replaced since is the one started.
     const self_path = burrow.handover.selfPath(io, arena, args[0], init.environ_map) catch "";

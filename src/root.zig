@@ -51,6 +51,7 @@ pub const sd_notify = @import("sd_notify.zig");
 pub const doc = @import("doc.zig");
 pub const control = @import("control.zig");
 pub const management = @import("management.zig");
+pub const ctl = @import("ctl.zig");
 pub const listen = @import("listen.zig");
 pub const outage = @import("outage.zig");
 pub const storm = @import("storm.zig");

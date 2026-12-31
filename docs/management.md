@@ -63,6 +63,46 @@ the list in the order wanted. `PUT /remap/rules/NAME` sets the rule's
 two rules share a name, the by-name endpoints refuse it (409): change
 those with `PUT /remap`.
 
+## From the command line
+
+`burrow -ctl` asks a burrow on the same machine through this port, so
+nothing more has to be set up, and whoever can reach the port may use it:
+
+```sh
+burrow -ctl status                  # one screen: requests, hits, 5xx, parents down, caches
+burrow -ctl status -every 5         # rates, a line every 5 seconds
+burrow -ctl parents                 # each parent by rule: up or down, and why
+burrow -ctl stats                   # the whole report, as GET /stats
+burrow -ctl reload                  # as SIGHUP, and says what came of it
+burrow -ctl leave on                # have clients leave; off, or nothing to see which
+burrow -ctl blocks                  # what the abuse shield blocks (-limit N of them)
+burrow -ctl unblock 192.0.2.1       # or -all
+```
+
+```
+burrow on 127.0.0.1:9900, up 3d 4h
+requests   81230411, hit ratio 93.1%, 12 waiting
+responses  2xx 80114020 3xx 1101377 4xx 14998 5xx 16 (0.00% 5xx)
+parents    4, 1 down, 211 failed attempts
+  down: http://origin2.example.net
+cache      default: memory 7.9 GiB of 8.0 GiB, 27011 objects; disk 40118220 objects
+```
+
+- **Which burrow:** the one on port 9900, unless `-port PORT` names
+  another or `-cfg FILE` a config file to read `management_port` from.
+- **For scripts:** `-json` answers in JSON. The exit status is 0 only if
+  the command did what it says; why it did not goes to stderr.
+- **`status`** counts from burrow's start, as the [stats](stats.md) do;
+  `-every` shows what happened since the line before, and goes on when
+  burrow is started again.
+- **`leave`** sets `connection_close`
+  ([ending clients' connections](connections.md#ending-clients-connections))
+  as a `PATCH /config` does: it is written to the config file, whose
+  comments are lost, and lasts through a restart. If the file says so
+  already it is left alone. A rule's own `connection_close` is another
+  matter. Under conf/systemd's units burrow cannot write there until allowed
+  ([systemd](operations.md#under-systemd)).
+
 ## How a change is made
 
 Changes are made one at a time, and a `SIGHUP` reload waits its turn

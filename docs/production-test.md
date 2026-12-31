@@ -189,16 +189,19 @@ Add these up, and leave the kernel some for its page cache:
   minutes, the stores in as long as it takes to write them.
 - [ ] Try these while it is quiet, not first in an emergency:
   - [ ] `systemctl reload burrow`: no request fails.
-  - [ ] `systemctl kill -s HUP --kill-whom=main burrow` after a change to
-    remap.zon.
+  - [ ] `burrow -ctl reload` after a change to remap.zon: it says whether the
+    change was taken.
   - [ ] Take one parent away. Its requests go to the others, and the log says
     it is down.
   - [ ] `systemctl restart burrow`: the stores come back with what they had.
 
 ## 8. What to watch
 
-`curl -s localhost:9900/stats` has the numbers ([stats.md](stats.md)). Most
-count from the start: read twice, and take the difference.
+`burrow -ctl status` has the main ones on a screen, `burrow -ctl status -every 5`
+as rates, and `burrow -ctl parents` each parent's
+([from the command line](management.md#from-the-command-line)). All of them:
+`burrow -ctl stats` ([stats.md](stats.md)). Most count from the start: read twice,
+and take the difference.
 
 | Watch | It means |
 | --- | --- |
@@ -232,8 +235,9 @@ over a given load, memory that keeps growing, or one wrong answer.
 
 - [ ] **A copy:** stop the copy, then burrow. No client notices.
 - [ ] **A share:** send the clients back to the present cache first. Then put
-  `.connection_close = true` in burrow.zon and reload with the `SIGHUP` above:
-  each client leaves [when it next asks for
+  `.connection_close = true` in burrow.zon and `burrow -ctl reload` (or, where
+  burrow may write its config, `burrow -ctl leave on` does both): each client
+  leaves [when it next asks for
   something](connections.md#ending-clients-connections). Wait until few
   connections are left
   (`ss -Htn state established '( sport = :443 )' | wc -l`): a DNS name takes its

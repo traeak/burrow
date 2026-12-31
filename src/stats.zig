@@ -201,10 +201,6 @@ pub const Counters = struct {
         inline for (@typeInfo(StatusCounts).@"struct".field_names, 0..) |name, i|
             @field(statuses, name) = c.status_classes[i].load(.monotonic);
 
-        const hits = requests.mem_hit + requests.mem_revalidated + requests.mem_stale +
-            requests.disk_hit + requests.disk_revalidated + requests.disk_stale;
-        const lookups = hits + requests.miss;
-
         var parents: std.ArrayList(ParentReport) = .empty;
         var totals: ErrorCounts = std.mem.zeroes(ErrorCounts);
         for (rules, parents_of) |r, ps| for (r.to, ps) |to, p| {
@@ -238,7 +234,7 @@ pub const Counters = struct {
                 .multipart = c.ranges[@backingInt(RangeResult.multipart)].load(.monotonic),
                 .not_satisfiable = c.ranges[@backingInt(RangeResult.not_satisfiable)].load(.monotonic),
             },
-            .hit_ratio = if (lookups == 0) null else cast(f64, hits) / cast(f64, lookups),
+            .hit_ratio = requests.hitRatio(),
             .access_log = .{
                 .sent = c.access_log.sent.load(.monotonic),
                 .dropped = c.access_log.dropped.load(.monotonic),
@@ -265,6 +261,30 @@ pub const ResultCounts = struct {
     error_response: u64,
     /// Answered by a rules file (a redirect or `respond`).
     answered: u64,
+
+    /// Of requests answered by a cache lookup, the share answered from a
+    /// stored response; null without any.
+    pub fn hitRatio(c: ResultCounts) ?f64 {
+        const hits = c.mem_hit + c.mem_revalidated + c.mem_stale + c.disk_hit + c.disk_revalidated + c.disk_stale;
+        const lookups = hits + c.miss;
+        return if (lookups == 0) null else cast(f64, hits) / cast(f64, lookups);
+    }
+
+    /// All of them.
+    pub fn total(c: ResultCounts) u64 {
+        var n: u64 = 0;
+        inline for (@typeInfo(ResultCounts).@"struct".field_names) |name| n += @field(c, name);
+        return n;
+    }
+
+    /// Those counted since `before`; null if fewer are now, another
+    /// burrow having started.
+    pub fn since(c: ResultCounts, before: ResultCounts) ?ResultCounts {
+        var d: ResultCounts = undefined;
+        inline for (@typeInfo(ResultCounts).@"struct".field_names) |name|
+            @field(d, name) = std.math.sub(u64, @field(c, name), @field(before, name)) catch return null;
+        return d;
+    }
 };
 
 /// Range responses: 206 with one part or multipart/byteranges, and 416.

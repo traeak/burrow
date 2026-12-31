@@ -105,7 +105,8 @@ burrow -format-disk /var/cache/burrow/store 100G
 
 By default a management API listens on 127.0.0.1:9900, with no password:
 anything on the machine can change the config there
-(`.management_port = 0` turns it off).
+(`.management_port = 0` turns it off). `burrow -ctl status` shows how burrow
+does, and there are [more such commands](docs/management.md#from-the-command-line).
 
 ## Documentation
 
@@ -115,7 +116,7 @@ anything on the machine can change the config there
 | [Running](docs/operations.md) | reload, shutdown, restart in place, systemd |
 | [A first run on production traffic](docs/production-test.md) | a checklist, with a config to start from |
 | [Clients and parents](docs/connections.md) | HTTPS, client certificates, HTTP/2, proxies, timeouts |
-| [Management port](docs/management.md) | stats, and changing the config over HTTP |
+| [Management port](docs/management.md) | stats, and changing the config, over HTTP or with `burrow -ctl` |
 | [Access log](docs/access-log.md), [stats](docs/stats.md) | what was served, and how |
 
 | Caching | |

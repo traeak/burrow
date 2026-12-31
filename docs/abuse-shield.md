@@ -161,7 +161,8 @@ The stats have a `shield` object, null without a shield:
 To try a rule before it refuses anyone, give it `.log` alone and watch its
 `matched`. Many `untracked` or `evicted`: more `slots` would help.
 
-On the [management port](management.md):
+With `burrow -ctl blocks` and `burrow -ctl unblock ADDRESS` (or `-all`), or on
+the [management port](management.md) itself:
 
 ```sh
 curl -s localhost:9900/shield/blocks
