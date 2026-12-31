@@ -83,7 +83,8 @@ const usage =
     \\leave (connection_close), and writes that to the config file. blocks
     \\lists the addresses the abuse shield blocks, and unblock lets one, or
     \\-all, back. lookup says whether URL is cached, where, and how old it
-    \\is, for a request with those headers. -json answers in JSON.
+    \\is, for a request with those headers; purge drops it from the cache.
+    \\-json answers in JSON.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).
@@ -400,6 +401,8 @@ pub fn main(init: std.process.Init) !void {
     var why_passed: []const u8 = "";
     // Tests (the control of tools/check-disk.sh's streamed revalidation).
     burrow.handler.test_drop_after_stream = init.environ_map.get("BURROW_TEST_STREAM_DROP_AFTER") != null;
+    // Tests (the control of tools/check-purge.sh).
+    burrow.handler.test_purge_drops_only = init.environ_map.get("BURROW_TEST_PURGE_DROPS_ONLY") != null;
     burrow.server.test_no_idle_goaway = init.environ_map.get("BURROW_TEST_NO_IDLE_GOAWAY") != null;
     burrow.management.test_accept_once = init.environ_map.get("BURROW_TEST_ACCEPT_ONCE") != null;
     burrow.control.test_log_early = init.environ_map.get("BURROW_TEST_LOG_EARLY") != null;

@@ -31,11 +31,12 @@ the default fails to start, saying the port is in use.
 | `DELETE /remap/rules/NAME` | remove it |
 | `POST /reload` | read the files again, as `SIGHUP` does |
 | `GET /cache?url=URL` | what a request for URL would find cached ([below](#what-is-cached)) |
+| `DELETE /cache?url=URL` | drop it from the cache ([below](#purging-a-url)) |
 | `GET /shield/blocks` | the addresses the [abuse shield](abuse-shield.md#seeing-it) blocks now; `?limit=N` of them, 1000 unless given |
 | `DELETE /shield/blocks/ADDRESS` | unblock one |
 | `DELETE /shield/blocks` | unblock all |
 
-The last two change no file, only what burrow remembers.
+A `DELETE` of these last three changes no file, only what burrow holds.
 
 `GET /config` and `GET /remap` return what `PUT` takes, so a whole
 file can be read, edited and put back. In a merge patch, a key set to
@@ -79,6 +80,7 @@ burrow -ctl leave on                # have clients leave; off, or nothing to see
 burrow -ctl blocks                  # what the abuse shield blocks (-limit N of them)
 burrow -ctl unblock 192.0.2.1       # or -all
 burrow -ctl lookup http://www.example.com/a.jpg   # is it cached, where, how old
+burrow -ctl purge http://www.example.com/a.jpg    # drop it from the cache
 ```
 
 ```
@@ -145,6 +147,34 @@ http://www.example.com/a.jpg
 - A URL that is not cached is an answer like any other, with exit status 0:
   a script reads `cached` in the `-json` answer. One no rule is for, or that
   no request could have, is an error (404, 400).
+
+## Purging a URL
+
+`burrow -ctl purge URL`, or `DELETE /cache?url=URL`, drops what is cached
+for a URL, so that the next request for it goes to the parent:
+
+```
+http://www.example.com/a.jpg
+  rule     www
+  key      GET:http://origin.example.net/a.jpg
+  purged   from memory and the disk tier
+```
+
+- **The URL is found as `lookup` finds it**, signature and token cut out.
+  `-H` matters only where a rules file makes the key from a header.
+- **Every copy goes**: all those of a response with `Vary`, or compressed, and
+  a [sliced](slicing.md) object whole.
+- **Once it says so, it is done.** No request that comes after gets the old
+  one, and a crash does not bring it back. A response being sent, or fetched, at
+  that moment goes on to its client, but is not stored.
+- **Purge the parents first.** Only this burrow's copy goes: where the parent is
+  a cache too, it answers with its own. Browsers keep theirs. To reach every
+  tier at once, or many URLs, use a [revalidation rule](revalidate.md); it also
+  costs less, as what has not changed is not sent again.
+- The space on disk is used again as the store comes round to it; until then
+  the bytes are there, though nothing finds them.
+- A URL that was not cached is no error: `purged` is false in the `-json`
+  answer. One no rule is for, or that no request could have, is (404, 400).
 
 ## How a change is made
 

@@ -38,6 +38,9 @@ const handover = @import("handover.zig");
 /// drops what a streamed response supersedes after the stream began as
 /// well, canceling it.
 pub var test_drop_after_stream: bool = false;
+/// Tests (tools/check-purge.sh): a negative control, a purge drops what is
+/// stored and no more: a fetch under way stores the old one after it.
+pub var test_purge_drops_only: bool = false;
 /// Tests (the control of tools/check-cache.sh's uncacheable URLs and
 /// `no-store` requests): requests wait for another's fetch though its last
 /// response could not be shared, or this one cannot be.
@@ -175,18 +178,9 @@ pub const NamedCache = struct {
     /// Stores `obj` under `key` in memory and, when it is whole and
     /// memory can hold it, queues it for the disk tier. The disk first: a
     /// disk hit read before is then not promoted over it (`promote`).
-    fn keep(c: *const NamedCache, key: []const u8, obj: *CacheObj) !void {
-        return c.keepAs(key, obj, false);
-    }
-
-    /// As `keep`, for an object freshened by a 304 (the body it had, new
-    /// fields): the disk tier writes only the new metadata.
-    fn freshen(c: *const NamedCache, key: []const u8, obj: *CacheObj) !void {
-        return c.keepAs(key, obj, true);
-    }
-
-    /// Kept under `key`, or, for a response with Vary, as one of the
-    /// URL's variants (`variantKey`).
+    /// `freshened` by a 304 (the body it had, new fields): the disk tier
+    /// writes only the new metadata. A response with Vary is kept as one of
+    /// the URL's variants (`variantKey`).
     fn keepAs(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
         var a: std.heap.ArenaAllocator = .init(c.mem.gpa);
         defer a.deinit();
@@ -378,6 +372,7 @@ pub const Handler = struct {
     /// Revalidation rules other burrows passed up. A reload keeps them
     /// too.
     revalidate_rules: revalidate.Table = .{},
+    purges: thread.Purges = .{},
     /// Threads that compress responses (docs/compress.md); null: on the
     /// request's own.
     encoders: ?*compress.Encoders = null,
@@ -520,16 +515,13 @@ pub const Handler = struct {
         return out.written();
     }
 
-    /// What a GET for `url` with the fields `sent` would find in the cache
-    /// (management.zig, `GET /cache`). It goes the way such a request does,
-    /// through the same rules, so that it finds what the request would; but
-    /// it is nobody's: who may ask, a signature and a token are not looked
-    /// at (the last two are cut out), nothing is counted, no parent is
-    /// asked, and the cache is left as it is.
-    pub fn look(h: *Handler, arena: std.mem.Allocator, url: []const u8, sent: []const Field) !Look {
-        const g = h.acquire();
-        defer g.release();
-        const not_a_url: Look = .{ .refused = .{ .status = 400, .why = "not a URL a request could be for: http://HOST/PATH or https://HOST/PATH is" } };
+    /// Where a GET for `url` with the fields `sent` would look in the cache.
+    /// It goes the way such a request does, through the same rules, so that
+    /// it finds what the request would; but it is nobody's: who may ask, a
+    /// signature and a token are not looked at (the last two are cut out),
+    /// nothing is counted, and no parent is asked.
+    fn locate(h: *Handler, g: *Live, arena: std.mem.Allocator, url: []const u8, sent: []const Field) !Located {
+        const not_a_url: Located = .{ .refused = .{ .status = 400, .why = "not a URL a request could be for: http://HOST/PATH or https://HOST/PATH is" } };
         const scheme = try std.ascii.allocLowerString(arena, url[0 .. std.mem.indexOf(u8, url, "://") orelse return not_a_url]);
         if (!std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https")) return not_a_url;
         const asked = target_mod.resolve(arena, scheme, "GET", url, "") catch |err| switch (err) {
@@ -539,9 +531,12 @@ pub const Handler = struct {
         const rule = g.rules.find(asked.url) orelse return .{ .refused = .{ .status = 404, .why = "no remap rule is for this URL" } };
         const index = g.ruleIndex(rule);
 
-        var mark: dscp.Mark = .{ .handle = null };
-        var session_word: u64 = 0;
-        var r: Request = .{
+        const mark = try arena.create(dscp.Mark);
+        mark.* = .{ .handle = null };
+        const session_word = try arena.create(u64);
+        session_word.* = 0;
+        const r = try arena.create(Request);
+        r.* = .{
             .h = h,
             .g = g,
             .arena = arena,
@@ -557,8 +552,8 @@ pub const Handler = struct {
             .from_uri = asked.url,
             .fields = try http.set(arena, try http.withoutConnection(arena, sent), "Host", asked.host orelse return not_a_url),
             .now = Io.Clock.real.now(h.io).toSeconds(),
-            .mark = &mark,
-            .session_word = &session_word,
+            .mark = mark,
+            .session_word = session_word,
             .client_ip = remap.Ip.parse("127.0.0.1") catch unreachable,
             .txn_id = 0,
             .session_id = 0,
@@ -594,11 +589,11 @@ pub const Handler = struct {
                 found.answered = switch (a) {
                     inline else => |x| x.status,
                 };
-                return .{ .found = found };
+                return .{ .answered = found };
             },
             .failed => {
                 found.answered = 500;
-                return .{ .found = found };
+                return .{ .answered = found };
             },
         };
         r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
@@ -608,6 +603,31 @@ pub const Handler = struct {
         found.key = try Look.text(arena, key);
         const set = if (cache.disk) |slot| slot.get() else null;
         found.disk = if (cache.disk) |slot| (if (set != null) .no else if (slot.opening()) .opening else .off) else .off;
+        return .{ .at = .{ .r = r, .cache = cache, .key = key, .set = set, .found = found } };
+    }
+
+    const Located = union(enum) {
+        at: struct { r: *Request, cache: *const NamedCache, key: []const u8, set: ?*DiskSet, found: Look.Found },
+        /// The rule's rules file answers, before the cache.
+        answered: Look.Found,
+        refused: Look.Refused,
+    };
+
+    /// What a GET for `url` with the fields `sent` would find in the cache
+    /// (management.zig, `GET /cache`), which is left as it is.
+    pub fn look(h: *Handler, arena: std.mem.Allocator, url: []const u8, sent: []const Field) !Look {
+        const g = h.acquire();
+        defer g.release();
+        const l = switch (try h.locate(g, arena, url, sent)) {
+            .at => |l| l,
+            .answered => |f| return .{ .found = f },
+            .refused => |x| return .{ .refused = x },
+        };
+        const r = l.r;
+        const cache = l.cache;
+        const key = l.key;
+        const set = l.set;
+        var found = l.found;
 
         const first = try cache.quietAt(key) orelse return .{ .found = found };
         var at: []const u8 = key;
@@ -647,6 +667,56 @@ pub const Handler = struct {
         for (obj.resp_fields, fields) |f, *o| o.* = .{ .name = try arena.dupe(u8, f.name), .value = try Look.text(arena, f.value) };
         found.fields = fields;
         return .{ .found = found };
+    }
+
+    /// Drops what is stored for `url`: every copy of it, for whatever
+    /// request (a variant is found only by the key's record). Found as
+    /// `look` finds it. Once this returns, no request that comes gets the
+    /// old one, nor does a crash bring it back; one under way still sends
+    /// it, but does not store it.
+    pub fn purge(h: *Handler, arena: std.mem.Allocator, url: []const u8, sent: []const Field) !Purge {
+        const g = h.acquire();
+        defer g.release();
+        const l = switch (try h.locate(g, arena, url, sent)) {
+            .at => |l| l,
+            .answered => |f| return .{ .done = .{ .url = f.url, .rule = f.rule, .cache = f.cache, .answered = f.answered } },
+            .refused => |x| return .{ .refused = x },
+        };
+        var done: Purge.Done = .{ .url = l.found.url, .rule = l.found.rule, .cache = l.found.cache, .key = l.found.key, .disk = l.found.disk };
+        // What was there: only to say so. Dropped whatever this finds.
+        if (l.cache.mem.peek(l.key)) |o| {
+            o.release();
+            done.memory = true;
+        }
+        if (l.set) |d| if (d.has(l.key)) {
+            done.disk = .yes;
+        };
+        if (try l.cache.quietAt(l.key)) |o| {
+            defer o.release();
+            // On its way to the disk, perhaps.
+            if (!done.memory) done.disk = .yes;
+            if (NamedCache.isRecord(o)) done.vary = try Look.text(arena, http.get(o.resp_fields, "Vary") orelse "");
+        }
+        done.purged = done.memory or done.disk == .yes;
+        h.purges.begin(l.key);
+        defer h.purges.end(l.key);
+        if (!test_purge_drops_only) h.getter.detach(l.key);
+        l.cache.drop(l.key);
+        return .{ .done = done };
+    }
+
+    /// Stores `obj` as `NamedCache.keep` (or `freshen`) does, for a request
+    /// that `began` then, unless `key` was purged since.
+    fn keep(h: *const Handler, cache: *const NamedCache, key: []const u8, obj: *CacheObj, began: u64, freshened: bool) !void {
+        if (h.purgedSince(key, began)) return;
+        try cache.keepAs(key, obj, freshened);
+        // Purged between the two: the purge may have come too early for it.
+        if (h.purgedSince(key, began)) cache.drop(key);
+    }
+
+    /// Whether `key` was purged since `began` (`Request.began`).
+    fn purgedSince(h: *const Handler, key: []const u8, began: u64) bool {
+        return !test_purge_drops_only and h.purges.since(key, began);
     }
 
     /// The current client timeouts.
@@ -980,7 +1050,9 @@ const Request = struct {
     /// Its rule takes tokens: every response says `private`.
     private: bool = false,
     keep_alive: bool,
-    /// No client's: made to see what one would find (`Handler.look`).
+    /// `Purges.now` from before it looked in the cache.
+    began: u64 = 0,
+    /// No client's: made to see where one would look (`Handler.locate`).
     looking: bool = false,
     responded: bool = false,
     /// Set by a rules file's `setDebug`: the access log line goes to
@@ -1328,6 +1400,8 @@ const Request = struct {
             return r.sendRelay(rule, .{ .got = r.fetchFromParents(rule, null, .{ .as_sent = as_sent }) }, as_sent);
         };
         const key = try r.cacheKey(r.method);
+        // Before the lookup: what it finds may be purged as it is validated.
+        r.began = h.purges.now(key);
         r.lookup_key = r.cache_url;
         r.cache_status = "miss";
 
@@ -1538,7 +1612,8 @@ const Request = struct {
         defer r.armWrite();
         var f: Fetch = .{ .r = r, .rule = rule, .cache = cache, .key = key, .reval = reval };
         const no_store = if (r.req_cc) |cc| cc.has("no-store") else false;
-        const leads = !no_store or reval != null or rule.share_errors or test_always_collapse;
+        // Nor for one that may be about what was purged since it began.
+        const leads = (!no_store or reval != null or rule.share_errors or test_always_collapse) and !r.h.purgedSince(key, r.began);
         if (r.h.getter.get(key, leads, &f, Fetch.run, Fetch.canUse)) |obj| return .{ .obj = obj };
         if (f.relay) |rl| return .{ .relay = rl };
         if (f.sent) |failure| return .{ .sent = failure };
@@ -1615,6 +1690,7 @@ const Request = struct {
             .keep_alive = false,
             .logging = false,
             .no_store = r.no_store,
+            .began = r.began,
             .origin_timeouts = r.origin_timeouts,
             // Looked for now: what it is made of is the request's.
             .due_rules = if (try @constCast(r).due()) |d| .{ .time = d.time, .passed = try a.dupe(u8, d.passed) } else @as(?revalidate.Due, null),
@@ -2468,8 +2544,9 @@ const Request = struct {
         // stored in memory: what it supersedes is dropped
         // (`dropSuperseded`), and it is written to disk as it arrives if
         // the cache's tier takes it (docs/index-size.md, step 7B).
-        const add = !obj.windowed() and (replaces == .memory or cache.admit(key));
-        const set: ?*DiskSet = if (obj.windowed()) if (cache.disk) |slot| slot.get() else null else null;
+        const purged = h.purgedSince(key, r.began);
+        const add = !purged and !obj.windowed() and (replaces == .memory or cache.admit(key));
+        const set: ?*DiskSet = if (!purged and obj.windowed()) if (cache.disk) |slot| slot.get() else null else null;
         // Under memory's admission rules, as what `keep` writes: the
         // disk holds what memory would have kept.
         const streams = if (set) |d| slice_bytes == null and d.streamable(len) and (replaces == .memory or cache.admit(key)) else false;
@@ -2488,6 +2565,7 @@ const Request = struct {
             .cache = cache,
             .key = key_copy,
             .url = url_copy,
+            .began = r.began,
             .add = add,
             .hold = if (lease) |l| l.publish(obj) else null,
         };
@@ -2524,6 +2602,8 @@ const Request = struct {
                 job.stream = set.?.beginStream(key, len);
             }
         }
+        // Purged as they began: this cancels both. Later, the purge did.
+        if (obj.streamed and h.purgedSince(key, r.began)) cache.drop(key);
         got.stream = null;
         got.throttler = null;
         // On its own task, so no client (the author's included) sets the
@@ -2553,6 +2633,8 @@ const Request = struct {
         cache: *const NamedCache,
         key: []u8,
         url: []u8,
+        /// `Request.began`.
+        began: u64,
         add: bool,
         /// The flight collapsed requests join, open until the fill ends.
         hold: ?thread.Getter.Hold,
@@ -2662,7 +2744,7 @@ const Request = struct {
             } else {
                 f.end(true, 0);
                 // Stored before the flight closes: no newcomer misses it.
-                if (j.add) j.cache.keep(j.key, j.obj) catch {};
+                if (j.add) j.h.keep(j.cache, j.key, j.obj, j.began, false) catch {};
             }
             if (j.hold) |hd| hd.end();
             if (j.slicer) |s| {
@@ -3127,7 +3209,7 @@ const Request = struct {
         });
         errdefer obj.release();
         if (storable and !(revalidating and got.status >= 500)) {
-            if (replaces == .memory or cache.admit(key)) try cache.keep(key, obj);
+            if (replaces == .memory or cache.admit(key)) try h.keep(cache, key, obj, r.began, false);
         }
         return obj;
     }
@@ -3154,7 +3236,7 @@ const Request = struct {
             .sliced = if (test_freshen_unsliced) null else old.sliced,
         });
         errdefer obj.release();
-        if (storable) try cache.freshen(key, obj);
+        if (storable) try r.h.keep(cache, key, obj, r.began, true);
         return obj;
     }
 
@@ -4215,6 +4297,7 @@ const Request = struct {
     fn headFrom206(r: *Request, cache: *const NamedCache, key: []const u8, got: *Got, ask: RunAsk, prev: ?*const Sliced) !?*CacheObj {
         const io = r.h.io;
         const set = (cache.disk orelse return null).get() orelse return null;
+        if (r.h.purgedSince(key, r.began)) return null;
         const body = got.stream orelse return null;
         if (got.transform != null or got.status != 206) return null;
         const bb = ask.bb;
@@ -4287,6 +4370,7 @@ const Request = struct {
             return err;
         };
         _ = slicer.keepHead(obj);
+        if (r.h.purgedSince(key, r.began)) cache.drop(key);
         r.sliced_run = .{ .got = got.*, .writer = slicer, .next = ask.first, .last = @min(ask.last, slicer.info.blocks() - 1), .skip = 0, .buf = try r.arena.alloc(u8, 64 * 1024) };
         return obj;
     }
@@ -4644,7 +4728,9 @@ const Request = struct {
 /// nothing to look for.
 pub const Look = union(enum) {
     found: Found,
-    refused: struct { status: u16, why: []const u8 },
+    refused: Refused,
+
+    pub const Refused = struct { status: u16, why: []const u8 };
 
     pub const Found = struct {
         /// As rules match it, without a signature or token.
@@ -4683,15 +4769,6 @@ pub const Look = union(enum) {
         return out.items;
     }
 
-    test text {
-        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        try std.testing.expectEqualStrings("caf\xc3\xa9", try text(arena, "caf\xe9"));
-        try std.testing.expectEqualStrings("caf\xc3\xa9", try text(arena, "caf\xc3\xa9"));
-        try std.testing.expectEqualStrings("\xc3\xbf\xc2\x80", try text(arena, "\xff\x80"));
-    }
-
     /// `stored`: null if there are too many to look for each.
     pub const Blocks = struct { stored: ?u64, total: u64, bytes: u32 };
 
@@ -4709,6 +4786,36 @@ pub const Look = union(enum) {
         must_revalidate,
         /// Stale because a revalidation rule says so.
         revalidate_rule,
+    };
+};
+
+test "Look.text" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("caf\xc3\xa9", try Look.text(arena, "caf\xe9"));
+    try std.testing.expectEqualStrings("caf\xc3\xa9", try Look.text(arena, "caf\xc3\xa9"));
+    try std.testing.expectEqualStrings("\xc3\xbf\xc2\x80", try Look.text(arena, "\xff\x80"));
+}
+
+/// What `Handler.purge` did; as `Look`.
+pub const Purge = union(enum) {
+    done: Done,
+    refused: Look.Refused,
+
+    pub const Done = struct {
+        url: []const u8,
+        rule: []const u8,
+        cache: []const u8,
+        key: ?[]const u8 = null,
+        answered: ?u16 = null,
+        /// Something was cached.
+        purged: bool = false,
+        /// Where it was.
+        memory: bool = false,
+        disk: Look.Disk = .off,
+        /// It had a copy for each value of these fields: all are gone.
+        vary: ?[]const u8 = null,
     };
 };
 

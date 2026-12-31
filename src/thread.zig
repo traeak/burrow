@@ -103,6 +103,15 @@ pub const Getter = struct {
         return g.waiting;
     }
 
+    /// A newcomer no longer joins the fetch of `key` under way, if any, but
+    /// starts one of its own. Those that wait for it already still get it.
+    pub fn detach(g: *Getter, key: []const u8) void {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        // The flight's own: its last holder frees it.
+        _ = g.flights.remove(key);
+    }
+
     /// Returns an object with a reference for the caller (or null if the
     /// fetch failed). `fetch` returns a new reference or null; `canUse`
     /// says whether another requester's object will do. A key whose
@@ -194,6 +203,67 @@ pub const Getter = struct {
         g.gpa.destroy(f);
     }
 };
+
+/// When each key was last purged, so that a request from before a purge does
+/// not store what it fetched, or found, after it. No locks: a slot is shared
+/// by all keys of its hash, which costs one of another key a store, once.
+pub const Purges = struct {
+    /// Purges so far.
+    count: std.atomic.Value(u64) = .init(0),
+    /// The number of the last one of a key of each slot.
+    slots: [1024]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Those of each slot under way (`begin` to `end`).
+    busy: [1024]std.atomic.Value(u32) = @splat(.init(0)),
+
+    /// What a request for `key` keeps from before it looks in the cache.
+    pub fn now(p: *const Purges, key: []const u8) u64 {
+        const n = p.count.load(.seq_cst);
+        // It may still find what is about to be dropped: as one from before
+        // the purge. In this order: a purge not seen here has ended.
+        return if (p.busy[slot(key)].load(.seq_cst) == 0) n else 0;
+    }
+
+    /// Before `key` is dropped: a store of it is then either before the
+    /// drop, or after this. `end` once it is.
+    pub fn begin(p: *Purges, key: []const u8) void {
+        _ = p.busy[slot(key)].fetchAdd(1, .seq_cst);
+        const n = p.count.fetchAdd(1, .seq_cst) + 1;
+        _ = p.slots[slot(key)].fetchMax(n, .seq_cst);
+    }
+
+    pub fn end(p: *Purges, key: []const u8) void {
+        _ = p.busy[slot(key)].fetchSub(1, .seq_cst);
+    }
+
+    /// Whether `key` was purged since `began` (from `now`).
+    pub fn since(p: *const Purges, key: []const u8, began: u64) bool {
+        return began < p.slots[slot(key)].load(.seq_cst);
+    }
+
+    fn slot(key: []const u8) usize {
+        return cast(usize, std.hash.Wyhash.hash(0, key) % 1024);
+    }
+};
+
+test Purges {
+    var p: Purges = .{};
+    const before = p.now("GET:a");
+    try std.testing.expect(!p.since("GET:a", before));
+    p.begin("GET:a");
+    // It may have found what is dropped only after.
+    const during = p.now("GET:a");
+    p.end("GET:a");
+    try std.testing.expect(p.since("GET:a", before));
+    try std.testing.expect(p.since("GET:a", during));
+    try std.testing.expect(!p.since("GET:b", before));
+    const after = p.now("GET:a");
+    try std.testing.expect(!p.since("GET:a", after));
+    // A purge of another key is not one of this.
+    p.begin("GET:b");
+    p.end("GET:b");
+    try std.testing.expect(!p.since("GET:a", after));
+    try std.testing.expect(p.since("GET:b", after));
+}
 
 /// Keys whose last response could not be shared with other requests, for a
 /// while: a fixed table with no locks. Two keys of one slot push each other

@@ -15,6 +15,7 @@ const parent = @import("parent.zig");
 const stats = @import("stats.zig");
 const http = @import("http.zig");
 const Look = @import("handler.zig").Look;
+const Purge = @import("handler.zig").Purge;
 const watchdog = @import("watchdog.zig");
 const fatal = cli.fatal;
 
@@ -23,10 +24,11 @@ pub const usage =
     \\           status [-every SECONDS] | parents | stats | reload |
     \\           leave [on | off] | blocks [-limit N] | unblock (ADDRESS | -all) |
     \\           lookup [-H 'NAME: VALUE']... URL
+    \\           purge [-H 'NAME: VALUE']... URL
     \\
 ;
 
-pub const Command = enum { status, parents, stats, reload, leave, blocks, unblock, lookup };
+pub const Command = enum { status, parents, stats, reload, leave, blocks, unblock, lookup, purge };
 
 /// The arguments after `-ctl`.
 pub const Args = struct {
@@ -40,9 +42,9 @@ pub const Args = struct {
     limit: ?u32 = null,
     /// `unblock`.
     all: bool = false,
-    /// `leave`'s on or off, `unblock`'s address, `lookup`'s URL.
+    /// `leave`'s on or off, `unblock`'s address, `lookup`'s and `purge`'s URL.
     operand: ?[]const u8 = null,
-    /// `lookup`: the request's fields, the first `n_headers`.
+    /// `lookup` and `purge`: the request's fields, the first `n_headers`.
     headers: [max_headers][]const u8 = undefined,
     n_headers: usize = 0,
 
@@ -92,9 +94,9 @@ pub const Args = struct {
         if (a.every != null and a.json) return refuse(why, "-every and -json: give one (for a script, read stats twice)");
         if (a.limit != null and a.command != .blocks) return refuse(why, "-limit is for blocks");
         if (a.all and a.command != .unblock) return refuse(why, "-all is for unblock");
-        if (a.n_headers != 0 and a.command != .lookup) return refuse(why, "-H is for lookup");
+        if (a.n_headers != 0 and a.command != .lookup and a.command != .purge) return refuse(why, "-H is for lookup and purge");
         switch (a.command) {
-            .lookup => if (a.operand == null) return refuse(why, "lookup takes a URL"),
+            .lookup, .purge => if (a.operand == null) return refuse(why, "lookup and purge take a URL"),
             .leave => if (a.operand) |o| if (!std.mem.eql(u8, o, "on") and !std.mem.eql(u8, o, "off"))
                 return refuse(why, "leave takes on or off, or nothing to say which it is"),
             .unblock => if ((a.operand != null) == a.all) return refuse(why, "unblock takes an address, or -all"),
@@ -161,12 +163,15 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, args: []con
                     try w.print("{d} unblocked\n", .{n});
             }
         },
-        .lookup => {
+        .lookup, .purge => {
             var path: Io.Writer.Allocating = .init(arena);
             try path.writer.print("/cache?url={s}", .{try escaped(arena, a.operand.?)});
             for (a.headers[0..a.n_headers]) |f| try path.writer.print("&header={s}", .{try escaped(arena, f)});
-            const body = try port.must(arena, "GET", path.written(), null);
-            if (a.json) try w.writeAll(body) else try writeFound(w, try parse(Found, arena, body, port));
+            const body = try port.must(arena, if (a.command == .purge) "DELETE" else "GET", path.written(), null);
+            if (a.json) try w.writeAll(body) else if (a.command == .purge)
+                try writePurged(w, try parse(Purge.Done, arena, body, port))
+            else
+                try writeFound(w, try parse(Found, arena, body, port));
         },
     }
     cli.output(io, if (a.json or a.command == .stats) out.written() else try printable(arena, out.written()));
@@ -576,6 +581,37 @@ fn writeBlocks(arena: std.mem.Allocator, w: *Io.Writer, b: Blocks) !void {
     try t.write(w);
 }
 
+fn writePurged(w: *Io.Writer, d: Purge.Done) !void {
+    try w.print("{s}\n  rule     {s}\n", .{ d.url, d.rule });
+    if (d.answered) |code| return w.print("  nothing to purge: the rule's rules file answers it, {d}\n", .{code});
+    if (d.key) |k| try w.print("  key      {s}\n", .{k});
+    if (d.cache.len != 0) try w.print("  cache    {s}\n", .{d.cache});
+    if (d.purged) {
+        try w.print("  purged   from {s}", .{if (d.memory and d.disk == .yes) "memory and the disk tier" else if (d.memory) "memory" else "the disk tier"});
+        if (d.vary) |v| try w.print(", every copy, by {s}", .{v});
+    } else try w.writeAll("  was not cached");
+    if (d.disk == .opening) try w.writeAll("; a copy on disk goes as the disk tier opens");
+    try w.writeByte('\n');
+}
+
+test writePurged {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writePurged(&out.writer, .{ .url = "http://a.test/", .rule = "a", .cache = "", .key = "GET:http://b/", .purged = true, .memory = true, .disk = .yes, .vary = "accept" });
+    try writePurged(&out.writer, .{ .url = "http://a.test/", .rule = "a", .cache = "", .key = "GET:http://b/", .disk = .opening });
+    try testing.expectEqualStrings(
+        \\http://a.test/
+        \\  rule     a
+        \\  key      GET:http://b/
+        \\  purged   from memory and the disk tier, every copy, by accept
+        \\http://a.test/
+        \\  rule     a
+        \\  key      GET:http://b/
+        \\  was not cached; a copy on disk goes as the disk tier opens
+        \\
+    , out.written());
+}
+
 /// What `GET /cache` answers (`handler.Look.Found`).
 const Found = struct {
     url: []const u8,
@@ -730,6 +766,8 @@ test "arguments: options before the command or after it, and each only where it 
     const l = testParse(&.{ "lookup", "-H", "Accept-Encoding: br", "http://a.test/", "-H", "X:" }).?;
     try testing.expectEqualStrings("http://a.test/", l.operand.?);
     try testing.expectEqualStrings("X:", l.headers[0..l.n_headers][1]);
+    try testing.expectEqual(1, testParse(&.{ "purge", "http://a.test/", "-H", "X: 1" }).?.n_headers);
+    try testing.expectEqual(null, testParse(&.{"purge"}));
     try testing.expectEqual(null, testParse(&.{"lookup"}));
     try testing.expectEqual(null, testParse(&.{ "lookup", "http://a.test/", "-H", "nothing" }));
     try testing.expectEqual(null, testParse(&.{ "stats", "-H", "a: b" }));

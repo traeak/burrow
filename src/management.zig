@@ -10,6 +10,7 @@
 //!   GET    /stats               the stats report
 //!   GET    /config              the config file, as JSON
 //!   GET    /cache?url=URL       what a request for URL would find cached
+//!   DELETE /cache?url=URL       drop it, every copy
 //!   GET    /config/effective    every setting in effect, defaults included
 //!                               (restart-only keys as burrow started)
 //!   PUT    /config              replace the config file
@@ -225,9 +226,13 @@ pub const Management = struct {
             return .{ .body = out.written() };
         }
         if (std.mem.eql(u8, path, "/cache")) {
-            if (method != .GET and method != .HEAD) return notAllowed(arena, "GET, HEAD");
+            if (method != .GET and method != .HEAD and method != .DELETE) return notAllowed(arena, "GET, HEAD, DELETE");
             const q = try cacheQuery(arena, target[path.len..]) orelse
                 return errorAnswer(arena, .bad_request, "url=URL expected, percent-encoded, and header=NAME:VALUE for each field of the request, if any");
+            if (method == .DELETE) return switch (try c.handler.purge(arena, q.url, q.fields)) {
+                .done => |d| jsonAnswer(arena, d),
+                .refused => |x| errorAnswer(arena, @fromBackingInt(@intCast(x.status)), x.why),
+            };
             return switch (try c.handler.look(arena, q.url, q.fields)) {
                 .found => |f| jsonAnswer(arena, f),
                 .refused => |x| errorAnswer(arena, @fromBackingInt(@intCast(x.status)), x.why),
@@ -305,7 +310,7 @@ pub const Management = struct {
         \\    "GET /remap", "PUT /remap", "PATCH /remap",
         \\    "GET /remap/rules/NAME", "PUT /remap/rules/NAME", "DELETE /remap/rules/NAME",
         \\    "POST /reload",
-        \\    "GET /cache?url=URL",
+        \\    "GET /cache?url=URL", "DELETE /cache?url=URL",
         \\    "GET /shield/blocks", "DELETE /shield/blocks", "DELETE /shield/blocks/ADDRESS"
         \\  ]
         \\}
@@ -438,7 +443,7 @@ fn percentDecode(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
 
 const CacheQuery = struct { url: []const u8, fields: []const http.Field };
 
-/// The query of `GET /cache`: `?url=URL&header=NAME:VALUE...`, each value
+/// The query of `/cache`: `?url=URL&header=NAME:VALUE...`, each value
 /// percent-encoded. Null: no URL, or two, or something else in it.
 fn cacheQuery(arena: std.mem.Allocator, query: []const u8) !?CacheQuery {
     if (query.len == 0) return null;
