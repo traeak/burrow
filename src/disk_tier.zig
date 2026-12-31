@@ -1154,6 +1154,51 @@ pub const DiskTier = struct {
         return t.rewriteIfOld(key, hash, hit);
     }
 
+    /// Whether the tier has `key`: waiting in the queue, or in the store's
+    /// index (not read).
+    pub fn has(t: *DiskTier, key: []const u8) bool {
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.pending.contains(disk.store.keyHash(key))) return true;
+        }
+        return t.store.entryPos(key) != null;
+    }
+
+    /// `key`'s object as `find` would have it, but for its body, which is
+    /// left in the store: with a reference the caller releases. Not counted,
+    /// and not written again however near eviction.
+    pub fn peek(t: *DiskTier, key: []const u8) error{OutOfMemory}!?*CacheObj {
+        {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.pending.get(disk.store.keyHash(key))) |job| return job.obj.?.retain();
+        }
+        var arena_state: std.heap.ArenaAllocator = .init(t.gpa);
+        defer arena_state.deinit();
+        const f = t.store.get(arena_state.allocator(), key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                storm.print("burrow: disk: reading {s}: {s}\n", .{ key, @errorName(err) });
+                return null;
+            },
+        } orelse return null;
+        const m = f.meta;
+        return try CacheObj.create(t.gpa, .{
+            .body = "",
+            .req_fields = m.req_fields,
+            .resp_fields = m.resp_fields,
+            .code = m.code,
+            .origin_code = m.origin_code,
+            .proxy = m.proxy,
+            .request_time = m.request_time,
+            .response_time = m.response_time,
+            .storable = m.storable,
+            .sliced = if (f.head) |info| &.{ .info = info, .key = key } else null,
+            .on_disk = if (f.head != null) null else &.{ .tier = t, .pos = f.pos, .body_pos = f.body_pos, .hash = f.hash, .len = f.body_len, .frags = f.frags, .record = if (f.frags.len == 0) .{ .off = f.body_off, .crc = f.body_crc } else null },
+        });
+    }
+
     /// A hit whose body is about to be overwritten (the oldest part of the
     /// log) is queued to be written again, as `keep` would but leaving
     /// the entry in place until the new record is filed; skipped when the

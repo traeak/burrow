@@ -82,7 +82,8 @@ const usage =
     \\again, as SIGHUP does, and says what came of it. leave on has clients
     \\leave (connection_close), and writes that to the config file. blocks
     \\lists the addresses the abuse shield blocks, and unblock lets one, or
-    \\-all, back. -json answers in JSON.
+    \\-all, back. lookup says whether URL is cached, where, and how old it
+    \\is, for a request with those headers. -json answers in JSON.
     \\
     \\SIGHUP reloads FILE and the remap rules; SIGTERM or SIGINT lets requests
     \\in progress finish, then exits (a second one exits at once).

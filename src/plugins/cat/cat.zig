@@ -246,6 +246,11 @@ pub const Cat = struct {
         if (c.geo_db) |*db| db.close();
     }
 
+    /// The URL and fields without the tokens in them, good or not.
+    pub fn without(c: *const Cat, arena: std.mem.Allocator, url: []const u8, fields: []const http.Field) error{OutOfMemory}!locate.Found {
+        return locate.find(arena, url, fields, c.where);
+    }
+
     /// Whether one of the tokens `r` has lets it through (§4.4); if none
     /// does, why the first did not.
     pub fn admit(c: *const Cat, arena: std.mem.Allocator, r: *const Request) error{OutOfMemory}!Admission {

@@ -525,6 +525,14 @@ pub const CacheObj = struct {
         return f.windowed();
     }
 
+    /// The whole body's length, wherever the body is.
+    pub fn bodyLen(obj: *const CacheObj) u64 {
+        if (obj.sliced) |sl| return sl.info.length;
+        if (obj.on_disk) |od| return od.len;
+        if (obj.fill) |f| return f.total;
+        return obj.body.len;
+    }
+
     /// The object as RFC 9111's rules see it.
     pub fn stored(obj: *const CacheObj) rfc.Stored {
         return .{ .code = obj.code, .fields = obj.resp_fields, .cc = obj.resp_cc, .request_time = obj.request_time, .response_time = obj.response_time, .date_at = obj.resp_date, .send_fields = obj.send_fields };

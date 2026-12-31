@@ -217,6 +217,8 @@ and take the difference.
 | `caches[].disk_stores` | A store missing here did not open; the log says why (`started without it`). |
 | `loops` | Should be 0: a parent asks burrow again. |
 
+- [ ] For one URL that is not cached, or too old: `burrow -ctl lookup URL`
+  ([what is cached](management.md#what-is-cached)).
 - [ ] `journalctl -u burrow -f`. Look for `accept:` (no descriptors left),
   `HeadTooLong`, `TLS with parent`, and parents going down. Repeats are
   summed up: `N more in 10 s, not logged`.

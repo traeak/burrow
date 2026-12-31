@@ -124,6 +124,11 @@ pub const UrlSig = struct {
         if (u.excl) |re| re.deinit();
     }
 
+    /// `url` without its signature, good or not; as it is if it has none.
+    pub fn without(u: *const UrlSig, arena: std.mem.Allocator, url: []const u8) error{OutOfMemory}![]const u8 {
+        return if (try Split.of(arena, url, u.file.sig_anchor)) |s| s.clean else url;
+    }
+
     /// Whether `url` (`scheme://host/path?query`, as the client asked) may
     /// be answered to the client at `ip`. `mapped` is the parent's URL for
     /// it, for `url_type = .remap`. `now`: seconds since 1970.

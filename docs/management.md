@@ -30,6 +30,7 @@ the default fails to start, saying the port is in use.
 | `PUT /remap/rules/NAME` | replace it in place, or add it after the others |
 | `DELETE /remap/rules/NAME` | remove it |
 | `POST /reload` | read the files again, as `SIGHUP` does |
+| `GET /cache?url=URL` | what a request for URL would find cached ([below](#what-is-cached)) |
 | `GET /shield/blocks` | the addresses the [abuse shield](abuse-shield.md#seeing-it) blocks now; `?limit=N` of them, 1000 unless given |
 | `DELETE /shield/blocks/ADDRESS` | unblock one |
 | `DELETE /shield/blocks` | unblock all |
@@ -77,6 +78,7 @@ burrow -ctl reload                  # as SIGHUP, and says what came of it
 burrow -ctl leave on                # have clients leave; off, or nothing to see which
 burrow -ctl blocks                  # what the abuse shield blocks (-limit N of them)
 burrow -ctl unblock 192.0.2.1       # or -all
+burrow -ctl lookup http://www.example.com/a.jpg   # is it cached, where, how old
 ```
 
 ```
@@ -102,6 +104,47 @@ cache      default: memory 7.9 GiB of 8.0 GiB, 27011 objects; disk 40118220 obje
   already it is left alone. A rule's own `connection_close` is another
   matter. Under conf/systemd's units burrow cannot write there until allowed
   ([systemd](operations.md#under-systemd)).
+
+## What is cached
+
+`burrow -ctl lookup URL`, or `GET /cache?url=URL` with the URL
+percent-encoded, says what a `GET` for the URL would find, as a client asks
+for it:
+
+```
+http://www.example.com/a.jpg
+  rule     www
+  key      GET:http://origin.example.net/a.jpg
+  cached   fresh
+  age      4m 10s, fresh for 55m 50s
+  in       memory and on disk
+  status   200, 24.6 KiB
+  | Content-Type: image/jpeg
+  | Cache-Control: max-age=3600
+```
+
+- **It goes the way a request does**, through the same remap rule and rules
+  file, so the key is the one a request gets. What a client sends can count
+  too: `-H 'Accept-Encoding: br'` gives the request a header (`&header=` in
+  the query), for a rules file, for `compress`, and to choose among the
+  copies of a response with `Vary`. Without the right headers it says there
+  may be other copies, but not which: they are not listed anywhere.
+- **It changes nothing.** No parent is asked, no count in the stats changes,
+  nor a rules file's; and the object is no more recently used than before.
+  (A plugin's `remap` runs, and counts what it counts.)
+- **Who may ask is not looked at:** addresses, client certificates,
+  signatures and tokens. A signature or token in the URL is cut out, and may
+  have expired. To a rules file the client is 127.0.0.1.
+- `cached` is one of: fresh; stale, to be validated before or while it is
+  served; validated each time (`no-cache`), or once stale never served without
+  it (`must-revalidate`, `s-maxage`); or stale by a
+  [revalidation rule](revalidate.md).
+- **A sliced object** also has how many of its [blocks](slicing.md) are stored:
+  the others are fetched when they are asked for. A `?` for one of over
+  262144 blocks.
+- A URL that is not cached is an answer like any other, with exit status 0:
+  a script reads `cached` in the `-json` answer. One no rule is for, or that
+  no request could have, is an error (404, 400).
 
 ## How a change is made
 

@@ -9,6 +9,7 @@
 //!   GET    /                    what is here
 //!   GET    /stats               the stats report
 //!   GET    /config              the config file, as JSON
+//!   GET    /cache?url=URL       what a request for URL would find cached
 //!   GET    /config/effective    every setting in effect, defaults included
 //!                               (restart-only keys as burrow started)
 //!   PUT    /config              replace the config file
@@ -42,6 +43,7 @@ const control = @import("control.zig");
 const io_uring = @import("io_backend.zig").Uring;
 const Control = control.Control;
 const doc = @import("doc.zig");
+const http = @import("http.zig");
 const live = @import("live.zig");
 const watchdog = @import("watchdog.zig");
 const Deadline = watchdog.Deadline;
@@ -222,6 +224,15 @@ pub const Management = struct {
             try out.writer.writeByte('\n');
             return .{ .body = out.written() };
         }
+        if (std.mem.eql(u8, path, "/cache")) {
+            if (method != .GET and method != .HEAD) return notAllowed(arena, "GET, HEAD");
+            const q = try cacheQuery(arena, target[path.len..]) orelse
+                return errorAnswer(arena, .bad_request, "url=URL expected, percent-encoded, and header=NAME:VALUE for each field of the request, if any");
+            return switch (try c.handler.look(arena, q.url, q.fields)) {
+                .found => |f| jsonAnswer(arena, f),
+                .refused => |x| errorAnswer(arena, @fromBackingInt(@intCast(x.status)), x.why),
+            };
+        }
         const blocks_path = "/shield/blocks";
         if (std.mem.eql(u8, path, blocks_path)) switch (method) {
             .GET, .HEAD => {
@@ -294,6 +305,7 @@ pub const Management = struct {
         \\    "GET /remap", "PUT /remap", "PATCH /remap",
         \\    "GET /remap/rules/NAME", "PUT /remap/rules/NAME", "DELETE /remap/rules/NAME",
         \\    "POST /reload",
+        \\    "GET /cache?url=URL",
         \\    "GET /shield/blocks", "DELETE /shield/blocks", "DELETE /shield/blocks/ADDRESS"
         \\  ]
         \\}
@@ -422,6 +434,45 @@ test limitOf {
 fn percentDecode(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     const out = try arena.dupe(u8, s);
     return std.Uri.percentDecodeInPlace(out);
+}
+
+const CacheQuery = struct { url: []const u8, fields: []const http.Field };
+
+/// The query of `GET /cache`: `?url=URL&header=NAME:VALUE...`, each value
+/// percent-encoded. Null: no URL, or two, or something else in it.
+fn cacheQuery(arena: std.mem.Allocator, query: []const u8) !?CacheQuery {
+    if (query.len == 0) return null;
+    var url: ?[]const u8 = null;
+    var fields: std.ArrayList(http.Field) = .empty;
+    var it = std.mem.splitScalar(u8, query[1..], '&');
+    while (it.next()) |p| {
+        const eq = std.mem.indexOfScalar(u8, p, '=') orelse return null;
+        const value = try percentDecode(arena, p[eq + 1 ..]);
+        if (std.mem.eql(u8, p[0..eq], "url")) {
+            if (url != null) return null;
+            url = value;
+        } else if (std.mem.eql(u8, p[0..eq], "header")) {
+            const colon = std.mem.indexOfScalar(u8, value, ':') orelse return null;
+            if (!http.isToken(value[0..colon])) return null;
+            const v = std.mem.trim(u8, value[colon + 1 ..], " \t");
+            for (v) |ch| if ((ch < 0x20 and ch != '\t') or ch == 0x7f) return null;
+            try fields.append(arena, .{ .name = value[0..colon], .value = v });
+        } else return null;
+    }
+    return .{ .url = url orelse return null, .fields = fields.items };
+}
+
+test cacheQuery {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const q = (try cacheQuery(arena, "?url=http%3A%2F%2Fa.test%2Fb%3Fc%3D1%26d&header=Accept-Encoding:%20br&header=X-A:")).?;
+    try std.testing.expectEqualStrings("http://a.test/b?c=1&d", q.url);
+    try std.testing.expectEqual(2, q.fields.len);
+    try std.testing.expectEqualStrings("Accept-Encoding", q.fields[0].name);
+    try std.testing.expectEqualStrings("br", q.fields[0].value);
+    for ([_][]const u8{ "", "?", "?url", "?header=A:b", "?url=a&url=b", "?url=a&header=b", "?url=a&header=a%20b:c", "?url=a&header=a:b%0Ac", "?url=a&x=1" }) |bad|
+        try std.testing.expectEqual(null, try cacheQuery(arena, bad));
 }
 
 fn notAllowed(arena: std.mem.Allocator, allow: []const u8) !Management.Answer {

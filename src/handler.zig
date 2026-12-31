@@ -258,6 +258,14 @@ pub const NamedCache = struct {
         return hit.obj;
     }
 
+    /// As `peekAt`, and not counted at all, nor written again near
+    /// eviction: the cache is as if it had not been looked at.
+    fn quietAt(c: *const NamedCache, key: []const u8) !?*CacheObj {
+        if (c.mem.peek(key)) |obj| return obj;
+        const d = (c.disk orelse return null).get() orelse return null;
+        return d.peek(key);
+    }
+
     fn keepAt(c: *const NamedCache, key: []const u8, obj: *CacheObj, freshened: bool) !void {
         var tombstone: DiskSet.Ticket = .{};
         // While the tier opens, the key is noted: the store's copy is
@@ -510,6 +518,135 @@ pub const Handler = struct {
         try std.json.Stringify.value(try Stats.of(h, g, arena), .{ .whitespace = .indent_2 }, &out.writer);
         try out.writer.writeByte('\n');
         return out.written();
+    }
+
+    /// What a GET for `url` with the fields `sent` would find in the cache
+    /// (management.zig, `GET /cache`). It goes the way such a request does,
+    /// through the same rules, so that it finds what the request would; but
+    /// it is nobody's: who may ask, a signature and a token are not looked
+    /// at (the last two are cut out), nothing is counted, no parent is
+    /// asked, and the cache is left as it is.
+    pub fn look(h: *Handler, arena: std.mem.Allocator, url: []const u8, sent: []const Field) !Look {
+        const g = h.acquire();
+        defer g.release();
+        const not_a_url: Look = .{ .refused = .{ .status = 400, .why = "not a URL a request could be for: http://HOST/PATH or https://HOST/PATH is" } };
+        const scheme = try std.ascii.allocLowerString(arena, url[0 .. std.mem.indexOf(u8, url, "://") orelse return not_a_url]);
+        if (!std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https")) return not_a_url;
+        const asked = target_mod.resolve(arena, scheme, "GET", url, "") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return not_a_url,
+        };
+        const rule = g.rules.find(asked.url) orelse return .{ .refused = .{ .status = 404, .why = "no remap rule is for this URL" } };
+        const index = g.ruleIndex(rule);
+
+        var mark: dscp.Mark = .{ .handle = null };
+        var session_word: u64 = 0;
+        var r: Request = .{
+            .h = h,
+            .g = g,
+            .arena = arena,
+            // Never used: nothing here answers a client, or waits for one.
+            .ex = undefined,
+            .deadline = undefined,
+            .proto = "HTTP/1.1",
+            .start = Io.Clock.awake.now(h.io),
+            .method = "GET",
+            .rule = rule,
+            .rule_set = g.rule_sets[index],
+            .target = asked.target,
+            .from_uri = asked.url,
+            .fields = try http.set(arena, try http.withoutConnection(arena, sent), "Host", asked.host orelse return not_a_url),
+            .now = Io.Clock.real.now(h.io).toSeconds(),
+            .mark = &mark,
+            .session_word = &session_word,
+            .client_ip = remap.Ip.parse("127.0.0.1") catch unreachable,
+            .txn_id = 0,
+            .session_id = 0,
+            .txn_count = 1,
+            .request_id = "",
+            .keep_alive = false,
+            .looking = true,
+            .logging = false,
+        };
+        const origin = r.from_uri.len - r.target.len;
+        if (g.url_sigs[index]) |*sig| {
+            const mapped = try remap.join(arena, rule.to[0].url, r.from_uri[rule.from.len..]);
+            r.from_uri = switch (try sig.check(arena, r.from_uri, mapped, r.client_ip.?, r.now)) {
+                .pass => |clean| clean,
+                .deny => try sig.without(arena, r.from_uri),
+            };
+        }
+        if (g.cats[index]) |*c| {
+            const found = try c.without(arena, r.from_uri, r.fields);
+            r.from_uri = found.url;
+            r.fields = found.fields;
+        }
+        if (r.from_uri.len <= origin or g.rules.find(r.from_uri) != rule or try g.rules.misread(arena, r.from_uri, rule))
+            return .{ .refused = .{ .status = 400, .why = "a request for this URL is refused: a parent could read it as another rule's" } };
+        r.target = r.from_uri[origin..];
+        r.mapped = .{ .suffix = r.from_uri[rule.from.len..] };
+        // Copied: the rules may go with `g`, before the answer is written.
+        var found: Look.Found = .{ .url = try Look.text(arena, r.from_uri), .rule = try arena.dupe(u8, rule.name), .cache = try arena.dupe(u8, rule.cache_name) };
+        var cache_key: ?[]const u8 = null;
+        if (r.rule_set.has(.remap)) switch (try r.runRemap(rule)) {
+            .go_on => |k| cache_key = k.cache_key,
+            .answer => |a| {
+                found.answered = switch (a) {
+                    inline else => |x| x.status,
+                };
+                return .{ .found = found };
+            },
+            .failed => {
+                found.answered = 500;
+                return .{ .found = found };
+            },
+        };
+        r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
+        const cache = h.cacheFor(rule.cache_name) orelse return .{ .refused = .{ .status = 500, .why = "the rule's cache_name is no cache of this burrow" } };
+        try r.chooseCoding(rule);
+        const key = try r.cacheKey("GET");
+        found.key = try Look.text(arena, key);
+        const set = if (cache.disk) |slot| slot.get() else null;
+        found.disk = if (cache.disk) |slot| (if (set != null) .no else if (slot.opening()) .opening else .off) else .off;
+
+        const first = try cache.quietAt(key) orelse return .{ .found = found };
+        var at: []const u8 = key;
+        const obj = if (!NamedCache.isRecord(first)) first else variant: {
+            defer first.release();
+            const names = try arena.dupe(u8, http.get(first.resp_fields, "Vary") orelse "");
+            found.vary = try Look.text(arena, names);
+            at = try NamedCache.variantAt(arena, key, http.get(first.resp_fields, NamedCache.variants_field).?, names, r.fields);
+            break :variant try cache.quietAt(at) orelse return .{ .found = found };
+        };
+        defer obj.release();
+        if (!rfc.varyMatches(r.fields, obj.req_fields, obj.resp_fields)) return .{ .found = found };
+        found.cached = true;
+        if (cache.mem.peek(at)) |o| {
+            o.release();
+            found.memory = true;
+        }
+        if (set) |d| if (d.has(at)) {
+            found.disk = .yes;
+        };
+        const s = obj.stored();
+        found.status = obj.code;
+        found.bytes = obj.bodyLen();
+        found.age_s = rfc.currentAge(s, r.now);
+        found.fresh_for_s = rfc.freshnessLifetime(s, g.heuristic) - found.age_s.?;
+        found.state = switch (rfc.reuse(null, s, r.now, g.heuristic)) {
+            .can => .fresh,
+            .stale_while_revalidate => .stale_while_revalidate,
+            .must_revalidate_can_stale => .stale,
+            .must_revalidate => .must_revalidate,
+        };
+        if ((found.state == .fresh or found.state == .stale_while_revalidate) and try r.outdated(obj)) found.state = .revalidate_rule;
+        if (obj.sliced) |sl| if (set) |d| {
+            found.blocks = .{ .stored = try d.blocksStored(sl), .total = sl.info.blocks(), .bytes = sl.info.block_bytes };
+        };
+        const fields = try arena.alloc(Field, obj.resp_fields.len);
+        for (obj.resp_fields, fields) |f, *o| o.* = .{ .name = try arena.dupe(u8, f.name), .value = try Look.text(arena, f.value) };
+        found.fields = fields;
+        return .{ .found = found };
     }
 
     /// The current client timeouts.
@@ -843,6 +980,8 @@ const Request = struct {
     /// Its rule takes tokens: every response says `private`.
     private: bool = false,
     keep_alive: bool,
+    /// No client's: made to see what one would find (`Handler.look`).
+    looking: bool = false,
     responded: bool = false,
     /// Set by a rules file's `setDebug`: the access log line goes to
     /// stderr as well.
@@ -1161,20 +1300,7 @@ const Request = struct {
         r.cache_url = cache_key orelse try r.mappedUri(rule, rule.to[0].url, rule.query_string.cache);
         const cache = h.cacheFor(rule.cache_name) orelse return r.sendError(500);
         r.named_cache = cache;
-        // A plugin may change bodies: they are fetched unencoded (RFC 9110
-        // §12.5.3), so it can read them, and one stored body then stands
-        // for every encoding the client accepts. Stored and matched so
-        // too, so a `Vary: Accept-Encoding` does not split it per client.
-        if (cacheableMethod(r.method) and r.rule_set.transforms()) {
-            r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", "identity");
-        } else if (cacheableMethod(r.method)) if (g.compresses[g.ruleIndex(rule)]) |*z| {
-            // docs/compress.md: the request asks for the one coding this
-            // client gets, so that it is matched to that copy whatever
-            // way it put it. A Range request gets the identity copy.
-            const coding: compress.Coding = if (http.get(r.fields, "Range") != null and !test_compress_ranges) .identity else z.choose(r.fields);
-            if (!test_compress_raw_accept) r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", coding.name());
-            r.compressing = .{ .c = z, .coding = coding };
-        };
+        try r.chooseCoding(rule);
 
         // RFC 9111 §4: unsafe methods are written through, never answered
         // from or collapsed onto a cache entry.
@@ -3057,6 +3183,25 @@ const Request = struct {
         return uri;
     }
 
+    /// Which coding of the response this request is for.
+    fn chooseCoding(r: *Request, rule: *const remap.Rule) !void {
+        if (!cacheableMethod(r.method)) return;
+        // A plugin may change bodies: they are fetched unencoded (RFC 9110
+        // §12.5.3), so it can read them, and one stored body then stands
+        // for every encoding the client accepts. Stored and matched so
+        // too, so a `Vary: Accept-Encoding` does not split it per client.
+        if (r.rule_set.transforms()) {
+            r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", "identity");
+        } else if (r.g.compresses[r.g.ruleIndex(rule)]) |*z| {
+            // docs/compress.md: the request asks for the one coding this
+            // client gets, so that it is matched to that copy whatever
+            // way it put it. A Range request gets the identity copy.
+            const coding: compress.Coding = if (http.get(r.fields, "Range") != null and !test_compress_ranges) .identity else z.choose(r.fields);
+            if (!test_compress_raw_accept) r.fields = try http.set(r.arena, r.fields, "Accept-Encoding", coding.name());
+            r.compressing = .{ .c = z, .coding = coding };
+        }
+    }
+
     /// Go grove's cache key: `METHOD:URL`, HEAD sharing GET's key.
     fn cacheKey(r: *Request, method: []const u8) ![]const u8 {
         const m = if (std.mem.eql(u8, method, "HEAD")) "GET" else method;
@@ -3173,6 +3318,7 @@ const Request = struct {
             .fingerprints = &r.fingerprints,
             .identity = r.identity,
             .certs = r.g.certs,
+            .counting = !r.looking,
         };
         host.msgs[@backingInt(rules_host.Target.client_request)] = r.rules_req;
         return host;
@@ -3185,20 +3331,33 @@ const Request = struct {
         answered,
     };
 
+    /// As `RemapOutcome`, with no client answered yet.
+    const Remapped = union(enum) {
+        go_on: @FieldType(RemapOutcome, "go_on"),
+        answer: rules_host.Answer,
+        failed,
+    };
+
     /// Runs the rule's `remap` rules on the client request: they may
     /// change its fields, its path and query (what the parents are asked
     /// for, and the cache key), set the cache key, or answer it.
     fn remapHook(r: *Request, rule: *const remap.Rule) !RemapOutcome {
+        switch (try r.runRemap(rule)) {
+            .go_on => |k| return .{ .go_on = k },
+            .answer => |a| try r.sendAnswer(a),
+            .failed => try r.sendError(500),
+        }
+        return .answered;
+    }
+
+    fn runRemap(r: *Request, rule: *const remap.Rule) !Remapped {
         var host = try r.rulesHost();
         // Only remap may read them.
         host.from_url = rules_host.ClientUrl.parse(rule.from);
         host.to_url = rules_host.ClientUrl.parse(rule.to[0].url);
         const req = r.rules_req.?;
         const url = r.rules_url.?;
-        if (rules_host.run(r.rule_set, .remap, &host) == .failed) {
-            try r.sendError(500);
-            return .answered;
-        }
+        if (rules_host.run(r.rule_set, .remap, &host) == .failed) return .failed;
         if (req.changed) r.fields = try req.fields(r.arena);
         if (url.changed) {
             const target = try url.target(r.arena);
@@ -3211,10 +3370,7 @@ const Request = struct {
             r.mapped = if (under) .{ .suffix = full[base.len..] } else .{ .path = target };
             r.changed_target = target;
         }
-        if (host.answer) |a| {
-            try r.sendAnswer(a);
-            return .answered;
-        }
+        if (host.answer) |a| return .{ .answer = a };
         return .{ .go_on = .{ .cache_key = host.cache_key, .parent_key = host.parent_key } };
     }
 
@@ -4482,6 +4638,78 @@ const Request = struct {
         }
         return r.respondWhole(head, head.body orelse "");
     }
+};
+
+/// What `Handler.look` found, all of it in the arena given, or why there is
+/// nothing to look for.
+pub const Look = union(enum) {
+    found: Found,
+    refused: struct { status: u16, why: []const u8 },
+
+    pub const Found = struct {
+        /// As rules match it, without a signature or token.
+        url: []const u8,
+        rule: []const u8,
+        /// "" for the default cache.
+        cache: []const u8,
+        /// Null if the rule's rules file answers instead.
+        key: ?[]const u8 = null,
+        /// The status a rules file answers with, before the cache.
+        answered: ?u16 = null,
+        cached: bool = false,
+        memory: bool = false,
+        disk: Disk = .off,
+        /// The rest is null (or empty) if it is not cached, but for `vary`:
+        /// the URL may have copies for other values of those fields.
+        vary: ?[]const u8 = null,
+        state: ?State = null,
+        status: ?u16 = null,
+        bytes: ?u64 = null,
+        age_s: ?i64 = null,
+        /// Negative: for how long it has been stale.
+        fresh_for_s: ?i64 = null,
+        /// A sliced object's (docs/slicing.md).
+        blocks: ?Blocks = null,
+        /// The response's, as stored.
+        fields: []const Field = &.{},
+    };
+
+    /// A copy of `s` that JSON can have as a string: what is not UTF-8 is
+    /// taken for ISO-8859-1, as field values once were (RFC 9110 §5.5).
+    fn text(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+        if (std.unicode.utf8ValidateSlice(s)) return arena.dupe(u8, s);
+        var out: std.ArrayList(u8) = try .initCapacity(arena, 2 * s.len);
+        for (s) |c| if (c < 0x80) out.appendAssumeCapacity(c) else out.appendSliceAssumeCapacity(&.{ 0xc0 | (c >> 6), 0x80 | (c & 0x3f) });
+        return out.items;
+    }
+
+    test text {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expectEqualStrings("caf\xc3\xa9", try text(arena, "caf\xe9"));
+        try std.testing.expectEqualStrings("caf\xc3\xa9", try text(arena, "caf\xc3\xa9"));
+        try std.testing.expectEqualStrings("\xc3\xbf\xc2\x80", try text(arena, "\xff\x80"));
+    }
+
+    /// `stored`: null if there are too many to look for each.
+    pub const Blocks = struct { stored: ?u64, total: u64, bytes: u32 };
+
+    /// `off`: the cache has no disk tier, or it did not open.
+    pub const Disk = enum { yes, no, opening, off };
+
+    pub const State = enum {
+        /// Served as it is.
+        fresh,
+        /// Served, and validated behind it (RFC 5861 §3).
+        stale_while_revalidate,
+        /// Validated first; served stale if the parent fails.
+        stale,
+        /// Validated first, and never served stale (RFC 9111 §4.2.4).
+        must_revalidate,
+        /// Stale because a revalidation rule says so.
+        revalidate_rule,
+    };
 };
 
 /// What the stats endpoint reports.

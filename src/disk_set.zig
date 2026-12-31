@@ -885,6 +885,33 @@ pub const DiskSet = struct {
         return set.of(key).findWithin(key, limit);
     }
 
+    /// `DiskTier.peek`.
+    pub fn peek(set: *DiskSet, key: []const u8) error{OutOfMemory}!?*CacheObj {
+        return set.of(key).peek(key);
+    }
+
+    /// `DiskTier.has`.
+    pub fn has(set: *DiskSet, key: []const u8) bool {
+        return set.of(key).has(key);
+    }
+
+    /// The most blocks `blocksStored` looks for: 1 TiB of 4 MiB ones. A
+    /// parent may say a response is far longer than any store.
+    const max_looked = 256 * 1024;
+
+    /// How many of `sl`'s blocks the stores' indexes have: not read, nor
+    /// counted in the stats. Null: too many to look for.
+    pub fn blocksStored(set: *DiskSet, sl: *const disk_tier.Sliced) error{OutOfMemory}!?u64 {
+        if (max_looked < sl.info.blocks()) return null;
+        var n: u64 = 0;
+        for (0..sl.info.blocks()) |i| {
+            const bk = try format.blockKey(set.gpa, sl.key, sl.info.id, i);
+            defer set.gpa.free(bk);
+            n += @intFromBool(set.blockTier(bk, sl.key).store.hasBlock(sl.key, sl.info, i));
+        }
+        return n;
+    }
+
     /// `DiskTier.renew`, for `obj` served from memory: in the store it was
     /// read from or written to, which is the key's.
     pub fn renew(set: *DiskSet, key: []const u8, obj: *CacheObj) void {

@@ -397,6 +397,9 @@ pub const Host = struct {
     /// The client connection's word of session fields: requests on one
     /// connection are served one at a time, so it needs no lock.
     session_word: ?*u64 = null,
+    /// Whether the rules' counters count this request: not for one made
+    /// only to look (`Handler.look`).
+    counting: bool = true,
     /// The request's debug flag, for `setDebug`; null, it does nothing.
     debug: ?*bool = null,
     /// Whether the request is logged, for `setHttpCntl(.logging, ...)`;
@@ -652,6 +655,7 @@ pub const Host = struct {
     pub fn increment(h: *Host, index: u16) Error!void {
         const f = h.file orelse return error.HostFailure;
         if (index >= f.counters.len) return error.HostFailure;
+        if (!h.counting) return;
         _ = f.counters[index].fetchAdd(1, .monotonic);
     }
 

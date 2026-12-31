@@ -14,17 +14,19 @@ const config = @import("config.zig");
 const parent = @import("parent.zig");
 const stats = @import("stats.zig");
 const http = @import("http.zig");
+const Look = @import("handler.zig").Look;
 const watchdog = @import("watchdog.zig");
 const fatal = cli.fatal;
 
 pub const usage =
     \\       burrow -ctl [-cfg FILE | -port PORT] [-json] COMMAND
     \\           status [-every SECONDS] | parents | stats | reload |
-    \\           leave [on | off] | blocks [-limit N] | unblock (ADDRESS | -all)
+    \\           leave [on | off] | blocks [-limit N] | unblock (ADDRESS | -all) |
+    \\           lookup [-H 'NAME: VALUE']... URL
     \\
 ;
 
-pub const Command = enum { status, parents, stats, reload, leave, blocks, unblock };
+pub const Command = enum { status, parents, stats, reload, leave, blocks, unblock, lookup };
 
 /// The arguments after `-ctl`.
 pub const Args = struct {
@@ -38,8 +40,13 @@ pub const Args = struct {
     limit: ?u32 = null,
     /// `unblock`.
     all: bool = false,
-    /// `leave`'s on or off, `unblock`'s address.
+    /// `leave`'s on or off, `unblock`'s address, `lookup`'s URL.
     operand: ?[]const u8 = null,
+    /// `lookup`: the request's fields, the first `n_headers`.
+    headers: [max_headers][]const u8 = undefined,
+    n_headers: usize = 0,
+
+    const max_headers = 16;
 
     /// Options may stand before the command or after it.
     pub fn parse(args: []const []const u8, why: *[]const u8) error{Usage}!Args {
@@ -65,6 +72,12 @@ pub const Args = struct {
             } else if (std.mem.eql(u8, s, "-limit")) {
                 i += 1;
                 a.limit = number(u32, args, i) orelse return refuse(why, "-limit needs a number, 1 or more");
+            } else if (std.mem.eql(u8, s, "-H")) {
+                i += 1;
+                if (i == args.len or std.mem.indexOfScalar(u8, args[i], ':') == null) return refuse(why, "-H needs a header, 'NAME: VALUE'");
+                if (a.n_headers == max_headers) return refuse(why, "too many headers");
+                a.headers[a.n_headers] = args[i];
+                a.n_headers += 1;
             } else if (std.mem.startsWith(u8, s, "-")) {
                 return refuse(why, "an option it does not know");
             } else if (command == null) {
@@ -79,7 +92,9 @@ pub const Args = struct {
         if (a.every != null and a.json) return refuse(why, "-every and -json: give one (for a script, read stats twice)");
         if (a.limit != null and a.command != .blocks) return refuse(why, "-limit is for blocks");
         if (a.all and a.command != .unblock) return refuse(why, "-all is for unblock");
+        if (a.n_headers != 0 and a.command != .lookup) return refuse(why, "-H is for lookup");
         switch (a.command) {
+            .lookup => if (a.operand == null) return refuse(why, "lookup takes a URL"),
             .leave => if (a.operand) |o| if (!std.mem.eql(u8, o, "on") and !std.mem.eql(u8, o, "off"))
                 return refuse(why, "leave takes on or off, or nothing to say which it is"),
             .unblock => if ((a.operand != null) == a.all) return refuse(why, "unblock takes an address, or -all"),
@@ -146,8 +161,35 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, args: []con
                     try w.print("{d} unblocked\n", .{n});
             }
         },
+        .lookup => {
+            var path: Io.Writer.Allocating = .init(arena);
+            try path.writer.print("/cache?url={s}", .{try escaped(arena, a.operand.?)});
+            for (a.headers[0..a.n_headers]) |f| try path.writer.print("&header={s}", .{try escaped(arena, f)});
+            const body = try port.must(arena, "GET", path.written(), null);
+            if (a.json) try w.writeAll(body) else try writeFound(w, try parse(Found, arena, body, port));
+        },
     }
-    cli.output(io, out.written());
+    cli.output(io, if (a.json or a.command == .stats) out.written() else try printable(arena, out.written()));
+}
+
+/// `text` with the control characters in it, but for line ends, written
+/// out (\x1b): what a header or a URL says must not steer the terminal.
+fn printable(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        var c = text[i..@min(i + n, text.len)];
+        // A byte that begins no character may have a control after it.
+        if (!std.unicode.utf8ValidateSlice(c)) c = c[0..1];
+        i += c.len;
+        // Also the C1 controls, C2 80 to C2 9F in UTF-8.
+        const control = if (c.len == 1) (c[0] < 0x20 and c[0] != '\n') or 0x7f <= c[0] else c[0] == 0xc2 and c[1] < 0xa0;
+        if (control) {
+            for (c) |b| try out.writer.print("\\x{x:0>2}", .{b});
+        } else try out.writer.writeAll(c);
+    }
+    return out.written();
 }
 
 /// The port asked: `-port`'s, that of `-cfg`'s file, or the default.
@@ -534,6 +576,68 @@ fn writeBlocks(arena: std.mem.Allocator, w: *Io.Writer, b: Blocks) !void {
     try t.write(w);
 }
 
+/// What `GET /cache` answers (`handler.Look.Found`).
+const Found = struct {
+    url: []const u8,
+    rule: []const u8,
+    cache: []const u8,
+    key: ?[]const u8,
+    answered: ?u16,
+    cached: bool,
+    memory: bool,
+    disk: Look.Disk,
+    vary: ?[]const u8,
+    state: ?Look.State,
+    status: ?u16,
+    bytes: ?u64,
+    age_s: ?i64,
+    fresh_for_s: ?i64,
+    blocks: ?Look.Blocks,
+    fields: []const http.Field,
+};
+
+fn writeFound(w: *Io.Writer, f: Found) !void {
+    try w.print("{s}\n  rule     {s}\n", .{ f.url, f.rule });
+    if (f.answered) |code| return w.print("  not cached: the rule's rules file answers it, {d}\n", .{code});
+    if (f.key) |k| try w.print("  key      {s}\n", .{k});
+    if (f.cache.len != 0) try w.print("  cache    {s}\n", .{f.cache});
+    if (!f.cached) {
+        try w.writeAll("  not cached");
+        if (f.vary) |v| try w.print(" for this request; there may be copies for others, by {s} (-H gives a header)", .{v});
+        if (f.disk == .opening) try w.writeAll(" in memory; the disk tier is still opening");
+        return w.writeByte('\n');
+    }
+    try w.print("  cached   {s}", .{switch (f.state orelse .fresh) {
+        .fresh => "fresh",
+        .stale_while_revalidate => "stale: served, and validated meanwhile",
+        .stale => "stale: validated before it is served",
+        .must_revalidate => "validated each time before it is served",
+        .revalidate_rule => "stale by a revalidation rule: validated before it is served",
+    }});
+    try w.writeAll("\n  age      ");
+    const age = f.age_s orelse 0;
+    try writeTime(w, cast(u64, @max(0, age)));
+    if (f.fresh_for_s) |left| {
+        try w.writeAll(if (0 < left) ", fresh for " else ", stale since ");
+        try writeTime(w, @abs(left));
+    }
+    try w.print("\n  in       {s}\n  status   {d}, ", .{
+        if (f.memory and f.disk == .yes) "memory and on disk" else if (f.memory) "memory" else "the disk tier",
+        f.status orelse 0,
+    });
+    try writeBytes(w, f.bytes orelse 0);
+    try w.writeByte('\n');
+    if (f.blocks) |b| {
+        try w.writeAll("  blocks   ");
+        if (b.stored) |n| try w.print("{d}", .{n}) else try w.writeByte('?');
+        try w.print(" of {d} stored, ", .{b.total});
+        try writeBytes(w, b.bytes);
+        try w.writeAll(" each\n");
+    }
+    if (f.vary) |v| try w.print("  varies   by {s}: this is the copy for this request\n", .{v});
+    for (f.fields) |x| try w.print("  | {s}: {s}\n", .{ x.name, x.value });
+}
+
 /// Rows in columns as wide as what is in them.
 const Table = struct {
     arena: std.mem.Allocator,
@@ -623,6 +727,12 @@ test "arguments: options before the command or after it, and each only where it 
     try testing.expectEqualStrings("on", testParse(&.{ "leave", "on" }).?.operand.?);
     try testing.expectEqual(null, testParse(&.{"leave"}).?.operand);
     try testing.expect(testParse(&.{ "unblock", "-all" }).?.all);
+    const l = testParse(&.{ "lookup", "-H", "Accept-Encoding: br", "http://a.test/", "-H", "X:" }).?;
+    try testing.expectEqualStrings("http://a.test/", l.operand.?);
+    try testing.expectEqualStrings("X:", l.headers[0..l.n_headers][1]);
+    try testing.expectEqual(null, testParse(&.{"lookup"}));
+    try testing.expectEqual(null, testParse(&.{ "lookup", "http://a.test/", "-H", "nothing" }));
+    try testing.expectEqual(null, testParse(&.{ "stats", "-H", "a: b" }));
     try testing.expectEqualStrings("192.0.2.1", testParse(&.{ "unblock", "192.0.2.1" }).?.operand.?);
     for ([_][]const []const u8{
         &.{},                                     &.{"-json"},                            &.{"restart"},
@@ -704,6 +814,47 @@ test "rates between two reports; none across a restart" {
         \\      8.0    75.0      1.0              1.0        3             1
         \\
     , out.written());
+}
+
+test "what is written of an object found, or not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Io.Writer.Allocating = .init(arena);
+    var f: Found = .{ .url = "http://a.test/b", .rule = "a", .cache = "big", .key = "GET:http://o/b", .answered = null, .cached = true, .memory = false, .disk = .yes, .vary = "accept-encoding", .state = .stale, .status = 200, .bytes = 1536, .age_s = 100, .fresh_for_s = -40, .blocks = .{ .stored = 1, .total = 3, .bytes = 512 }, .fields = &.{.{ .name = "ETag", .value = "\"1\"" }} };
+    try writeFound(&out.writer, f);
+    try testing.expectEqualStrings(
+        \\http://a.test/b
+        \\  rule     a
+        \\  key      GET:http://o/b
+        \\  cache    big
+        \\  cached   stale: validated before it is served
+        \\  age      1m 40s, stale since 40s
+        \\  in       the disk tier
+        \\  status   200, 1.5 KiB
+        \\  blocks   1 of 3 stored, 512 B each
+        \\  varies   by accept-encoding: this is the copy for this request
+        \\  | ETag: "1"
+        \\
+    , out.written());
+    out.clearRetainingCapacity();
+    f.cached = false;
+    try writeFound(&out.writer, f);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "  not cached for this request; there may be copies for others, by accept-encoding (-H gives a header)\n"));
+    out.clearRetainingCapacity();
+    f.answered = 302;
+    try writeFound(&out.writer, f);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "  rule     a\n  not cached: the rule's rules file answers it, 302\n"));
+}
+
+test printable {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("a\\x1b[2Jb\\x0d\nc\\x7f", try printable(arena, "a\x1b[2Jb\r\nc\x7f"));
+    try testing.expectEqualStrings("\\xc2\\x9b caf\xc3\xa9", try printable(arena, "\xc2\x9b caf\xc3\xa9"));
+    // Not UTF-8: what follows is looked at all the same.
+    try testing.expectEqualStrings("\\xe9\\x1b[2J\\xe9", try printable(arena, "\xe9\x1b[2J\xe9"));
 }
 
 test "times, sizes and addresses as they are written" {
