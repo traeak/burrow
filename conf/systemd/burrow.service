@@ -34,6 +34,11 @@ ExecStart=/usr/local/bin/burrow -cfg /etc/burrow/burrow.zon
 # not asked to hand over.
 ExecReload=/usr/local/bin/burrow -check -cfg /etc/burrow/burrow.zon
 ExecReload=/bin/kill -USR2 $MAINPID
+# Ask burrow to stop, and wait until it has. After a reload the main process
+# is one systemd did not start, and it does not wait for such a one: it would
+# send SIGKILL at once, and cut off the requests in progress. (It runs too
+# when burrow has ended by itself, with no MAINPID.)
+ExecStop=/bin/sh -c '[ -n "$MAINPID" ] || exit 0; kill -TERM "$MAINPID"; while kill -0 "$MAINPID" 2>/dev/null; do sleep 0.1; done'
 Restart=on-failure
 # 100 ms after a crash, then longer, up to 10 s (systemd 254 and later;
 # earlier ones say they do not know the last two, and always wait 100 ms).

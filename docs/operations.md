@@ -171,6 +171,11 @@ and only the log says so: `handed over to PID`, or why not.
 After a crash systemd starts burrow again, for as long as it takes, and new
 connections wait; only requests in progress are lost.
 
+A burrow started by a reload is not systemd's own child, and systemd does not
+wait for such a one to stop: it sends `SIGKILL` at once. So the unit's
+`ExecStop` asks burrow to stop and waits until it has. Keep it in a unit of
+your own.
+
 `tools/vm-systemd.sh` checks all this under systemd 257, in a virtual
 machine (Debian 13): over HTTP and HTTPS, with the store a file and a
 block device.

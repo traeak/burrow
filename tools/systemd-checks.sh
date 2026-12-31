@@ -33,7 +33,11 @@
 #     does not, and starts another.
 #  6. a save through the management port: with the drop-in docs/operations.md gives,
 #     written. Control: without it, refused.
-#  7. stop: a response in progress is sent whole.
+#  7. stop: a response in progress is sent whole, also after a reload, and
+#     at a restart after one. Control: without the unit's ExecStop, a stop
+#     after a reload cuts it off. When burrow has ended by itself
+#     ExecStop has nothing to stop, and does not fail; control: one that
+#     does not look does.
 #  8. after a reboot: burrow is up, and serves what it had on disk.
 set -u
 dir=$1 what=$2 device=${3:-}
@@ -356,6 +360,44 @@ wait "$slow_pid"
 expect "stop: the response in progress is sent whole" "$(cat $T/slow.out)" "200 30000000"
 expect "stop: a clean end" "$(prop Result) $(prop ActiveState)" "success inactive"
 expect "stop: the ports are closed" "$(status /obj/100/s) $(tls_status /obj/100/s)" "000 000"
+stop_reloaded() { # stop|restart: a reload, then that during a response; what came of the response
+  systemctl start burrow.service
+  await 10 tier_open
+  local before; before=$(main)
+  systemctl reload burrow.service
+  await 10 new_main "$before" && await 10 gone "$before" && await 10 tier_open || problem "$1 after a reload: the reload did not end"
+  slow
+  if [ "$1" = stop ]; then systemctl stop burrow.socket burrow.service; else systemctl restart burrow.service; fi
+  wait "$slow_pid"
+}
+stop_reloaded stop
+expect "stop after a reload: the response in progress is sent whole" "$(cat $T/slow.out)" "200 30000000"
+expect "stop after a reload: a clean end" "$(prop Result) $(prop ActiveState)" "success inactive"
+stop_reloaded restart
+expect "restart after a reload: the response in progress is sent whole" "$(cat $T/slow.out)" "200 30000000"
+printf '[Service]\nExecStop=\n' > /etc/systemd/system/burrow.service.d/stop.conf
+systemctl daemon-reload
+stop_reloaded stop
+expect "control: without ExecStop, it is cut off ($(cat $T/slow.out))" "$([ "$(awk '{ print $2 }' $T/slow.out)" -lt 30000000 ] && echo yes || echo no)" yes
+rm /etc/systemd/system/burrow.service.d/stop.conf
+systemctl daemon-reload
+systemctl reset-failed burrow.service 2> /dev/null
+ended() { case $(prop ActiveState) in inactive | failed) return 0 ;; esac; return 1; }
+end_itself() { # a SIGTERM that is not systemd's; what the unit's end is then
+  systemctl start burrow.service
+  await 10 tier_open
+  kill -TERM "$(main)"
+  await 10 ended
+}
+end_itself
+expect "burrow ends by itself: ExecStop, with nothing to stop, does not fail" "$(prop Result) $(prop ActiveState)" "success inactive"
+printf '[Service]\nRestart=no\nExecStop=\nExecStop=/bin/sh -c '"'"'kill -TERM "$MAINPID"'"'"'\n' > /etc/systemd/system/burrow.service.d/stop.conf
+systemctl daemon-reload
+end_itself
+expect "control: one that does not look for MAINPID does" "$(prop Result) $(prop ActiveState)" "exit-code failed"
+systemctl reset-failed burrow.service
+rm /etc/systemd/system/burrow.service.d/stop.conf
+systemctl daemon-reload
 systemctl enable -q burrow.service
 systemctl start burrow.service
 await 10 tier_open
