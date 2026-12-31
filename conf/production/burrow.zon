@@ -2,8 +2,8 @@
 // in docs/production-test.md. For /etc/burrow, where conf/systemd's units
 // run burrow; paths without a / before them are from there.
 //
-// Lines marked FILL-IN are yours to set: take the mark off as you do, and
-//     grep -n FILL-IN /etc/burrow/*
+// The marked lines are yours to set: take the mark off as you do, and
+//     grep -n 'FILL[-]IN' /etc/burrow/*
 // says what is left. burrow does not start until the files exist.
 .{
     // The ports of burrow.socket. Others (8080 and 8443, say) if something
