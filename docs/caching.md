@@ -399,11 +399,22 @@ space it frees is kept for the next, rather than mapped, faulted in and
 given back each time: a 256 KiB disk hit took 9 to 60 page faults
 without this. Memory freed by evictions is kept rather than returned,
 in malloc's arenas, of which each thread tends to have one of its own: the
-process is larger than its caches by 0.7 GB with a 1 GiB cache on 8
-CPUs, 1.1 GB with 4 GiB, and 1.6 GB with 1 GiB on 32 CPUs (sizes from 16
-KiB to 1.5 MiB, 500 requests a second for 25 minutes; what is in progress
-is in these too). `GLIBC_TUNABLES` naming any `glibc.malloc.` setting
-leaves glibc's own choices.
+process is larger than its caches, and grows for an hour or more after
+they are full. Measured beyond the cache, without stores (sizes from 16
+KiB to 1.5 MiB, 800 requests a second; what is in progress is in these
+too):
+
+| Cache | CPUs | After 20 minutes | After 1 hour | After 2 hours | After 4 hours |
+| --- | --- | --- | --- | --- | --- |
+| 8 GiB | 12 | 1.8 GB | 2.2 GB | 2.6 GB | 2.6 GB, level since 80 minutes (2.7 GB at most) |
+| 16 GiB | 32 | 3.8 GB | 4.6 GB | 5.5 GB, still growing | not measured |
+
+It is not a leak: over the 4 hours what burrow itself held of malloc's
+arenas stayed within 130 MiB of the cache's size, and the rest was free
+for the next object. Nor does it go back to the system when the cache
+empties: with every object purged, the process was 2% smaller.
+`GLIBC_TUNABLES` naming any `glibc.malloc.` setting leaves glibc's own
+choices.
 
 ## The cache key
 
