@@ -200,6 +200,81 @@ pub fn selfPath(io: Io, arena: std.mem.Allocator, argv0: []const u8, env: *const
     return error.NoSelfPath;
 }
 
+/// Tests: starts a successor by fork(2), the control of "starting a
+/// successor copies no memory".
+pub var test_fork = false;
+
+/// A program to start, and the files it gets as 3, 4, ....
+const Program = struct {
+    exe: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    files: []const linux.fd_t,
+    /// "LISTEN_PID=" and room for the id, one of `envp`.
+    pid_var: [:0]u8,
+
+    /// In the child: only system calls until the exec. Returns if that
+    /// fails.
+    fn exec(p: *const Program) void {
+        for (p.files, 0..) |fd, i| _ = linux.dup2(fd, cast(linux.fd_t, 3 + i));
+        const digits = std.fmt.bufPrint(p.pid_var["LISTEN_PID=".len..], "{d}", .{linux.getpid()}) catch unreachable;
+        p.pid_var["LISTEN_PID=".len + digits.len] = 0;
+        _ = linux.execve(p.exe, p.argv, p.envp);
+    }
+};
+
+/// Starts `program` without copying this process: the child runs in its
+/// memory, on a stack of its own, and this thread waits until the exec
+/// (CLONE_VM and CLONE_VFORK, as posix_spawn(3)). fork(2) copies the page
+/// tables, tens of MiB with a cache of 16 GiB, and each page written
+/// after it faults once: requests wait for both.
+fn startProcess(program: Program) error{SystemResources}!linux.pid_t {
+    if (test_fork) {
+        const rc = linux.fork();
+        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+        if (rc == 0) {
+            program.exec();
+            linux.exit(127);
+        }
+        return cast(linux.pid_t, rc);
+    }
+    const stack = std.posix.mmap(null, 256 << 10, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.SystemResources;
+    defer std.posix.munmap(stack);
+    // No signal handler may run in the child, which would change this
+    // process's memory: all are blocked until it has none.
+    const all = linux.sigfillset();
+    var child: Child = .{ .program = &program, .mask = undefined };
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &all, &child.mask);
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &child.mask, null);
+    const rc = linux.clone(Child.run, @intFromPtr(stack.ptr) + stack.len, linux.CLONE.VM | linux.CLONE.VFORK | cast(u32, @backingInt(linux.SIG.CHLD)), @intFromPtr(&child), null, 0, null);
+    if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
+    return cast(linux.pid_t, rc);
+}
+
+const Child = struct {
+    program: *const Program,
+    /// The signals blocked before, and in the program.
+    mask: linux.sigset_t,
+
+    fn run(arg: usize) callconv(.c) u8 {
+        const c: *const Child = @ptrFromInt(arg);
+        // As the exec does: a handler becomes the default, what is ignored
+        // stays so. The handlers are the child's own (no CLONE_SIGHAND).
+        for (1..linux.NSIG) |n| {
+            const sig: linux.SIG = @fromBackingInt(@intCast(n));
+            if (sig == .KILL or sig == .STOP) continue;
+            var act: linux.Sigaction = undefined;
+            if (linux.errno(linux.sigaction(sig, null, &act)) != .SUCCESS) continue;
+            if (act.handler.handler == linux.SIG.DFL or act.handler.handler == linux.SIG.IGN) continue;
+            act = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+            _ = linux.sigaction(sig, &act, null);
+        }
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &c.mask, null);
+        c.program.exec();
+        return 127;
+    }
+};
+
 /// The old burrow's side: the successor it started.
 pub const Successor = struct {
     io: Io,
@@ -299,18 +374,9 @@ pub const Successor = struct {
         try envs.append(arena, null);
         const envp: [*:null]const ?[*:0]const u8 = @ptrCast(envs.items.ptr);
 
-        const rc = linux.fork();
-        if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
-        if (rc == 0) {
-            // The child: only system calls until the exec.
-            for (high, 0..) |fd, i| _ = linux.dup2(fd, cast(linux.fd_t, 3 + i));
-            const digits = std.fmt.bufPrint(pid_var["LISTEN_PID=".len..], "{d}", .{linux.getpid()}) catch unreachable;
-            pid_var["LISTEN_PID=".len + digits.len] = 0;
-            _ = linux.execve(exe.ptr, argv.ptr, envp);
-            linux.exit(127);
-        }
+        const pid = try startProcess(.{ .exe = exe.ptr, .argv = argv.ptr, .envp = envp, .files = high, .pid_var = pid_var });
         _ = linux.close(pair[1]);
-        s.* = .{ .io = io, .pid = cast(linux.pid_t, rc), .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } } };
+        s.* = .{ .io = io, .pid = pid, .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } } };
         s.reader = io.concurrent(readLoop, .{s}) catch {
             s.kill();
             return error.SystemResources;
@@ -547,4 +613,47 @@ test "handover Linux entrypoints are unsupported off Linux" {
     try std.testing.expectError(error.Unsupported, s.start(io, std.testing.allocator, "/burrow", &.{"burrow"}, &env, &.{}, &.{}, null));
     // Even a caller invoking cleanup after a refused start cannot kill a PID.
     s.kill();
+}
+
+test "starting a successor copies no memory" {
+    if (!supported) return error.SkipZigTest;
+    // After fork(2) every page this process writes faults once (copy on
+    // write), the child gone or not; 32 MiB in small pages show it.
+    const len = 32 << 20;
+    const pages = len / std.heap.page_size_min;
+    const memory = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(memory);
+    _ = linux.madvise(memory.ptr, len, linux.MADV.NOHUGEPAGE);
+    defer test_fork = false;
+    for ([_]bool{ false, true }) |control| {
+        test_fork = control;
+        var pid_var = "LISTEN_PID=00000000000000000000".*;
+        // The program: its id is LISTEN_PID, and no signal is blocked.
+        const argv = [_:null]?[*:0]const u8{ "sh", "-c", "test \"$LISTEN_PID\" = $$ && grep -q '^SigBlk:.0*$' /proc/$$/status" };
+        const envp = [_:null]?[*:0]const u8{ &pid_var, "PATH=/usr/bin:/bin" };
+        @memset(memory, 1);
+        const pid = try startProcess(.{ .exe = "/bin/sh", .argv = &argv, .envp = &envp, .files = &.{}, .pid_var = &pid_var });
+        var status: i32 = undefined;
+        try std.testing.expectEqual(cast(usize, pid), linux.waitpid(pid, &status, 0));
+        try std.testing.expectEqual(0, status);
+        const before = faults();
+        @memset(memory, 2);
+        const n = faults() - before;
+        if (control) try std.testing.expect(pages <= n) else try std.testing.expect(n < pages / 10);
+    }
+    test_fork = false;
+    // A program that is not there: the child ends, this process goes on.
+    var pid_var = "LISTEN_PID=00000000000000000000".*;
+    const none = [_:null]?[*:0]const u8{"none"};
+    const pid = try startProcess(.{ .exe = "/nonexistent", .argv = &none, .envp = &none, .files = &.{}, .pid_var = &pid_var });
+    var status: i32 = undefined;
+    try std.testing.expectEqual(cast(usize, pid), linux.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(127, linux.W.EXITSTATUS(@bitCast(status)));
+}
+
+/// This thread's page faults that read nothing from a disk.
+fn faults() usize {
+    var u: linux.rusage = undefined;
+    _ = linux.getrusage(linux.rusage.THREAD, &u);
+    return cast(usize, u.minflt);
 }
