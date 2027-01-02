@@ -98,9 +98,16 @@ Add these up, and leave the kernel some for its page cache:
 | `request_body_memory_bytes` | 256 MiB unless set |
 | each store's index | 15.2 bytes × size / `-avg-object`: 0.24 GB for each TB at 64K, half that at 128K |
 | each store's `queue_bytes` | 256 MiB unless set, when the drive is behind |
-| connections | buffers for each, not in any limit: watch the process |
+| connections | 230 KB for each one open, 300 KB while it also waits on a parent: 4.6 and 6.2 GB at 20,000, not in any limit, and kept by malloc when they close. Measured with most over HTTPS |
+| responses on their way | in the kernel (`sock` in the cgroup's `memory.stat`), up to 4 MiB for each slow client (`net.ipv4.tcp_wmem`). Measured: 6 GB with 20,000 clients each reading 1 MB slowly |
 | what malloc keeps | freed memory, held for the next objects and not given back: more with more CPUs and a larger cache. It grows for an hour or more after the cache is full. Measured beyond the cache: 2.7 GB at most with a cache of 8 GiB on 12 CPUs, level after 80 minutes of 4 hours; 5.5 GB with 16 GiB on 32 CPUs after 2 hours and still growing, so allow more than that. See [caching.md](caching.md#memory-split-by-size) |
 
+- [ ] `sysctl net.ipv4.tcp_mem`: the most memory all TCP connections may
+  take, in pages of 4 KiB. The kernel sets it from the machine's memory, to
+  9% or so; past it sending slows down, and a connection closed with part
+  of a response still to send may lose it (`dmesg` says `TCP: out of
+  memory`). Raise it if your clients' responses on their
+  way can be more.
 - [ ] `systemctl reload` starts a second burrow while the first finishes its
   requests, so for up to `shutdown_timeout_ms` there can be two. The new one's
   memory cache starts empty; the stores are kept.

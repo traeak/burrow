@@ -13,6 +13,13 @@
 //! acknowledged (TCP_INFO), and if that grew since the deadline was set,
 //! sets it again. So a response can be sent in one write, however long,
 //! and a slow client that keeps reading is not cut off.
+//!
+//! Nor by the idle timeout. A response is often in the kernel whole long
+//! before its client has it, so idle time counts from when the client has
+//! acknowledged all that was sent before the wait (Linux). Until then the
+//! write's limit for no progress holds. Closed sooner, the socket would be
+//! the kernel's alone (an orphan), and what is still to be sent is dropped
+//! when TCP is short of memory (tcp_mem).
 
 const std = @import("std");
 const storm = @import("storm.zig");
@@ -84,6 +91,8 @@ pub const Deadline = struct {
     /// the client had acknowledged then.
     seen_state: u64 = 0,
     acked: u64 = 0,
+    /// The watchdog's own: the idle wait it last saw.
+    idle: Idle = .{},
     node: std.DoublyLinkedList.Node = .{},
     /// Asked before an `idle` wait ends the connection. Set and cleared
     /// under the watchdog's lock (`setIdleOver`).
@@ -95,6 +104,24 @@ pub const Deadline = struct {
     pub const IdleOver = struct {
         context: *anyopaque,
         call: *const fn (context: *anyopaque) bool,
+    };
+
+    /// An idle wait, by its `state`, which HTTP/2 sets again unchanged
+    /// after each write (a PING's answer): that is the same wait.
+    const Idle = struct {
+        state: u64 = 0,
+        /// When it is over; null while the client lacks some of what was
+        /// sent before it.
+        until: ?u64 = 0,
+        /// How long the wait is.
+        span: u64 = 0,
+        /// What `bytesAcked` will be when the client has it all. What is
+        /// sent during the wait does not count.
+        owed: u64 = 0,
+        acked: u64 = 0,
+        /// When `acked` last grew, and when to look again.
+        progress: u64 = 0,
+        look: u64 = 0,
     };
 
     pub const Target = union(enum) {
@@ -176,6 +203,20 @@ fn bytesAcked(stream: net.Stream) ?u64 {
     if (linux.errno(rc) != .SUCCESS or len < 128) return null;
     return std.mem.readInt(u64, info[120..128], .little);
 }
+
+/// The bytes written and not acknowledged yet, sent or not (tcp(7)'s
+/// SIOCOUTQ). Elsewhere than on Linux, 0: idle time counts from the last
+/// write there.
+fn bytesUnacked(stream: net.Stream) u64 {
+    if (@import("builtin").os.tag != .linux) return 0;
+    const linux = std.os.linux;
+    var n: c_int = 0;
+    if (linux.errno(linux.ioctl(stream.socket.handle, linux.SIOCOUTQ, @intFromPtr(&n))) != .SUCCESS) return 0;
+    return cast(u64, @max(n, 0));
+}
+
+/// Tests: idle time counts from the last write, delivered or not.
+pub var test_idle_from_write = false;
 
 /// Darwin has no tcpi_bytes_acked. TCP_CONNECTION_INFO's new bytes sent
 /// (tcpi_txbytes less tcpi_txretransmitbytes, <netinet/tcp.h>) grow only
@@ -259,6 +300,43 @@ pub const Watchdog = struct {
         }
     }
 
+    /// When the idle wait `s` is over: null, not before the client has what
+    /// it was sent.
+    fn idleUntil(d: *Deadline, socket: ?net.Stream, s: u64, now: u64) ?u64 {
+        const at = s >> 3;
+        const sock = socket orelse return at;
+        if (at == never or test_idle_from_write) return at;
+        const i = &d.idle;
+        if (i.state != s) {
+            i.* = .{ .state = s, .until = at, .span = at -| now };
+            // In this order: an acknowledgment in between makes it less.
+            const acked = bytesAcked(sock) orelse return at;
+            const unacked = bytesUnacked(sock);
+            if (unacked == 0) return at;
+            i.until = null;
+            i.acked = acked;
+            i.owed = acked + unacked;
+            i.progress = now;
+        } else {
+            if (i.until) |u| return u;
+            if (now < i.look) return null;
+            const acked = bytesAcked(sock) orelse i.owed;
+            if (i.owed <= acked) {
+                i.until = @max(at, now + i.span);
+                return i.until;
+            }
+            if (i.acked < acked) {
+                i.acked = acked;
+                i.progress = now;
+            } else if (d.write_ms != 0 and i.progress + d.write_ms <= now) {
+                i.until = now;
+                return now;
+            }
+        }
+        i.look = now + @min(i.span / 10, 1000);
+        return null;
+    }
+
     fn scan(w: *Watchdog) void {
         const now: u64 = @intCast(nowMs(w.io));
         const draining = w.draining.load(.acquire);
@@ -283,7 +361,8 @@ pub const Watchdog = struct {
                 d.acked = bytesAcked(sock) orelse 0;
             };
             const close_idle = (draining and waiting == .idle) or (ending and waiting == .linger);
-            if (now < s >> 3 and !close_idle) continue;
+            const until = if (waiting == .idle and !close_idle) idleUntil(d, socket, s, now) orelse continue else s >> 3;
+            if (now < until and !close_idle) continue;
             if (waiting == .idle) if (d.idle_over) |o| if (o.call(o.context)) continue;
             if (waiting == .write and d.write_ms != 0) if (socket) |sock| {
                 if (bytesAcked(sock)) |acked| if (acked > d.acked) {
@@ -487,5 +566,69 @@ test "a write that keeps progressing outlives its deadline; a stalled one does n
         try std.testing.expectError(error.WriteFailed, wr.interface.writeAll(body));
         _ = try reading.await(io);
         try std.testing.expectEqual(Phase.write, d.fired().?);
+    }
+}
+
+test "idle time counts from when the client has the response; one that stops reading is cut off" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const body = try std.testing.allocator.alloc(u8, 1 << 20);
+    defer std.testing.allocator.free(body);
+    @memset(body, 'x');
+    defer test_idle_from_write = false;
+    const Case = enum { reads, stops, control };
+    for ([_]Case{ .reads, .stops, .control }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{@tagName(case)});
+        test_idle_from_write = case == .control;
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(io, .{});
+        defer listener.deinit(io);
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        const conn = try listener.accept(io);
+        defer conn.close(io);
+        // The client takes little at a time: most waits in the kernel here.
+        const small: u32 = 32 * 1024;
+        try std.posix.setsockopt(client.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small));
+
+        var w: Watchdog = .{ .io = io, .tick_ms = 10 };
+        var future = try io.concurrent(Watchdog.run, .{&w});
+        defer future.cancel(io);
+        var d: Deadline = .init(io, conn);
+        w.register(&d);
+        defer w.unregister(&d);
+
+        d.arm(.write, 600);
+        var wr = conn.writer(io, &.{});
+        try wr.interface.writeAll(body);
+        // Written, and not delivered.
+        try std.testing.expect(body.len / 4 < bytesUnacked(conn));
+        const t0 = nowMs(io);
+        d.arm(.idle, 200);
+        var reading = try io.concurrent(testReadSlowly, .{ client, io, body.len, if (case == .stops) body.len / 4 else body.len });
+        defer _ = reading.cancel(io) catch 0;
+        var buf: [64]u8 = undefined;
+        var r = conn.reader(io, &buf);
+        try std.testing.expectError(error.EndOfStream, r.interface.peek(1));
+        const took = nowMs(io) - t0;
+        const left = bytesUnacked(conn);
+        try std.testing.expectEqual(Phase.idle, d.fired().?);
+        switch (case) {
+            // All delivered, and idle for its time after that.
+            .reads => {
+                try std.testing.expectEqual(body.len, try reading.await(io));
+                try std.testing.expect(400 <= took);
+                // No more than the end of the stream is on its way.
+                try std.testing.expect(left <= 1);
+            },
+            .stops => {
+                try std.testing.expect(600 <= took);
+                try std.testing.expect(1 < left);
+            },
+            .control => {
+                try std.testing.expect(200 <= took);
+                try std.testing.expect(1 < left);
+            },
+        }
     }
 }

@@ -165,6 +165,7 @@ pub fn main(init: std.process.Init) !void {
     test_no_stream_cancel = init.environ_map.get("BURROW_TEST_NO_STREAM_CANCEL") != null;
     test_keep_limit = init.environ_map.get("BURROW_TEST_KEEP_LIMIT") != null;
     // Before the rules are read: their hosts too.
+    burrow.watchdog.test_idle_from_write = init.environ_map.get("BURROW_TEST_IDLE_FROM_WRITE") != null;
     burrow.handover.test_fork = init.environ_map.get("BURROW_TEST_HANDOVER_FORK") != null;
     burrow.target.test_host_case = init.environ_map.get("BURROW_TEST_HOST_CASE") != null;
     // burrow runs on io_uring fibers (src/io_uring.zig, a fork of std's

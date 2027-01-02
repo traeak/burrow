@@ -570,7 +570,7 @@ Client timeouts, all in burrow.zon (0 for none):
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `client_idle_timeout_ms` | 60000 | Waiting for the next request on a kept-alive connection. The connection is closed; over HTTP/2, a GOAWAY goes first, up to 1 s before. |
+| `client_idle_timeout_ms` | 60000 | Waiting for the next request on a kept-alive connection, from when the client has all of the last response (Linux; until then `client_write_timeout_ms` applies). The connection is closed; over HTTP/2, a GOAWAY goes first, up to 1 s before. |
 | `client_header_timeout_ms` | 30000 | Receiving a request head, from its first byte (from the accept for a connection's first request). An absolute limit, so a head trickled a byte at a time still ends. The client gets 408. |
 | `client_body_timeout_ms` | 60000 | Receiving a request body: the longest time without progress. The client gets 408, and nothing is sent to the parent. |
 | `client_write_timeout_ms` | 60000 | Sending a response: the longest time without progress (bytes the client acknowledges, from the kernel), so a slow client that keeps reading is not cut off, however large the response. |
